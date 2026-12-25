@@ -92,14 +92,20 @@ impl Request {
         let client = r.maybe_str(false)?;
         let api = APIS.iter().find(|a| a.0 == key).ok_or(Refused::Malformed)?;
         if version < api.2 || version > api.3 {
-            return Err(if key == ApiVersionsRequest::KEY { Refused::Versions { correlation } } else { Refused::Malformed });
+            return Err(if key == ApiVersionsRequest::KEY {
+                Refused::Versions { correlation }
+            } else {
+                Refused::Malformed
+            });
         }
         if version >= api.4 {
             r.skip_tags()?;
         }
         let body = body(key, version, &mut r)?;
         let batches = match &body {
-            Body::Produce(p) => p.topic_data.iter().flat_map(|t| &t.partition_data).map(|p| check(&p.records)).collect(),
+            Body::Produce(p) => {
+                p.topic_data.iter().flat_map(|t| &t.partition_data).map(|p| check(&p.records)).collect()
+            }
             _ => Vec::new(),
         };
         Ok(Request { key, version, correlation, client, body, batches, frame })

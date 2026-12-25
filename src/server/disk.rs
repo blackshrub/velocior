@@ -22,12 +22,22 @@ pub struct Journal {
 #[cfg(target_os = "linux")]
 fn open(path: &Path, direct: bool) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new().read(true).write(true).create(true).truncate(false).custom_flags(if direct { libc::O_DIRECT } else { 0 }).open(path)
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(if direct { libc::O_DIRECT } else { 0 })
+        .open(path)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn open(path: &Path, direct: bool) -> io::Result<File> {
-    if direct { Err(io::ErrorKind::Unsupported.into()) } else { OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path) }
+    if direct {
+        Err(io::ErrorKind::Unsupported.into())
+    } else {
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+    }
 }
 
 #[cfg(unix)]
@@ -97,7 +107,7 @@ impl Journal {
             // SAFETY: `v` describes memory that is borrowed for the whole call.
             let n = unsafe { libc::pwritev2(self.file.as_raw_fd(), &v, 1, at as i64, libc::RWF_DSYNC) };
             match n {
-                1.. if n as usize % BLOCK == 0 => (at, bytes) = (at + n as u64, &bytes[n as usize..]),
+                1.. if (n as usize).is_multiple_of(BLOCK) => (at, bytes) = (at + n as u64, &bytes[n as usize..]),
                 0.. => return Err(io::ErrorKind::WriteZero.into()),
                 _ => match io::Error::last_os_error() {
                     e if e.kind() == io::ErrorKind::Interrupted => {}
@@ -193,7 +203,8 @@ impl Store for Folder {
     fn create(&self, id: u64, size: u64) -> io::Result<Box<dyn Sink>> {
         let done = self.name(id);
         let path = done.with_extension("new");
-        let (file, direct) = open(&path, true).map(|f| (f, true)).or_else(|_| open(&path, false).map(|f| (f, false)))?;
+        let (file, direct) =
+            open(&path, true).map(|f| (f, true)).or_else(|_| open(&path, false).map(|f| (f, false)))?;
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -266,11 +277,13 @@ pub struct Queue<T> {
     more: Condvar,
 }
 
-impl<T> Queue<T> {
-    pub const fn new() -> Self {
-        Queue { jobs: Mutex::new(VecDeque::new()), more: Condvar::new() }
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Queue { jobs: Mutex::default(), more: Condvar::new() }
     }
+}
 
+impl<T> Queue<T> {
     pub fn push(&self, job: T) {
         self.jobs.lock().unwrap().push_back(job);
         self.more.notify_one();

@@ -90,11 +90,10 @@ impl Topics {
         }
     }
 
-    /// Adds a partition and returns its number.
-    pub fn grow(&mut self, id: Uuid, slot: u32) -> Option<i32> {
-        let t = self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_mut())?;
-        t.slots.push(slot);
-        Some(t.slots.len() as i32 - 1)
+    /// Adds a partition. False if there is no such topic.
+    pub fn grow(&mut self, id: Uuid, slot: u32) -> bool {
+        let topic = self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_mut());
+        topic.map(|t| t.slots.push(slot)).is_some()
     }
 }
 
@@ -117,7 +116,6 @@ pub struct Producer {
 }
 
 pub struct Part {
-    pub number: i32,
     /// The first offset that can be read, the next one to give out, and how far records are on disk. Consumers see nothing beyond the last.
     pub start: i64,
     pub end: i64,
@@ -132,9 +130,8 @@ pub struct Part {
 }
 
 impl Part {
-    pub fn new(number: i32) -> Part {
+    pub fn new() -> Part {
         Part {
-            number,
             start: 0,
             end: 0,
             durable: 0,
@@ -171,7 +168,11 @@ impl Part {
         self.bytes += b.len as i64;
         self.max_time = self.max_time.max(b.max_time);
         if b.producer >= 0 {
-            let p = self.producers.entry(b.producer).or_insert_with(|| Producer { epoch: b.epoch, time, batches: VecDeque::new() });
+            let p = self.producers.entry(b.producer).or_insert_with(|| Producer {
+                epoch: b.epoch,
+                time,
+                batches: VecDeque::new(),
+            });
             if p.epoch != b.epoch {
                 p.epoch = b.epoch;
                 p.batches.clear();
@@ -201,7 +202,7 @@ impl Core {
 
     fn new_topic(&mut self, name: &str, count: u32, configs: Vec<(&str, &str)>) -> Uuid {
         let id = loop {
-            let id = Uuid((((self.random.next() as u128) << 64) | self.random.next() as u128).to_be_bytes());
+            let id = Uuid((((self.random.draw() as u128) << 64) | self.random.draw() as u128).to_be_bytes());
             // A leading hyphen looks like an option to command line tools.
             if id != Uuid::ZERO && !id.to_string().starts_with('-') {
                 break id;
@@ -228,7 +229,12 @@ impl Core {
             Some(list) => list
                 .iter()
                 .map(|t| {
-                    let error = |e: Error| MetadataResponseTopic { error_code: e.code(), name: t.name, topic_id: t.topic_id, ..Default::default() };
+                    let error = |e: Error| MetadataResponseTopic {
+                        error_code: e.code(),
+                        name: t.name,
+                        topic_id: t.topic_id,
+                        ..Default::default()
+                    };
                     match self.topics.find(t.name.unwrap_or(""), t.topic_id) {
                         Ok(t) => describe(t),
                         Err(_) if t.name.is_some_and(|n| !allowed(n)) => error(Error::InvalidTopic),
@@ -283,7 +289,11 @@ impl Core {
             return Err((Error::TopicAlreadyExists, format!("Topic '{}' already exists.", t.name)));
         }
         for c in &t.configs {
-            if let Some(problem) = c.value.and_then(|v| configs::check(c.name, v)).or_else(|| configs::check(c.name, configs::find(c.name)?.default)) {
+            if let Some(problem) = c
+                .value
+                .and_then(|v| configs::check(c.name, v))
+                .or_else(|| configs::check(c.name, configs::find(c.name)?.default))
+            {
                 return Err((Error::InvalidConfig, problem));
             }
             if configs::find(c.name).is_none() {
@@ -292,24 +302,36 @@ impl Core {
         }
         if !t.assignments.is_empty() {
             if t.num_partitions != -1 || t.replication_factor != -1 {
-                return bad(Error::InvalidRequest, "Give either a replica assignment, or a number of partitions and a replication factor.");
+                return bad(
+                    Error::InvalidRequest,
+                    "Give either a replica assignment, or a number of partitions and a replication factor.",
+                );
             }
             let mut numbers: Vec<i32> = t.assignments.iter().map(|a| a.partition_index).collect();
             numbers.sort_unstable();
-            if t.assignments.iter().any(|a| a.broker_ids != [node]) || !numbers.iter().copied().eq(0..numbers.len() as i32) {
+            if t.assignments.iter().any(|a| a.broker_ids != [node])
+                || !numbers.iter().copied().eq(0..numbers.len() as i32)
+            {
                 return bad(Error::InvalidReplicaAssignment, Error::InvalidReplicaAssignment.text());
             }
             return Ok(numbers.len() as u32);
         }
         match t.replication_factor {
             -1 | 1 => {}
-            n if n < 1 => return bad(Error::InvalidReplicationFactor, "Replication factor must be larger than 0, or -1 to use the default value."),
+            n if n < 1 => {
+                return bad(
+                    Error::InvalidReplicationFactor,
+                    "Replication factor must be larger than 0, or -1 to use the default value.",
+                );
+            }
             n => return Err((Error::InvalidReplicationFactor, too_many_copies(n))),
         }
         match t.num_partitions {
             -1 => Ok(self.settings.partitions),
             n @ 1..=MOST => Ok(n as u32),
-            n if n > MOST => Err((Error::InvalidPartitions, format!("One request can create up to {MOST} partitions."))),
+            n if n > MOST => {
+                Err((Error::InvalidPartitions, format!("One request can create up to {MOST} partitions.")))
+            }
             _ => bad(Error::InvalidPartitions, "Number of partitions was set to an invalid non-positive value."),
         }
     }
@@ -321,7 +343,10 @@ impl Core {
             .iter()
             .map(|t| {
                 if r.topics.iter().filter(|x| x.name == t.name).count() > 1 {
-                    return (Uuid::ZERO, Err((Error::InvalidRequest, "The request names this topic twice.".to_string())));
+                    return (
+                        Uuid::ZERO,
+                        Err((Error::InvalidRequest, "The request names this topic twice.".to_string())),
+                    );
                 }
                 match self.plan(t) {
                     Ok(count) if !r.validate_only => {
@@ -348,7 +373,12 @@ impl Core {
                                 .map(|k| {
                                     let own = t.configs.iter().find(|c| c.name == k.name).and_then(|c| c.value);
                                     let config_source = if own.is_some() { 1 } else { 5 };
-                                    CreatableTopicConfigs { name: k.name, value: own.or(Some(k.default)), config_source, ..Default::default() }
+                                    CreatableTopicConfigs {
+                                        name: k.name,
+                                        value: own.or(Some(k.default)),
+                                        config_source,
+                                        ..Default::default()
+                                    }
                                 })
                                 .collect(),
                         ),
@@ -372,7 +402,10 @@ impl Core {
             let found = self.topics.find(name.unwrap_or(""), id).map(|t| (t.id, t.name.clone(), t.slots.clone()));
             responses.push(match found {
                 Ok((id, text, slots)) => {
-                    slots.iter().filter_map(|s| self.parts[*s as usize].as_ref()).for_each(|p| waiting.extend_from_slice(&p.waiting));
+                    slots
+                        .iter()
+                        .filter_map(|s| self.parts[*s as usize].as_ref())
+                        .for_each(|p| waiting.extend_from_slice(&p.waiting));
                     self.change(&Change::NoTopic { id });
                     (Some(text), id, Error::None)
                 }
@@ -408,5 +441,10 @@ fn describe(t: &Topic, node: i32) -> metadata_response::MetadataResponseTopic<'_
         isr_nodes: vec![node],
         ..Default::default()
     };
-    MetadataResponseTopic { name: Some(&t.name), topic_id: t.id, partitions: (0..t.slots.len() as i32).map(one).collect(), ..Default::default() }
+    MetadataResponseTopic {
+        name: Some(&t.name),
+        topic_id: t.id,
+        partitions: (0..t.slots.len() as i32).map(one).collect(),
+        ..Default::default()
+    }
 }

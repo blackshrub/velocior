@@ -32,7 +32,9 @@ impl Batch {
         if b.len() < HEAD || b[16] != 2 {
             return None;
         }
-        let len = (i32::from_be_bytes(at(b, 8)) as i64).checked_add(12).filter(|n| (HEAD as i64..=b.len() as i64).contains(n))?;
+        let len = (i32::from_be_bytes(at(b, 8)) as i64)
+            .checked_add(12)
+            .filter(|n| (HEAD as i64..=b.len() as i64).contains(n))?;
         let (last, count) = (i32::from_be_bytes(at(b, 23)), i32::from_be_bytes(at(b, 57)));
         Some(Batch {
             base: i64::from_be_bytes(at(b, 0)),
@@ -173,7 +175,10 @@ mod tests {
     fn a_batch_is_checked_and_searched() {
         let mut b = build(&[(100, b"k", b"one"), (90, b"", b"two"), (250, b"k", b"three")], 7, 0, 5);
         let batch = Batch::check(&b).unwrap();
-        assert_eq!((batch.count, batch.first_time, batch.max_time, batch.producer, batch.last_sequence()), (3, 100, 250, 7, 7));
+        assert_eq!(
+            (batch.count, batch.first_time, batch.max_time, batch.producer, batch.last_sequence()),
+            (3, 100, 250, 7, 7)
+        );
         assert_eq!(find_time(&b, 95), Some((0, 100)));
         assert_eq!(find_time(&b, 101), Some((2, 250)));
         assert_eq!(find_time(&b, 251), None);

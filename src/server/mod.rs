@@ -70,7 +70,13 @@ impl Shared {
     /// Hands events to the core. Replies for the calling thread go to `mine`, everything else to where it belongs.
     ///
     /// Returns true if events may be left that nobody works on. The caller then has to come back soon.
-    fn run(&self, events: &mut Vec<Event>, me: Option<u32>, mine: &mut Vec<Reply>, mut job: Option<&mut Option<Job>>) -> bool {
+    fn run(
+        &self,
+        events: &mut Vec<Event>,
+        me: Option<u32>,
+        mine: &mut Vec<Reply>,
+        mut job: Option<&mut Option<Job>>,
+    ) -> bool {
         if !events.is_empty() {
             self.inbox.lock().unwrap().append(events);
         }
@@ -161,7 +167,9 @@ impl Shared {
             let event = match self.chores.next() {
                 Chore::Settle(s) => {
                     if let Err(e) = self.archive.settle(&s) {
-                        eprintln!("A segment cannot be written: {e}. The server stops, because the journal has no more room soon.");
+                        eprintln!(
+                            "A segment cannot be written: {e}. The server stops, because the journal has no more room soon."
+                        );
                         std::process::exit(1);
                     }
                     Event::Settled { seq: s.cursor.seq }
@@ -213,14 +221,15 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     drop(read);
     let listener = mio::net::TcpListener::bind(listen)?;
     let address = listener.local_addr()?;
-    let (polls, mail): (Vec<_>, Vec<_>) = (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
+    let (polls, mail): (Vec<_>, Vec<_>) =
+        (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
     let shared = Arc::new(Shared {
         core: Mutex::new(core),
         inbox: Mutex::default(),
         mail,
-        jobs: Queue::new(),
-        chores: Queue::new(),
-        cold: Queue::new(),
+        jobs: Queue::default(),
+        chores: Queue::default(),
+        cold: Queue::default(),
         archive,
         clock: Instant::now() - Duration::from_millis(1),
         alarm: AtomicI64::new(i64::MAX),

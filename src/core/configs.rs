@@ -106,7 +106,9 @@ pub fn find(name: &str) -> Option<&'static Known> {
 pub fn check(name: &str, value: &str) -> Option<String> {
     match find(name) {
         None => Option::Some(format!("Unknown topic config name: {name}")),
-        Option::Some(k) if !k.kind.allows(value) => Option::Some(format!("Invalid value {value} for configuration {name}")),
+        Option::Some(k) if !k.kind.allows(value) => {
+            Option::Some(format!("Invalid value {value} for configuration {name}"))
+        }
         _ => None,
     }
 }
@@ -152,7 +154,11 @@ mod tests {
     #[test]
     fn defaults_are_valid_and_overrides_count() {
         TOPIC.iter().for_each(|k| assert_eq!(check(k.name, k.default), None, "{}", k.name));
-        assert!(check("retention.ms", "-2").is_some() && check("retention.ms", "soon").is_some() && check("nope", "1").is_some());
+        assert!(
+            check("retention.ms", "-2").is_some()
+                && check("retention.ms", "soon").is_some()
+                && check("nope", "1").is_some()
+        );
         assert!(check("cleanup.policy", "compact,delete").is_none() && check("cleanup.policy", "shred").is_some());
         let l = Limits::new(&[("retention.ms".into(), "5".into()), ("cleanup.policy".into(), "compact".into())]);
         assert_eq!((l.retention_ms, l.message, l.delete, l.compact), (5, 1_048_588, false, true));

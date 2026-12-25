@@ -120,9 +120,14 @@ pub struct Call {
 pub enum Event {
     Call(Call),
     /// A journal write is on disk.
-    Written { seq: u64, group: Arc<Buf> },
+    Written {
+        seq: u64,
+        group: Arc<Buf>,
+    },
     /// Everything up to this group is in a segment.
-    Settled { seq: u64 },
+    Settled {
+        seq: u64,
+    },
     /// Records before these offsets are too old.
     Expired(Vec<(u32, i64)>),
 }
@@ -294,7 +299,14 @@ impl Core {
             let configs = t.configs.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
             let mut runs = t.slots.chunk_by(|a, b| a + 1 == *b);
             let first = runs.next().unwrap_or(&[]);
-            Change::NewTopic { id: t.id, name: &t.name, first: first.first().copied().unwrap_or(0), count: first.len() as u32, configs }.write(&mut w);
+            Change::NewTopic {
+                id: t.id,
+                name: &t.name,
+                first: first.first().copied().unwrap_or(0),
+                count: first.len() as u32,
+                configs,
+            }
+            .write(&mut w);
             runs.for_each(|r| Change::MorePartitions { id: t.id, first: r[0], count: r.len() as u32 }.write(&mut w));
         }
         let mut table = Vec::new();
@@ -302,7 +314,14 @@ impl Core {
             table.push(Row::new(slot, p.start, p.end, p.bytes, p.max_time));
             p.producers.retain(|_, x| x.time > old);
             for (id, x) in &p.producers {
-                Change::Producer { slot, id: *id, epoch: x.epoch, time: x.time, batches: x.batches.iter().copied().collect() }.write(&mut w);
+                Change::Producer {
+                    slot,
+                    id: *id,
+                    epoch: x.epoch,
+                    time: x.time,
+                    batches: x.batches.iter().copied().collect(),
+                }
+                .write(&mut w);
             }
         }
         Snapshot { table, changes: w.buf }
@@ -377,7 +396,10 @@ impl Core {
                 Timer::Check => self.check(out),
             }
         }
-        if self.log.fence.is_none() && !self.log.settling && self.log.fresh + self.log.queued as u64 >= self.settings.segment {
+        if self.log.fence.is_none()
+            && !self.log.settling
+            && self.log.fresh + self.log.queued as u64 >= self.settings.segment
+        {
             let snapshot = self.snapshot();
             // With nothing queued the last closed group is the end already.
             let cursor = (self.log.closed == self.log.added).then_some(self.log.cursor);
@@ -406,7 +428,9 @@ impl Core {
 
     fn call(&mut self, call: Call, out: &mut Out) {
         match call.request.body() {
-            Body::Produce(_) if self.log.queued >= self.settings.queue || !self.stalled.is_empty() => self.stalled.push_back(call),
+            Body::Produce(_) if self.log.queued >= self.settings.queue || !self.stalled.is_empty() => {
+                self.stalled.push_back(call)
+            }
             Body::Produce(r) => self.produce(&call, r, out),
             Body::Fetch(_) => self.fetch(call, out),
             Body::ListOffsets(r) => self.list_offsets(&call, r, out),
@@ -445,7 +469,9 @@ impl Core {
                 let bytes = if t.limits.retention_bytes < 0 { -1 } else { p.bytes - t.limits.retention_bytes };
                 if p.recent.front().map_or(p.durable, |s| s.base) > p.start {
                     checks.push((*slot, time, bytes));
-                } else if let Some(end) = p.recent.iter().take_while(|s| s.max_time < time).last().map(|s| s.end).filter(|e| *e > p.start) {
+                } else if let Some(end) =
+                    p.recent.iter().take_while(|s| s.max_time < time).last().map(|s| s.end).filter(|e| *e > p.start)
+                {
                     // Everything it has is still in memory.
                     gone.push((*slot, end));
                 }
@@ -457,7 +483,11 @@ impl Core {
         starts.extend(self.parts.iter().enumerate().filter_map(|(i, p)| Some((i as u32, p.as_deref()?.start))));
         // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
         let clean = Clean { checks, starts, known: self.parts.len() as u32 };
-        if self.log.durable == self.log.added { out.clean = Some(clean) } else { self.held.push_back((self.log.added, Held::Clean(clean))) }
+        if self.log.durable == self.log.added {
+            out.clean = Some(clean)
+        } else {
+            self.held.push_back((self.log.added, Held::Clean(clean)))
+        }
     }
 
     // ---- Changing the state.
@@ -472,7 +502,10 @@ impl Core {
     fn change(&mut self, change: &Change<'_>) {
         let mut w = Writer::default();
         change.write(&mut w);
-        self.push(Entry { kind: CHANGE, slot: 0, base: 0, len: w.buf.len() as u32, crc: crc32c::crc32c(&w.buf) }, w.buf.into());
+        self.push(
+            Entry { kind: CHANGE, slot: 0, base: 0, len: w.buf.len() as u32, crc: crc32c::crc32c(&w.buf) },
+            w.buf.into(),
+        );
         self.apply(change);
     }
 
@@ -502,7 +535,10 @@ impl Core {
             Change::Slots { next } => self.parts.resize_with(self.parts.len().max(*next as usize), || None),
             Change::Producer { slot, id, epoch, time, batches } => {
                 if let Some(p) = self.part(*slot) {
-                    p.producers.insert(*id, Producer { epoch: *epoch, time: *time, batches: batches.iter().copied().collect() });
+                    p.producers.insert(
+                        *id,
+                        Producer { epoch: *epoch, time: *time, batches: batches.iter().copied().collect() },
+                    );
                 }
             }
             _ => {}
@@ -519,8 +555,8 @@ impl Core {
             self.parts.resize_with(end, || None);
         }
         for slot in first..first + count {
-            if let Some(number) = self.topics.grow(id, slot) {
-                self.parts[slot as usize] = Some(Box::new(Part::new(number)));
+            if self.topics.grow(id, slot) {
+                self.parts[slot as usize] = Some(Box::new(Part::new()));
             }
         }
     }
@@ -535,7 +571,9 @@ impl Core {
             let (mut count, mut bytes) = (0, 0);
             for (e, _) in &self.log.queue {
                 let full = bytes + e.len as usize > self.settings.write;
-                if count > 0 && (full || self.log.fence.as_ref().is_some_and(|f| f.last == self.log.closed + count as u64)) {
+                if count > 0
+                    && (full || self.log.fence.as_ref().is_some_and(|f| f.last == self.log.closed + count as u64))
+                {
                     break;
                 }
                 count += 1;
@@ -544,7 +582,10 @@ impl Core {
             let len = journal::length(count, bytes) as u64;
             let urgent = self.log.fence.as_ref().is_some_and(|f| f.cursor.is_none());
             let most = if urgent { self.settings.ring } else { self.settings.ring - self.settings.reserve() };
-            let Some(pos) = self.log.ring.room(self.log.cursor.pos, len).filter(|_| self.log.ring.used + len <= most) else { return };
+            let Some(pos) = self.log.ring.room(self.log.cursor.pos, len).filter(|_| self.log.ring.used + len <= most)
+            else {
+                return;
+            };
             let group = self.log.queue.drain(..count).collect();
             let run = self.settings.seed as u32;
             let (job, cursor) = journal::close(self.log.cursor, pos, run, self.now.wall, group);
@@ -586,7 +627,9 @@ impl Core {
 
     /// Once everything up to a snapshot is on disk, those groups can move to a segment.
     fn pass_fence(&mut self, out: &mut Out) {
-        let Some(cursor) = self.log.fence.as_ref().filter(|f| f.last <= self.log.durable).and_then(|f| f.cursor) else { return };
+        let Some(cursor) = self.log.fence.as_ref().filter(|f| f.last <= self.log.durable).and_then(|f| f.cursor) else {
+            return;
+        };
         let snapshot = self.log.fence.take().unwrap().snapshot;
         let from = (self.log.settled + 1).saturating_sub(self.log.first) as usize;
         let to = (cursor.seq + 1 - self.log.first) as usize;
@@ -616,7 +659,14 @@ impl Core {
         for (e, at) in journal::entries(&group).filter(|(e, _)| e.kind == BATCH) {
             let Some(p) = self.parts.get_mut(e.slot as usize).and_then(|p| p.as_deref_mut()) else { continue };
             let Some(batch) = Batch::read(&group[at as usize..]) else { continue };
-            p.recent.push_back(Span { base: batch.base, end: batch.end(), group: seq, at, len: e.len, max_time: batch.max_time });
+            p.recent.push_back(Span {
+                base: batch.base,
+                end: batch.end(),
+                group: seq,
+                at,
+                len: e.len,
+                max_time: batch.max_time,
+            });
             p.durable = batch.end();
             for id in &p.waiting {
                 if let Some(w) = self.waits.get_mut(id) {
@@ -643,6 +693,10 @@ fn answer<'a, M: Message<'a>>(call: &Call, message: &M) -> Answer {
 
 /// Which requests the server understands.
 pub fn api_versions(error: i16) -> ApiVersionsResponse<'static> {
-    let one = |a: &(i16, &str, i16, i16, i16)| api_versions_response::ApiVersion { api_key: a.0, min_version: a.2, max_version: a.3 };
+    let one = |a: &(i16, &str, i16, i16, i16)| api_versions_response::ApiVersion {
+        api_key: a.0,
+        min_version: a.2,
+        max_version: a.3,
+    };
     ApiVersionsResponse { error_code: error, api_keys: APIS.iter().map(one).collect(), ..Default::default() }
 }

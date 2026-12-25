@@ -165,7 +165,11 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
                 LISTEN => {
                     while let Ok((stream, _)) = listener.as_ref().unwrap().accept() {
                         next = (next + 1) % shared.mail.len();
-                        if next == me as usize { net.add(stream) } else { shared.mail[next].post(|p| p.streams.push(stream)) }
+                        if next == me as usize {
+                            net.add(stream)
+                        } else {
+                            shared.mail[next].post(|p| p.streams.push(stream))
+                        }
                     }
                 }
                 Token(i) => {
@@ -219,7 +223,10 @@ impl Net {
         let connection = Connection {
             stream,
             id: self.counter << 32 | i as u64,
-            peer: Arc::new(Peer { host: format!("/{}", there.ip()), reached_at: (here.ip().to_canonical().to_string(), here.port() as i32) }),
+            peer: Arc::new(Peer {
+                host: format!("/{}", there.ip()),
+                reached_at: (here.ip().to_canonical().to_string(), here.port() as i32),
+            }),
             length: Vec::with_capacity(4),
             request: Vec::new(),
             missing: 0,
@@ -318,7 +325,9 @@ impl Net {
     /// Puts an answer in its place in the order of the connection.
     fn place(&mut self, r: Reply) {
         let i = r.to.connection as u32 as usize;
-        let Some(c) = self.connections.get_mut(i).and_then(|c| c.as_mut()).filter(|c| c.id == r.to.connection) else { return };
+        let Some(c) = self.connections.get_mut(i).and_then(|c| c.as_mut()).filter(|c| c.id == r.to.connection) else {
+            return;
+        };
         let first = c.asked - c.answers.len() as u64;
         c.answers[(r.to.order - first) as usize].1 = Some(r.answer);
         while let Some((_, Some(_))) = c.answers.front() {
@@ -332,7 +341,8 @@ impl Net {
                 }
                 Answer::Fetched(f) => {
                     let w = f.encode();
-                    let (mut slices, mut at, mut own, mut pieces) = (f.slices().iter(), 0, Vec::with_capacity(w.buf.len()), Vec::new());
+                    let (mut slices, mut at, mut own, mut pieces) =
+                        (f.slices().iter(), 0, Vec::with_capacity(w.buf.len()), Vec::new());
                     for (pos, mut len) in w.gaps {
                         own.extend_from_slice(&w.buf[at..pos]);
                         at = pos;

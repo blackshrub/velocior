@@ -18,7 +18,9 @@ mod tests {
         m.encode(&mut w, v);
         assert_eq!(w.buf, bytes, "{name} version {v} is written differently: {m:?}");
         // Cut off anywhere it is refused, never a crash.
-        (0..bytes.len()).for_each(|n| assert!(M::decode(&mut Reader::new(&bytes[..n]), v).is_err(), "{name} version {v} cut at {n}"));
+        (0..bytes.len()).for_each(|n| {
+            assert!(M::decode(&mut Reader::new(&bytes[..n]), v).is_err(), "{name} version {v} cut at {n}")
+        });
     }
 
     /// `protocol/vectors.bin` was written by Kafka's own library, see `protocol/check/Vectors.java`.

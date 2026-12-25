@@ -154,16 +154,22 @@ struct Foot {
 impl Foot {
     fn write(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(FOOT);
-        [MAGIC, self.cursor.seq, self.cursor.pos, self.index, self.changes, self.len].iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+        [MAGIC, self.cursor.seq, self.cursor.pos, self.index, self.changes, self.len]
+            .iter()
+            .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         let [runs, marks, rows] = self.counts;
-        [self.cursor.crc, runs, marks, rows, self.index_crc, self.changes_crc, 0].iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+        [self.cursor.crc, runs, marks, rows, self.index_crc, self.changes_crc, 0]
+            .iter()
+            .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         b.extend_from_slice(&crc32c::crc32c(&b).to_le_bytes());
         b
     }
 
     fn read(b: &[u8]) -> Option<Foot> {
-        let (long, int) =
-            (|i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap()), |i: usize| u32::from_le_bytes(b[48 + i * 4..][..4].try_into().unwrap()));
+        let (long, int) = (
+            |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap()),
+            |i: usize| u32::from_le_bytes(b[48 + i * 4..][..4].try_into().unwrap()),
+        );
         (b.len() == FOOT && long(0) == MAGIC && int(7) == crc32c::crc32c(&b[..FOOT - 4])).then(|| Foot {
             cursor: Cursor { seq: long(1), pos: long(2), crc: int(0) },
             index: long(3),
@@ -228,7 +234,8 @@ impl Archive {
         if crc32c::crc32c(&all) != foot.index_crc {
             return Err(damaged(id, "the index does not match its checksum"));
         }
-        let index = Arc::new(Index { runs: cooked(&all[..a]), marks: cooked(&all[a..a + b]), table: cooked(&all[a + b..]) });
+        let index =
+            Arc::new(Index { runs: cooked(&all[..a]), marks: cooked(&all[a..a + b]), table: cooked(&all[a + b..]) });
         let mut cache = self.cache.lock().unwrap();
         cache.insert(0, (id, index.clone()));
         let mut bytes = 0;
@@ -244,10 +251,13 @@ impl Archive {
     /// Writes one segment. When it returns, the journal can forget the groups.
     pub fn settle(&self, job: &Settle) -> io::Result<()> {
         let id = self.segments.read().unwrap().last().map_or(1, |x| x + 1);
-        let row = |slot: u32| job.snapshot.table.binary_search_by_key(&slot, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
+        let row =
+            |slot: u32| job.snapshot.table.binary_search_by_key(&slot, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
         let mut batches: Vec<(u32, u32, u32, u32)> = Vec::new();
         for (g, group) in job.groups.iter().enumerate() {
-            batches.extend(journal::entries(group).filter(|(e, _)| e.kind == BATCH).map(|(e, at)| (e.slot, g as u32, at, e.len)));
+            batches.extend(
+                journal::entries(group).filter(|(e, _)| e.kind == BATCH).map(|(e, at)| (e.slot, g as u32, at, e.len)),
+            );
         }
         // Within a partition they are in order already, and this sort leaves equal slots as they are.
         batches.sort_by_key(|b| b.0);
@@ -348,7 +358,9 @@ impl Archive {
         let Some((i, segments)) = self.first(slot, |r| r.max_time >= time && r.end > start)? else { return Ok(None) };
         for &id in &segments[i..] {
             let index = self.index(id)?;
-            let Some((run, marks)) = index.run(slot).filter(|r| r.0.max_time >= time && r.0.end > start) else { continue };
+            let Some((run, marks)) = index.run(slot).filter(|r| r.0.max_time >= time && r.0.end > start) else {
+                continue;
+            };
             for (n, m) in marks.iter().enumerate().filter(|m| m.1.max_time >= time) {
                 let end = marks.get(n + 1).map_or(run.pos + run.len, |m| m.pos);
                 let mut buf = Buf::new((end - m.pos) as usize);
@@ -380,7 +392,9 @@ impl Archive {
         let mut end = 0;
         for far in [&(|r: &Row| r.max_time >= time) as &dyn Fn(&Row) -> bool, &|r: &Row| r.bytes > bytes] {
             let kept = self.first(slot, far)?.map_or(segments.len(), |f| f.0);
-            if let Some(row) = kept.checked_sub(1).map(|i| self.index(segments[i])).transpose()?.and_then(|x| x.row(slot).copied()) {
+            if let Some(row) =
+                kept.checked_sub(1).map(|i| self.index(segments[i])).transpose()?.and_then(|x| x.row(slot).copied())
+            {
                 end = end.max(row.end);
             }
         }

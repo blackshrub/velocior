@@ -141,7 +141,8 @@ impl Fetched {
 impl Core {
     fn locate<'a>(&'a self, name: &str, id: Uuid, number: i32) -> Result<(&'a Topic, u32, &'a Part), Error> {
         let topic = self.topics.find(name, id)?;
-        let slot = *usize::try_from(number).ok().and_then(|n| topic.slots.get(n)).ok_or(Error::UnknownTopicOrPartition)?;
+        let slot =
+            *usize::try_from(number).ok().and_then(|n| topic.slots.get(n)).ok_or(Error::UnknownTopicOrPartition)?;
         Ok((topic, slot, self.parts[slot as usize].as_deref().ok_or(Error::UnknownTopicOrPartition)?))
     }
 
@@ -157,15 +158,21 @@ impl Core {
             for p in &t.partition_data {
                 let result = match (batches.next(), &p.records) {
                     _ if !(-1..=1).contains(&r.acks) => Err(Error::InvalidRequiredAcks),
-                    (Some(Ok(batch)), Records::Here(bytes)) => self.append(call, t.name, t.topic_id, p.index, *batch, bytes),
+                    (Some(Ok(batch)), Records::Here(bytes)) => {
+                        self.append(call, t.name, t.topic_id, p.index, *batch, bytes)
+                    }
                     (Some(Err(e)), _) => Err(*e),
                     _ => Err(Error::InvalidRecord),
                 };
                 failed |= result.is_err();
                 partition_responses.push(match result {
-                    Ok((base_offset, log_append_time_ms, log_start_offset)) => {
-                        PartitionProduceResponse { index: p.index, base_offset, log_append_time_ms, log_start_offset, ..Default::default() }
-                    }
+                    Ok((base_offset, log_append_time_ms, log_start_offset)) => PartitionProduceResponse {
+                        index: p.index,
+                        base_offset,
+                        log_append_time_ms,
+                        log_start_offset,
+                        ..Default::default()
+                    },
                     Err(e) => PartitionProduceResponse {
                         index: p.index,
                         error_code: e.code(),
@@ -188,13 +195,24 @@ impl Core {
     }
 
     /// Returns the first offset, the time if the server set it, and the first offset the partition still has.
-    fn append(&mut self, call: &Call, name: &str, id: Uuid, number: i32, mut b: Batch, bytes: &[u8]) -> Result<(i64, i64, i64), Error> {
+    fn append(
+        &mut self,
+        call: &Call,
+        name: &str,
+        id: Uuid,
+        number: i32,
+        mut b: Batch,
+        bytes: &[u8],
+    ) -> Result<(i64, i64, i64), Error> {
         let (topic, slot, part) = self.locate(name, id, number)?;
         let limits = &topic.limits;
         if b.len > limits.message || b.len as usize > self.settings.request() {
             return Err(Error::MessageTooLarge);
         }
-        if !limits.stamp && (b.max_time > self.now.wall.saturating_add(limits.late) || b.first_time < self.now.wall.saturating_sub(limits.early)) {
+        if !limits.stamp
+            && (b.max_time > self.now.wall.saturating_add(limits.late)
+                || b.first_time < self.now.wall.saturating_sub(limits.early))
+        {
             return Err(Error::InvalidTimestamp);
         }
         let stamp = if limits.stamp { self.now.wall } else { -1 };
@@ -220,7 +238,12 @@ impl Core {
 
     pub(super) fn init_producer(&mut self, call: &Call, r: &InitProducerIdRequest<'_>, out: &mut Out) {
         let message = if r.transactional_id.is_some() {
-            InitProducerIdResponse { error_code: Error::InvalidRequest.code(), producer_id: -1, producer_epoch: -1, ..Default::default() }
+            InitProducerIdResponse {
+                error_code: Error::InvalidRequest.code(),
+                producer_id: -1,
+                producer_epoch: -1,
+                ..Default::default()
+            }
         } else {
             if self.producers.0 >= self.producers.1 {
                 self.change(&Change::Producers { next: self.producers.1 + RESERVE });
@@ -266,7 +289,12 @@ impl Core {
                             let limit = left.min(p.partition_max_bytes.max(0) as usize);
                             if p.fetch_offset < part.recent.front().map_or(part.durable, |s| s.base) {
                                 if limit > 0 || bytes == 0 {
-                                    found.cold.push(Cold { part: found.parts.len(), slot, offset: p.fetch_offset, limit });
+                                    found.cold.push(Cold {
+                                        part: found.parts.len(),
+                                        slot,
+                                        offset: p.fetch_offset,
+                                        limit,
+                                    });
                                     bytes += limit.max(1);
                                 }
                             } else {
@@ -280,7 +308,8 @@ impl Core {
                 failed |= one.error != Error::None;
                 found.parts.push(one);
             }
-            let name = (found.version < 13).then(|| self.topics.named(t.topic).map_or_else(|| t.topic.into(), |x| x.name.clone()));
+            let name = (found.version < 13)
+                .then(|| self.topics.named(t.topic).map_or_else(|| t.topic.into(), |x| x.name.clone()));
             found.topics.push((name, t.topic_id, first..found.parts.len()));
         }
         (found, bytes, slots, failed)
@@ -335,7 +364,11 @@ impl Core {
     // ---- List offsets.
 
     pub(super) fn list_offsets(&mut self, call: &Call, r: &ListOffsetsRequest<'_>, out: &mut Out) {
-        let one = |name: &str, p: &list_offsets_request::ListOffsetsPartition| match self.locate(name, Uuid::ZERO, p.partition_index) {
+        let one = |name: &str, p: &list_offsets_request::ListOffsetsPartition| match self.locate(
+            name,
+            Uuid::ZERO,
+            p.partition_index,
+        ) {
             Err(error) => Listing { index: p.partition_index, error, found: None, search: None },
             Ok((_, slot, part)) => Listing {
                 index: p.partition_index,
@@ -346,7 +379,11 @@ impl Core {
                     .filter(|_| part.start < part.recent.front().map_or(part.durable, |s| s.base)),
             },
         };
-        let topics: Vec<_> = r.topics.iter().map(|t| (t.name.into(), t.partitions.iter().map(|p| one(t.name, p)).collect::<Vec<_>>())).collect();
+        let topics: Vec<_> = r
+            .topics
+            .iter()
+            .map(|t| (t.name.into(), t.partitions.iter().map(|p| one(t.name, p)).collect::<Vec<_>>()))
+            .collect();
         let cold = topics.iter().any(|t: &(String, _)| t.1.iter().any(|p| p.search.is_some()));
         let listed = Listed { version: call.request.version, correlation: call.request.correlation, topics };
         if cold {
@@ -358,7 +395,9 @@ impl Core {
 
     /// An offset and its time, for one of the protocol's special values or for a time of day. Looks only at what is in memory.
     fn find_offset(&self, part: &Part, time: i64) -> Option<(i64, i64)> {
-        let content = |s: &super::topics::Span| &self.log.memory[(s.group - self.log.first) as usize][s.at as usize..(s.at + s.len) as usize];
+        let content = |s: &super::topics::Span| {
+            &self.log.memory[(s.group - self.log.first) as usize][s.at as usize..(s.at + s.len) as usize]
+        };
         let exact = |s: &super::topics::Span, time| {
             let b = content(s);
             // Records in a compressed batch are not looked at one by one: the consumer skips to the right one itself.
@@ -402,7 +441,9 @@ impl Listed {
         for p in self.topics.iter_mut().flat_map(|t| &mut t.1) {
             let Some((slot, start, time)) = p.search.take() else { continue };
             let time = if time == -3 {
-                let Some(latest) = archive.latest(slot, start)?.filter(|t| p.found.is_none_or(|f| f.1 <= *t)) else { continue };
+                let Some(latest) = archive.latest(slot, start)?.filter(|t| p.found.is_none_or(|f| f.1 <= *t)) else {
+                    continue;
+                };
                 latest
             } else {
                 time
@@ -417,9 +458,19 @@ impl Listed {
         let one = |p: &Listing| {
             let (offset, timestamp) = p.found.unwrap_or((-1, -1));
             let leader_epoch = if p.found.is_some() { 0 } else { -1 };
-            ListOffsetsPartitionResponse { partition_index: p.index, error_code: p.error.code(), offset, timestamp, leader_epoch }
+            ListOffsetsPartitionResponse {
+                partition_index: p.index,
+                error_code: p.error.code(),
+                offset,
+                timestamp,
+                leader_epoch,
+            }
         };
-        let topics = self.topics.iter().map(|t| ListOffsetsTopicResponse { name: &t.0, partitions: t.1.iter().map(one).collect() }).collect();
+        let topics = self
+            .topics
+            .iter()
+            .map(|t| ListOffsetsTopicResponse { name: &t.0, partitions: t.1.iter().map(one).collect() })
+            .collect();
         respond(&ListOffsetsResponse { topics, ..Default::default() }, self.version, self.correlation).buf
     }
 }

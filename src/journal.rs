@@ -147,7 +147,12 @@ fn sound(group: &[u8], after: Cursor) -> bool {
     entries(group).all(|(e, at)| match group.get(at as usize..at as usize + e.len as usize) {
         // The part that the producer's checksum leaves out has to say what the entry says.
         Some(p) if e.kind == BATCH => {
-            let stated = [&e.base.to_be_bytes()[..], &(e.len.wrapping_sub(12)).to_be_bytes(), &[0, 0, 0, 0, 2], &e.crc.to_be_bytes()];
+            let stated = [
+                &e.base.to_be_bytes()[..],
+                &(e.len.wrapping_sub(12)).to_be_bytes(),
+                &[0, 0, 0, 0, 2],
+                &e.crc.to_be_bytes(),
+            ];
             p.len() > COVERED && p[..COVERED] == *stated.concat() && crc32c::crc32c(&p[COVERED..]) == e.crc
         }
         Some(p) => crc32c::crc32c(p) == e.crc,
@@ -156,7 +161,11 @@ fn sound(group: &[u8], after: Cursor) -> bool {
 }
 
 /// Reads the group after `after`, if there is a complete one. `read` fills a buffer from a position on disk.
-pub fn next(size: u64, after: Cursor, mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>) -> io::Result<Option<(Arc<Buf>, Cursor)>> {
+pub fn next(
+    size: u64,
+    after: Cursor,
+    mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<(Arc<Buf>, Cursor)>> {
     // A group that did not fit before the end of the ring went to its start.
     for pos in [after.pos, 0] {
         if pos + BLOCK as u64 > size {
@@ -165,8 +174,9 @@ pub fn next(size: u64, after: Cursor, mut read: impl FnMut(u64, &mut [u8]) -> io
         let mut first = Buf::new(BLOCK);
         read(pos, &mut first)?;
         let len = u64_at(&first, 32);
-        let follows = u32_at(&first, 0) == MAGIC && u32_at(&first, 8) == after.crc && u64_at(&first, 16) == after.seq + 1;
-        if !follows || len == 0 || len % BLOCK as u64 != 0 || len > size - pos {
+        let follows =
+            u32_at(&first, 0) == MAGIC && u32_at(&first, 8) == after.crc && u64_at(&first, 16) == after.seq + 1;
+        if !follows || len == 0 || !len.is_multiple_of(BLOCK as u64) || len > size - pos {
             continue;
         }
         let mut group = if len as usize == BLOCK { first } else { Buf::new(len as usize) };
@@ -237,7 +247,12 @@ mod tests {
 
     fn read_all(disk: &[u8], mut at: Cursor) -> (Vec<Vec<u8>>, Cursor) {
         let mut seen = Vec::new();
-        while let Some((group, next)) = super::next(disk.len() as u64, at, |p, b| Ok(b.copy_from_slice(&disk[p as usize..][..b.len()]))).unwrap() {
+        while let Some((group, next)) = super::next(disk.len() as u64, at, |p, b| {
+            b.copy_from_slice(&disk[p as usize..][..b.len()]);
+            Ok(())
+        })
+        .unwrap()
+        {
             for (e, start) in entries(&group) {
                 seen.push(group[start as usize..][..e.len as usize].to_vec());
             }

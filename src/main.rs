@@ -35,13 +35,18 @@ fn main() {
         let value = args.next().unwrap_or_else(|| stop(&format!("{name} needs a value")));
         let wrong = || stop::<()>(&format!("{name} does not accept {value}"));
         match name.as_str() {
-            "--listen" => options.listen = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092"))),
+            "--listen" => {
+                options.listen =
+                    value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")))
+            }
             "--advertise" => match value.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse().ok()?))) {
                 Some(a) => options.settings.advertised = Some(a),
                 None => wrong(),
             },
             "--data" => options.data = value.into(),
-            "--threads" => options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number"))),
+            "--threads" => {
+                options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number")))
+            }
             _ => stop(&format!("there is no option {name}, see --help")),
         }
     }

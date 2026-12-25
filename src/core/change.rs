@@ -141,8 +141,9 @@ records! {
     }
 }
 
+#[cfg(test)]
 impl Change<'_> {
-    pub fn bytes(&self) -> Vec<u8> {
+    fn bytes(&self) -> Vec<u8> {
         let mut w = Writer::default();
         self.write(&mut w);
         w.buf
@@ -166,9 +167,31 @@ mod tests {
             assignment: b"xyz",
         };
         let all = [
-            Change::NewTopic { id: Uuid([7; 16]), name: "orders", first: 9, count: 3, configs: vec![("retention.ms", "5")] },
-            Change::Offset { group: "g", topic: Uuid([1; 16]), partition: 2, offset: 1 << 40, epoch: -1, metadata: "é", time: 5 },
-            Change::Group { id: "g", generation: 4, kind: "consumer", protocol: Some("range"), leader: "m-1", time: 1, members: vec![member] },
+            Change::NewTopic {
+                id: Uuid([7; 16]),
+                name: "orders",
+                first: 9,
+                count: 3,
+                configs: vec![("retention.ms", "5")],
+            },
+            Change::Offset {
+                group: "g",
+                topic: Uuid([1; 16]),
+                partition: 2,
+                offset: 1 << 40,
+                epoch: -1,
+                metadata: "é",
+                time: 5,
+            },
+            Change::Group {
+                id: "g",
+                generation: 4,
+                kind: "consumer",
+                protocol: Some("range"),
+                leader: "m-1",
+                time: 1,
+                members: vec![member],
+            },
             Change::Producer { slot: 1, id: 5, epoch: 2, time: 3, batches: vec![(0, 10, 500), (10, 1, 510)] },
         ];
         for c in all {
