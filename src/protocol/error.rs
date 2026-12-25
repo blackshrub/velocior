@@ -1,0 +1,60 @@
+//! Kafka's error codes, as far as this server uses them.
+
+macro_rules! errors {
+    ($($name:ident = $code:literal, $text:literal;)*) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(i16)]
+        pub enum Error { $($name = $code),* }
+
+        impl Error {
+            pub fn text(self) -> &'static str {
+                match self { $(Error::$name => $text),* }
+            }
+        }
+    };
+}
+
+errors! {
+    Unknown = -1, "The server hit an unexpected error.";
+    None = 0, "";
+    OffsetOutOfRange = 1, "The offset is outside the range the server keeps for this partition.";
+    CorruptMessage = 2, "The checksum of the record batch is wrong.";
+    UnknownTopicOrPartition = 3, "This topic or partition does not exist.";
+    MessageTooLarge = 10, "The record batch is larger than max.message.bytes allows.";
+    InvalidTopic = 17, "The topic name is not allowed: use up to 249 letters, digits, dots, underscores and hyphens.";
+    InvalidRequiredAcks = 21, "acks has to be -1, 0 or 1.";
+    IllegalGeneration = 22, "The group has moved on to another generation.";
+    InconsistentGroupProtocol = 23, "The member shares no assignment strategy with the group.";
+    InvalidGroupId = 24, "The group id is not allowed.";
+    UnknownMember = 25, "The group does not know this member.";
+    InvalidSessionTimeout = 26, "The session timeout is outside the allowed range.";
+    RebalanceInProgress = 27, "The group is rebalancing, so the member has to join again.";
+    UnsupportedVersion = 35, "The server does not support this version of the request.";
+    TopicAlreadyExists = 36, "A topic with this name already exists.";
+    InvalidPartitions = 37, "The number of partitions is not allowed.";
+    InvalidReplicationFactor = 38, "The replication factor is larger than the number of servers.";
+    InvalidReplicaAssignment = 39, "The replica assignment names a server that does not exist.";
+    InvalidConfig = 40, "The configuration is not allowed.";
+    InvalidRequest = 42, "The request contradicts itself.";
+    OutOfOrderSequence = 45, "The producer skipped a sequence number.";
+    InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
+    NonEmptyGroup = 68, "The group still has members.";
+    GroupIdNotFound = 69, "This group does not exist.";
+    UnknownLeaderEpoch = 75, "The leader epoch is newer than the one the server knows.";
+    MemberIdRequired = 79, "Join again with the member id from this response.";
+    FencedInstanceId = 82, "Another member took over this group instance id.";
+    GroupSubscribedToTopic = 86, "Consumers in this group still read from the topic.";
+    InvalidRecord = 87, "The record batch is not valid.";
+    UnknownTopicId = 100, "This topic id does not exist.";
+}
+
+impl Error {
+    pub fn code(self) -> i16 {
+        self as i16
+    }
+
+    /// The text for the clients: nothing when there is no error.
+    pub fn message(self) -> Option<&'static str> {
+        (self != Error::None).then(|| self.text())
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "codegen"
+version = "0.0.0"
+description = "Turns Kafka's message definitions into Rust"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1.0.157"

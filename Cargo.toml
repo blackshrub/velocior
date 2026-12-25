@@ -1,0 +1,33 @@
+[workspace]
+members = [".", "codegen", "bench/disk"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
+[package]
+name = "stream-engine"
+version = "0.1.0"
+description = "An event streaming server that speaks the Kafka protocol"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32c = "0.6.9"
+libc = "0.2.192"
+mio = { version = "1.2.6", features = ["os-poll", "net"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# What `cargo test --release` and the load tests use while working: nearly as fast, built in seconds.
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false
+panic = "unwind"

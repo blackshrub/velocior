@@ -1,0 +1,4 @@
+The message definitions in protocol/messages come from Apache Kafka (https://kafka.apache.org), Copyright The Apache Software
+Foundation, and are used under the Apache License, Version 2.0. The code in src/protocol/messages.rs is generated from them.
+
+Apache Kafka and Kafka are trademarks of The Apache Software Foundation. This project is not affiliated with it.
