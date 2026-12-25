@@ -79,9 +79,8 @@ The settler spreads its writes over the time it has, so that they do not get in 
 
 ### Reading
 
-New records are still in memory, and consumers that keep up are served from there without copying. Older records come from segments. A network
-thread asks the operating system for data only if it is in the page cache already. If it is not, a reader thread fetches it. One consumer that
-reads from last week does not slow down anybody else.
+New records are still in memory, and consumers that keep up are served from there without copying. Older records come from segments, and only
+reader threads touch those. One consumer that reads from last week does not slow down anybody else.
 
 A fetch that finds nothing waits in the core and is answered the moment its records are durable.
 

@@ -1,6 +1,10 @@
 # How to put a record on disk
 
-A small trial that decided how the journal writes. Run it on your own disk: `cargo run --release -p disk -- /path/on/that/disk`.
+A small trial that decided how the journal writes. Run it on your own disk:
+
+```sh
+cargo run --release -p disk-trial -- /path/on/that/disk
+```
 
 Measured on 2026-12-25 on ext4 on a virtual SSD, on a server that was also doing other work, one run of 0.9 seconds per row. Every write is
 on disk before it counts.
