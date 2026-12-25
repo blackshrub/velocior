@@ -75,6 +75,14 @@ impl Batch {
     }
 }
 
+/// Gives a batch the time it arrived, which changes its checksum.
+pub fn stamp(b: &mut [u8], time: i64) {
+    b[22] |= 8;
+    b[35..43].copy_from_slice(&time.to_be_bytes());
+    let crc = crc32c::crc32c(&b[COVERED..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+}
+
 /// Splits bytes that hold whole batches one after the other. A piece at the end is left out.
 pub fn split(mut b: &[u8]) -> impl Iterator<Item = (Batch, &[u8])> {
     std::iter::from_fn(move || {

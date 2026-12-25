@@ -1,0 +1,180 @@
+//! Everything that can happen to the state, apart from records. A change is written to the journal, applied to the state, and applied again
+//! when the server starts. A snapshot is nothing else than a list of changes that leads to the same state.
+use crate::protocol::wire::{Malformed, Reader, Uuid, Writer};
+
+/// How a value is written down.
+trait Code<'a>: Sized {
+    fn put(&self, w: &mut Writer);
+    fn get(r: &mut Reader<'a>) -> Result<Self, Malformed>;
+}
+
+macro_rules! plain {
+    ($($t:ident)*) => { $(impl Code<'_> for $t {
+        fn put(&self, w: &mut Writer) { w.$t(*self) }
+        fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> { r.$t() }
+    })* };
+}
+plain!(bool i16 i32 u32 i64);
+
+impl Code<'_> for Uuid {
+    fn put(&self, w: &mut Writer) {
+        w.uuid(*self)
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
+        r.uuid()
+    }
+}
+
+impl<'a> Code<'a> for &'a str {
+    fn put(&self, w: &mut Writer) {
+        w.str(self, true)
+    }
+
+    fn get(r: &mut Reader<'a>) -> Result<Self, Malformed> {
+        r.str(true)
+    }
+}
+
+impl<'a> Code<'a> for Option<&'a str> {
+    fn put(&self, w: &mut Writer) {
+        w.maybe_str(*self, true)
+    }
+
+    fn get(r: &mut Reader<'a>) -> Result<Self, Malformed> {
+        r.maybe_str(true)
+    }
+}
+
+impl<'a> Code<'a> for &'a [u8] {
+    fn put(&self, w: &mut Writer) {
+        w.bytes(self, true)
+    }
+
+    fn get(r: &mut Reader<'a>) -> Result<Self, Malformed> {
+        r.bytes(true)
+    }
+}
+
+impl<'a, T: Code<'a>> Code<'a> for Vec<T> {
+    fn put(&self, w: &mut Writer) {
+        w.list(Some(self), true, |w, x| x.put(w))
+    }
+
+    fn get(r: &mut Reader<'a>) -> Result<Self, Malformed> {
+        r.list(true, T::get)
+    }
+}
+
+macro_rules! tuples {
+    ($(($($t:ident $i:tt),*))*) => { $(impl<'a, $($t: Code<'a>),*> Code<'a> for ($($t,)*) {
+        fn put(&self, w: &mut Writer) { $(self.$i.put(w);)* }
+        fn get(r: &mut Reader<'a>) -> Result<Self, Malformed> { Ok(($($t::get(r)?,)*)) }
+    })* };
+}
+tuples!((A 0, B 1) (A 0, B 1, C 2));
+
+macro_rules! records {
+    ($($(#[$doc:meta])* $name:ident { $($field:ident: $t:ty),* $(,)? })*) => { $(
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct $name<'a> { $(pub $field: $t),* }
+
+        impl<'a> Code<'a> for $name<'a> {
+            fn put(&self, w: &mut Writer) { $(self.$field.put(w);)* }
+            fn get(r: &mut Reader<'a>) -> Result<Self, Malformed> { Ok($name { $($field: Code::get(r)?),* }) }
+        }
+    )* };
+}
+
+macro_rules! changes {
+    ($($(#[$doc:meta])* $tag:literal $name:ident { $($field:ident: $t:ty),* $(,)? })*) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Change<'a> { $($(#[$doc])* $name { $($field: $t),* }),* }
+
+        impl<'a> Change<'a> {
+            pub fn write(&self, w: &mut Writer) {
+                match self { $(Change::$name { $($field),* } => { w.i8($tag); $($field.put(w);)* })* }
+            }
+
+            pub fn read(r: &mut Reader<'a>) -> Result<Self, Malformed> {
+                match r.i8()? {
+                    $($tag => Ok(Change::$name { $($field: Code::get(r)?),* }),)*
+                    _ => Err(Malformed),
+                }
+            }
+        }
+    };
+}
+
+// The numbers are on disk: never change or reuse one. A change that needs another field gets a new number.
+changes! {
+    /// `first` is the slot of partition 0, the others follow it.
+    1 NewTopic { id: Uuid, name: &'a str, first: u32, count: u32, configs: Vec<(&'a str, &'a str)> }
+    2 MorePartitions { id: Uuid, first: u32, count: u32 }
+    3 NoTopic { id: Uuid }
+    4 Configs { id: Uuid, configs: Vec<(&'a str, &'a str)> }
+    /// Records before this offset are gone.
+    5 Start { slot: u32, offset: i64 }
+    /// Producer ids below this may be in use.
+    6 Producers { next: i64 }
+    7 Offset { group: &'a str, topic: Uuid, partition: i32, offset: i64, epoch: i32, metadata: &'a str, time: i64 }
+    8 NoOffset { group: &'a str, topic: Uuid, partition: i32 }
+    9 Group { id: &'a str, generation: i32, kind: &'a str, protocol: Option<&'a str>, leader: &'a str, time: i64, members: Vec<Member<'a>> }
+    10 NoGroup { id: &'a str }
+    /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
+    22 Slots { next: u32 }
+    /// Only in a snapshot. The batches are first sequence, number of records and first offset.
+    21 Producer { slot: u32, id: i64, epoch: i16, time: i64, batches: Vec<(i32, i32, i64)> }
+}
+
+records! {
+    Member {
+        id: &'a str,
+        instance: Option<&'a str>,
+        client: &'a str,
+        host: &'a str,
+        session: i32,
+        rebalance: i32,
+        protocols: Vec<(&'a str, &'a [u8])>,
+        assignment: &'a [u8],
+    }
+}
+
+impl Change<'_> {
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        self.write(&mut w);
+        w.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_come_back_as_they_were() {
+        let member = Member {
+            id: "m-1",
+            instance: None,
+            client: "c",
+            host: "/10.0.0.1",
+            session: 45000,
+            rebalance: 300_000,
+            protocols: vec![("range", b"abc"), ("sticky", b"")],
+            assignment: b"xyz",
+        };
+        let all = [
+            Change::NewTopic { id: Uuid([7; 16]), name: "orders", first: 9, count: 3, configs: vec![("retention.ms", "5")] },
+            Change::Offset { group: "g", topic: Uuid([1; 16]), partition: 2, offset: 1 << 40, epoch: -1, metadata: "é", time: 5 },
+            Change::Group { id: "g", generation: 4, kind: "consumer", protocol: Some("range"), leader: "m-1", time: 1, members: vec![member] },
+            Change::Producer { slot: 1, id: 5, epoch: 2, time: 3, batches: vec![(0, 10, 500), (10, 1, 510)] },
+        ];
+        for c in all {
+            let b = c.bytes();
+            assert_eq!(Change::read(&mut Reader::new(&b)), Ok(c));
+            (0..b.len()).for_each(|n| assert!(Change::read(&mut Reader::new(&b[..n])).is_err()));
+        }
+    }
+}

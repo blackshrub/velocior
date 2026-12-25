@@ -1,1 +1,67 @@
-fn main() {}
+use std::{net::SocketAddr, path::PathBuf, process::exit, time::Instant};
+use stream_engine::{core::Settings, server};
+
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const HELP: &str = "An event streaming server that speaks the Kafka protocol.
+
+Usage: stream-engine [options]
+
+  --listen ADDRESS      where to listen (0.0.0.0:9092)
+  --advertise ADDRESS   the address clients are told to use (the one they connected to)
+  --data FOLDER         where the data goes (./data)
+  --threads NUMBER      threads for connections (half the processors, at most 8)
+  --version, --help";
+
+fn main() {
+    let begin = Instant::now();
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let mut options = server::Options {
+        listen: SocketAddr::from(([0, 0, 0, 0], 9092)),
+        data: PathBuf::from("data"),
+        threads: (cores / 2).clamp(1, 8),
+        memory: 256 << 20,
+        settings: Settings { seed: random(), ..Default::default() },
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(name) = args.next() {
+        if name == "--help" || name == "-h" {
+            return println!("{HELP}");
+        }
+        if name == "--version" {
+            return println!("{}", env!("CARGO_PKG_VERSION"));
+        }
+        let value = args.next().unwrap_or_else(|| stop(&format!("{name} needs a value")));
+        let wrong = || stop::<()>(&format!("{name} does not accept {value}"));
+        match name.as_str() {
+            "--listen" => options.listen = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092"))),
+            "--advertise" => match value.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse().ok()?))) {
+                Some(a) => options.settings.advertised = Some(a),
+                None => wrong(),
+            },
+            "--data" => options.data = value.into(),
+            "--threads" => options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number"))),
+            _ => stop(&format!("there is no option {name}, see --help")),
+        }
+    }
+    let data = options.data.display().to_string();
+    match server::start(options) {
+        Ok(address) => println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis()),
+        Err(e) => stop(&e.to_string()),
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+fn stop<T>(why: &str) -> T {
+    eprintln!("stream-engine: {why}");
+    exit(2)
+}
+
+fn random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    // The standard library seeds this from the system.
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}

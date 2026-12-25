@@ -29,6 +29,7 @@ errors! {
     UnknownMember = 25, "The group does not know this member.";
     InvalidSessionTimeout = 26, "The session timeout is outside the allowed range.";
     RebalanceInProgress = 27, "The group is rebalancing, so the member has to join again.";
+    InvalidTimestamp = 32, "The time of the record is outside the range the topic accepts.";
     UnsupportedVersion = 35, "The server does not support this version of the request.";
     TopicAlreadyExists = 36, "A topic with this name already exists.";
     InvalidPartitions = 37, "The number of partitions is not allowed.";
