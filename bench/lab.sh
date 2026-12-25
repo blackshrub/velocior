@@ -7,13 +7,15 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092; D=$DATA/run
 ip link set lo up; rm -rf "$D"; mkdir -p "$D/logs"; export LOG_DIR=$D/logs
-broker() { taskset -c "${BROKER_CORES:-0-3}" "$@"; }
+# Runs in the background, so `exec` makes $! the server itself and not a shell around it.
+broker() { exec taskset -c "${BROKER_CORES:-0-3}" "$@"; }
 tool() { local t=$1; shift; timeout "${T:-25}" taskset -c "${CLIENT_CORES:-4-7}" "$KAFKA/bin/$t.sh" "$@"; }
 now() { date +%s%N; }
 start() {
-  local t0; t0=$(now); broker "$SERVER" --data "$D/data" --listen $S > "$D/server.log" 2>&1 & P=$!
+  local t0; (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null && { echo "a server is running already"; exit 1; }
+  t0=$(now); broker "$SERVER" --data "$D/data" --listen $S > "$D/server.log" 2>&1 & P=$!
   until (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null; do sleep 0.002; [ $(($(now) - t0)) -gt 10000000000 ] && { cat "$D/server.log"; exit 1; }; done
-  echo "start: $((($(now) - t0) / 1000000)) ms"
+  echo "start: $((($(now) - t0) / 1000000)) ms, process $P"
 }
 memory() { awk '/VmRSS/{printf "%d MB", $2/1024}' /proc/$P/status; }
 processor() { awk '{print ($14+$15)/100}' /proc/$P/stat; }
@@ -31,7 +33,7 @@ kill)
   # Kills the server twice while records arrive, then compares every record the producer got a confirmation for.
   start; topic v 1; load v 150000 -1 5 131072 | cut -c1-60
   T=40 tool kafka-verifiable-producer --bootstrap-server $S --topic v --max-messages 400000 --acks -1 --throughput 40000 > "$D/acked" 2>/dev/null & W=$!
-  sleep 6; kill -9 $P; sleep 0.3; start; sleep 7; kill -9 $P; sleep 0.2; start; wait $W
+  sleep 6; kill -9 $P || exit 1; sleep 0.3; start; sleep 7; kill -9 $P || exit 1; sleep 0.2; start; wait $W
   n=$(grep -c producer_send_success "$D/acked")
   T=40 tool kafka-console-consumer --bootstrap-server $S --topic v --partition 0 --offset 150000 --max-messages "$n" --timeout-ms 5000 --formatter-property print.offset=true > "$D/read" 2>/dev/null
   python3 -I "$here/compare.py" "$D/acked" "$D/read"; result=$? ;;

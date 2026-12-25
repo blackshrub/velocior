@@ -9,7 +9,12 @@ use std::{
     fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    thread,
+    time::Duration,
 };
 
 pub struct Journal {
@@ -154,15 +159,22 @@ pub struct Folder {
     path: PathBuf,
     /// Recently read files, the last one first.
     open: Mutex<Vec<(u64, Arc<File>)>>,
+    /// The journal fills up, so the next segment has to be done soon.
+    hurry: Arc<AtomicBool>,
 }
 
 /// Files that stay open for reading.
 const OPEN: usize = 128;
-/// One write to a segment.
+/// One write to a segment, the pause after it, and how much may gather in the memory of the disk itself.
+///
+/// Written in one go, a segment keeps the disk busy for a tenth of a second or two, and the journal waits behind it. In small steps nobody
+/// notices it.
 const STEP: usize = 1 << 20;
+const PAUSE: Duration = Duration::from_millis(8);
+const FLUSH: u64 = 4 << 20;
 
 impl Folder {
-    pub fn new(path: PathBuf) -> io::Result<Folder> {
+    pub fn new(path: PathBuf, hurry: Arc<AtomicBool>) -> io::Result<Folder> {
         std::fs::create_dir_all(&path)?;
         // What an interrupted run left half written.
         for e in std::fs::read_dir(&path)? {
@@ -171,7 +183,7 @@ impl Folder {
                 std::fs::remove_file(p)?;
             }
         }
-        Ok(Folder { path, open: Mutex::default() })
+        Ok(Folder { path, open: Mutex::default(), hurry })
     }
 
     fn name(&self, id: u64) -> PathBuf {
@@ -213,7 +225,16 @@ impl Store for Folder {
             unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, size as i64) };
         }
         let _ = size;
-        Ok(Box::new(Growing { file, direct, path, done, buf: Buf::new(STEP), have: 0, at: 0 }))
+        Ok(Box::new(Growing {
+            file,
+            direct,
+            path,
+            done,
+            buf: Buf::new(STEP),
+            have: 0,
+            at: 0,
+            hurry: self.hurry.clone(),
+        }))
     }
 
     fn size(&self, id: u64) -> io::Result<u64> {
@@ -238,6 +259,7 @@ struct Growing {
     buf: Buf,
     have: usize,
     at: u64,
+    hurry: Arc<AtomicBool>,
 }
 
 impl Sink for Growing {
@@ -249,6 +271,12 @@ impl Sink for Growing {
             if self.have == STEP {
                 put(&self.file, self.at, &self.buf)?;
                 (self.at, self.have) = (self.at + STEP as u64, 0);
+                if self.at.is_multiple_of(FLUSH) {
+                    self.file.sync_data()?;
+                }
+                if !self.hurry.load(Relaxed) {
+                    thread::sleep(PAUSE);
+                }
             }
         }
         Ok(())

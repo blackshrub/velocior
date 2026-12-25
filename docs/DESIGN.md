@@ -15,20 +15,23 @@ This document says how it is built and why. Numbers come from `bench/` and name 
 ## The shape
 
 ```
- clients ──► network threads ──► core thread ──► journal writers ──► journal (a ring, reused for ever)
-              sockets, framing,    all decisions,       parallel,
-              checksums, replies   one owner            each write is durable
-                  ▲                   │
-                  │                   └──► settler ──► segments (sorted by partition, never changed)
-                  └── reads: memory, page cache, or a reader thread for cold data
+ clients ──► network threads ──► core ──► journal writers ──► journal (a ring, reused for ever)
+              sockets, framing,   all        parallel,
+              checksums, replies  decisions  each write is durable
+                  ▲                │
+                  │                └──► settler ──► segments (sorted by partition, never changed)
+                  └── reads: memory, or a reader thread for older data
 ```
 
 ### One owner for every decision
 
-All state that changes lives in one thread: topics, offsets, producers, groups, waiting fetches. There are no locks around it and no races
-in it. It takes messages in, gives messages out, and never touches a socket, a file or a clock. The time is part of each message.
+All state that changes belongs to the core: topics, offsets, producers, groups, waiting fetches. It takes messages in, gives messages out,
+and never touches a socket, a file or a clock. The time is part of each message.
 
-That gives two things at once. It is fast, because a decision costs a few hundred nanoseconds and nobody waits for a lock. And it can be
+One thread at a time runs the core, and no thread belongs to it. Whoever has work for it takes it, and also handles what other threads left
+in the meantime. With few messages, none of them waits for another thread to wake up. With many, the work of all threads is done in one go.
+
+That gives two things at once. It is fast, because a decision costs a few hundred nanoseconds and nothing in it waits. And it can be
 tested like a calculation: the same messages in the same order always give the same result, so a test can run years of crashes in minutes
 and replay any failure from its number.
 

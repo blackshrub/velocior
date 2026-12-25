@@ -421,6 +421,11 @@ impl Core {
         self.timers.first_key_value().map(|t| t.0.0)
     }
 
+    /// More than half of the journal is in use.
+    pub fn filling(&self) -> bool {
+        self.log.ring.used > self.settings.ring / 2
+    }
+
     fn timer(&mut self, after: i64, timer: Timer) {
         self.counter += 1;
         self.timers.insert((self.now.steady + after, self.counter), timer);

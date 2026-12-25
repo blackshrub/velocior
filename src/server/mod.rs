@@ -17,7 +17,10 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst},
+        atomic::{
+            AtomicBool, AtomicI64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -40,6 +43,7 @@ pub struct Shared {
     chores: Queue<Chore>,
     cold: Queue<Reply>,
     archive: Archive,
+    hurry: Arc<AtomicBool>,
     clock: Instant,
     /// When the first network thread wakes up to let time pass in the core.
     alarm: AtomicI64,
@@ -90,6 +94,7 @@ impl Shared {
             }
             core.finish(self.now(), &mut out);
             let deadline = core.deadline().unwrap_or(i64::MAX);
+            self.hurry.store(core.filling(), Relaxed);
             drop(core);
             self.deliver(out, me, mine, job.as_deref_mut());
             if deadline < self.alarm.fetch_min(deadline, SeqCst) && me != Some(0) {
@@ -208,7 +213,8 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     settings.ring = journal.size;
     let flights = settings.flights;
     let request = settings.request();
-    let (archive, last) = Archive::open(Box::new(Folder::new(data.join("segments"))?))?;
+    let hurry = Arc::new(AtomicBool::new(false));
+    let (archive, last) = Archive::open(Box::new(Folder::new(data.join("segments"), hurry.clone())?))?;
     let strange = |_| io::Error::other("the data comes from a newer version of this program, or is damaged");
     let mut core = Core::new(settings);
     if let Some((snapshot, cursor)) = last {
@@ -231,6 +237,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         chores: Queue::default(),
         cold: Queue::default(),
         archive,
+        hurry,
         clock: Instant::now() - Duration::from_millis(1),
         alarm: AtomicI64::new(i64::MAX),
         load: AtomicUsize::new(0),
