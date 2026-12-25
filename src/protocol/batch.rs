@@ -107,20 +107,34 @@ fn varint(r: &mut Reader<'_>) -> Option<i64> {
     None
 }
 
+/// One record of an uncompressed batch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Record<'a> {
+    pub offset: i64,
+    pub time: i64,
+    pub key: Option<&'a [u8]>,
+    pub value: Option<&'a [u8]>,
+}
+
+/// The records of an uncompressed batch.
+pub fn records(b: &[u8]) -> impl Iterator<Item = Record<'_>> {
+    let batch = Batch::read(b).filter(|b| !b.compressed());
+    let mut all = Reader::new(batch.map_or(&[], |x| &b[HEAD..x.len as usize]));
+    std::iter::from_fn(move || {
+        let (batch, len) = (batch?, varint(&mut all).filter(|_| all.left() > 0)?);
+        let mut r = Reader::new(all.take(usize::try_from(len).ok()?).ok()?);
+        r.i8().ok()?;
+        let (time, offset) = (batch.first_time + varint(&mut r)?, batch.base + varint(&mut r)?);
+        let mut text = || -> Option<Option<&[u8]>> {
+            usize::try_from(varint(&mut r)?).map_or(Some(None), |n| r.take(n).ok().map(Some))
+        };
+        Some(Record { offset, time, key: text()?, value: text()? })
+    })
+}
+
 /// The first record in an uncompressed batch that is at least as new as `time`: its offset and time.
 pub fn find_time(b: &[u8], time: i64) -> Option<(i64, i64)> {
-    let batch = Batch::read(b)?;
-    let mut r = Reader::new(&b[HEAD..batch.len as usize]);
-    while r.left() > 0 {
-        let len = usize::try_from(varint(&mut r)?).ok()?;
-        let mut one = Reader::new(r.take(len).ok()?);
-        one.i8().ok()?;
-        let (t, offset) = (batch.first_time + varint(&mut one)?, batch.base + varint(&mut one)?);
-        if t >= time {
-            return Some((offset, t));
-        }
-    }
-    None
+    records(b).find(|r| r.time >= time).map(|r| (r.offset, r.time))
 }
 
 /// Writes an uncompressed batch. The server itself needs it only in tests and in the load tool.

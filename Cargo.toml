@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "codegen", "bench/disk"]
+members = [".", "codegen", "bench/disk", "bench/load"]
 resolver = "3"
 
 [workspace.package]
