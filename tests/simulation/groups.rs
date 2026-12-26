@@ -988,10 +988,16 @@ impl Groups {
             self.offsets(w, c, group, values.clone(), v, &read(&bytes, v));
             // What the server does not know now is lost for good, and what it said is certain.
             // A partition that is gone may be made once more, and then it is a new one.
-            let fact = c.facts();
+            // Only a power cut can bring back what was there before, as long as this is not on the disk.
+            let seen = before + 1..=c.facts();
             self.offsets.retain(|p, all| {
-                all.retain(|s| p.0 != group || s.fact.is_some_and(|f| f > before && f <= fact));
-                p.0 != group || values.contains_key(&(p.1, p.2))
+                let now = |s: &Stored| s.fact.is_some_and(|f| seen.contains(&f));
+                if p.0 == group && w.solid {
+                    all.retain(now);
+                } else if p.0 == group {
+                    all.iter_mut().filter(|s| now(s)).for_each(|s| s.life = w.starts);
+                }
+                p.0 != group || !w.solid || values.contains_key(&(p.1, p.2))
             });
         }
         self.calm.clear();

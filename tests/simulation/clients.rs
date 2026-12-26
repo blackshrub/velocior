@@ -109,6 +109,8 @@ pub struct Clients {
     facts: u64,
     /// The last fact that no crash can take away.
     pub sure: u64,
+    /// After a start: the last one that has to be there now.
+    pub expected: u64,
     /// Topic, partition, the time that was asked for, and where a better answer begins. It must be deleted by now.
     suspects: Vec<(Uuid, i32, i64, i64)>,
     /// The flush that was begun last, and the facts at that time.
@@ -147,6 +149,7 @@ impl Clients {
             ids: BTreeSet::new(),
             facts: 0,
             sure: 0,
+            expected: 0,
             suspects: Vec::new(),
             flush: (0, 0),
             size: [200, 3000, 60_000][w.random.below(3) as usize],
@@ -763,6 +766,7 @@ impl Clients {
     /// Time passes with nothing to do, and records that are too old have to go. Then all topics are deleted, and their files have to go too.
     pub fn leave(&mut self, w: &mut World) {
         self.settle(w);
+        self.expected = self.facts;
         self.check(w);
         self.quiet(w);
         let there: Vec<Uuid> = self.topics.iter().filter(|t| !t.1.ending).map(|t| *t.0).collect();
@@ -784,7 +788,7 @@ impl Clients {
         self.quiet(w);
         assert!(w.segments() <= 2, "nothing is left, but there are {} segments", w.segments());
         let files = w.model.names();
-        // The last segment and the journal, each with all lanes, chunks that are ready, and files that wait for their next use.
+        // The last segment and the journal, chunks that are ready, and files that wait for their next use.
         assert!(files.len() <= 24, "nothing is left, but there are {} files: {files:?}", files.len());
     }
 
@@ -815,9 +819,7 @@ impl Clients {
     pub fn lost(&mut self, unsure: bool) -> bool {
         self.unsure |= unsure;
         self.lost |= self.unsure;
-        if !self.unsure {
-            self.sure = self.facts;
-        }
+        self.expected = if self.unsure { self.sure } else { self.facts };
         !self.unsure
     }
 
@@ -840,7 +842,7 @@ impl Clients {
                 let wanted = self.wanted.remove(known.unwrap_or_else(|| panic!("nobody asked for the topic {name}")));
                 self.new_topic(id, wanted);
             }
-            let (sure, fact) = (self.sure, self.facts + 1);
+            let (sure, fact) = (self.expected, self.facts + 1);
             let x = self.topics.get_mut(&id).unwrap();
             assert_eq!(x.name, name);
             assert!(x.gone.is_none_or(|g| g > sure), "{name} is back, {id:?}, deleted as fact {:?} of {sure}", x.gone);
@@ -855,9 +857,10 @@ impl Clients {
         self.wanted.clear();
         let there_is = |p: &Producer| self.topics.get(&p.topic).is_some_and(|t| t.parts.len() > p.part as usize);
         self.producers.retain(there_is);
+        self.facts += 1;
         for (id, t) in self.topics.iter_mut().filter(|t| !there.contains(t.0) && t.1.gone.is_none()) {
-            assert!(t.ending || t.fact > self.sure, "the topic {} is lost: {id:?}", t.name);
-            (t.ending, t.gone) = (true, Some(0));
+            assert!(t.ending || t.fact > self.expected, "the topic {} is lost: {id:?}", t.name);
+            (t.ending, t.gone) = (true, Some(self.facts));
         }
         for id in there {
             for part in 0..self.topics[&id].parts.len() {
@@ -866,14 +869,17 @@ impl Clients {
                 }
             }
         }
-        // What was read is on disk: a start makes sure of that before it builds on it.
-        (self.sure, self.unsure) = (self.facts, false);
-        self.flush = (w.flushes.0, self.facts);
+        self.unsure = false;
+        if w.solid {
+            self.sure = self.facts;
+        }
+        // A flush that began after the start takes all that was found there.
+        self.flush = (w.flushes.0, if w.flushes.0 > self.flush.0 { self.facts } else { 0 });
     }
 
     /// Reads a partition from its start to its end, and returns both offsets.
     fn check_part(&mut self, w: &mut World, id: Uuid, part: i32) -> Option<(i64, i64)> {
-        let sure = self.sure;
+        let sure = self.expected;
         let of =
             |c: &Clients| c.topics[&id].parts[part as usize].starts.iter().filter(|s| s.1 <= sure).map(|s| s.0).max();
         let deleted = of(self).unwrap_or(0);
@@ -916,7 +922,8 @@ impl Clients {
             );
         }
         for (_, k) in p.known.split_off(&high) {
-            p.sent.remove(&k.batch);
+            // A producer that has heard nothing of it can send it once more.
+            p.sent.get_mut(&k.batch).unwrap().base = None;
         }
         let mut last = start;
         for (base, k) in p.known.iter().filter(|k| k.1.end > start) {

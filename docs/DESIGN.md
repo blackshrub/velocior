@@ -90,7 +90,7 @@ flush per partition, so the promise becomes expensive exactly when there are man
 Here every partition writes to the same journal. Whatever arrived while the last write was on its way goes out in the next one, for all
 partitions together. The batch grows with the load by itself, so there is nothing to tune.
 
-The journal is a chain of *chunks*, files of 64 MB in total, and all their blocks were written before the first use. This matters more than it
+The journal is a chain of *chunks*, files of 64 MB, and all their blocks were written before the first use. This matters more than it
 looks. A write into fresh space makes the file system record that the space is now in use, which costs extra writes and a second flush. A write
 into used space is one single write. Measured on ext4 on a virtual SSD (`bench/disk`), each write durable:
 
@@ -117,13 +117,30 @@ an earlier use of a file is never taken for a new one, and neither is a record t
 ### The weaker promise
 
 With `--confirm system`, a record counts once the operating system has it, as in Kafka's default. It survives a crash of the program, but the
-last moments before a power cut may be lost. What is left then is still an unbroken beginning of every cell. A file named `flushed` says up to
-which segment everything is certainly on disk, and a start checks every checksum after it.
+last moments before a power cut may be lost. What is left then is still an unbroken beginning of every cell.
 
-Such a write only copies, so the network thread does it itself. A chunk then lies in several files, because the system lets only one thread at a time
-write to the same one. In the usual case a request stays on one core from the socket to the answer. A disk that cannot keep up makes the system stop every writer, for seconds at a time. The server slows down before that
-happens. The more data waits for the disk, the slower the next write goes, and a write that has to wait does so on a thread that no client
-depends on.
+There are two ways to give a group to the system. Each group takes the first one where it does not have to wait:
+
+- **Send it to the disk.** The write goes around the page cache. The system takes it, carries it out by itself, and says later that it is done.
+  From the moment it has the write, killing the program does not stop it any more. At most 8 MB are on their way at a time. With more, every
+  write only waits longer in the queue of the disk, and so does everybody else who needs that disk.
+- **Put it into the file.** If those 8 MB are on their way, the disk is behind. Then the file lies in memory (`mmap`), and the network thread puts
+  the group together right there, in the page cache. The bytes are copied once. A normal write to a file would copy them once more.
+
+Kafka knows the page cache only. The system lets only so much wait there for the disk. Then it stops everybody who writes, and that takes
+seconds. So while the disk is behind, a thread asks the system 200 times a second how much more it takes, for the whole machine and for the
+limits of the container. Up to there groups go into the page cache. Beyond that they wait in the server, and producers slow down evenly instead of
+standing still. Chunks have half the size here, so that memory is free again sooner.
+
+Two details keep the file system from standing still as well:
+
+- After each megabyte that was put into a file, one block stays empty. When the system brings a longer row to the disk, ext4 waits for the disk
+  in the middle of a change to its own records, and until then nobody can change anything in the whole file system.
+- A file only takes groups if its space was reserved before, so none can run out of space after it has counted. Finding that space can take
+  seconds when the disk is busy. That is why a heavy load has the files for up to 512 chunks made ahead of time, as long as they take no more than
+  a twentieth of the free space.
+
+Flushing, making files, deleting them and sorting have threads of their own. No producer waits for any of them.
 
 *Planned:* the promise as a setting of a topic. A topic with the weaker promise lives in cells of its own that write to a journal of their own, so
 neither kind slows down the other. A third kind stays in memory only.
@@ -132,10 +149,10 @@ neither kind slows down the other. A third kind stays in memory only.
 
 A full chunk turns into a segment, and there are two ways:
 
-- **Long pieces stay.** If most records of the chunk already lie together in pieces of 32 KB or more, its files stay where they are. One small
-  file is added: a sorted copy of the short pieces and an index. These records are written once.
+- **Long pieces stay.** If most records of the chunk already lie together in pieces of 32 KB or more, its file stays where it is. A small one
+  is added: a sorted copy of the short pieces and an index. These records are written once.
 - **Short pieces are sorted.** With many partitions and small batches, the records are written again, each partition in one piece. The records
-  are still in memory at that point, so nothing is read back. The files of the chunk are used again for the journal.
+  are still in memory at that point, so nothing is read back. The file of the chunk is used again for the journal.
 
 Finding a piece costs a disk about as much time as reading 32 KB, so reading stays fast both ways, and large streams do not pay for a second
 write.
@@ -144,13 +161,32 @@ write.
 time, until the pieces are long enough. This is also the moment to keep only the newest record of each key, for topics that ask for it.
 
 - A segment never changes. It can be copied to object storage as it is.
-- A segment goes once all its records are expired, and its files are used again for the journal. As long as one partition still needs it, the
+- A segment goes once all its records are expired, and its file is used again for the journal. As long as one partition still needs it, the
   whole segment stays. Giving back a part of a segment is planned.
 - With each segment goes the state after it: topics, groups, offsets, producers. The state is a table of keys and values. *Planned:* the thread that
   makes the segment writes only what the chunk has changed in that table, and merges old changes from time to time. No cell stops for it.
-- Starting means reading that table and the journal after it. Nothing about older segments is read or kept in memory.
 
 Work in the background goes in small steps, so that it does not get in the way of the journal.
+
+### Starting again
+
+A start reads the state of the last segment and the journal after it. Nothing about older segments is read or kept in memory, so it takes the same
+time with a gigabyte of records as with ten terabytes.
+
+With the weaker promise, a gigabyte may still be on its way to the disk when the server is killed. A start does not wait for that, and it does not
+read it again to see whether it is whole:
+
+- **A note that is only in memory.** A program can tell the kernel how long the content of a file will live (`F_SET_RW_HINT`). No file system
+  writes that down. The kernel has it beside the pages of the file and loses both together: when the power goes, when the disk is taken away, or
+  when somebody starts the server from a copy of the folder. The server sets this hint on each file before the first write. A file that still has
+  it has everything that was written to it.
+- **Checksums for all others.** A file named `flushed` says up to which segment everything is certainly on disk. Each segment after it that has
+  lost its note is compared with its checksums, many at the same time. The first one that is not whole ends what counts.
+- **The journal after the last segment** is always read and checked. The disk gets all requests at once, and ext4 and XFS say which parts of the
+  files are empty.
+
+What earlier runs have written is flushed later, while the server already works. A new run says what it was built on. If a power cut comes before
+that flush and takes something away that the new run needs, the journal ends before that run. Nothing is ever put on top of a hole.
 
 ### Reading
 

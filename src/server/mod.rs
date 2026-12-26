@@ -7,6 +7,7 @@ pub mod disk;
 pub mod files;
 mod flights;
 mod net;
+mod room;
 
 use crate::{
     archive::Archive,
@@ -74,6 +75,10 @@ const READERS: usize = 4;
 const NETS_PER_HELPER: usize = 4;
 /// What the work of such a thread counts at first, in microseconds. The rest is known when it is done.
 const HELP: u64 = 200;
+/// While the disk is behind, somebody looks this often how much the system still takes into its memory. That ends after so many looks without
+/// need.
+const LOOK: Duration = Duration::from_millis(5);
+const LOOKS: usize = 200;
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
@@ -187,13 +192,11 @@ impl Shared {
         }
     }
 
-    /// Begins a write. Returns something if its group counts from now on.
+    /// Brings a group to its file, or begins to. Returns something if it counts from now on.
     fn write(&self, job: Job) -> Option<Event> {
-        let write = job.write();
-        let direct = write.direct;
-        match self.disk.begin(write) {
-            Begun::Counts(group) if direct => Some(Event::Written(self.journal.sent(group))),
-            Begun::Counts(group) => Some(Event::Written(self.journal.done(group))),
+        match self.disk.begin(job) {
+            Begun::Over(group) => Some(Event::Written(self.journal.done(group))),
+            Begun::Counts(group) => Some(Event::Written(self.journal.sent(group))),
             Begun::Sent => None,
             Begun::Failed(number, _) => {
                 self.later.push(number);
@@ -210,7 +213,7 @@ impl Shared {
         write.group.map(|group| Event::Written(self.journal.done(group)))
     }
 
-    /// Takes the direct writes that are over.
+    /// Takes the writes that are over.
     fn collect(&self) {
         let (mut hand, mut events) = (Hand::new(self.journal.clone()), Vec::new());
         loop {
@@ -262,14 +265,22 @@ impl Shared {
         }
     }
 
-    /// Lets groups take another way to the disk once they have waited too long for the best one.
-    fn hasten(&self) {
+    /// Tells the journal how much the system takes into its memory, for as long as the disk is behind.
+    fn watch(&self) {
         loop {
-            let last = self.journal.wait_for_held();
-            thread::sleep(self.disk.patience());
-            if self.journal.too_late(last) {
-                self.tell(None);
+            self.journal.wait_until_behind();
+            let mut calm = 0;
+            while calm < LOOKS {
+                // Whatever comes between the two looks counts twice, so it is never too much.
+                let there = self.journal.there();
+                if self.journal.allow(there, self.disk.room()) {
+                    self.tell(None);
+                }
+                thread::sleep(LOOK);
+                calm = if self.journal.was_behind() { 0 } else { calm + 1 };
             }
+            // Until the next look nobody knows what others need.
+            self.journal.allow(0, 0);
         }
     }
 }
@@ -365,6 +376,21 @@ fn make_room_for_files(any: &fs::File) {
     }
 }
 
+/// A program that reads from a file in memory gets a signal if the disk cannot give it, and that would end it without a word.
+#[cfg(unix)]
+fn explain_a_broken_disk() {
+    extern "C" fn end(_: libc::c_int) {
+        let text = b"A file of the journal cannot be read. The server stops, so that nothing is confirmed that is not there.\n";
+        // SAFETY: a signal can interrupt anything, and these two calls are allowed then.
+        unsafe {
+            libc::write(2, text.as_ptr().cast(), text.len());
+            libc::_exit(1);
+        }
+    }
+    // SAFETY: the function above only does what is allowed.
+    unsafe { libc::signal(libc::SIGBUS, end as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+}
+
 /// The parts of a server that is about to run.
 pub struct Opened {
     pub disk: Arc<Disk>,
@@ -389,9 +415,10 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
         mark = old.mark;
         journal.adopted(old.chunk, mark.clone(), core.snapshot());
     }
+    disk.go_on(segment, journal.chunk())?;
     let first = Mark { run, span: shape.span, counts: vec![0; shape.cells as usize] };
-    let mut write = journal::begin(journal.chunk() + 1, now.wall, &first, &mark).write();
-    disk.write(&write)?;
+    let mut write = journal::begin(journal.chunk() + 1, now.wall, &first, &mark).write(None);
+    disk.begin_run(&write)?;
     journal.start(write.group.take().unwrap());
     core.ready(now);
     Ok(Opened { disk, archive, journal, core })
@@ -404,7 +431,10 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
     lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
     #[cfg(unix)]
-    make_room_for_files(&lock);
+    {
+        make_room_for_files(&lock);
+        explain_a_broken_disk();
+    }
     let (durable, seed) = (settings.durable, settings.hashes());
     let clock = Instant::now() - Duration::from_millis(1);
     let files = Arc::new(files::System::default());
@@ -448,8 +478,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         })
     })?;
     if !durable {
-        spawn("hastener".into(), Shared::hasten)?;
-        spawn("hander".into(), |s| s.disk.hand_over(|| s.tell(None)))?;
+        spawn("watcher".into(), Shared::watch)?;
         spawn("flusher".into(), |s| {
             if let Err(e) = s.disk.flush() {
                 eprintln!("The journal cannot be flushed: {e}. The server stops.");

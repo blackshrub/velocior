@@ -6,9 +6,9 @@
 //! records | runs | marks | table | counts | changes | foot
 //! ```
 //!
-//! If the records of each partition already lie together in long pieces, they stay in the files of the chunk, and only what is missing is
+//! If the records of each partition already lie together in long pieces, they stay in the file of the chunk, and only what is missing is
 //! written: a sorted copy of the short pieces, and the index. Such records are written once. A chunk of many short pieces is written again,
-//! sorted by partition, and its files are not needed any more.
+//! sorted by partition, and its file is not needed any more.
 //!
 //! A *run* says where records of one partition lie next to each other, *marks* point into long runs. The *table* has a row for every partition
 //! that existed, with its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds
@@ -23,7 +23,10 @@ use crate::{
 use std::{
     io,
     ops::{Deref, Range},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 const MAGIC: u64 = 0x3354_4e45_4d47_4553;
@@ -38,24 +41,28 @@ const SPAN: usize = 8;
 /// Memory for the runs, marks and tables of segments that are read from.
 const CACHE: usize = 64 << 20;
 
-/// A position in a segment also says in which file, from this bit on: 0 is the segment's own file, then come the lanes of its chunk.
-pub const FILE: u32 = 48;
+/// A position in a segment is one in its own file, or from here on one in the file of its chunk.
+pub const IN_CHUNK: u64 = 1 << 48;
 
 /// Where segments are kept: a folder, later also object storage.
 pub trait Store: Send + Sync {
     /// The numbers of all complete segments, in order.
     fn list(&self) -> io::Result<Vec<u64>>;
-    /// A new file for the segment of about this size. If it is an index, most records stay in the files of the chunk with the same number.
+    /// A new file for the segment of about this size. If it is an index, most records stay in the file of the chunk with the same number.
     fn create(&self, id: u64, index: bool, size: u64) -> io::Result<Box<dyn Sink + '_>>;
     /// From here on these segments exist, also after a power cut. Before this they do not exist at all. The journal needs their chunks no more.
     fn commit(&self, ids: &[u64]) -> io::Result<()>;
     /// Lets others go on for a moment.
     fn wait(&self);
+    /// Does some work for each of the numbers up to `count`, for many of them at once.
+    fn all(&self, count: usize, work: &(dyn Fn(usize) -> io::Result<()> + Sync)) -> io::Result<()>;
     /// Up to which segment everything is on disk for certain.
     fn flushed(&self) -> u64;
+    /// Whether this one is certainly as complete as it was when it was committed, although it may not have been flushed.
+    fn kept(&self, id: u64) -> bool;
     /// The segment is not complete. Its chunk is a part of the journal again.
     fn revert(&self, id: u64) -> io::Result<()>;
-    /// What the files of a chunk take on the disk, however little is in them.
+    /// What the file of a chunk takes on the disk, however little is in it.
     fn chunk(&self) -> u64;
     /// The size of the segment's own file.
     fn size(&self, id: u64) -> io::Result<u64>;
@@ -239,7 +246,7 @@ struct Spot {
 
 /// Where a byte of a group lies, seen from the segment.
 fn position(p: &Place, at: u32) -> u64 {
-    (p.lane as u64 + 1) << FILE | (p.pos + at as u64)
+    IN_CHUNK + p.pos + at as u64
 }
 
 /// The state after the last segment, the number of that segment, and where the journal goes on.
@@ -272,15 +279,23 @@ impl Archive {
     pub fn open(store: Arc<dyn Store>) -> io::Result<(Archive, Option<Last>)> {
         let mut segments = store.list()?;
         // After a power cut the last ones may be incomplete or missing, if nobody waited for the disk. The first of those ends what can be
-        // trusted, and the journal goes on from there.
+        // trusted, and the journal goes on from there. If only the server was killed, the system has all of them.
         let flushed = store.flushed();
         let sure = segments.partition_point(|id| *id <= flushed);
         if sure < segments.len() {
             let checked = Archive { store: store.clone(), segments: RwLock::default(), cache: Mutex::default() };
-            let good = |(id, next): &(&u64, u64)| **id == *next && checked.sound(**id);
-            let sound = segments[sure..].iter().zip(flushed + 1..).take_while(good).count();
-            segments[sure + sound..].iter().try_for_each(|id| store.revert(*id))?;
-            segments.truncate(sure + sound);
+            let late = &segments[sure..];
+            let good = AtomicUsize::new(late.iter().zip(flushed + 1..).take_while(|(id, next)| *id == next).count());
+            store.all(good.load(Relaxed), &|i| {
+                // Whatever comes after a bad one does not matter.
+                if i < good.load(Relaxed) && !store.kept(late[i]) && !checked.sound(late[i]) {
+                    good.fetch_min(i, Relaxed);
+                }
+                Ok(())
+            })?;
+            let end = sure + good.into_inner();
+            segments[end..].iter().try_for_each(|id| store.revert(*id))?;
+            segments.truncate(end);
         }
         let last = segments.last().copied();
         let list = List { ids: Arc::new(segments), ..Default::default() };

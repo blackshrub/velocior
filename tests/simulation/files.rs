@@ -7,12 +7,16 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io,
+    ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicI64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use velocior::{
-    buf::{BLOCK, Bytes},
+    buf::{BLOCK, Bytes, Map},
     hash::Random,
     server::files::{File, Files},
 };
@@ -36,6 +40,13 @@ struct Node {
     sizes: Vec<usize>,
     /// Which of its blocks have space on the disk.
     space: Vec<bool>,
+    /// The system knows that there is nothing in it.
+    empty: bool,
+    /// Those who have it in memory, and how far they have filled that.
+    maps: Vec<Weak<Map>>,
+    filled: usize,
+    /// The note of the server that the system has beside the content.
+    mark: bool,
 }
 
 /// A write that goes on by itself.
@@ -82,12 +93,16 @@ struct State {
     sure: BTreeMap<PathBuf, u64>,
     late: Vec<Name>,
     sent: Vec<Sent>,
+    /// Writes of a server that was killed. They can still be on their way when the next one begins.
+    last: Vec<Sent>,
     /// Where such a write has failed, and nobody has done it again.
     failed: BTreeSet<(u64, usize)>,
     /// How many calls still work, and what happens then.
     left: Option<(u64, End)>,
     ended: Option<End>,
     full: bool,
+    /// Files that were deleted so far.
+    gone: u64,
 }
 
 pub struct Model {
@@ -96,8 +111,10 @@ pub struct Model {
     direct: bool,
     /// Files can get their space before anything is written to them.
     reserves: bool,
-    /// How many written bytes may wait for the disk, if nobody waits for them.
-    limit: u64,
+    /// How much space it says it has.
+    free: u64,
+    /// Milliseconds since the server began.
+    pub clock: AtomicI64,
 }
 
 /// What happens to a call.
@@ -117,7 +134,7 @@ fn over() -> io::Error {
 }
 
 impl Model {
-    pub fn new(seed: u64, turns: Arc<Turns>, direct: bool, reserves: bool, limit: u64) -> Arc<Model> {
+    pub fn new(seed: u64, turns: Arc<Turns>, direct: bool, reserves: bool, free: u64) -> Arc<Model> {
         let state = State {
             random: Random(seed),
             nodes: BTreeMap::new(),
@@ -125,12 +142,14 @@ impl Model {
             sure: BTreeMap::new(),
             late: Vec::new(),
             sent: Vec::new(),
+            last: Vec::new(),
             failed: BTreeSet::new(),
             left: None,
             ended: None,
             full: false,
+            gone: 0,
         };
-        Arc::new(Model { state: Mutex::new(state), turns, direct, reserves, limit })
+        Arc::new(Model { state: Mutex::new(state), turns, direct, reserves, free, clock: AtomicI64::new(1) })
     }
 
     /// Lets the server end after this many more calls.
@@ -158,6 +177,18 @@ impl Model {
         self.state.lock().unwrap().full = full;
     }
 
+    /// Whether these bytes of a file have their place, however full the disk is.
+    pub fn has_space(&self, path: &Path, at: u64, len: usize) -> bool {
+        let (s, at) = (self.state.lock().unwrap(), at as usize);
+        let blocks = s.nodes[&s.names[path]].space.get(at / BLOCK..(at + len).div_ceil(BLOCK));
+        blocks.is_some_and(|b| b.iter().all(|b| *b))
+    }
+
+    /// How many files were deleted so far.
+    pub fn gone(&self) -> u64 {
+        self.state.lock().unwrap().gone
+    }
+
     pub fn names(&self) -> Vec<PathBuf> {
         self.state.lock().unwrap().names.keys().cloned().collect()
     }
@@ -179,16 +210,27 @@ impl Model {
         let mut s = self.state.lock().unwrap();
         let s = &mut *s;
         s.left = None;
+        s.nodes.values_mut().for_each(|n| (n.maps, n.filled) = (Vec::new(), 0));
         let broken = !std::mem::take(&mut s.failed).is_empty();
+        let end = s.ended.take();
         // The system carries out what it has. If those were threads of the server, they stopped somewhere.
-        for mut w in std::mem::take(&mut s.sent) {
+        let mut sent = std::mem::take(&mut s.last);
+        sent.append(&mut s.sent);
+        for mut w in sent {
+            if w.direct && end == Some(End::Kill) && s.random.below(3) == 0 {
+                trace!("  write {} is still on its way", w.number);
+                s.last.push(w);
+                continue;
+            }
             if !w.direct {
                 w.bytes.truncate(s.random.below((w.bytes.len() / SECTOR) as u64 + 1) as usize * SECTOR);
             }
             trace!("  write {} was on its way", w.number);
             let _ = s.write(w.node, w.at, w.bytes);
         }
-        if s.ended.take() != Some(End::Power) {
+        // The system may also forget a file when it has nothing that the disk does not have.
+        s.nodes.values_mut().for_each(|n| n.mark &= end != Some(End::Power) && s.random.below(10) > 0);
+        if end != Some(End::Power) {
             return broken;
         }
         let mood = [0, 5, 50, 95, 100][s.random.below(5) as usize];
@@ -238,6 +280,9 @@ impl Model {
     fn call(&self) -> io::Result<(MutexGuard<'_, State>, Fate)> {
         self.turns.pass();
         let mut s = self.state.lock().unwrap();
+        if !s.last.is_empty() && s.random.below(10) == 0 {
+            s.finish(|_| true);
+        }
         if let Some(end) = s.ended {
             // A call of another thread may have been on its way at the same time.
             if LATE.replace(true) || s.random.below(2) == 0 {
@@ -344,6 +389,7 @@ impl Files for Disk {
         self.0.simple(|s| {
             trace!("    {path:?} is deleted");
             s.names.remove(path).ok_or(io::ErrorKind::NotFound)?;
+            s.gone += 1;
             s.late.push(Name::Gone(path.into()));
             Ok(())
         })
@@ -359,12 +405,20 @@ impl Files for Disk {
         })
     }
 
-    fn sync(&self, files: &[&dyn File]) -> io::Result<()> {
+    fn settle(&self, path: &Path) -> io::Result<()> {
+        self.0.simple(|s| {
+            let node = s.names[path];
+            s.finish(|n| n == node);
+            Ok(())
+        })
+    }
+
+    fn all(&self, count: usize, work: &(dyn Fn(usize) -> io::Result<()> + Sync)) -> io::Result<()> {
         // In no particular order.
-        let mut rest: Vec<_> = files.to_vec();
+        let mut rest: Vec<usize> = (0..count).collect();
         while !rest.is_empty() {
             let next = self.0.state.lock().unwrap().random.below(rest.len() as u64) as usize;
-            rest.swap_remove(next).sync()?;
+            work(rest.swap_remove(next))?;
         }
         Ok(())
     }
@@ -373,13 +427,20 @@ impl Files for Disk {
         self.0.turns.pass();
     }
 
-    fn free(&self, _: &Path) -> Option<u64> {
-        Some(self.0.limit)
+    fn clock(&self) -> Duration {
+        Duration::from_millis(self.0.clock.load(Relaxed) as u64)
     }
 
-    fn limit(&self) -> Option<u64> {
-        Some(self.0.limit)
+    fn free(&self, _: &Path) -> Option<u64> {
+        Some(self.0.free)
     }
+
+    fn room(&self) -> u64 {
+        let random = &mut self.0.state.lock().unwrap().random;
+        (4096 << random.below(9)) * random.below(3)
+    }
+
+    fn read_maps(&self, _: &Path) {}
 
     fn back(&self) -> Vec<(u64, io::Result<()>)> {
         let Ok((mut s, Fate::Done)) = self.0.call() else { return Vec::new() };
@@ -400,6 +461,8 @@ impl Files for Disk {
             }
             if fails {
                 s.failed.insert((w.node, w.at));
+            } else if result.is_ok() {
+                s.failed.remove(&(w.node, w.at));
             }
             over.push((w.number, if fails { Err(io::Error::other("the disk has failed once")) } else { result }));
         }
@@ -408,9 +471,18 @@ impl Files for Disk {
 }
 
 impl State {
+    /// Some of the last writes of a server that was killed are over now.
+    fn finish(&mut self, which: impl Fn(u64) -> bool) {
+        for w in self.last.extract_if(.., |w| which(w.node)).collect::<Vec<_>>() {
+            trace!("    write {} of the last server is over", w.number);
+            if self.nodes.contains_key(&w.node) {
+                let _ = self.write(w.node, w.at, w.bytes);
+            }
+        }
+    }
+
     /// Writes as much as there is space for.
     fn write(&mut self, node: u64, at: usize, mut bytes: Vec<u8>) -> io::Result<()> {
-        self.failed.remove(&(node, at));
         let n = self.nodes.get_mut(&node).unwrap();
         let blocks = at / BLOCK..(at + bytes.len()).div_ceil(BLOCK);
         let none = |b: &usize| !n.space.get(*b).is_some_and(|s| *s);
@@ -437,6 +509,11 @@ impl State {
 }
 
 impl Node {
+    /// Somebody still uses the file as memory.
+    fn is_held(&self) -> bool {
+        self.maps.iter().any(|m| m.strong_count() > 0)
+    }
+
     fn write(&mut self, at: usize, bytes: &[u8], sure: bool) {
         let end = at + bytes.len();
         if bytes.is_empty() {
@@ -476,6 +553,7 @@ impl File for Handle {
     fn resize(&self, size: u64) -> io::Result<()> {
         self.model.simple(|s| {
             let n = s.nodes.get_mut(&self.node).unwrap();
+            assert!(!n.is_held() || size as usize >= n.filled, "a file is cut where somebody still uses its memory");
             n.now.resize(size as usize, 0);
             n.sizes.push(size as usize);
             n.space.resize((size as usize).div_ceil(BLOCK), false);
@@ -483,10 +561,11 @@ impl File for Handle {
         })
     }
 
-    fn reserve(&self, size: u64) -> io::Result<bool> {
+    fn reserve(&self, size: u64, empty: bool) -> io::Result<bool> {
         if self.model.reserves {
             self.model.simple(|s| {
                 let (n, blocks) = (s.nodes.get_mut(&self.node).unwrap(), (size as usize).div_ceil(BLOCK));
+                assert!(!empty || !n.is_held(), "a file is used again while somebody still uses its memory");
                 if s.full && (n.space.len() < blocks || n.space.contains(&false)) {
                     return Err(io::ErrorKind::StorageFull.into());
                 }
@@ -495,6 +574,10 @@ impl File for Handle {
                 if size as usize > n.now.len() {
                     n.now.resize(size as usize, 0);
                     n.sizes.push(size as usize);
+                }
+                if empty {
+                    (n.empty, n.filled) = (true, 0);
+                    n.write(0, &vec![0; size as usize], false);
                 }
                 Ok(())
             })?;
@@ -510,9 +593,9 @@ impl File for Handle {
         })
     }
 
-    fn write(&self, at: u64, pieces: &[&[u8]], durable: bool) -> io::Result<()> {
-        self.check(at, pieces);
-        let mut bytes = pieces.concat();
+    fn write(&self, at: u64, bytes: &[u8], durable: bool) -> io::Result<()> {
+        self.check(at, bytes);
+        let mut bytes = bytes.to_vec();
         let (mut s, fate) = self.model.call()?;
         let s = &mut *s;
         if matches!(fate, Fate::Last(End::Kill)) {
@@ -527,6 +610,9 @@ impl File for Handle {
         if !done {
             return Err(over());
         }
+        if result.is_ok() {
+            s.failed.remove(&(self.node, at as usize));
+        }
         if durable && result.is_ok() {
             // For a direct write, the promise covers this one only.
             s.make_sure(self.node, self.direct.then_some((at as usize, &bytes)));
@@ -535,7 +621,7 @@ impl File for Handle {
     }
 
     fn send(self: Arc<Self>, at: u64, from: Bytes, durable: bool, number: u64) -> io::Result<()> {
-        self.check(at, &[&from]);
+        self.check(at, &from);
         let (mut s, fate) = self.model.call()?;
         let (done, taken) = (matches!(fate, Fate::Done), s.random.below(50) > 0);
         trace!("    write {number} for file {}: {} bytes at {at}, taken {taken}", self.node, from.len());
@@ -556,7 +642,32 @@ impl File for Handle {
         self.direct
     }
 
-    fn hand_over(&self, _: u64, _: u64, _: bool) {}
+    fn map(&self, size: u64) -> Option<Arc<Map>> {
+        let mut s = self.model.state.lock().unwrap();
+        if s.random.below(10) == 0 {
+            return None;
+        }
+        let (map, n) = (Map::new(None, size as usize)?, s.nodes.get_mut(&self.node).unwrap());
+        assert!(n.empty, "what the file had before would come from the disk first");
+        n.maps.push(Arc::downgrade(&map));
+        Some(map)
+    }
+
+    fn filled(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        // It takes a while, and all that time the system can bring to the disk what is there.
+        let some = self.model.state.lock().unwrap().random.below(bytes.len() as u64 + 1) as usize;
+        for bytes in [&bytes[..some], bytes] {
+            let (mut s, fate) = self.model.call()?;
+            trace!("    memory of file {}: {} bytes are there at {at}", self.node, bytes.len());
+            s.write(self.node, at as usize, bytes.to_vec())?;
+            let n = s.nodes.get_mut(&self.node).unwrap();
+            n.filled = n.filled.max(at as usize + bytes.len());
+            if let Fate::Last(_) = fate {
+                return Err(over());
+            }
+        }
+        Ok(())
+    }
 
     fn sync(&self) -> io::Result<()> {
         let (mut s, fate) = self.model.call()?;
@@ -567,12 +678,34 @@ impl File for Handle {
         }
         Ok(())
     }
+
+    fn mark(&self, sound: bool) {
+        self.model.state.lock().unwrap().nodes.get_mut(&self.node).unwrap().mark = sound;
+    }
+
+    fn marked(&self) -> bool {
+        self.model.state.lock().unwrap().nodes[&self.node].mark
+    }
+
+    fn parts(&self) -> io::Result<Vec<Range<u64>>> {
+        self.model.ask(|s| {
+            let n = &s.nodes[&self.node].now;
+            let all = 0..n.len() as u64;
+            // Not every file system can say it.
+            if !self.model.reserves {
+                return Ok(vec![all]);
+            }
+            let all = n.chunks(SECTOR).enumerate().filter(|(_, c)| c.iter().any(|b| *b != 0));
+            Ok(all.map(|(i, c)| (i * SECTOR) as u64..(i * SECTOR + c.len()) as u64).collect())
+        })
+    }
+
+    fn expect(&self, _: &Range<u64>) {}
 }
 
 impl Handle {
-    fn check(&self, at: u64, pieces: &[&[u8]]) {
-        let whole = |p: &&[u8]| (p.as_ptr() as usize).is_multiple_of(BLOCK) && p.len().is_multiple_of(BLOCK);
-        let right = (at as usize).is_multiple_of(BLOCK) && pieces.iter().all(whole);
+    fn check(&self, at: u64, bytes: &[u8]) {
+        let right = [at as usize, bytes.as_ptr() as usize, bytes.len()].iter().all(|n| n.is_multiple_of(BLOCK));
         assert!(right || !self.direct, "a direct write takes whole blocks");
     }
 }

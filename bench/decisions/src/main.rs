@@ -38,10 +38,11 @@ struct Bench {
 impl Bench {
     fn new(partitions: i32) -> Bench {
         let settings = Settings { most_partitions: 2_000_000, ..Default::default() };
-        let signs = Signs { files: Mutex::new((0..100_000).map(|n| (n, true)).collect()), ..Default::default() };
+        let signs =
+            Signs { files: Mutex::new((0..100_000).map(|n| (n, Default::default())).collect()), ..Default::default() };
         let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::new(signs)));
         let run = Mark { run: 1, counts: vec![0], ..Default::default() };
-        journal.start(journal::begin(1, 0, &run, &Mark::default()).write().group.unwrap());
+        journal.start(journal::begin(1, 0, &run, &Mark::default()).write(None).group.unwrap());
         let core = Core::new(settings, journal.clone());
         let mut b = Bench {
             front: core.front(1000),
@@ -116,7 +117,7 @@ impl Bench {
         self.open.retain(|o| !matches!(o.1, State::Ready(Answer::Bytes(_))));
         self.spent[0] += begin.elapsed();
         while let Some(job) = self.journal.take(now.wall) {
-            self.events.push(Event::Written(self.journal.done(job.write().group.unwrap())));
+            self.events.push(Event::Written(self.journal.done(job.write(None).group.unwrap())));
         }
         match self.journal.settle() {
             Next::Nothing => {}

@@ -1,5 +1,5 @@
 //! Memory for requests and for what goes to the disk. Larger pieces start at a disk block, which direct disk access needs, and are kept for
-//! the next use instead of going back to the system.
+//! the next use instead of going back to the system. A piece can also be a part of a file.
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     ops::{Deref, DerefMut},
@@ -27,6 +27,84 @@ unsafe impl Send for Start {}
 pub struct Buf {
     start: NonNull<u8>,
     len: usize,
+    /// The file that it is a part of. Without one the memory belongs to it alone.
+    map: Option<Arc<Map>>,
+}
+
+/// A file as memory: whatever is put there is in the file.
+///
+/// It stays as it is when the file is deleted. But as long as there is a part of it, nobody may cut the file or use it for something else.
+pub struct Map {
+    start: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: it hands out every part only once, and does nothing else with its memory.
+unsafe impl Send for Map {}
+unsafe impl Sync for Map {}
+
+impl Map {
+    /// The first bytes of a file. Without a file it is plain memory, for tests. None if the system cannot do that.
+    #[cfg(target_os = "linux")]
+    pub fn new(file: Option<&std::fs::File>, len: usize) -> Option<Arc<Map>> {
+        use std::os::fd::AsRawFd;
+        let (file, kind) = file.map_or((-1, libc::MAP_ANONYMOUS), |f| (f.as_raw_fd(), 0));
+        let (access, null) = (libc::PROT_READ | libc::PROT_WRITE, std::ptr::null_mut());
+        // SAFETY: this makes new memory and touches no other. The advice is that nothing around a part should come from the disk with it.
+        let start = unsafe {
+            let start = libc::mmap(null, len, access, libc::MAP_SHARED | kind, file, 0);
+            if start == libc::MAP_FAILED {
+                return None;
+            }
+            libc::madvise(start, len, libc::MADV_RANDOM);
+            start
+        };
+        Some(Arc::new(Map { start: NonNull::new(start.cast()).unwrap(), len }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn new(_: Option<&std::fs::File>, _: usize) -> Option<Arc<Map>> {
+        None
+    }
+
+    /// A part of it, in whole blocks, for somebody who fills all of it. None if the system cannot do that.
+    ///
+    /// All its pages are made at once. That takes less time than to make each one when it is used first, and tells about an error that would end
+    /// the program there.
+    ///
+    /// # Safety
+    /// Nobody had this part before.
+    pub unsafe fn part(self: &Arc<Map>, at: usize, len: usize) -> Option<Buf> {
+        assert!(at + len <= self.len);
+        // SAFETY: the part lies in the memory.
+        let start = unsafe { self.start.add(at) };
+        #[cfg(target_os = "linux")]
+        // SAFETY: as above. The number is that of MADV_POPULATE_WRITE. Before version 5.14, Linux says that it does not know it.
+        let made = unsafe { libc::madvise(start.as_ptr().cast(), len, 23) } == 0;
+        #[cfg(not(target_os = "linux"))]
+        let made = false;
+        made.then(|| Buf { start, len, map: Some(self.clone()) })
+    }
+
+    /// Its pages do not belong to this process any more, only to the system, like everything else that the system remembers of a file. Whoever
+    /// uses them again gets them from there.
+    pub fn rest(&self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: the memory of a file keeps its content.
+        unsafe {
+            libc::madvise(self.start.as_ptr().cast(), self.len, libc::MADV_DONTNEED)
+        };
+    }
+}
+
+impl Drop for Map {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: made in `new`, and every part holds this value, so nobody uses it any more.
+        unsafe {
+            libc::munmap(self.start.as_ptr().cast(), self.len)
+        };
+    }
 }
 
 // SAFETY: a `Buf` owns its memory like a `Vec` does.
@@ -83,7 +161,7 @@ impl Buf {
                 NonNull::new(p).unwrap_or_else(|| handle_alloc_error(layout))
             }
         };
-        Buf { start, len }
+        Buf { start, len, map: None }
     }
 
     pub fn copy(b: &[u8]) -> Buf {
@@ -95,6 +173,9 @@ impl Buf {
 
 impl Drop for Buf {
     fn drop(&mut self) {
+        if self.map.is_some() {
+            return;
+        }
         let layout = layout(self.len);
         if let Some(f) = kept(self.len)
             && KEPT.load(Relaxed) + layout.size() <= KEEP_ALL

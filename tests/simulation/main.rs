@@ -46,11 +46,11 @@ fn run(seed: u64) -> [u64; 4] {
     // In some runs there are only producers, in others consumers do most of the work.
     let social = [0, 10, 25][w.random.below(3) as usize];
     let lively = 1 + w.random.below(20);
-    // In some the server likes to end just when somebody has heard something new, which is when it hurts most.
+    // In some the server likes to end just when somebody has heard something new, or when a file is gone, which is when it hurts most.
     let cruel = [0, 0, 100, 30][w.random.below(4) as usize];
     // And in some there is somebody who sends whatever hurts.
     let evil = [0, 0, 5, 30][w.random.below(4) as usize];
-    let mut full = false;
+    let (mut full, mut gone) = (false, 0);
     while steps < 3000 {
         steps += 1;
         if w.random.below(100) < evil {
@@ -93,7 +93,8 @@ fn run(seed: u64) -> [u64; 4] {
             h.hear(&mut w);
             // Some answers come too late for those who asked.
             w.answers.retain(|a| g.asks(a.0) || c.asks(a.0));
-            if cruel > 0 && c.facts() > before && w.random.below(cruel) == 0 {
+            let news = c.facts() > before || std::mem::replace(&mut gone, w.model.gone()) < w.model.gone();
+            if cruel > 0 && news && w.random.below(cruel) == 0 {
                 w.end();
             }
         }
@@ -105,7 +106,7 @@ fn run(seed: u64) -> [u64; 4] {
             h.disconnect();
             let unsure = w.start(false);
             let certain = c.lost(unsure);
-            g.lost(c.sure, certain);
+            g.lost(c.expected, certain);
             c.check(&mut w);
             if w.runs() {
                 g.check(&mut w, &mut c);

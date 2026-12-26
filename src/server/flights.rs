@@ -68,7 +68,7 @@ impl Flights {
                         thread::spawn(move || {
                             loop {
                                 let (file, at, bytes, durable, number) = t.jobs.next();
-                                t.over.push((number, file.write(at, &[&bytes], durable)));
+                                t.over.push((number, file.write(at, &bytes, durable)));
                             }
                         });
                     }

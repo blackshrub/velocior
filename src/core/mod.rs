@@ -61,7 +61,6 @@ pub struct Settings {
     pub chunk: u64,
     pub chunks: u64,
     /// See `journal::Shape`.
-    pub lanes: usize,
     pub flights: usize,
     pub flying: u64,
     pub write: usize,
@@ -92,7 +91,6 @@ impl Default for Settings {
             durable: true,
             chunk: 64 << 20,
             chunks: 4,
-            lanes: 4,
             flights: 8,
             flying: 32 << 20,
             write: 1 << 20,
@@ -112,7 +110,7 @@ impl Default for Settings {
 impl Settings {
     /// The largest batch: it has to fit into a chunk.
     pub fn batch(&self) -> usize {
-        self.chunk as usize - journal::length(1, 0)
+        self.shape().chunk as usize - journal::length(1, 0)
     }
 
     /// For everything that hashes what comes from outside. Whoever knew it could choose names that make the server slow.
@@ -121,18 +119,29 @@ impl Settings {
     }
 
     pub fn shape(&self) -> Shape {
-        Shape {
+        let shape = Shape {
             durable: self.durable,
             chunk: self.chunk,
             chunks: self.chunks,
-            lanes: self.lanes,
-            // Whoever waits for the disk gains from more changes in fewer writes. The others gain from handing them over at once.
-            flights: if self.durable { self.flights } else { self.flights * 8 },
+            flights: self.flights,
             flying: self.flying,
             write: self.write,
-            span: if self.durable { self.span } else { u64::MAX },
+            span: self.span,
             cache: self.cache,
             cells: 1,
+        };
+        if self.durable {
+            return shape;
+        }
+        // Whoever waits for the disk gains from more changes in fewer writes. The others gain from handing them over at once. They are also
+        // faster than the file system, which has to give each segment its name. With smaller chunks the memory is free again sooner.
+        Shape {
+            chunk: self.chunk / 2,
+            chunks: self.chunks * 4,
+            flights: self.flights * 8,
+            flying: self.flying / 4,
+            span: u64::MAX,
+            ..shape
         }
     }
 }
