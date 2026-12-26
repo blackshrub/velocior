@@ -335,7 +335,7 @@ impl Core {
         };
         let new: Arc<str> =
             format!("{}-{}", r.group_instance_id.unwrap_or(call.request.client()), self.fresh_id()).into();
-        let g = self.groups.entry(id.clone()).or_default();
+        let g = self.group(&id);
         if !g.accepts(r) {
             return Err(no(Error::InconsistentGroupProtocol));
         }
@@ -783,7 +783,9 @@ impl Core {
 
     fn group(&mut self, id: &str) -> &mut Group {
         if !self.groups.contains_key(id) {
-            self.groups.insert(id.into(), Group::default());
+            // One with the same name may have been deleted just now.
+            let changed = self.groups_gone;
+            self.groups.insert(id.into(), Group { changed, ..Default::default() });
         }
         self.groups.get_mut(id).unwrap()
     }

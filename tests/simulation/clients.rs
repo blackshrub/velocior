@@ -263,6 +263,7 @@ impl Clients {
         let version = version::<CreatePartitionsRequest>(w, 0);
         let r = CreatePartitionsRequest { topics: vec![topic], timeout_ms: 1000, validate_only: false };
         let number = w.send(&r, version);
+        trace!("{id:?} shall have {} partitions, request {number}", t.asked.len());
         self.asked.insert(number, (version, Asked::Grow(id)));
     }
 
@@ -645,13 +646,7 @@ impl Clients {
         let Records::Here(bytes) = a.records else { panic!() };
         let mut next = offset;
         for (n, (b, one)) in batch::split(bytes).enumerate() {
-            if n == 0 && b.base > offset {
-                // The records before it became too old while this was on its way.
-                let fact = self.fact();
-                self.topics.get_mut(&id).unwrap().parts[part as usize].starts.push((b.base, fact));
-                next = b.base;
-            }
-            let right = if b.base > offset { b.base == next } else { n == 0 && offset < b.end() };
+            let right = if n == 0 { b.base <= offset && offset < b.end() } else { b.base == next };
             assert!(right, "wanted records from {next} on, got {} to {}", b.base, b.end());
             assert!(Batch::check(one).is_ok(), "a damaged batch at {}", b.base);
             assert!(b.end() <= a.high_watermark, "records that are not confirmed yet");

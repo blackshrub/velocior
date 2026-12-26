@@ -923,12 +923,12 @@ impl Groups {
             let before = c.facts();
             self.offsets(w, c, group, values.clone(), v, &read(&bytes, v));
             // What the server does not know now is lost for good, and what it said is certain.
+            // A partition that is gone may be made once more, and then it is a new one.
             let fact = c.facts();
-            for place in self.places(group) {
-                let there = values.contains_key(&(place.1, place.2));
-                let all = self.offsets.get_mut(&place).unwrap();
-                all.retain(|s| there && s.fact.is_some_and(|f| f > before && f <= fact));
-            }
+            self.offsets.retain(|p, all| {
+                all.retain(|s| p.0 != group || s.fact.is_some_and(|f| f > before && f <= fact));
+                p.0 != group || values.contains_key(&(p.1, p.2))
+            });
         }
         self.calm.clear();
         self.lost = None;

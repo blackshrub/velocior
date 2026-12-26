@@ -456,6 +456,9 @@ impl Archive {
     }
 
     /// Whole batches from the one that holds the first of these offsets on: up to `limit` bytes, and at least one batch if there is any.
+    ///
+    /// They follow each other without a gap. Records can become too old while somebody is on the way to them. Then this ends before the gap, and
+    /// the client hears with its next request that they are gone.
     pub fn read(&self, slot: u32, offsets: Range<i64>, limit: usize) -> io::Result<Vec<Bytes>> {
         let (mut found, mut bytes, mut offset) = (Vec::new(), 0, offsets.start);
         let Some((i, segments)) = self.first(slot, |r| r.end > offset)? else { return Ok(found) };
@@ -464,6 +467,9 @@ impl Archive {
             for (run, marks) in index.runs(slot) {
                 if run.end <= offset {
                     continue;
+                }
+                if run.first > offset {
+                    return Ok(found);
                 }
                 let first = marks.partition_point(|m| m.first <= offset).max(1) - 1;
                 let from = marks[first].pos;

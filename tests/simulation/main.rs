@@ -38,6 +38,8 @@ fn run(seed: u64) -> (u64, u64, u64) {
     // In some runs there are only producers, in others consumers do most of the work.
     let social = [0, 10, 25][w.random.below(3) as usize];
     let lively = 1 + w.random.below(20);
+    // In some the server likes to end just when somebody has heard something new, which is when it hurts most.
+    let cruel = [0, 0, 100, 30][w.random.below(4) as usize];
     let mut full = false;
     while steps < 3000 {
         steps += 1;
@@ -72,10 +74,14 @@ fn run(seed: u64) -> (u64, u64, u64) {
             w.retry();
         }
         if w.runs() {
+            let before = c.facts();
             g.hear(&mut w, &mut c);
             c.hear(&mut w);
             // Some answers come too late for those who asked.
             w.answers.retain(|a| g.asks(a.0) || c.asks(a.0));
+            if cruel > 0 && c.facts() > before && w.random.below(cruel) == 0 {
+                w.end();
+            }
         }
         while !w.runs() {
             full = false;
