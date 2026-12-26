@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs a test of the server with Apache Kafka's own tools, in a namespace of its own so that nothing else on the machine is touched.
 #
-#   sudo KAFKA=/path/to/kafka SERVER=target/release/stream-engine DATA=/path/to/scratch unshare -n -m bench/lab.sh start|speed|kill|full|groups|grow|labels
+#   sudo KAFKA=/path/to/kafka SERVER=target/release/velocior DATA=/path/to/scratch unshare -n -m bench/lab.sh start|speed|kill|full|groups|grow|labels
 #
 # SERVER=kafka runs the same test with Kafka itself and the settings it comes with.
 # BROKER_CORES and CLIENT_CORES keep the server and the load apart. OPTIONS go to the server. DATA/run is deleted at the start.

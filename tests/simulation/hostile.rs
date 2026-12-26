@@ -8,7 +8,7 @@ use crate::{
     world::{HOSTILE, World, frame, read},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use stream_engine::{
+use velocior::{
     hash::Random,
     protocol::{
         batch,

@@ -1,6 +1,6 @@
 # Design
 
-One program that takes records from many senders, keeps them safe, and hands them out to many readers. It speaks the Kafka protocol, so existing
+velocior is one program that takes records from many senders, keeps them safe, and hands them out to many readers. It speaks the Kafka protocol, so existing
 Kafka clients and tools work with it unchanged. Other protocols on the same data come later.
 
 This document says how it is built and why. Parts that do not exist yet are marked *planned*. Numbers come from `bench/` and name the machine

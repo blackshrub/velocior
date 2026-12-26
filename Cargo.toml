@@ -7,7 +7,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [package]
-name = "stream-engine"
+name = "velocior"
 version = "0.1.0"
 description = "An event streaming server that speaks the Kafka protocol"
 edition.workspace = true

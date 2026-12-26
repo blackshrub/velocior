@@ -31,7 +31,7 @@ use world::World;
 
 /// The same as in the server, as the time that its work takes is measured.
 #[global_allocator]
-static MEMORY: stream_engine::memory::Memory = stream_engine::memory::Memory;
+static MEMORY: velocior::memory::Memory = velocior::memory::Memory;
 
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 /// The time in the run that is told.

@@ -1,6 +1,6 @@
 # What this is
 
-An open source streaming platform that takes the place of Apache Kafka, for people who want Kafka's clients and tools without Kafka's weight.
+velocior is an open source streaming platform that takes the place of Apache Kafka, for people who want Kafka's clients and tools without Kafka's weight.
 
 **For** a developer who needs a durable event stream on a laptop or one small server today, and a platform team that runs clusters tomorrow.
 
@@ -46,3 +46,4 @@ A language of its own for clients, a hosted service, running connectors inside t
 - 2026-12-26 Many cells instead of one lock. Reason: with one lock, 16 cores were slower than 8.
 - 2026-12-26 Everything that is no decision happens in the network threads. Reason: the lock was held 90% of the time at 8 cores.
 - 2026-12-25 No async runtime. Network threads wait on sockets directly, so it also runs where io_uring is blocked, as in Docker by default.
+- 2026-12-26 The name is velocior, Latin for faster, always in lower case. Look, voice and mascot: `brand/README.md`. Reason: the owner chose it, and velocior.dev is ours.

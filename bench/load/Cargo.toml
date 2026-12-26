@@ -6,4 +6,4 @@ license.workspace = true
 publish = false
 
 [dependencies]
-stream-engine = { path = "../.." }
+velocior = { path = "../.." }

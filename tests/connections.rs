@@ -5,7 +5,7 @@ use std::{
     thread,
     time::Duration,
 };
-use stream_engine::{
+use velocior::{
     core::Settings,
     protocol::{
         batch,

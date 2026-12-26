@@ -1,6 +1,6 @@
 //! Moments that chance hardly ever finds. Each is told from beginning to end here, in worlds that differ in everything else.
 use crate::world::World;
-use stream_engine::protocol::{
+use velocior::protocol::{
     batch,
     messages::{
         create_partitions_request::*, create_topics_request::*, fetch_request::*, join_group_request::*,

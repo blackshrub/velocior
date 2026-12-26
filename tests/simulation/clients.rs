@@ -4,7 +4,7 @@
 //! confirmed. If not, those hold that were known before the last flush began, and what is left is an earlier state without holes.
 use crate::world::{HONEST, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use stream_engine::protocol::{
+use velocior::protocol::{
     batch::{self, Batch},
     error::Error,
     messages::*,

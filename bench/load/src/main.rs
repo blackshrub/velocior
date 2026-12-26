@@ -14,7 +14,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stream_engine::protocol::{batch, messages::*, request, wire::Records};
+use velocior::protocol::{batch, messages::*, request, wire::Records};
 
 const HELP: &str = "Usage: load [--server HOST:PORT] [--topic NAME] [--partitions N] [--producers N] [--consumers N]
             [--size BYTES] [--batch RECORDS] [--window REQUESTS] [--rate RECORDS_PER_SECOND] [--seconds N] [--warm N]

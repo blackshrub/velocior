@@ -7,7 +7,7 @@ use crate::{
     world::World,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use stream_engine::protocol::{
+use velocior::protocol::{
     error::Error,
     messages::*,
     wire::{Reader, Uuid, Writer},

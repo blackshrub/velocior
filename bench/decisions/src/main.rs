@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use stream_engine::{
+use velocior::{
     buf::Buf,
     core::{Address, Answer, Core, Event, Now, Out, Peer, Settings},
     front::{Front, State},

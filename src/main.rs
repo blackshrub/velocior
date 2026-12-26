@@ -1,12 +1,12 @@
 use std::{net::SocketAddr, path::PathBuf, process::exit, time::Instant};
-use stream_engine::{core::Settings, memory::Memory, server};
+use velocior::{core::Settings, memory::Memory, server};
 
 #[global_allocator]
 static MEMORY: Memory = Memory;
 
 const HELP: &str = "An event streaming server that speaks the Kafka protocol.
 
-Usage: stream-engine [options]
+Usage: velocior [options]
 
   --listen ADDRESS      where to listen (0.0.0.0:9092)
   --advertise ADDRESS   the address clients are told to use (the one they connected to)
@@ -70,7 +70,7 @@ fn main() {
 }
 
 fn stop<T>(why: &str) -> T {
-    eprintln!("stream-engine: {why}");
+    eprintln!("velocior: {why}");
     exit(2)
 }
 
