@@ -8,7 +8,7 @@ import dog from '../art/dog.svg?raw';
 import awake from '../art/dog-awake.svg?raw';
 import footWide from '../art/foot-wide.svg?raw';
 import footTall from '../art/foot-tall.svg?raw';
-import { start, memory, table, when } from '../data/measured';
+import { start, memory, ahead, behind, when } from '../data/measured';
 
 const pieces = (n: number) => Array.from({ length: Math.ceil(n / 10) }, (_, i) => ({ at: i * 10, n: Math.min(10, n - i * 10) }));
 ---
@@ -59,9 +59,13 @@ const pieces = (n: number) => Array.from({ length: Math.ceil(n / 10) }, (_, i) =
         ))}
       </div>
       <table role="table">
-        <caption><strong>Same machine, same promise</strong>Measured on {when.day} against Apache Kafka {when.kafka}, one after the other, with 1 KB records and {when.cores} cores for each server. In the first row Kafka was set to write before it confirms, as velocior does by itself. velocior is a development build. The scripts come with the source.</caption>
+        <caption><strong>Same machine, same promise</strong>Measured on {when.day} against Apache Kafka {when.kafka}, one after the other on a shared server, with {when.cores} cores and 1 KB records. The first two rows are short bursts. In the first, Kafka was set to write before it confirms, as velocior does by itself. velocior is a development build. The scripts come with the source.</caption>
         <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader"><span class="sr">What was measured</span></th><th scope="col" role="columnheader">velocior</th><th scope="col" role="columnheader">Kafka</th></tr></thead>
-        <tbody role="rowgroup">{table.map((r) => <tr role="row"><th scope="row" role="rowheader">{r.what}</th><td role="cell" class={r.behind ? undefined : 'best'}>{r.ours}</td><td role="cell" class={r.behind ? 'best' : undefined}>{r.kafka}</td></tr>)}</tbody>
+        <tbody role="rowgroup">{ahead.map((r) => <tr role="row"><th scope="row" role="rowheader">{r.what}</th><td role="cell" class="best">{r.ours}</td><td role="cell">{r.kafka}</td></tr>)}</tbody>
+        <tbody role="rowgroup">
+          <tr role="row" class="turn"><th scope="rowgroup" role="rowheader" colspan="3"><strong>Where Kafka is still ahead</strong>When the drive is the limit, it keeps the steadier pace. We work on that before anything new.</th></tr>
+          {behind.map((r) => <tr role="row"><th scope="row" role="rowheader">{r.what}</th><td role="cell">{r.ours}</td><td role="cell" class="best">{r.kafka}</td></tr>)}
+        </tbody>
       </table>
     </section>
 
