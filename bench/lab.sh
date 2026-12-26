@@ -1,21 +1,33 @@
 #!/bin/bash
-# Runs a test of the server with Apache Kafka's own tools, in a network namespace of its own so that nothing else on the machine is touched.
+# Runs a test of the server with Apache Kafka's own tools, in a namespace of its own so that nothing else on the machine is touched.
 #
-#   sudo KAFKA=/path/to/kafka SERVER=target/release/stream-engine DATA=/path/to/scratch unshare -n bench/lab.sh speed|kill
+#   sudo KAFKA=/path/to/kafka SERVER=target/release/stream-engine DATA=/path/to/scratch unshare -n -m bench/lab.sh start|speed|kill|full
 #
+# SERVER=kafka runs the same test with Kafka itself and the settings it comes with.
 # BROKER_CORES and CLIENT_CORES keep the server and the load apart. OPTIONS go to the server. DATA/run is deleted at the start.
 set -u
 here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092; D=$DATA/run
-ip link set lo up; rm -rf "$D"; mkdir -p "$D/logs"; export LOG_DIR=$D/logs
+ip link set lo up; rm -rf "$D"; mkdir -p "$D/logs" "$D/data"; export LOG_DIR=$D/logs
 # Runs in the background, so `exec` makes $! the server itself and not a shell around it.
 broker() { exec taskset -c "${BROKER_CORES:-0-3}" "$@"; }
 tool() { local t=$1; shift; timeout "${T:-25}" taskset -c "${CLIENT_CORES:-4-7}" "$KAFKA/bin/$t.sh" "$@"; }
 now() { date +%s%N; }
+# Asks which requests the server knows, as every client does first.
+answers() { (exec 3<>/dev/tcp/127.0.0.1/9092 && printf '\0\0\0\x0a\0\x12\0\0\0\0\0\1\xff\xff' >&3 && [ "$(timeout 5 head -c 4 <&3 | wc -c)" = 4 ]) 2>/dev/null; }
 start() {
-  local t0; (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null && { echo "a server is running already"; exit 1; }
-  t0=$(now); broker "$SERVER" --data "$D/data" --listen $S ${OPTIONS:-} > "$D/server.log" 2>&1 & P=$!
-  until (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null; do sleep 0.002; [ $(($(now) - t0)) -gt 10000000000 ] && { cat "$D/server.log"; exit 1; }; done
-  echo "start: $((($(now) - t0) / 1000000)) ms, process $P"
+  local t0; answers && { echo "a server is running already"; exit 1; }
+  t0=$(now)
+  if [ "$SERVER" = kafka ]; then
+    if [ ! -e "$D/properties" ]; then
+      sed "s#^log.dirs=.*#log.dirs=$D/data#" "$KAFKA/config/server.properties" > "$D/properties"
+      broker "$KAFKA/bin/kafka-storage.sh" format --standalone -t AAAAAAAAAAAAAAAAAAAAAQ -c "$D/properties" > "$D/server.log" 2>&1 & wait $!
+    fi
+    broker "$KAFKA/bin/kafka-server-start.sh" "$D/properties" >> "$D/server.log" 2>&1 & P=$!
+  else
+    broker "$SERVER" --data "$D/data" --listen $S ${OPTIONS:-} >> "$D/server.log" 2>&1 & P=$!
+  fi
+  until answers; do sleep 0.002; [ $(($(now) - t0)) -gt 30000000000 ] && { cat "$D/server.log"; exit 1; }; done
+  echo "first answer after $((($(now) - t0) / 1000000)) ms, process $P"
 }
 memory() { awk '/VmRSS/{printf "%d MB", $2/1024}' /proc/$P/status; }
 processor() { awk '{print ($14+$15)/100}' /proc/$P/stat; }
@@ -24,6 +36,9 @@ topic() { tool kafka-topics --bootstrap-server $S --create --topic "$1" --partit
 load() { tool kafka-producer-perf-test --topic "$1" --num-records "$2" --record-size 1024 --throughput "$3" --producer-props bootstrap.servers=$S acks=all enable.idempotence=false linger.ms="$4" batch.size="$5" 2>&1 | grep -E '99.9th|rror|xception' | tail -1; }
 
 case $1 in
+start)
+  # From an empty folder to the first answer, then again with the folder that is there.
+  start; sleep 2; echo "memory without work: $(memory)"; kill $P; wait $P 2>/dev/null; start ;;
 speed)
   start; echo "idle: $(memory)"; topic t 8; c=$(processor)
   echo "as fast as possible: $(load t 1000000 -1 5 131072)"
@@ -38,5 +53,14 @@ kill)
   n=$(grep producer_send_success "$D/acked" | grep -o '"offset":[0-9]*' | cut -d: -f2 | sort -n | tail -1); n=$((n - 149999))
   T=40 tool kafka-console-consumer --bootstrap-server $S --topic v --partition 0 --offset 150000 --max-messages "$n" --timeout-ms 5000 --formatter-property print.offset=true > "$D/read" 2>/dev/null
   python3 -I "$here/compare.py" "$D/acked" "$D/read"; result=$? ;;
+full)
+  # The disk runs full while records arrive, and gets space again five seconds later.
+  mount --make-rprivate /; mount -t tmpfs -o size=400m none "$D/data"; start; topic t 1
+  T=40 load t 600000 60000 5 131072 > "$D/load" & W=$!
+  sleep 11; echo "disk: $(df -m "$D/data" | awk 'END{print $3 " of " $2}') MB used"
+  kill -0 $P 2>/dev/null && echo "the server runs" || echo "the server has stopped"
+  echo "records read while the disk is full: $(T=5 tool kafka-console-consumer --bootstrap-server $S --topic t --partition 0 --offset 0 --max-messages 1000 2>/dev/null | wc -l) of 1000"
+  mount -o remount,size=4g "$D/data"; wait $W; echo "the producer after there is space again: $(cat "$D/load")"
+  echo "records stored of 600000: $(tool kafka-get-offsets --bootstrap-server $S --topic t 2>/dev/null | cut -d: -f3)"; grep -m 3 -iE 'space|shutdown' "$D/server.log" ;;
 esac
 kill $P; wait 2>/dev/null; exit ${result:-0}
