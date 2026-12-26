@@ -5,10 +5,19 @@
   <img src="brand/files/banner-day.svg" width="100%" alt="velocior. A fox jumps over a sleeping dog, and its tail is a punched paper tape.">
 </picture>
 
-**velocior is an event streaming server that takes the place of Apache Kafka.** It speaks Kafka's protocol, so your clients stay as they are. A record
-counts as confirmed once it is on disk. One program, no Java, nothing to set before the first message.
+<p align="center">
+  <a href="https://velocior.io"><img alt="Website: velocior.io" src="https://img.shields.io/badge/website-velocior.io-b8390a"></a>
+  <a href="docs/ROADMAP.md"><img alt="Speaks the protocol of Kafka 4.4" src="https://img.shields.io/badge/speaks-Kafka%204.4-2a1210"></a>
+  <a href="Cargo.toml"><img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-c6410f"></a>
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/licence-Apache%202.0-8f2c0b"></a>
+</p>
 
-The name is Latin for *faster*. Say veh-LOH-see-or.
+**The event streaming server that takes the place of Apache Kafka: ready in 0.06 seconds, 5 MB of memory, and a confirmed record is on disk.**
+
+It speaks Kafka's protocol, so your clients and tools stay as they are. Change the address, and they go on. One program written in Rust, without Java and
+without a format step, and nothing to set before the first message.
+
+The name is Latin for *faster*. Say veh-LOH-see-or. The website is [velocior.io](https://velocior.io).
 
 > **State:** one server, tested with Kafka's own tools, not released yet. Do not put your only copy of anything in it.
 
@@ -41,7 +50,7 @@ Against Apache Kafka 4.4.0 on the same shared server, 8 cores for each, 1 KB rec
 | Written to disk before the answer, each second | **473 MB** | 43 MB |
 | Confirmed from memory (Kafka's default), short bursts, each second | **2,207 MB** | 1,688 MB |
 | The same for 30 seconds, until the drive is the limit, each second | 590 MB | **769 MB** |
-| 99 of 100 confirmed within, in those 30 seconds | 278 ms | **31 ms** |
+| 99 of 100 confirmed within, in those 30 seconds | 278 ms | **32 ms** |
 
 In the last two rows Kafka is ahead, and that is what we work on first. `bench/lab.sh` runs the same test against both servers.
 
@@ -69,10 +78,12 @@ Tested so far with the tools and the Java client of Kafka 4.4. Other clients com
 
 ## Read on
 
+- [velocior.io](https://velocior.io), the website
 - [How it is built](docs/DESIGN.md), and why
 - [Roadmap](docs/ROADMAP.md): what people have asked Kafka for, for years, and when it comes here
 - [Benchmarks and tests](bench)
 - [The look of velocior](brand/README.md): the fox, the dog and what is on the tape
+- [Found a hole?](SECURITY.md) How to report it in private
 
 ## Licence
 

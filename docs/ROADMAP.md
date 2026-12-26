@@ -72,10 +72,9 @@ All of it works with the Kafka clients people already have. No new library.
 
 After that: the same records through the protocols of Redis, a search engine and Postgres.
 
-## Where Kafka is ahead today
+## Not here yet
 
-Kafka has clusters, transactions, queues, compaction, access control and fifteen years of use in production. This project has none of these
-yet. If you need one of them now, use Kafka.
+Clusters, transactions, queues, compaction and access control. Kafka has them, and fifteen years of use in production. Each of them has its line above.
 
 While the disk is saturated for a long time, the slowest one percent of our confirmations takes longer than in Kafka. We work on it.
 
