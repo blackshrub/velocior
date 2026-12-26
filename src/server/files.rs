@@ -1,10 +1,11 @@
 //! What the server needs from a file system. There are two of them: the one of the machine, and one in the tests that forgets everything that was
 //! not flushed when the power goes.
-use crate::buf::BLOCK;
+use super::flights::Flights;
+use crate::buf::{BLOCK, Bytes};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
     time::Duration,
 };
@@ -26,8 +27,12 @@ pub trait Files: Send + Sync {
     fn sync_folder(&self, folder: &Path) -> io::Result<()>;
     /// Has these files on disk when it returns. All at once, because the disk can then answer them with one flush.
     fn sync(&self, files: &[&dyn File]) -> io::Result<()>;
+    /// Waits until some of the writes are over that began with `File::send`. Returns their numbers, and how they ended.
+    fn back(&self) -> Vec<(u64, io::Result<()>)>;
     /// Lets others go on for a while.
     fn wait(&self, time: Duration);
+    /// Bytes that are free on the disk with this folder, if the system says it.
+    fn free(&self, folder: &Path) -> Option<u64>;
     /// How many bytes the system keeps in memory for the disk before it starts to hold up whoever writes. It can be less, if this program may
     /// only use a part of the memory. That shows once a write takes long.
     fn limit(&self) -> Option<u64>;
@@ -38,11 +43,15 @@ pub trait File: Send + Sync {
     fn direct(&self) -> bool;
     fn size(&self) -> io::Result<u64>;
     fn resize(&self, size: u64) -> io::Result<()>;
-    /// Asks for one piece of the disk instead of many. If the file system cannot do it, the writes still can.
-    fn reserve(&self, size: u64);
+    /// Makes the file this long and gives it all the space for that, best in one piece. False if the file system cannot do it.
+    fn reserve(&self, size: u64) -> io::Result<bool>;
     fn read(&self, at: u64, out: &mut [u8]) -> io::Result<()>;
     /// Writes the pieces one after the other. Returns when they are on disk, if that is wanted, or when the system has them.
     fn write(&self, at: u64, pieces: &[&[u8]], durable: bool) -> io::Result<()>;
+    /// Begins a write and does not wait for it. `Files::back` says when it is over.
+    fn send(self: Arc<Self>, at: u64, bytes: Bytes, durable: bool, number: u64) -> io::Result<()>;
+    /// Whatever was sent to this file reaches it, even if this program is killed right after that.
+    fn keeps(&self) -> bool;
     /// Has the system write this part to the disk now, or waits until it has done so. This is no flush: the disk may still have it in a memory of
     /// its own.
     fn hand_over(&self, at: u64, len: u64, wait: bool);
@@ -51,11 +60,22 @@ pub trait File: Send + Sync {
 }
 
 /// The file system of the machine.
-pub struct System;
+#[derive(Default)]
+pub struct System {
+    /// The writes that go on by themselves. How they do that shows with the first one.
+    flights: Arc<OnceLock<Flights>>,
+}
 
-struct Open {
-    file: fs::File,
+pub struct Open {
+    pub file: fs::File,
     direct: bool,
+    flights: Arc<OnceLock<Flights>>,
+}
+
+impl System {
+    fn file(&self, file: fs::File, direct: bool) -> Arc<dyn File> {
+        Arc::new(Open { file, direct, flights: self.flights.clone() })
+    }
 }
 
 impl Files for System {
@@ -66,15 +86,15 @@ impl Files for System {
         if direct {
             use std::os::unix::fs::OpenOptionsExt;
             if let Ok(file) = options.clone().custom_flags(libc::O_DIRECT).open(path) {
-                return Ok(Arc::new(Open { file, direct }));
+                return Ok(self.file(file, true));
             }
         }
         let _ = direct;
-        Ok(Arc::new(Open { file: options.open(path)?, direct: false }))
+        Ok(self.file(options.open(path)?, false))
     }
 
     fn look(&self, path: &Path) -> io::Result<Arc<dyn File>> {
-        Ok(Arc::new(Open { file: fs::File::open(path)?, direct: false }))
+        Ok(self.file(fs::File::open(path)?, false))
     }
 
     fn size(&self, path: &Path) -> io::Result<Option<u64>> {
@@ -115,8 +135,27 @@ impl Files for System {
         })
     }
 
+    fn back(&self) -> Vec<(u64, io::Result<()>)> {
+        self.flights.wait().back()
+    }
+
     fn wait(&self, time: Duration) {
         thread::sleep(time)
+    }
+
+    fn free(&self, folder: &Path) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+            // SAFETY: the call gets a valid path and only writes into `s`.
+            let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0 {
+                return Some(s.f_bavail as u64 * s.f_frsize as u64);
+            }
+        }
+        let _ = folder;
+        None
     }
 
     fn limit(&self) -> Option<u64> {
@@ -142,14 +181,26 @@ impl File for Open {
         self.file.set_len(size)
     }
 
-    fn reserve(&self, size: u64) {
+    fn reserve(&self, size: u64) -> io::Result<bool> {
         #[cfg(target_os = "linux")]
-        {
+        loop {
             use std::os::fd::AsRawFd;
             // SAFETY: a plain system call on an open file.
-            unsafe { libc::fallocate(self.file.as_raw_fd(), 0, 0, size as i64) };
+            if unsafe { libc::fallocate(self.file.as_raw_fd(), 0, 0, size as i64) } == 0 {
+                return Ok(true);
+            }
+            let e = io::Error::last_os_error();
+            match e.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => return Err(e),
+                _ => return Ok(false),
+            }
         }
-        let _ = size;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = size;
+            Ok(false)
+        }
     }
 
     #[cfg(unix)]
@@ -218,6 +269,14 @@ impl File for Open {
             }
         }
         if durable { self.file.sync_data() } else { Ok(()) }
+    }
+
+    fn send(self: Arc<Self>, at: u64, bytes: Bytes, durable: bool, number: u64) -> io::Result<()> {
+        self.flights.get_or_init(|| Flights::new(self.direct)).clone().send(self, at, bytes, durable, number)
+    }
+
+    fn keeps(&self) -> bool {
+        self.direct && self.flights.get_or_init(|| Flights::new(self.direct)).keep()
     }
 
     fn hand_over(&self, at: u64, len: u64, wait: bool) {

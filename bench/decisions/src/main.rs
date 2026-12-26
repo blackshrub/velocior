@@ -2,14 +2,14 @@
 //!
 //! The two are measured one by one, because every network thread has a front of its own, and all share the core.
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use velocior::{
     buf::Buf,
     core::{Address, Answer, Core, Event, Now, Out, Peer, Settings},
     front::{Front, State},
-    journal::{self, Hand, Journal, Mark, Next, Place},
+    journal::{self, Hand, Journal, Mark, Next, Signs},
     memory::Memory,
     protocol::{batch, messages::*, request, request::Request, wire::Message, wire::Records},
 };
@@ -38,10 +38,10 @@ struct Bench {
 impl Bench {
     fn new(partitions: i32) -> Bench {
         let settings = Settings { most_partitions: 2_000_000, ..Default::default() };
-        let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::default()));
+        let signs = Signs { files: Mutex::new((0..100_000).map(|n| (n, true)).collect()), ..Default::default() };
+        let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::new(signs)));
         let run = Mark { run: 1, counts: vec![0], ..Default::default() };
-        let first = journal::begin(Place { chunk: 1, ..Default::default() }, 0, &run, &Mark::default());
-        journal.start(first.gather(4096).1);
+        journal.start(journal::begin(1, 0, &run, &Mark::default()).write().group.unwrap());
         let core = Core::new(settings, journal.clone());
         let mut b = Bench {
             front: core.front(1000),
@@ -116,7 +116,7 @@ impl Bench {
         self.open.retain(|o| !matches!(o.1, State::Ready(Answer::Bytes(_))));
         self.spent[0] += begin.elapsed();
         while let Some(job) = self.journal.take(now.wall) {
-            self.events.push(Event::Written(self.journal.done(job.gather(4096).1)));
+            self.events.push(Event::Written(self.journal.done(job.write().group.unwrap())));
         }
         match self.journal.settle() {
             Next::Nothing => {}

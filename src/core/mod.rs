@@ -63,6 +63,7 @@ pub struct Settings {
     /// See `journal::Shape`.
     pub lanes: usize,
     pub flights: usize,
+    pub flying: u64,
     pub write: usize,
     pub span: u64,
     pub cache: u64,
@@ -93,6 +94,7 @@ impl Default for Settings {
             chunks: 4,
             lanes: 4,
             flights: 8,
+            flying: 32 << 20,
             write: 1 << 20,
             span: 8 << 20,
             cache: 64 << 20,
@@ -124,7 +126,9 @@ impl Settings {
             chunk: self.chunk,
             chunks: self.chunks,
             lanes: self.lanes,
-            flights: self.flights,
+            // Whoever waits for the disk gains from more changes in fewer writes. The others gain from handing them over at once.
+            flights: if self.durable { self.flights } else { self.flights * 8 },
+            flying: self.flying,
             write: self.write,
             span: if self.durable { self.span } else { u64::MAX },
             cache: self.cache,

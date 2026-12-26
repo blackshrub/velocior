@@ -10,7 +10,7 @@ use std::{
     io,
     ops::Range,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::Duration,
 };
 use velocior::{
@@ -19,14 +19,14 @@ use velocior::{
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
-    journal::{Hand, Job, Journal, Kept, Next},
+    journal::{Hand, Job, Journal, Next, Write},
     protocol::{
         request::{Frame, Refused, Request, ask},
         wire::Message,
     },
     server::{
         self, Opened,
-        disk::{Disk, Flusher},
+        disk::{Begun, Behind, Disk},
     },
 };
 
@@ -39,16 +39,22 @@ enum Role {
     Helper,
     Maker,
     Flusher,
+    Collector,
 }
 
+/// Where `World::speeds` has the threads that run the core.
+const CORE: usize = 7;
+
 enum Done {
-    Written(Job, io::Result<Kept>),
+    /// Whether that was a direct write.
+    Begun(bool, Begun),
+    Back(Vec<Result<Write, u64>>),
+    Again(u64, io::Result<Write>),
     Settled(Vec<Settle>, io::Result<()>),
     Cleaned(io::Result<Vec<(u64, i64)>>),
     Helped(Front, io::Result<Helped>),
     Made(io::Result<bool>),
-    /// The second part says whether everything was taken that had been written before.
-    Flushed(Flusher, bool, io::Result<()>),
+    Flushed(Behind, io::Result<()>),
 }
 
 /// Everybody else waits for as long as one step takes.
@@ -86,9 +92,11 @@ struct Server {
     slow: BTreeSet<u64>,
     disk: Arc<Disk>,
     archive: Arc<Archive>,
-    flusher: Option<Flusher>,
-    /// Writes that wait for their file, or for space on the disk, and segments that do.
+    /// What the last flush has left.
+    behind: Option<Behind>,
+    /// Writes that nobody has begun yet, and those that have failed. Segments that wait for space on the disk.
     jobs: VecDeque<Job>,
+    again: Vec<u64>,
     settles: Vec<Settle>,
     cleans: VecDeque<Clean>,
     outside: VecDeque<Slow>,
@@ -107,16 +115,19 @@ pub struct World {
     pub answers: Vec<(u64, Answer)>,
     /// When the server gave each of its answers. Its clients may hear them much later.
     pub given: BTreeMap<u64, i64>,
-    /// How often everything that was written up to some point went to the disk: counts begun and ended flushes.
+    /// How often everything that was confirmed up to some point went to the disk: counts begun and ended flushes.
     pub flushes: (u64, u64),
     /// So much time has passed that the next flush is certain.
     late: bool,
+    /// The same for the files that are ahead without need.
+    quiet: bool,
     pub starts: u64,
     turns: Arc<Turns>,
     /// How often each role has its turn, and at the end the threads that run the core.
-    speeds: [u64; 7],
+    speeds: [u64; CORE + 1],
     hands: u64,
     settings: Settings,
+    chunk: u64,
     server: Option<Server>,
     done: Arc<Mutex<Vec<(u64, Done)>>>,
     number: u64,
@@ -129,9 +140,9 @@ impl World {
         let mut random = Random(seed);
         let turns = Turns::new();
         let limit = 1 << (12 + random.below(20));
-        let model = Model::new(random.draw(), turns.clone(), random.below(3) > 0, limit);
+        let model = Model::new(random.draw(), turns.clone(), random.below(3) > 0, random.below(4) > 0, limit);
         // In some runs one kind of thread is much slower than the others.
-        let mut speeds = [1; 7];
+        let mut speeds = [1; CORE + 1];
         speeds.iter_mut().for_each(|s| *s = [1, 10, 100][random.below(3) as usize]);
         let settings = Settings {
             auto_create: random.below(2) == 0,
@@ -142,6 +153,7 @@ impl World {
             ..Default::default()
         };
         let settings = shape(&mut random, settings);
+        let chunk = settings.chunk;
         let piece = [1, 3, 50, 1000][random.below(4) as usize];
         World {
             hands: 1 + random.below(3),
@@ -152,10 +164,12 @@ impl World {
             given: BTreeMap::new(),
             flushes: (0, 0),
             late: false,
+            quiet: false,
             starts: 0,
             turns,
             speeds,
             settings,
+            chunk,
             server: None,
             done: Arc::default(),
             number: 0,
@@ -172,8 +186,9 @@ impl World {
         self.settings.batch()
     }
 
+    /// The largest chunk that any run of the server had.
     pub fn chunk(&self) -> usize {
-        self.settings.chunk as usize
+        self.chunk as usize
     }
 
     pub fn runs(&self) -> bool {
@@ -187,11 +202,10 @@ impl World {
     /// Starts the server, again after it ended. It may end on the way, and is then started once more. True if something confirmed can be lost:
     /// the power went, and only the system had it. What a start finds is on disk before anything new is confirmed.
     pub fn start(&mut self, calm: bool) -> bool {
-        let (mut power, durable) = (false, self.durable());
+        let (mut lost, durable) = (false, self.durable());
         loop {
             if let Some(end) = self.model.ended() {
-                power |= end == End::Power;
-                self.model.restart();
+                lost |= self.model.restart() || end == End::Power;
             }
             if !calm && self.random.below(3) == 0 {
                 let end = self.any_end();
@@ -203,6 +217,7 @@ impl World {
             // Another version, or other options.
             if self.random.below(4) == 0 {
                 self.settings = shape(&mut self.random, self.settings.clone());
+                self.chunk = self.chunk.max(self.settings.chunk);
             }
             self.now.steady = 1;
             let disk = Arc::new(files::Disk(self.model.clone()));
@@ -220,15 +235,16 @@ impl World {
                         slow: BTreeSet::new(),
                         disk,
                         archive: Arc::new(archive),
-                        flusher: Some(Flusher::default()),
+                        behind: Some(Behind::default()),
                         jobs: VecDeque::new(),
+                        again: Vec::new(),
                         settles: Vec::new(),
                         cleans: VecDeque::new(),
                         outside: VecDeque::new(),
                         tasks: BTreeMap::new(),
                     });
                     self.begin();
-                    return power && !durable;
+                    return lost && !durable;
                 }
                 Err(_) if self.model.ended().is_some() => {}
                 Err(e) => panic!("the server does not start: {e}"),
@@ -446,15 +462,31 @@ impl World {
                     Next::Settle(jobs) => s.settles = jobs,
                 }
             }
-            let next = s.jobs.iter().position(|j| s.disk.has_file(j.place.chunk));
+            if !self.settings.durable {
+                // Whether there is room in the page cache, or much comes in: both can change at any time.
+                let signs = &s.journal.signs;
+                for sign in [&signs.room, &signs.heavy] {
+                    if self.random.below(30) == 0 {
+                        sign.store(self.random.below(2) == 0, Relaxed);
+                    }
+                }
+                if self.random.below(10) == 0
+                    && let Some(last) = s.journal.held()
+                    && s.journal.too_late(last)
+                {
+                    continue;
+                }
+                if self.random.below(10) == 0 {
+                    s.disk.hand_over_some();
+                }
+            }
             let (disk, archive) = (s.disk.clone(), s.archive.clone());
-            let (role, work): (Role, Box<dyn FnOnce() -> Done + Send>) = if let Some(i) = next {
-                let job = s.jobs.remove(i).unwrap();
-                let run = move || {
-                    let result = disk.run(&job);
-                    Done::Written(job, result)
-                };
-                (Role::Writer, Box::new(run))
+            let (role, work): (Role, Box<dyn FnOnce() -> Done + Send>) = if let Some(job) = s.jobs.pop_front() {
+                (Role::Writer, Box::new(move || Done::Begun(job.direct, disk.begin(job.write()))))
+            } else if let Some(number) = s.again.pop() {
+                (Role::Writer, Box::new(move || Done::Again(number, disk.again(number))))
+            } else if self.model.flies() && busy(Role::Collector) == 0 {
+                (Role::Collector, Box::new(move || Done::Back(disk.back())))
             } else if !s.settles.is_empty() && busy(Role::Settler) == 0 {
                 let jobs = std::mem::take(&mut s.settles);
                 let run = move || {
@@ -475,18 +507,23 @@ impl World {
                     Done::Helped(front, done)
                 };
                 (Role::Helper, Box::new(run))
-            } else if self.settings.durable && busy(Role::Maker) == 0 && s.disk.wants_file() {
-                (Role::Maker, Box::new(move || Done::Made(disk.make_next())))
-            } else if !self.settings.durable && s.flusher.is_some() && (self.late || self.random.below(20) == 0) {
-                let mut flusher = s.flusher.take().unwrap();
-                let times = if std::mem::take(&mut self.late) { u64::MAX } else { 1 + self.random.below(8) };
-                self.flushes.0 += 1;
+            } else if busy(Role::Maker) == 0 && (s.disk.is_untidy() || self.quiet) {
+                let quiet = self.quiet;
+                (Role::Maker, Box::new(move || Done::Made(disk.tend(quiet))))
+            } else if !self.settings.durable && s.behind.is_some() && (self.late || self.random.below(20) == 0) {
+                let mut behind = s.behind.take().unwrap();
+                self.late = false;
+                // A flush does not wait for the writes that are on their way.
+                self.flushes.0 += self.model.is_calm() as u64;
                 let run = move || {
-                    let all = (0..times).any(|_| disk.take_written(&mut flusher) == 0);
-                    let result = disk.flush_now(&mut flusher);
-                    Done::Flushed(flusher, all, result)
+                    let result = disk.flush_now(&mut behind);
+                    Done::Flushed(behind, result)
                 };
                 (Role::Flusher, Box::new(run))
+            } else if !self.settings.durable && s.tasks.is_empty() && !s.journal.signs.room.load(Relaxed) {
+                // Chance has said so. Now that nobody is at work, it has to be true again.
+                s.disk.hand_over_some();
+                continue;
             } else {
                 return;
             };
@@ -509,7 +546,7 @@ impl World {
         let (core, slow) = self.server.as_ref().map_or((0, 0), |s| {
             let asks = !s.tired.is_empty() || s.fronts.iter().any(|f| !f.events.is_empty() || !f.slow.is_empty());
             let ready = asks || s.core.busy() || !s.inbox.is_empty() || s.hands.iter().any(|h| !h.is_empty());
-            (if ready { self.speeds[6] } else { 0 }, s.slow.len() as u64)
+            (if ready { self.speeds[CORE] } else { 0 }, s.slow.len() as u64)
         });
         if threads + core + slow == 0 {
             return false;
@@ -557,19 +594,39 @@ impl World {
         trace!("  {:?} is done", s.tasks[&number]);
         s.tasks.remove(&number);
         let full = |e: &io::Error| e.kind() == io::ErrorKind::StorageFull;
-        let event = match done {
-            Done::Written(_, Ok(group)) => Some(Event::Written(s.journal.done(group))),
-            Done::Written(job, Err(e)) if full(&e) => return s.jobs.push_back(job),
-            Done::Written(_, Err(e)) => panic!("the journal cannot be written: {e}"),
+        let written = |write: Write| {
+            if write.group.is_none() {
+                s.journal.landed(write.place);
+            }
+            write.group.map(|group| Event::Written(s.journal.done(group)))
+        };
+        let events = match done {
+            Done::Begun(direct, Begun::Counts(group)) => {
+                vec![Event::Written(if direct { s.journal.sent(group) } else { s.journal.done(group) })]
+            }
+            Done::Begun(_, Begun::Sent) => Vec::new(),
+            Done::Begun(_, Begun::Failed(number, _)) => {
+                s.again.push(number);
+                Vec::new()
+            }
+            Done::Back(writes) => {
+                let failed = writes.iter().filter_map(|w| w.as_ref().err());
+                s.again.extend(failed);
+                writes.into_iter().flatten().filter_map(written).collect()
+            }
+            Done::Again(_, Ok(write)) => written(write).into_iter().collect(),
+            // The next try comes when there is space.
+            Done::Again(number, Err(e)) if full(&e) => return s.again.push(number),
+            Done::Again(_, Err(e)) => panic!("the journal cannot be written: {e}"),
             Done::Settled(jobs, Ok(())) => {
                 s.journal.settled(jobs.last().unwrap().chunk);
-                None
+                Vec::new()
             }
             Done::Settled(jobs, Err(e)) if full(&e) => return s.settles = jobs,
             Done::Settled(_, Err(e)) => panic!("a segment cannot be written: {e}"),
             Done::Cleaned(Ok(starts)) => {
                 trace!("  too old, by slot: {:?}", starts.iter().filter(|s| s.1 > 0).collect::<Vec<_>>());
-                Some(Event::Expired(starts))
+                vec![Event::Expired(starts)]
             }
             Done::Cleaned(Err(e)) => panic!("old segments cannot be removed: {e}"),
             Done::Helped(mut front, Ok(helped)) => {
@@ -590,24 +647,24 @@ impl World {
                 return self.begin();
             }
             Done::Helped(_, Err(e)) => panic!("old records cannot be read: {e}"),
-            Done::Made(Ok(_)) => {
+            Done::Made(Ok(more)) => {
+                self.quiet &= more;
                 s.disk.stale().into_iter().for_each(|chunk| s.journal.leave(chunk));
                 return self.begin();
             }
             Done::Made(Err(e)) if full(&e) => return,
             Done::Made(Err(e)) => panic!("no new file for the journal: {e}"),
-            Done::Flushed(flusher, all, result) => {
-                s.flusher = Some(flusher);
+            Done::Flushed(behind, result) => {
+                s.behind = Some(behind);
                 match result {
-                    Ok(()) if all => self.flushes.1 = self.flushes.0,
-                    Ok(()) => {}
+                    Ok(()) => self.flushes.1 = self.flushes.0,
                     Err(e) if full(&e) => {}
                     Err(e) => panic!("the journal cannot be flushed: {e}"),
                 }
                 return;
             }
         };
-        if let Some(e) = event {
+        for e in events {
             // Whoever brings it is not the only one who has something for the core.
             s.inbox.insert(self.random.below(s.inbox.len() as u64 + 1) as usize, e);
         }
@@ -662,6 +719,7 @@ impl World {
         }
         (self.now.wall, self.now.steady) = (self.now.wall + time, self.now.steady + time);
         self.late |= time > 10_000;
+        self.quiet |= time > 10_000;
         crate::CLOCK.store(self.now.steady, std::sync::atomic::Ordering::Relaxed);
         if self.server.as_ref().and_then(|s| s.core.deadline()).is_some_and(|d| d <= self.now.steady) {
             self.round();
@@ -711,6 +769,7 @@ fn shape(random: &mut Random, settings: Settings) -> Settings {
         chunks: 1 + random.below(4),
         lanes: 1 + random.below(4) as usize,
         flights: 1 + random.below(8) as usize,
+        flying: 4096 << random.below(8),
         write: 4096 << random.below(6),
         span: 4096 << random.below(8),
         cache: [0, 64 << 10, 1 << 20][random.below(3) as usize],

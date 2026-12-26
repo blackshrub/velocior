@@ -268,7 +268,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener:
 impl Shared {
     /// Whether there is something to do that does not belong to a certain thread.
     fn has_work(&self) -> bool {
-        self.busy.load(SeqCst) || !self.inbox.lock().unwrap().is_empty() || !self.disk.durable && self.journal.has_job()
+        self.busy.load(SeqCst) || !self.inbox.lock().unwrap().is_empty() || self.journal.has_job()
     }
 }
 
