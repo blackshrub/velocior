@@ -1,0 +1,160 @@
+#!/bin/bash
+# The same load against velocior and the servers it takes the place of, one after the other on the same machine.
+#
+#   sudo DATA=/path/to/scratch KAFKA=/opt/kafka CONFLUENT=/opt/confluent NATS=/opt/nats/nats-server REDPANDA=/opt/redpanda \
+#        bench/compare.sh full 3 velocior kafka confluent nats
+#
+# First the test, then how many rounds, then the servers. The order of the servers changes from round to round.
+#
+# Tests    full    SECONDS_EACH (25) as fast as the server answers: 16 producers, 8 partitions, BATCH (128) records of 1 KB in a batch, 5 batches
+#                  on the way for each. Everything counts from the first moment on. Before that the server had 2.5 seconds of the same load
+#                  and then time until the disk had nothing left to do
+#          rate    the same batches, but RATE (300000) records a second. Latency counts from when a batch was due, so a server cannot hide a stop
+#          tail    the same, with CONSUMERS (2) that read everything as soon as it is there
+#          lag     the same, but the consumers begin BEHIND (8) seconds late, with the first record: how long until they have read everything
+#          small   20,000 records a second, 16 in a batch, 4 producers
+#          burst   BURST (1.5) seconds as fast as the server answers, five times, each on a disk with nothing left to do
+#          start   from an empty folder to the first answer, again with the folder that is there, and the memory in between
+#
+# A disk that is shared with others, or that has a cache of its own, is at a different speed each time. `bench/disk.sh` makes one of an even speed.
+#
+# Servers  velocior, kafka, confluent, redpanda, nats, nats-fast (its fast batches: one answer for 128 messages)
+#          Without a word behind the name, what was confirmed can still be lost in a power cut. It survives when the process is killed, except with
+#          redpanda: its write caching confirms what only the process itself has, for up to 100 ms.
+#          With ":disk" behind the name a record is on the disk before it is confirmed.
+#
+# Every server runs with the settings it comes with. What had to be added is in `start` below. VELOCIOR and LOAD name the two programs of this
+# repository (default target/release), SERVER_CORES (0-7) and LOAD_CORES (8-15) keep server and load apart. DATA/run is deleted at the start.
+set -u
+export LC_ALL=C
+[ "${INSIDE:-}" ] || exec env INSIDE=1 unshare -n bash "$0" "$@"
+here=$(cd "$(dirname "$0")/.." && pwd); D=$DATA/run; P=
+VELOCIOR=${VELOCIOR:-$here/target/release/velocior}; LOAD=${LOAD:-$here/target/release/load}
+SERVER_CORES=${SERVER_CORES:-0-7}; LOAD_CORES=${LOAD_CORES:-8-15}; SECONDS_EACH=${SECONDS_EACH:-25}
+full="--producers 16 --batch ${BATCH:-128}"
+disk=$(basename "$(findmnt -no SOURCE -T "$DATA")")
+ip link set lo up
+trap '[ "$P" ] && kill -9 $P 2>/dev/null' EXIT
+
+# Waits until the disk has nothing left to do from what ran before: written, freed, nothing on the way.
+settle() {
+  sync -f "$DATA"
+  python3 -I - "$disk" <<'E'
+import sys, time
+def disk():
+    for line in open('/proc/diskstats'):
+        f = line.split()
+        if f[2] == sys.argv[1]: return [int(x) for x in f[3:]]
+begin, calm = time.time(), 0
+while calm < 6 and time.time() - begin < 90:
+    a = disk(); time.sleep(.5); b = disk()
+    calm = calm + 1 if b[11] == a[11] and b[6] - a[6] < 20000 and b[8] < 3 else 0
+E
+}
+
+# Kafka, and everything made from it. It does not run as root, so that a full disk or a wrong path harms nobody.
+kafka() {
+  local home=$1 bin; bin=$(ls "$home"/bin/kafka-server-start* | head -1); bin=${bin%/*}
+  if [ ! -e "$D/properties" ]; then
+    printf '%s\n' process.roles=broker,controller node.id=1 controller.quorum.voters=1@127.0.0.1:9093 log.dirs="$D/data" \
+      listeners=PLAINTEXT://127.0.0.1:9092,CONTROLLER://127.0.0.1:9093 advertised.listeners=PLAINTEXT://127.0.0.1:9092 \
+      controller.listener.names=CONTROLLER offsets.topic.replication.factor=1 transaction.state.log.replication.factor=1 \
+      transaction.state.log.min.isr=1 confluent.support.metrics.enable=false > "$D/properties"
+    [ "$promise" = disk ] && echo log.flush.interval.messages=1 >> "$D/properties"
+    chown -R 65534:65534 "$D"
+    as "$(ls "$bin"/kafka-storage* | head -1)" format -t AAAAAAAAAAAAAAAAAAAAAQ -c "$D/properties" >> "$D/log" 2>&1
+  fi
+  run as "$(ls "$bin"/kafka-server-start* | head -1)" "$D/properties"
+}
+as() { setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp LOG_DIR="$D/logs" "$@"; }
+
+# Redpanda, on all the cores of the server and with 1 GB for each, half of what it asks for in production. IO_PROPERTIES is what its own tool
+# `iotune` says about the disk.
+redpanda() {
+  local home=$REDPANDA; [ -e "$home/libexec" ] || home=$home/opt/redpanda
+  if [ ! -e "$D/redpanda.yaml" ]; then
+    printf '%s\n' redpanda: "  data_directory: $D/data" "  node_id: 0" "  seed_servers: []" "  empty_seed_starts_cluster: true" \
+      "  rpc_server: {address: 127.0.0.1, port: 33145}" "  advertised_rpc_api: {address: 127.0.0.1, port: 33145}" \
+      "  kafka_api: [{address: 127.0.0.1, port: 9092}]" "  advertised_kafka_api: [{address: 127.0.0.1, port: 9092}]" \
+      "  admin: [{address: 127.0.0.1, port: 9644}]" > "$D/redpanda.yaml"
+    [ "$promise" = disk ] || echo 'write_caching_default: "true"' > "$D/.bootstrap.yaml"
+    chown -R 65534:65534 "$D"
+  fi
+  local cores; cores=$(taskset -c "$SERVER_CORES" nproc)
+  run as env LD_LIBRARY_PATH="$home/lib" "$home/lib/ld.so" "$home/libexec/redpanda" --redpanda-cfg "$D/redpanda.yaml" --smp "$cores" \
+    --cpuset "$SERVER_CORES" --memory "${cores}G" --reserve-memory 0M ${IO_PROPERTIES:+--io-properties-file "$IO_PROPERTIES"}
+}
+
+# Starts a program on the cores of the server and remembers its number.
+run() {
+  if [ "$1" = as ]; then
+    shift
+    taskset -c "$SERVER_CORES" setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp LOG_DIR="$D/logs" "$@" >> "$D/log" 2>&1 &
+  else
+    taskset -c "$SERVER_CORES" "$@" >> "$D/log" 2>&1 &
+  fi
+  P=$!
+}
+
+# start SERVER : until it answers. What a server needs beyond its own settings is here.
+start() {
+  mkdir -p "$D/data" "$D/logs"; port=9092; speaks=kafka
+  case $1 in
+  velocior) run "$VELOCIOR" --data "$D/data" --listen 127.0.0.1:9092 --confirm $([ "$promise" = disk ] && echo disk || echo system) ;;
+  kafka) kafka "$KAFKA" ;;
+  confluent) kafka "$CONFLUENT" ;;
+  redpanda) redpanda ;;
+  nats | nats-fast)
+    port=4222; speaks=$1
+    { echo "listen: 127.0.0.1:4222"; echo "jetstream { store_dir: \"$D/data\", max_file_store: 1TB"
+      [ "$promise" = disk ] && echo "sync_interval: always"; echo "}"; } > "$D/nats.conf"
+    run "$NATS" -c "$D/nats.conf" ;;
+  *) echo "unknown server: $1" >&2; exit 2 ;;
+  esac
+  local begin; begin=$(date +%s%N)
+  until answers; do
+    sleep 0.002; kill -0 $P 2>/dev/null || { tail -5 "$D/log" >&2; exit 1; }
+    [ $(($(date +%s%N) - begin)) -gt 60000000000 ] && { tail -5 "$D/log" >&2; exit 1; }
+  done
+  waited=$((($(date +%s%N) - begin) / 1000000))
+}
+# Asks which requests the server knows, as every client does first. NATS says hello by itself.
+answers() {
+  if [ $port = 4222 ]; then (exec 3<>/dev/tcp/127.0.0.1/$port && timeout 5 head -c 4 <&3 | grep -q INFO) 2>/dev/null
+  else (exec 3<>/dev/tcp/127.0.0.1/$port && printf '\0\0\0\x0a\0\x12\0\0\0\0\0\1\xff\xff' >&3 && [ "$(timeout 5 head -c 4 <&3 | wc -c)" = 4 ]) 2>/dev/null; fi
+}
+stop() { kill "${1:--9}" $P 2>/dev/null; wait $P 2>/dev/null; P=; }
+
+load() { taskset -c "$LOAD_CORES" "$LOAD" --server 127.0.0.1:$port --speaks $speaks "$@"; }
+processor() { awk '{print ($14 + $15) / 100}' /proc/$P/stat; }
+memory() { awk -v what="$1" '$1 == what ":" {printf "%d", $2 / 1024}' /proc/$P/status; }
+
+one() {
+  local server=${1%%:*}; promise=memory; [ "${1#*:}" = disk ] && promise=disk
+  rm -rf "$D"; settle; start "$server"
+  local before said; before=$(processor)
+  case $test in
+  full)
+    load $full --warm 0.5 --seconds 2 > /dev/null; settle
+    said=$(load $full --warm 0 --seconds "$SECONDS_EACH") ;;
+  rate) said=$(load $full --warm 1 --seconds "$SECONDS_EACH" --rate "${RATE:-300000}") ;;
+  tail | lag)
+    said=$(load $full --warm 1 --seconds "$SECONDS_EACH" --rate "${RATE:-300000}" --consumers "${CONSUMERS:-2}" \
+      --behind $([ $test = lag ] && echo "${BEHIND:-8}" || echo 0)) ;;
+  small) said=$(load --producers 4 --batch 16 --warm 1 --seconds "$SECONDS_EACH" --rate 20000) ;;
+  burst)
+    load $full --warm 0.5 --seconds 2 > /dev/null
+    for _ in 1 2 3 4 5; do settle; said=${said:+$said$'\n'}$(load $full --warm 0 --seconds "${BURST:-1.5}"); done ;;
+  start)
+    sleep 2; said="empty folder: first answer after $waited ms, memory without work $(memory VmRSS) MB"; stop -TERM; start "$server"
+    said="$said, again after $waited ms" ;;
+  esac
+  local used; used=$(echo "$(processor) - $before" | bc)
+  echo "$said" | sed "s/^produce: //; s/^/$test $1 | /; \$s/\$/ | processor $used s, most memory $(memory VmHWM) MB, load of the machine $(cut -d' ' -f1 /proc/loadavg)/"
+  stop; rm -rf "$D"
+}
+
+test=$1 rounds=$2; shift 2; servers=("$@")
+for round in $(seq "$rounds"); do
+  for i in "${!servers[@]}"; do one "${servers[$(((i + round - 1) % ${#servers[@]}))]}"; done
+done
