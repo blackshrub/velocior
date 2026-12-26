@@ -34,7 +34,8 @@ kill)
   start; topic v 1; load v 150000 -1 5 131072 | cut -c1-60
   T=40 tool kafka-verifiable-producer --bootstrap-server $S --topic v --max-messages 400000 --acks -1 --throughput 40000 > "$D/acked" 2>/dev/null & W=$!
   sleep 6; kill -9 $P || exit 1; sleep 0.3; start; sleep 7; kill -9 $P || exit 1; sleep 0.2; start; wait $W
-  n=$(grep -c producer_send_success "$D/acked")
+  # Up to the last confirmed record. Some before it can be stored without a confirmation, if it was on its way at a kill, so counting is not enough.
+  n=$(grep producer_send_success "$D/acked" | grep -o '"offset":[0-9]*' | cut -d: -f2 | sort -n | tail -1); n=$((n - 149999))
   T=40 tool kafka-console-consumer --bootstrap-server $S --topic v --partition 0 --offset 150000 --max-messages "$n" --timeout-ms 5000 --formatter-property print.offset=true > "$D/read" 2>/dev/null
   python3 -I "$here/compare.py" "$D/acked" "$D/read"; result=$? ;;
 esac

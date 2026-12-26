@@ -6,13 +6,13 @@ use super::{
 };
 use crate::{
     archive::Archive,
-    buf::Buf,
+    buf::Bytes,
     journal::{BATCH, Entry},
     protocol::{
         batch::{self, Batch},
         error::Error,
         messages::*,
-        request::{Body, Bytes, respond},
+        request::{Body, respond},
         wire::{Records, Uuid, Writer},
     },
 };
@@ -20,22 +20,6 @@ use std::{io, ops::Range, sync::Arc};
 
 /// How many producer ids one journal entry reserves.
 const RESERVE: i64 = 1000;
-
-/// A piece of a group in memory.
-#[derive(Debug, Clone)]
-pub struct Slice {
-    pub buf: Arc<Buf>,
-    pub at: u32,
-    pub len: u32,
-}
-
-impl std::ops::Deref for Slice {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.buf[self.at as usize..(self.at + self.len) as usize]
-    }
-}
 
 /// A fetch that waits for more records.
 pub(super) struct Wait {
@@ -52,7 +36,7 @@ pub struct Fetched {
     committed: bool,
     topics: Vec<(Option<Arc<str>>, Uuid, Range<usize>)>,
     parts: Vec<Found>,
-    slices: Vec<Slice>,
+    slices: Vec<Bytes>,
     cold: Vec<Cold>,
 }
 
@@ -83,7 +67,7 @@ impl Fetched {
             last_stable_offset: p.high,
             log_start_offset: p.start,
             aborted_transactions: self.committed.then(Vec::new),
-            records: match self.slices[p.slices.clone()].iter().map(|s| s.len as usize).sum() {
+            records: match self.slices[p.slices.clone()].iter().map(|s| s.len()).sum() {
                 0 => Records::Here(&[]),
                 n => Records::Later(n),
             },
@@ -116,7 +100,7 @@ impl Fetched {
         Ok(())
     }
 
-    pub fn slices(&self) -> &[Slice] {
+    pub fn slices(&self) -> &[Bytes] {
         &self.slices
     }
 
@@ -130,7 +114,7 @@ impl Fetched {
             while len > 0 {
                 let s = slices.next().unwrap();
                 out.extend_from_slice(s);
-                len -= s.len as usize;
+                len -= s.len();
             }
         }
         out.extend_from_slice(&w.buf[at..]);
@@ -223,7 +207,7 @@ impl Core {
             let mut own = bytes.to_vec();
             batch::stamp(&mut own, self.now.wall);
             b = Batch::read(&own).ok_or(Error::InvalidRecord)?;
-            own.into()
+            own[..].into()
         } else {
             call.request.keep(bytes)
         };
@@ -317,16 +301,15 @@ impl Core {
     }
 
     /// Adds the batches from `offset` on, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck.
-    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, slices: &mut Vec<Slice>) -> usize {
+    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, slices: &mut Vec<Bytes>) -> usize {
         let mut bytes = 0;
         let start = part.recent.partition_point(|s| s.end <= offset);
         for s in part.recent.range(start..) {
-            if bytes + s.len as usize > limit && !(first && bytes == 0) {
+            if bytes + s.bytes.len() > limit && !(first && bytes == 0) {
                 break;
             }
-            let buf = self.log.memory[(s.group - self.log.first) as usize].clone();
-            slices.push(Slice { buf, at: s.at, len: s.len });
-            bytes += s.len as usize;
+            slices.push(s.bytes.clone());
+            bytes += s.bytes.len();
         }
         bytes
     }
@@ -396,11 +379,8 @@ impl Core {
 
     /// An offset and its time, for one of the protocol's special values or for a time of day. Looks only at what is in memory.
     fn find_offset(&self, part: &Part, time: i64) -> Option<(i64, i64)> {
-        let content = |s: &super::topics::Span| {
-            &self.log.memory[(s.group - self.log.first) as usize][s.at as usize..(s.at + s.len) as usize]
-        };
         let exact = |s: &super::topics::Span, time| {
-            let b = content(s);
+            let b = &s.bytes;
             // Records in a compressed batch are not looked at one by one: the consumer skips to the right one itself.
             let found = Batch::read(b).filter(|b| !b.compressed()).and_then(|_| batch::find_time(b, time));
             found.unwrap_or((s.base, s.max_time))

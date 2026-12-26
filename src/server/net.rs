@@ -2,7 +2,8 @@
 //! requests came in.
 use super::Shared;
 use crate::{
-    core::{Address, Answer, Call, Event, Peer, REQUEST, Reply, Slice, api_versions},
+    buf::{Buf, Bytes},
+    core::{Address, Answer, Call, Event, Peer, REQUEST, Reply, api_versions},
     protocol::{
         error::Error,
         request::{Refused, Request, respond},
@@ -24,6 +25,8 @@ const WAKE: Token = Token(usize::MAX);
 const LISTEN: Token = Token(usize::MAX - 1);
 /// One read from a socket takes up to this much.
 const SCRATCH: usize = 256 << 10;
+/// Requests from this size on go straight from the socket to where they stay.
+const LARGE: usize = 16 << 10;
 /// A connection gets this much attention before it is another one's turn.
 const TURN: usize = 4 << 20;
 /// A connection may have this many requests or bytes in work. After that the server reads no more from it until some are answered.
@@ -59,16 +62,19 @@ impl Mail {
         self.wake();
     }
 
-    pub fn wake(&self) {
-        if self.asleep.swap(false, SeqCst) {
+    /// Returns whether the thread was asleep.
+    pub fn wake(&self) -> bool {
+        let asleep = self.asleep.swap(false, SeqCst);
+        if asleep {
             let _ = self.waker.wake();
         }
+        asleep
     }
 }
 
 enum Piece {
     Own(Rc<Vec<u8>>, usize, usize),
-    Records(Slice, usize),
+    Records(Bytes, usize),
 }
 
 impl Piece {
@@ -93,8 +99,10 @@ struct Connection {
     peer: Arc<Peer>,
     /// The length of the next request as far as it arrived, then the request itself.
     length: Vec<u8>,
-    request: Vec<u8>,
+    request: Buf,
     missing: usize,
+    /// The last request was a large one.
+    large: bool,
     readable: bool,
     /// Requests get numbers. Answers wait here until everything before them is sent.
     asked: u64,
@@ -195,7 +203,7 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
         if time {
             shared.alarm.store(i64::MAX, SeqCst);
         }
-        if time || again || !net.events.is_empty() || shared.has_events() {
+        if time || again || !net.events.is_empty() || shared.has_work() {
             again = shared.run(&mut net.events, Some(me), &mut replies, None);
             replies.drain(..).for_each(|r| net.place(r));
         }
@@ -206,8 +214,9 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
 }
 
 impl Shared {
-    fn has_events(&self) -> bool {
-        !self.inbox.lock().unwrap().is_empty()
+    /// Whether there is something to do that does not belong to a certain thread.
+    fn has_work(&self) -> bool {
+        !self.inbox.lock().unwrap().is_empty() || !self.disk.durable && !self.jobs.is_empty()
     }
 }
 
@@ -228,8 +237,9 @@ impl Net {
                 reached_at: (here.ip().to_canonical().to_string(), here.port() as i32),
             }),
             length: Vec::with_capacity(4),
-            request: Vec::new(),
+            request: Buf::new(0),
             missing: 0,
+            large: false,
             readable: true,
             asked: 0,
             answers: VecDeque::new(),
@@ -280,22 +290,13 @@ impl Net {
                 return self.queue(i);
             }
             let result = if c.missing > 0 {
-                // The rest of a large request goes where it belongs, without a detour. Memory is only taken as the bytes really come.
-                let step = c.missing.min(c.request.len().max(SCRATCH));
-                c.request.reserve(step);
-                let have = c.request.len();
-                // SAFETY: `reserve` made room for `step` bytes, and `read` below only writes to them. The length is set to what arrived.
-                let room = unsafe {
-                    std::ptr::write_bytes(c.request.as_mut_ptr().add(have), 0, step);
-                    std::slice::from_raw_parts_mut(c.request.as_mut_ptr().add(have), step)
-                };
-                let result = c.stream.read(room);
-                if let Ok(n) = result {
-                    unsafe { c.request.set_len(have + n) };
-                }
-                result.map(|n| (n, n == step))
+                // The rest of a large request goes where it belongs, without a detour.
+                let have = c.request.len() - c.missing;
+                c.stream.read(&mut c.request[have..]).map(|n| (n, n == c.missing))
             } else {
-                c.stream.read(&mut self.scratch).map(|n| (n, n == SCRATCH))
+                // After a large request comes probably one more. Then only its length is read here, so that the rest can go where it belongs.
+                let most = if c.large { 4 - c.length.len() } else { SCRATCH };
+                c.stream.read(&mut self.scratch[..most]).map(|n| (n, n == most))
             };
             match result {
                 Ok((0, _)) => {
@@ -348,8 +349,8 @@ impl Net {
                         at = pos;
                         while len > 0 {
                             let s = slices.next().unwrap();
-                            len -= s.len as usize;
-                            if (s.len as usize) < COPY {
+                            len -= s.len();
+                            if s.len() < COPY {
                                 own.extend_from_slice(s);
                             } else {
                                 pieces.push((own.len(), s.clone()));
@@ -436,8 +437,10 @@ impl Connection {
                 return false;
             }
             let n = b.len().min(len as usize);
-            self.request = Vec::with_capacity(if n == len as usize { n } else { (len as usize).min(n + SCRATCH) });
-            self.request.extend_from_slice(&b[..n]);
+            // It costs memory only as its bytes come: the system hands out a new piece when it is first touched.
+            self.request = Buf::new(len as usize);
+            self.large = len as usize >= LARGE;
+            self.request[..n].copy_from_slice(&b[..n]);
             self.missing = len as usize - n;
             b = &b[n..];
             if self.missing == 0 && !self.accept(me, shared, events) {
@@ -449,7 +452,7 @@ impl Connection {
 
     /// A request is complete.
     fn accept(&mut self, me: u32, shared: &Shared, events: &mut Vec<Event>) -> bool {
-        let frame = Arc::new(std::mem::take(&mut self.request));
+        let frame = Arc::new(std::mem::replace(&mut self.request, Buf::new(0)));
         let bytes = frame.len();
         let from = Address { thread: me, connection: self.id, order: self.asked };
         let request = Request::read(frame);

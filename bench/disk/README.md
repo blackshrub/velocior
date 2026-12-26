@@ -17,4 +17,4 @@ on disk before it counts.
 | Direct, space written before | 1 | 685, 1.45 ms, 2.08 ms | 31, 2.06 ms, 2.68 ms | 144, 3.52 ms, 5.92 ms |
 | **Direct, space written before** | **4** | **2,524, 1.53 ms, 2.88 ms** | **123, 2.06 ms, 4.40 ms** | **409, 5.03 ms, 8.59 ms** |
 
-So the journal is a ring that is written once when it is made and reused for ever, with four writes on their way at the same time.
+So the journal only uses files whose blocks were all written before, with four writes on their way at the same time.

@@ -9,18 +9,18 @@ mod topics;
 
 use crate::{
     archive::{Last, Row, Settle, Snapshot},
-    buf::Buf,
+    buf::Bytes,
     hash::{Map, Random, Seed},
-    journal::{self, BATCH, CHANGE, Cursor, Entry, Group, Job},
+    journal::{self, BATCH, CHANGE, Cursor, Entry, Group, Job, Kept, Place},
     protocol::{
         batch::Batch,
         messages::*,
-        request::{Body, Bytes, Request, respond},
+        request::{Body, Request, respond},
         wire::{Malformed, Message, Reader, Uuid, Writer},
     },
 };
 use change::Change;
-pub use data::{Fetched, Listed, Slice};
+pub use data::{Fetched, Listed};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -41,6 +41,8 @@ pub struct Settings {
     /// Bytes in one chunk of the journal, and how many chunks may wait to become segments. Then producers wait too.
     pub chunk: u64,
     pub chunks: u64,
+    /// Files that a chunk may lie in. With one, all writes go there. With more, no two writes on their way go to the same.
+    pub lanes: usize,
     /// Journal writes on their way at the same time. Small ones use only half of them.
     pub flights: usize,
     /// Most bytes in one journal write, unless a single batch is larger.
@@ -64,6 +66,7 @@ impl Default for Settings {
             seed: 1,
             chunk: 64 << 20,
             chunks: 4,
+            lanes: 1,
             flights: 8,
             write: 1 << 20,
             cache: 64 << 20,
@@ -116,11 +119,8 @@ pub struct Call {
 
 pub enum Event {
     Call(Call),
-    /// A journal write is on disk.
-    Written {
-        seq: u64,
-        group: Arc<Buf>,
-    },
+    /// A journal write is done.
+    Written(Kept),
     /// Everything up to this group is in segments. The last one has this number.
     Settled {
         seq: u64,
@@ -154,6 +154,8 @@ pub struct Out {
     pub jobs: Vec<Job>,
     pub settle: Vec<Settle>,
     pub clean: Option<Clean>,
+    /// Memory that is not needed any more. To give it back takes time, so that happens outside too.
+    pub freed: Vec<Arc<Kept>>,
 }
 
 /// Work for the archive: which partitions to check for old records, and where the records of every partition begin.
@@ -197,9 +199,12 @@ enum Timer {
 struct Log {
     /// After the last group that was closed.
     cursor: Cursor,
-    /// The chunk that is being filled, and where the next group in it begins.
+    /// The chunk that is being filled, and how many bytes all groups in it have.
     chunk: u64,
-    end: u64,
+    used: u64,
+    /// The chunk that was last written to, and for each of its lanes the end and whether a write is on its way there.
+    open: u64,
+    lanes: Vec<(u64, bool)>,
     /// Groups that wait for their write. Only the last one still grows.
     queue: VecDeque<Group>,
     queued: usize,
@@ -208,9 +213,9 @@ struct Log {
     closed: u64,
     durable: u64,
     /// Writes on their way: number, the count of entries up to its end, and the content once it is on disk.
-    flights: VecDeque<(u64, u64, Option<Arc<Buf>>)>,
+    flights: VecDeque<(u64, u64, Option<Arc<Kept>>)>,
     /// Groups on disk whose content is still in memory. Their numbers have no gaps.
-    memory: VecDeque<Arc<Buf>>,
+    memory: VecDeque<Arc<Kept>>,
     first: u64,
     cached: u64,
     fences: VecDeque<Fence>,
@@ -250,7 +255,9 @@ impl Core {
             log: Log {
                 cursor: Cursor::default(),
                 chunk: 1,
-                end: 0,
+                used: 0,
+                open: 1,
+                lanes: vec![(0, false); settings.lanes],
                 queue: VecDeque::new(),
                 queued: 0,
                 added: 0,
@@ -287,7 +294,7 @@ impl Core {
             (p.start, p.end, p.durable, p.bytes, p.max_time) = (row.start, row.end, row.end, row.bytes, row.max_time);
         }
         let log = &mut self.log;
-        (log.segment, log.chunk, log.cursor) = (*segment, segment + 1, *cursor);
+        (log.segment, log.chunk, log.open, log.cursor) = (*segment, segment + 1, segment + 1, *cursor);
         (log.settled, log.handed, log.first) = (cursor.seq, cursor.seq, cursor.seq + 1);
         Ok(())
     }
@@ -340,28 +347,32 @@ impl Core {
     }
 
     /// Takes over a group that an earlier run of the server wrote, from the same chunk as the last one or from the one after it.
-    pub fn replay(&mut self, chunk: u64, group: Arc<Buf>, after: Cursor, out: &mut Out) -> Result<(), Malformed> {
-        if chunk != self.log.chunk {
+    pub fn replay(&mut self, group: Kept, after: Cursor, out: &mut Out) -> Result<(), Malformed> {
+        if group.place.chunk != self.log.chunk {
             self.next_chunk();
             self.pass_fences(out);
         }
-        for (e, at) in journal::entries(&group) {
-            let payload = &group[at as usize..(at + e.len) as usize];
+        for (e, _, payload) in &group.parts {
             match e.kind {
                 BATCH => {
                     let batch = Batch::read(payload).ok_or(Malformed)?;
                     if let Some(p) = self.part(e.slot) {
-                        p.took(&batch, journal::time(&group));
+                        p.took(&batch, group.time);
                     }
                 }
                 _ => self.apply(&Change::read(&mut Reader::new(payload))?),
             }
             self.log.added += 1;
         }
-        (self.log.closed, self.log.durable) = (self.log.added, self.log.added);
-        self.log.cursor = after;
-        self.log.end += group.len() as u64;
-        self.index(after.seq, group);
+        let log = &mut self.log;
+        (log.closed, log.durable, log.cursor) = (log.added, log.added, after);
+        log.used += group.len as u64;
+        log.open(group.place.chunk);
+        // An earlier run may have used more lanes.
+        if let Some(l) = log.lanes.get_mut(group.place.lane as usize) {
+            l.0 = group.place.pos + group.len as u64;
+        }
+        self.index(Arc::new(group));
         Ok(())
     }
 
@@ -379,10 +390,10 @@ impl Core {
         self.now = now;
         match event {
             Event::Call(call) => self.call(call, out),
-            Event::Written { seq, group } => self.written(seq, group, out),
+            Event::Written(group) => self.written(group, out),
             Event::Settled { seq, segment } => {
                 (self.log.settled, self.log.segment) = (seq, segment);
-                self.evict();
+                self.evict(out);
             }
             Event::Expired(starts) => {
                 for (slot, offset) in starts {
@@ -499,15 +510,16 @@ impl Core {
     /// Whether the last group in the queue may take a payload of this length.
     fn grows(&self, len: usize) -> bool {
         self.log.queue.back().is_some_and(|g| {
-            let end = g.end_with(len);
-            g.chunk == self.log.chunk && end <= self.settings.chunk && end - g.pos <= self.settings.write as u64
+            let size = g.size_with(len);
+            let used = self.log.used + (size - g.size()) as u64;
+            g.chunk == self.log.chunk && size <= self.settings.write && used <= self.settings.chunk
         })
     }
 
     /// Makes sure that a payload of this length has a place in the journal. This comes before the change takes effect, because the end of a
     /// chunk is also a point at which the state is stored.
     fn make_room(&mut self, len: usize) {
-        if !self.grows(len) && self.log.end + journal::length(1, len) as u64 > self.settings.chunk {
+        if !self.grows(len) && self.log.used + journal::length(1, len) as u64 > self.settings.chunk {
             self.next_chunk();
         }
     }
@@ -518,7 +530,7 @@ impl Core {
         // With nothing in the queue the last closed group is the end already.
         let cursor = (log.closed == log.added).then_some(log.cursor);
         log.fences.push_back(Fence { chunk: log.chunk, last: log.added, snapshot, cursor });
-        (log.chunk, log.end) = (log.chunk + 1, 0);
+        (log.chunk, log.used) = (log.chunk + 1, 0);
     }
 
     fn push(&mut self, entry: Entry, payload: Bytes) {
@@ -526,12 +538,13 @@ impl Core {
         let grows = self.grows(len);
         let log = &mut self.log;
         if !grows {
-            log.queue.push_back(Group::new(log.chunk, log.end));
+            log.queue.push_back(Group::new(log.chunk));
         }
         let group = log.queue.back_mut().unwrap();
+        let before = if grows { group.size() } else { 0 };
         group.add(entry, payload);
-        log.end = group.end();
-        debug_assert!(log.end <= self.settings.chunk, "a change was added without a place for it");
+        log.used += (group.size() - before) as u64;
+        debug_assert!(log.used <= self.settings.chunk, "a change was added without a place for it");
         log.queued += len;
         log.added += 1;
     }
@@ -543,7 +556,7 @@ impl Core {
         self.make_room(w.buf.len());
         self.push(
             Entry { kind: CHANGE, slot: 0, base: 0, len: w.buf.len() as u32, crc: crc32c::crc32c(&w.buf) },
-            w.buf.into(),
+            w.buf[..].into(),
         );
         self.apply(change);
     }
@@ -607,16 +620,21 @@ impl Core {
     /// There is no waiting time to set: whatever arrives while all flights are on their way goes out together in the next one.
     fn launch(&mut self, out: &mut Out) {
         while let Some(g) = self.log.queue.front() {
+            let chunk = g.chunk;
             // Small writes gain more from being gathered, large ones from travelling together.
             let small = g.payload < self.settings.write / 4;
             let most = if small { self.settings.flights.div_ceil(2) } else { self.settings.flights };
-            if self.log.flights.len() >= most || g.chunk > self.log.segment + self.settings.chunks {
+            if self.log.flights.len() >= most || chunk > self.log.segment + self.settings.chunks {
                 return;
             }
+            self.log.open(chunk);
+            let Some(lane) = self.log.lanes.iter().position(|l| !l.1) else { return };
             let group = self.log.queue.pop_front().unwrap();
             self.log.queued -= group.payload;
             self.log.closed += group.changes.len() as u64;
-            let (job, cursor) = journal::close(self.log.cursor, self.settings.seed as u32, self.now.wall, group);
+            let place = Place { chunk: group.chunk, lane: lane as u32, pos: self.log.lanes[lane].0 };
+            let (job, cursor) = journal::close(self.log.cursor, self.settings.seed as u32, self.now.wall, place, group);
+            self.log.lanes[lane] = (place.pos + job.len as u64, self.log.lanes.len() > 1);
             self.log.cursor = cursor;
             if let Some(f) = self.log.fences.iter_mut().find(|f| f.last == self.log.closed) {
                 f.cursor = Some(cursor);
@@ -627,14 +645,17 @@ impl Core {
     }
 
     /// A write counts once every write before it is on disk too, so what survives a crash never has a hole.
-    fn written(&mut self, seq: u64, group: Arc<Buf>, out: &mut Out) {
-        if let Some(f) = self.log.flights.iter_mut().find(|f| f.0 == seq) {
-            f.2 = Some(group);
+    fn written(&mut self, group: Kept, out: &mut Out) {
+        if group.place.chunk == self.log.open {
+            self.log.lanes[group.place.lane as usize].1 = false;
         }
-        while let Some((seq, last, Some(group))) = self.log.flights.front_mut().map(|f| (f.0, f.1, f.2.take())) {
+        if let Some(f) = self.log.flights.iter_mut().find(|f| f.0 == group.seq) {
+            f.2 = Some(Arc::new(group));
+        }
+        while let Some((last, Some(group))) = self.log.flights.front_mut().map(|f| (f.1, f.2.take())) {
             self.log.flights.pop_front();
             self.log.durable = last;
-            for id in self.index(seq, group) {
+            for id in self.index(group) {
                 self.end_wait(id, out);
             }
         }
@@ -645,7 +666,7 @@ impl Core {
             }
         }
         self.pass_fences(out);
-        self.evict();
+        self.evict(out);
     }
 
     /// A chunk with everything in it on disk can become a segment.
@@ -661,40 +682,40 @@ impl Core {
     }
 
     /// Lets go of the oldest groups in memory once they are in a segment.
-    fn evict(&mut self) {
+    fn evict(&mut self, out: &mut Out) {
         while self.log.cached > self.settings.cache && self.log.first <= self.log.settled {
             let Some(group) = self.log.memory.pop_front() else { return };
-            for (e, _) in journal::entries(&group).filter(|(e, _)| e.kind == BATCH) {
+            for (e, ..) in group.parts.iter().filter(|p| p.0.kind == BATCH) {
                 if let Some(p) = self.parts.get_mut(e.slot as usize).and_then(|p| p.as_deref_mut())
                     && p.recent.front().is_some_and(|s| s.group == self.log.first)
                 {
                     p.recent.pop_front();
                 }
             }
-            self.log.cached -= group.len() as u64;
+            self.log.cached -= group.len as u64;
             self.log.first += 1;
+            out.freed.push(group);
         }
     }
 
     /// Makes the records of a group on disk visible. Returns the fetches that now have enough.
-    fn index(&mut self, seq: u64, group: Arc<Buf>) -> Vec<u64> {
+    fn index(&mut self, group: Arc<Kept>) -> Vec<u64> {
         let mut ready = Vec::new();
-        for (e, at) in journal::entries(&group).filter(|(e, _)| e.kind == BATCH) {
+        for (e, _, bytes) in group.parts.iter().filter(|p| p.0.kind == BATCH) {
             let Some(p) = self.parts.get_mut(e.slot as usize).and_then(|p| p.as_deref_mut()) else { continue };
-            let Some(batch) = Batch::read(&group[at as usize..]) else { continue };
+            let Some(batch) = Batch::read(bytes) else { continue };
             p.recent.push_back(Span {
                 base: batch.base,
                 end: batch.end(),
-                group: seq,
-                at,
-                len: e.len,
                 max_time: batch.max_time,
+                group: group.seq,
+                bytes: bytes.clone(),
             });
             p.durable = batch.end();
             for id in &p.waiting {
                 if let Some(w) = self.waits.get_mut(id) {
                     let before = w.have;
-                    w.have += e.len as usize;
+                    w.have += bytes.len();
                     if before < w.need && w.have >= w.need {
                         ready.push(*id);
                     }
@@ -702,11 +723,21 @@ impl Core {
             }
         }
         if self.log.memory.is_empty() {
-            self.log.first = seq;
+            self.log.first = group.seq;
         }
-        self.log.cached += group.len() as u64;
+        self.log.cached += group.len as u64;
         self.log.memory.push_back(group);
         ready
+    }
+}
+
+impl Log {
+    /// Turns to a chunk, if it is not the one that was written to last. All lanes of a new one are empty.
+    fn open(&mut self, chunk: u64) {
+        if self.open != chunk {
+            self.open = chunk;
+            self.lanes.fill((0, false));
+        }
     }
 }
 

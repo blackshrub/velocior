@@ -42,6 +42,8 @@ pub struct Shared {
     inbox: Mutex<Vec<Event>>,
     mail: Vec<net::Mail>,
     jobs: Queue<Job>,
+    /// Writes that have to wait.
+    later: Queue<Job>,
     settles: Queue<Settle>,
     cleans: Queue<Clean>,
     cold: Queue<Reply>,
@@ -57,6 +59,9 @@ pub struct Shared {
 
 /// Threads that get old records from segments.
 const READERS: usize = 4;
+
+/// Files in a chunk, if writes only copy. As many threads can then write at the same time.
+const LANES: usize = 4;
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again.
 const ROUNDS: usize = 8;
@@ -82,26 +87,36 @@ impl Shared {
         }
         for _ in 0..ROUNDS {
             // Taken: whoever has it looks into the inbox once more after giving it back, so nothing is left behind.
-            let Ok(mut core) = self.core.try_lock() else { return false };
-            let todo = std::mem::take(&mut *self.inbox.lock().unwrap());
-            let mut out = Out::default();
-            for event in todo {
-                core.handle(self.now(), event, &mut out);
+            let core = self.core.try_lock();
+            let free = core.is_ok();
+            if let Ok(mut core) = core {
+                let todo = std::mem::take(&mut *self.inbox.lock().unwrap());
+                let mut out = Out::default();
+                for event in todo {
+                    core.handle(self.now(), event, &mut out);
+                }
+                core.finish(self.now(), &mut out);
+                let deadline = core.deadline().unwrap_or(i64::MAX);
+                self.disk.hurry.store(core.filling(), Relaxed);
+                drop(core);
+                self.deliver(out, me, mine, job.as_deref_mut());
+                if deadline < self.alarm.fetch_min(deadline, SeqCst) && me != Some(0) {
+                    self.mail[0].wake();
+                }
             }
-            core.finish(self.now(), &mut out);
-            let deadline = core.deadline().unwrap_or(i64::MAX);
-            self.disk.hurry.store(core.filling(), Relaxed);
-            drop(core);
-            if !self.disk.durable && !out.jobs.is_empty() {
-                // This is no more than a copy, so nobody has to wake up for it.
-                let mut written: Vec<Event> = out.jobs.drain(..).map(|j| self.write(j)).collect();
-                self.inbox.lock().unwrap().append(&mut written);
-            }
-            self.deliver(out, me, mine, job.as_deref_mut());
-            if deadline < self.alarm.fetch_min(deadline, SeqCst) && me != Some(0) {
-                self.mail[0].wake();
-            }
-            if self.inbox.lock().unwrap().is_empty() {
+            if !self.disk.durable
+                && let Some(job) = self.jobs.take()
+            {
+                // Such a write only copies, so it would take longer to wake up a thread for it. If there are more, somebody else can help.
+                if !self.jobs.is_empty() {
+                    self.mail.iter().any(|m| m.wake());
+                }
+                if self.disk.has_room() {
+                    self.write(job).into_iter().for_each(|w| self.inbox.lock().unwrap().push(w));
+                } else {
+                    self.later.push(job);
+                }
+            } else if !free || self.inbox.lock().unwrap().is_empty() {
                 return false;
             }
         }
@@ -132,25 +147,57 @@ impl Shared {
         }
     }
 
-    fn write(&self, job: Job) -> Event {
-        let group = self.disk.run(&job).unwrap_or_else(|e| {
-            // After a failed write nobody knows what is on disk. Going on would mean to promise what cannot be kept.
-            eprintln!(
-                "The journal cannot be written: {e}. The server stops, so that nothing is confirmed that is not there."
-            );
-            std::process::exit(1);
-        });
-        Event::Written { seq: job.seq, group: Arc::new(group) }
+    /// Carries out a write. Returns nothing if the disk is full: then another thread tries again until it works.
+    fn write(&self, job: Job) -> Option<Event> {
+        match self.disk.run(&job) {
+            Ok(group) => Some(Event::Written(group)),
+            Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                self.later.push(job);
+                None
+            }
+            Err(e) => {
+                // After a failed write nobody knows what is on disk. Going on would mean to promise what cannot be kept.
+                eprintln!(
+                    "The journal cannot be written: {e}. The server stops, so that nothing is confirmed that is not there."
+                );
+                std::process::exit(1);
+            }
+        }
     }
 
     fn write_jobs(&self) {
         let mut own = None;
         loop {
             let job = own.take().unwrap_or_else(|| self.jobs.next());
-            let written = self.write(job);
-            if self.run(&mut vec![written], None, &mut Vec::new(), Some(&mut own)) {
+            let mut written: Vec<Event> = self.write(job).into_iter().collect();
+            if self.run(&mut written, None, &mut Vec::new(), Some(&mut own)) {
                 self.mail[0].wake();
             }
+        }
+    }
+
+    /// Does the writes that cannot be done right away, because the disk is too slow for them or full. Producers wait and consumers go on.
+    fn write_later(&self) {
+        let mut full = false;
+        loop {
+            let job = self.later.next();
+            self.disk.wait_turn(job.len);
+            loop {
+                match self.disk.run(&job) {
+                    Ok(group) => break self.tell(Event::Written(group)),
+                    Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                        if !std::mem::replace(&mut full, true) {
+                            eprintln!("The disk is full. Producers wait until there is space again.");
+                        }
+                        thread::sleep(Duration::from_secs(1));
+                    }
+                    Err(e) => {
+                        eprintln!("The journal cannot be written: {e}. The server stops.");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            full = false;
         }
     }
 }
@@ -215,12 +262,35 @@ impl Shared {
     }
 }
 
+/// Every connection and every open file has a place in a table that the system keeps for this process. This allows as many as the system gives,
+/// and makes the table large enough for thousands now: once there are threads, whoever needs a larger one waits for many milliseconds.
+#[cfg(unix)]
+fn make_room_for_files(any: &fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the calls get a valid file and a structure of the right type. If one fails, everything stays as it was.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+        limit.rlim_cur = limit.rlim_max;
+        libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        let far = libc::fcntl(any.as_raw_fd(), libc::F_DUPFD_CLOEXEC, limit.rlim_cur.clamp(1, 8192) as i32 - 1);
+        if far >= 0 {
+            libc::close(far);
+        }
+    }
+}
+
 /// Opens the data directory, reads the journal and starts all threads. Returns the address the server listens on.
 pub fn start(options: Options) -> io::Result<SocketAddr> {
-    let Options { listen, data, threads, memory, durable, settings } = options;
+    let Options { listen, data, threads, memory, durable, mut settings } = options;
+    if !durable {
+        settings.lanes = LANES;
+    }
     fs::create_dir_all(&data)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
     lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
+    #[cfg(unix)]
+    make_room_for_files(&lock);
     let flights = settings.flights;
     let disk = Arc::new(Disk::open(&data, settings.chunk, durable)?);
     let (archive, last) = Archive::open(disk.clone())?;
@@ -230,7 +300,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         core.restore(last).map_err(strange)?;
     }
     let (segment, cursor) = last.map_or((0, Cursor::default()), |l| (l.1, l.2));
-    disk.recover(segment, cursor, |chunk, group, after| core.replay(chunk, group, after, &mut out).map_err(strange))?;
+    disk.recover(segment, cursor, |group, after| core.replay(group, after, &mut out).map_err(strange))?;
     let listener = mio::net::TcpListener::bind(listen)?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =
@@ -240,6 +310,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         inbox: Mutex::default(),
         mail,
         jobs: Queue::default(),
+        later: Queue::default(),
         settles: Queue::default(),
         cleans: Queue::default(),
         cold: Queue::default(),
@@ -260,6 +331,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         for i in 0..flights {
             spawn(format!("journal-{i}"), Shared::write_jobs)?;
         }
+        spawn("maker".into(), |s| s.disk.make_ready())?;
     } else {
         spawn("flusher".into(), |s| {
             if let Err(e) = s.disk.flush() {
@@ -273,7 +345,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     }
     spawn("settler".into(), Shared::settle)?;
     spawn("cleaner".into(), Shared::remove_old)?;
-    spawn("maker".into(), |s| s.disk.make_ready())?;
+    spawn("later".into(), Shared::write_later)?;
     let mut listener = Some(listener);
     for (i, poll) in polls.into_iter().enumerate() {
         let (shared, listener) = (shared.clone(), listener.take());

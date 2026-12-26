@@ -1,7 +1,7 @@
 //! The journal: where every change goes first.
 //!
-//! It is a chain of files of equal size, the *chunks*. A chunk that is full turns into a segment, see `archive`. Changes that arrive together
-//! form a group, and a group is one write. It starts at a disk block:
+//! It is a chain of *chunks*. A chunk that is full turns into a segment, see `archive`. Changes that arrive together form a group, and a group is
+//! one write. It starts at a disk block:
 //!
 //! ```text
 //! head (48 bytes) | one entry of 24 bytes for each change | the payloads, one after the other | zeros up to the next block
@@ -10,9 +10,12 @@
 //! The checksum of a group covers its head and entries. Each entry holds the checksum of its payload, which for a record batch is the one the
 //! producer calculated. So the payload is never summed a second time. The head also names the checksum of the group before it. Reading the
 //! journal follows that chain and stops where it breaks: at a write that never finished, or at a group from an earlier use of the same file.
+//!
+//! A chunk can lie in several files, its *lanes*, because a system lets only one thread at a time write to a file. Each write on its way then has
+//! a lane for itself. The chain leads from one lane to another, so there is still one order for everything.
 use crate::{
-    buf::{BLOCK, Buf, blocks},
-    protocol::{batch::COVERED, request::Bytes},
+    buf::{BLOCK, Buf, Bytes, blocks},
+    protocol::batch::COVERED,
 };
 use std::{io, sync::Arc};
 
@@ -41,27 +44,26 @@ pub struct Cursor {
     pub crc: u32,
 }
 
-/// Changes that will go to the disk together, and the place that is kept for them.
+/// Changes that will go to the disk together.
 #[derive(Debug, Default)]
 pub struct Group {
     pub chunk: u64,
-    pub pos: u64,
     pub payload: usize,
     pub changes: Vec<(Entry, Bytes)>,
 }
 
 impl Group {
-    pub fn new(chunk: u64, pos: u64) -> Group {
-        Group { chunk, pos, ..Default::default() }
+    pub fn new(chunk: u64) -> Group {
+        Group { chunk, ..Default::default() }
     }
 
-    /// Where the group ends on disk, once a payload of `more` bytes is added.
-    pub fn end_with(&self, more: usize) -> u64 {
-        self.pos + length(self.changes.len() + 1, self.payload + more) as u64
+    /// Bytes on disk, once a payload of `more` bytes is added.
+    pub fn size_with(&self, more: usize) -> usize {
+        length(self.changes.len() + 1, self.payload + more)
     }
 
-    pub fn end(&self) -> u64 {
-        self.pos + length(self.changes.len(), self.payload) as u64
+    pub fn size(&self) -> usize {
+        length(self.changes.len(), self.payload)
     }
 
     pub fn add(&mut self, entry: Entry, payload: Bytes) {
@@ -70,15 +72,34 @@ impl Group {
     }
 }
 
-/// One write, ready for a writer thread.
-pub struct Job {
+/// Where a group lies.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Place {
     pub chunk: u64,
+    pub lane: u32,
     pub pos: u64,
+}
+
+/// One write, ready for a writer.
+pub struct Job {
+    pub place: Place,
     pub seq: u64,
     /// Always whole blocks.
     pub len: usize,
+    time: i64,
     head: Vec<u8>,
-    payloads: Vec<Bytes>,
+    changes: Vec<(Entry, Bytes)>,
+}
+
+/// A group on disk, as it stays in memory.
+pub struct Kept {
+    pub place: Place,
+    pub seq: u64,
+    pub len: usize,
+    /// When the group was made.
+    pub time: i64,
+    /// Each entry with its payload, and where in the group that begins.
+    pub parts: Vec<(Entry, u32, Bytes)>,
 }
 
 /// How long a group with this many entries and bytes of payload is on disk.
@@ -86,9 +107,9 @@ pub fn length(entries: usize, payload: usize) -> usize {
     blocks(HEAD + ENTRY * entries + payload)
 }
 
-/// Puts a group together to one write. Returns the job and the cursor after it.
-pub fn close(after: Cursor, run: u32, time: i64, group: Group) -> (Job, Cursor) {
-    let Group { chunk, pos, payload, changes: mut group } = group;
+/// Finishes a group. Returns the write for it and the cursor after it.
+pub fn close(after: Cursor, run: u32, time: i64, place: Place, group: Group) -> (Job, Cursor) {
+    let Group { payload, changes: mut group, .. } = group;
     // The batches of a partition lie next to each other, so that they can later be read in one go. Other changes keep their place, because a
     // batch may need what a change before it did.
     group.chunk_by_mut(|a, b| (a.0.kind, b.0.kind) == (BATCH, BATCH)).for_each(|b| b.sort_by_key(|x| x.0.slot));
@@ -113,27 +134,57 @@ pub fn close(after: Cursor, run: u32, time: i64, group: Group) -> (Job, Cursor) 
     }
     let crc = crc32c::crc32c(&h[8..]);
     h[4..8].copy_from_slice(&crc.to_le_bytes());
-    let job = Job { chunk, pos, seq, len, head: h, payloads: group.into_iter().map(|g| g.1).collect() };
-    (job, Cursor { seq, crc })
+    (Job { place, seq, len, time, head: h, changes: group }, Cursor { seq, crc })
 }
 
 impl Job {
-    /// Writes the group into `out`, which has room for exactly `len` bytes.
-    pub fn fill(&self, out: &mut [u8]) {
-        out[..self.head.len()].copy_from_slice(&self.head);
-        let mut at = self.head.len();
-        for (i, p) in self.payloads.iter().enumerate() {
-            let e = entry(&self.head, i);
-            let to = &mut out[at..at + p.len()];
-            to.copy_from_slice(p);
-            if e.kind == BATCH {
-                // The first offset and the leader epoch are not part of the producer's checksum: they are for the server to fill in.
-                to[..8].copy_from_slice(&e.base.to_be_bytes());
-                to[12..16].copy_from_slice(&[0; 4]);
+    /// The pieces to write one after the other, and what stays in memory. Payloads of at least `large` bytes are written from where they are,
+    /// the others are copied next to each other.
+    pub fn gather(&self, large: usize) -> (Vec<Bytes>, Kept) {
+        let apart: usize = self.changes.iter().map(|c| c.1.len()).filter(|n| *n >= large).sum();
+        let mut buf = Buf::new(self.len - apart);
+        buf[..self.head.len()].copy_from_slice(&self.head);
+        let mut end = self.head.len();
+        // The first offset and the leader epoch are not part of the producer's checksum: they are for the server to fill in.
+        for (e, b) in &self.changes {
+            if b.len() < large {
+                let to = &mut buf[end..end + b.len()];
+                to.copy_from_slice(b);
+                if e.kind == BATCH {
+                    to[..8].copy_from_slice(&e.base.to_be_bytes());
+                    to[12..16].fill(0);
+                }
+                end += b.len();
+            } else if e.kind == BATCH {
+                // SAFETY: the request that brought the batch is done, and nobody gets to see the batch before it is written.
+                unsafe {
+                    b.patch(0, &e.base.to_be_bytes());
+                    b.patch(12, &[0; 4]);
+                }
             }
-            at += p.len();
         }
-        out[at..].fill(0);
+        buf[end..].fill(0);
+        let (buf, mut pieces, mut parts) = (Arc::new(buf), Vec::new(), Vec::with_capacity(self.changes.len()));
+        let (mut from, mut to, mut at) = (0, self.head.len(), self.head.len());
+        for (e, b) in &self.changes {
+            let bytes = if b.len() < large {
+                to += b.len();
+                Bytes::new(&buf, to - b.len(), b.len())
+            } else {
+                if to > from {
+                    pieces.push(Bytes::new(&buf, from, to - from));
+                    from = to;
+                }
+                pieces.push(b.clone());
+                b.clone()
+            };
+            parts.push((*e, at as u32, bytes));
+            at += b.len();
+        }
+        if buf.len() > from {
+            pieces.push(Bytes::new(&buf, from, buf.len() - from));
+        }
+        (pieces, Kept { place: self.place, seq: self.seq, len: self.len, time: self.time, parts })
     }
 }
 
@@ -157,7 +208,7 @@ fn entry(group: &[u8], i: usize) -> Entry {
 }
 
 /// The entries of a group and where the payload of each one starts.
-pub fn entries(group: &[u8]) -> impl Iterator<Item = (Entry, u32)> {
+fn entries(group: &[u8]) -> impl Iterator<Item = (Entry, u32)> {
     let count = u64_at(group, 40) as usize;
     let mut at = HEAD + ENTRY * count;
     (0..count).map(move |i| {
@@ -165,11 +216,6 @@ pub fn entries(group: &[u8]) -> impl Iterator<Item = (Entry, u32)> {
         at += e.len as usize;
         (e, start)
     })
-}
-
-/// When the group was made.
-pub fn time(group: &[u8]) -> i64 {
-    u64_at(group, 24) as i64
 }
 
 fn sound(group: &[u8], after: Cursor) -> bool {
@@ -194,29 +240,34 @@ fn sound(group: &[u8], after: Cursor) -> bool {
     })
 }
 
-/// Reads the group at `pos` of a chunk with `size` bytes, if it is complete and comes after `after`. `read` fills a buffer from a position.
+/// Reads the group at a place, in a file of `size` bytes, if it is complete and comes after `after`. `read` fills a buffer from a position.
 pub fn next(
+    place: Place,
     size: u64,
-    pos: u64,
     after: Cursor,
     mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-) -> io::Result<Option<(Arc<Buf>, Cursor)>> {
-    if pos + BLOCK as u64 > size {
+) -> io::Result<Option<(Kept, Cursor)>> {
+    if place.pos + BLOCK as u64 > size {
         return Ok(None);
     }
     let mut first = Buf::new(BLOCK);
-    read(pos, &mut first)?;
+    read(place.pos, &mut first)?;
     let len = u64_at(&first, 32);
     let follows = u32_at(&first, 0) == MAGIC && u32_at(&first, 8) == after.crc && u64_at(&first, 16) == after.seq + 1;
-    if !follows || len == 0 || !len.is_multiple_of(BLOCK as u64) || len > size - pos {
+    if !follows || len == 0 || !len.is_multiple_of(BLOCK as u64) || len > size - place.pos {
         return Ok(None);
     }
     let mut group = if len as usize == BLOCK { first } else { Buf::new(len as usize) };
     if len as usize > BLOCK {
-        read(pos, &mut group)?;
+        read(place.pos, &mut group)?;
     }
-    let cursor = Cursor { seq: after.seq + 1, crc: u32_at(&group, 4) };
-    Ok(sound(&group, after).then(|| (Arc::new(group), cursor)))
+    if !sound(&group, after) {
+        return Ok(None);
+    }
+    let (cursor, time) = (Cursor { seq: after.seq + 1, crc: u32_at(&group, 4) }, u64_at(&group, 24) as i64);
+    let group = Arc::new(group);
+    let parts = entries(&group).map(|(e, at)| (e, at, Bytes::new(&group, at as usize, e.len as usize))).collect();
+    Ok(Some((Kept { place, seq: cursor.seq, len: len as usize, time, parts }, cursor)))
 }
 
 #[cfg(test)]
@@ -225,54 +276,57 @@ mod tests {
     use crate::protocol::batch;
 
     fn change(b: Vec<u8>) -> (Entry, Bytes) {
-        (Entry { kind: CHANGE, slot: 0, base: 0, len: b.len() as u32, crc: crc32c::crc32c(&b) }, b.into())
+        (Entry { kind: CHANGE, slot: 0, base: 0, len: b.len() as u32, crc: crc32c::crc32c(&b) }, b[..].into())
     }
 
-    fn group(pos: u64, changes: Vec<(Entry, Bytes)>) -> Group {
-        let mut g = Group::new(1, pos);
+    fn group(changes: Vec<(Entry, Bytes)>) -> Group {
+        let mut g = Group::new(1);
         changes.into_iter().for_each(|c| g.add(c.0, c.1));
         g
     }
 
-    fn put(disk: &mut [u8], job: &Job) {
-        let mut b = Buf::new(job.len);
-        job.fill(&mut b);
-        disk[job.pos as usize..][..job.len].copy_from_slice(&b);
+    fn at(lane: u32, pos: usize) -> Place {
+        Place { chunk: 1, lane, pos: pos as u64 }
     }
 
-    fn read_all(disk: &[u8], mut at: Cursor) -> (Vec<Vec<u8>>, Cursor) {
+    /// Writes a group, and checks that it is the same with and without copying.
+    fn put(disk: &mut [u8], job: &Job) {
+        let whole = |large| job.gather(large).0.iter().flat_map(|p| p.to_vec()).collect::<Vec<u8>>();
+        assert_eq!((whole(usize::MAX).len(), whole(usize::MAX)), (job.len, whole(100)));
+        disk[job.place.pos as usize..][..job.len].copy_from_slice(&whole(100));
+    }
+
+    fn read_all(disk: &[u8], mut after: Cursor) -> (Vec<Vec<u8>>, Cursor) {
         let (mut seen, mut pos) = (Vec::new(), 0);
-        while let Some((group, next)) = super::next(disk.len() as u64, pos, at, |p, b| {
+        while let Some((group, next)) = super::next(at(0, pos), disk.len() as u64, after, |p, b| {
             b.copy_from_slice(&disk[p as usize..][..b.len()]);
             Ok(())
         })
         .unwrap()
         {
-            for (e, start) in entries(&group) {
-                seen.push(group[start as usize..][..e.len as usize].to_vec());
-            }
-            (at, pos) = (next, pos + group.len() as u64);
+            seen.extend(group.parts.iter().map(|p| p.2.to_vec()));
+            (after, pos) = (next, pos + group.len);
         }
-        (seen, at)
+        (seen, after)
     }
 
     #[test]
     fn a_file_that_is_used_again_never_shows_what_was_in_it_before() {
         let mut disk = vec![0; 20 * BLOCK];
-        let mut at = Cursor::default();
+        let mut end = Cursor::default();
         for round in 0..50u32 {
-            let (start, mut pos, mut kept) = (at, 0, Vec::new());
+            let (start, mut pos, mut kept) = (end, 0, Vec::new());
             for n in 0.. {
                 let payload = (round * 100 + n).to_le_bytes().repeat(1 + ((round * 7 + n) as usize * 37) % 5000);
-                let g = group(pos, vec![change(payload.clone())]);
-                if g.end() > disk.len() as u64 {
+                let g = group(vec![change(payload.clone())]);
+                if pos + g.size() > disk.len() {
                     break;
                 }
-                let (job, after) = close(at, 1, 0, g);
+                let (job, after) = close(end, 1, 0, at(0, pos), g);
                 put(&mut disk, &job);
-                (at, pos) = (after, pos + job.len as u64);
+                (end, pos) = (after, pos + job.len);
                 kept.push(payload);
-                assert_eq!(read_all(&disk, start), (kept.clone(), at));
+                assert_eq!(read_all(&disk, start), (kept.clone(), end));
             }
         }
     }
@@ -280,16 +334,17 @@ mod tests {
     #[test]
     fn reading_stops_before_the_first_damaged_group() {
         let mut disk = vec![0; 64 * BLOCK];
-        let (mut at, mut pos) = (Cursor::default(), 0);
+        let (mut end, mut pos) = (Cursor::default(), 0);
         let mut starts = Vec::new();
         for n in 0..8u8 {
             let batch = batch::build(&[(1, b"key", &vec![n; 5000])], -1, -1, -1);
             let crc = batch::Batch::check(&batch).unwrap().crc;
             let e = Entry { kind: BATCH, slot: 3, base: 40 + n as i64, len: batch.len() as u32, crc };
-            let (job, after) = close(at, 1, 0, group(pos, vec![(e, batch.into()), change(vec![n; 9])]));
-            starts.push(job.pos as usize);
+            let all = group(vec![(e, batch[..].into()), change(vec![n; 9])]);
+            let (job, after) = close(end, 1, 0, at(0, pos), all);
+            starts.push(pos);
             put(&mut disk, &job);
-            (at, pos) = (after, pos + job.len as u64);
+            (end, pos) = (after, pos + job.len);
         }
         let (seen, _) = read_all(&disk, Cursor::default());
         assert_eq!(seen.len(), 16);
@@ -312,14 +367,12 @@ mod tests {
             let b = batch::build(&[(1, b"", b"x")], -1, -1, -1);
             (
                 Entry { kind: BATCH, slot, base, len: b.len() as u32, crc: batch::Batch::check(&b).unwrap().crc },
-                b.into(),
+                b[..].into(),
             )
         };
         let all = vec![batch(2, 0), batch(1, 0), batch(2, 1), change(vec![7]), batch(2, 2), batch(1, 1)];
-        let (job, _) = close(Cursor::default(), 1, 0, group(0, all));
-        let mut b = Buf::new(job.len);
-        job.fill(&mut b);
-        let seen: Vec<_> = entries(&b).map(|(e, _)| (e.kind, e.slot, e.base)).collect();
+        let (job, _) = close(Cursor::default(), 1, 0, at(0, 0), group(all));
+        let seen: Vec<_> = job.gather(usize::MAX).1.parts.iter().map(|(e, ..)| (e.kind, e.slot, e.base)).collect();
         let want = [(1, 1, 0), (1, 2, 0), (1, 2, 1), (2, 0, 0), (1, 1, 1), (1, 2, 2)];
         assert_eq!(seen, want);
     }

@@ -5,6 +5,7 @@ use super::{
     configs::{self, Limits},
 };
 use crate::{
+    buf::Bytes,
     hash::{Map, Seed},
     protocol::{batch::Batch, error::Error, messages::*, wire::Uuid},
 };
@@ -101,11 +102,10 @@ impl Topics {
 pub struct Span {
     pub base: i64,
     pub end: i64,
-    /// The journal group that holds it, and where in the group.
-    pub group: u64,
-    pub at: u32,
-    pub len: u32,
     pub max_time: i64,
+    /// The journal group it came with. It leaves the memory together with that.
+    pub group: u64,
+    pub bytes: Bytes,
 }
 
 pub struct Producer {

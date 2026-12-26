@@ -1,5 +1,6 @@
 //! From the bytes of one request to a message the core can work with, and the header of a response.
 use super::{batch::Batch, error::Error, messages::*, wire::*};
+use crate::buf::{Buf, Bytes};
 use std::sync::Arc;
 
 macro_rules! bodies {
@@ -52,7 +53,7 @@ bodies! {
 }
 
 /// The bytes of one request, without the length in front. Shared, because records in it are still needed when the request is done.
-pub type Frame = Arc<Vec<u8>>;
+pub type Frame = Arc<Buf>;
 
 #[derive(Debug)]
 pub struct Request {
@@ -60,8 +61,9 @@ pub struct Request {
     pub version: i16,
     pub correlation: i32,
     client: Option<&'static str>,
-    // SAFETY: `body` and `client` point into the buffer of `frame`. That buffer is never changed or moved while an `Arc` to it exists, and this
-    // struct holds one. Both are private and only lent out for as long as the request itself is borrowed.
+    // SAFETY: `body` and `client` point into the buffer of `frame`. That buffer is never moved while an `Arc` to it exists, and this struct holds
+    // one. It is not changed either while the request exists: see `keep`. Both are private and only lent out for as long as the request itself is
+    // borrowed.
     body: Body<'static>,
     /// For a produce request, what the network thread found out about each batch, in the order of the request.
     pub batches: Vec<Result<Batch, Error>>,
@@ -119,11 +121,10 @@ impl Request {
         self.client.unwrap_or("")
     }
 
-    /// The same bytes, kept alive together with the frame they lie in.
+    /// The same bytes, kept alive together with the frame they lie in. The first offset of a batch is filled in later, right there, but only
+    /// when the request itself is gone.
     pub fn keep(&self, bytes: &[u8]) -> Bytes {
-        let at = bytes.as_ptr() as usize - self.frame.as_ptr() as usize;
-        assert!(at + bytes.len() <= self.frame.len());
-        Bytes { frame: self.frame.clone(), at: at as u32, len: bytes.len() as u32 }
+        Bytes::new(&self.frame, bytes.as_ptr() as usize - self.frame.as_ptr() as usize, bytes.len())
     }
 }
 
@@ -131,28 +132,6 @@ fn check(records: &Records<'_>) -> Result<Batch, Error> {
     match records {
         Records::Here(b) => Batch::check(b),
         _ => Err(Error::InvalidRecord),
-    }
-}
-
-/// A part of a buffer that stays alive as long as this does.
-#[derive(Debug, Clone)]
-pub struct Bytes {
-    frame: Frame,
-    at: u32,
-    len: u32,
-}
-
-impl std::ops::Deref for Bytes {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        &self.frame[self.at as usize..(self.at + self.len) as usize]
-    }
-}
-
-impl From<Vec<u8>> for Bytes {
-    fn from(b: Vec<u8>) -> Self {
-        Bytes { at: 0, len: b.len() as u32, frame: Arc::new(b) }
     }
 }
 

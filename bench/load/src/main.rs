@@ -23,6 +23,9 @@ const HELP: &str = "Usage: load [--server HOST:PORT] [--topic NAME] [--partition
   --warm 2     seconds at the start that do not count
   --window 5   requests of one producer that may wait for an answer";
 
+/// Bytes before the content of records repeats.
+const NOISE: usize = 4 << 20;
+
 struct Client {
     stream: TcpStream,
     buf: Vec<u8>,
@@ -80,21 +83,22 @@ fn report(what: &str, all: Vec<Seen>, size: usize, seconds: f64) {
 fn main() -> io::Result<()> {
     let (mut server, mut topic) = ("127.0.0.1:9092".to_string(), format!("load-{}", wall()));
     let names = ["partitions", "producers", "consumers", "size", "batch", "window", "rate", "seconds", "warm"];
-    let mut numbers = [8usize, 4, 0, 1024, 16, 5, 0, 10, 2];
+    let mut numbers = [8.0, 4.0, 0.0, 1024.0, 16.0, 5.0, 0.0, 10.0, 2.0];
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         let place = name.strip_prefix("--").and_then(|n| names.iter().position(|x| *x == n));
         match (name.as_str(), place, args.next()) {
             ("--server", _, Some(v)) => server = v,
             ("--topic", _, Some(v)) => topic = v,
-            (_, Some(i), Some(v)) if v.parse::<usize>().is_ok() => numbers[i] = v.parse().unwrap(),
+            (_, Some(i), Some(v)) if v.parse::<f64>().is_ok_and(|n| n >= 0.0) => numbers[i] = v.parse().unwrap(),
             _ => {
                 eprintln!("{HELP}");
                 exit(2)
             }
         }
     }
-    let [partitions, producers, consumers, size, count, window, rate, seconds, warm] = numbers;
+    let [partitions, producers, consumers, size, count, window, rate] = std::array::from_fn(|i| numbers[i] as usize);
+    let [.., seconds, warm] = numbers;
     let mut admin = Client::new(&server)?;
     let new = create_topics_request::CreatableTopic {
         name: &topic,
@@ -111,7 +115,7 @@ fn main() -> io::Result<()> {
     let stop = AtomicBool::new(false);
     let failed = AtomicUsize::new(0);
     let since = |t: Instant| t.duration_since(begin).as_micros() as u64;
-    let (from, to) = (warm as u64 * 1_000_000, (warm + seconds) as u64 * 1_000_000);
+    let (from, to) = ((warm * 1e6) as u64, ((warm + seconds) * 1e6) as u64);
     let counts = |due: u64| (from..to).contains(&due);
     let gap = if rate == 0 { 0 } else { (producers * count) as u64 * 1_000_000 / rate as u64 };
     let (topic, server) = (topic.as_str(), server.as_str());
@@ -189,9 +193,9 @@ fn main() -> io::Result<()> {
                         }
                         Ok((all, bad))
                     });
-                    // Bytes that do not compress.
+                    // Every record is a different piece of this. The bytes do not compress, neither here nor in whatever stores the disk.
                     let mut x = 0x9e37_79b9_7f4a_7c15u64 + n as u64;
-                    let mut value: Vec<u8> = (0..size)
+                    let noise: Vec<u8> = (0..NOISE + size)
                         .map(|_| {
                             x ^= x << 13;
                             x ^= x >> 7;
@@ -199,6 +203,7 @@ fn main() -> io::Result<()> {
                             x as u8
                         })
                         .collect();
+                    let (mut at, mut head) = (0, vec![0; size]);
                     let first = gap * n as u64 / producers as u64;
                     for i in 0.. {
                         let mut due = since(Instant::now());
@@ -213,9 +218,16 @@ fn main() -> io::Result<()> {
                         if gap > 0 && tx.send(due).is_err() {
                             break;
                         }
-                        value[..8.min(size)].copy_from_slice(&due.to_be_bytes()[..8.min(size)]);
                         let time = wall();
-                        let records = batch::build(&vec![(time, &b""[..], &value[..]); count], -1, -1, -1);
+                        let mut values = (0..count).map(|_| {
+                            at = (at + size) % NOISE;
+                            (time, &b""[..], &noise[at..at + size])
+                        });
+                        // The first one says when its batch was due.
+                        head.copy_from_slice(values.next().unwrap().2);
+                        head[..8.min(size)].copy_from_slice(&due.to_be_bytes()[..8.min(size)]);
+                        let all: Vec<_> = std::iter::once((time, &b""[..], &head[..])).chain(values).collect();
+                        let records = batch::build(&all, -1, -1, -1);
                         let index = ((n as u64 + i * producers as u64) % partitions as u64) as i32;
                         let topic_data = vec![produce_request::TopicProduceData {
                             name: topic,
@@ -247,9 +259,9 @@ fn main() -> io::Result<()> {
         let got: io::Result<Vec<Seen>> = consumers.into_iter().map(|c| c.join().unwrap()).collect();
         (sent, got)
     });
-    report("produce", sent?, size, seconds as f64);
+    report("produce", sent?, size, seconds);
     if consumers > 0 {
-        report("consume", got?, size, seconds as f64);
+        report("consume", got?, size, seconds);
     }
     match failed.into_inner() {
         0 => Ok(()),

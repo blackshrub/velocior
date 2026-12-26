@@ -13,8 +13,9 @@ Usage: stream-engine [options]
   --data FOLDER         where the data goes (./data)
   --confirm WHEN        when a record counts as stored (disk)
                         disk: once it is on disk, so that it survives a power cut
-                        system: once the system has it, as in Kafka. It is on disk a moment later
-  --threads NUMBER      threads for connections (half the processors, at most 8)
+                        system: once the system has it, as in Kafka. The disk has it a moment later,
+                        or some seconds later while it cannot keep up
+  --threads NUMBER      threads for connections (as many as processors, at most 8)
   --version, --help";
 
 fn main() {
@@ -23,7 +24,7 @@ fn main() {
     let mut options = server::Options {
         listen: SocketAddr::from(([0, 0, 0, 0], 9092)),
         data: PathBuf::from("data"),
-        threads: (cores / 2).clamp(1, 8),
+        threads: cores.min(8),
         memory: 256 << 20,
         durable: true,
         settings: Settings { seed: random(), ..Default::default() },
