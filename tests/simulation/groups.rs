@@ -47,6 +47,8 @@ struct Member {
     doubt: bool,
     /// Another one with the same name wanted to take its place.
     replaced: bool,
+    /// It has asked once more to join, on a new connection. The older question may still be on its way, and then it takes its own place.
+    twice: bool,
     /// What it reads.
     part: Vec<(String, i32)>,
 }
@@ -267,6 +269,7 @@ impl Groups {
             kept: None,
             doubt: false,
             replaced: false,
+            twice: false,
             part: Vec::new(),
         });
     }
@@ -284,9 +287,14 @@ impl Groups {
                 if w.random.below(50) == 0 {
                     // Its connection breaks, and it has to ask again. The server may have a new member now that nobody knows.
                     let m = &mut self.members[i];
-                    m.state = State::Out;
-                    self.asked.remove(&m.waits.take().unwrap());
+                    (m.state, m.twice) = (State::Out, true);
+                    let number = m.waits.take().unwrap();
+                    self.asked.remove(&number);
                     self.ghosts.push((m.group, w.now.steady + 60_000));
+                    trace!("member {} of group {} breaks off request {number}", m.number, m.group);
+                    if w.random.below(3) > 0 {
+                        w.break_off(number);
+                    }
                 }
             }
             State::Stable => match w.random.below(100) {
@@ -792,7 +800,8 @@ impl Groups {
         if error == Error::FencedInstanceId.code() {
             let m = self.members.swap_remove(i);
             let other = self.members.iter().any(|x| x.instance == m.instance);
-            assert!(m.instance.is_some() && (other || !m.id.is_empty()), "nobody took the place of {:?}", m.instance);
+            let known = other || m.twice || !m.id.is_empty();
+            assert!(m.instance.is_some() && known, "nobody took the place of {:?}", m.instance);
             return;
         }
         let known = [Error::UnknownMember.code(), Error::IllegalGeneration.code()];
@@ -1067,6 +1076,11 @@ impl Groups {
         let number = w.send(&ListGroupsRequest::default(), 5);
         let bytes = c.wait(w, number).unwrap();
         let r: ListGroupsResponse = read(&bytes, 5);
-        assert!(r.groups.is_empty(), "there are still groups: {:?}", r.groups);
+        if let Some(g) = r.groups.first() {
+            let groups = vec![g.group_id];
+            let number = w.send(&DescribeGroupsRequest { groups, ..Default::default() }, 5);
+            let bytes = c.wait(w, number).unwrap();
+            panic!("there is still a group: {:?}", read::<DescribeGroupsResponse>(&bytes, 5).groups);
+        }
     }
 }

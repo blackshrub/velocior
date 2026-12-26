@@ -5,25 +5,29 @@
 mod change;
 pub mod configs;
 mod data;
+pub mod directory;
 mod groups;
 mod producers;
 mod topics;
-mod turns;
 
 use crate::{
     archive::{Archive, Row, Snapshot},
     buf::Bytes,
+    front::Front,
     hash::{Map, Random, Seed},
     journal::{self, BATCH, CHANGE, End, Entry, Hand, Journal, Kept, Shape},
     protocol::{
         batch::Batch,
+        error::Error,
         messages::*,
         request::{Body, Request, respond},
-        wire::{Malformed, Message, Reader, Uuid, Writer},
+        wire::{Malformed, Message, Reader, Writer},
     },
+    turns::Turns,
 };
 use change::Change;
-pub use data::{Fetched, Listed};
+pub use data::Fetched;
+use directory::Directory;
 use producers::{Producer, Producers};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -31,11 +35,11 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicI64, Ordering::SeqCst},
     },
 };
+pub use topics::allowed;
 use topics::{Part, Span, Topics};
-use turns::{Tag, Turns};
 
 /// A producer that was silent for this many milliseconds is forgotten.
 const FORGET: i64 = 86_400_000;
@@ -109,6 +113,11 @@ impl Settings {
         self.chunk as usize - journal::length(1, 0)
     }
 
+    /// For everything that hashes what comes from outside. Whoever knew it could choose names that make the server slow.
+    pub fn hashes(&self) -> Seed {
+        Seed(Random(!self.run).draw())
+    }
+
     pub fn shape(&self) -> Shape {
         Shape {
             durable: self.durable,
@@ -117,7 +126,7 @@ impl Settings {
             lanes: self.lanes,
             flights: self.flights,
             write: self.write,
-            span: self.span,
+            span: if self.durable { self.span } else { u64::MAX },
             cache: self.cache,
             cells: 1,
         }
@@ -143,46 +152,39 @@ pub struct Address {
     pub place: u32,
     /// No other connection ever has the same number, on no thread.
     pub connection: u64,
+    /// Where the client runs. Everybody there shares one place in the order of who comes next.
+    pub host: u64,
     pub order: u64,
     pub piece: u32,
 }
 
-/// A machine that clients run on. All its connections share one.
-#[derive(Debug, Default)]
-pub struct Host {
-    /// No other one has the same number.
-    id: u64,
-    tag: Tag,
-    /// The tag of its connection that had the last turn.
-    clock: Tag,
-}
-
-impl Host {
-    pub fn new(id: u64) -> Host {
-        Host { id, ..Default::default() }
-    }
-}
-
 /// The two ends of a connection.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Peer {
-    host: Arc<Host>,
     /// The address of the client, and the one it reached the server at.
     address: String,
-    reached_at: (String, i32),
-    /// The connection has ended, and nobody waits for answers any more.
-    gone: AtomicBool,
-    tag: Tag,
+    pub reached_at: (String, i32),
+    /// When the connection ended. From then on nobody waits for answers.
+    end: AtomicI64,
 }
 
 impl Peer {
-    pub fn new(host: Arc<Host>, address: String, reached_at: (String, i32)) -> Peer {
-        Peer { host, address, reached_at, ..Default::default() }
+    pub fn new(address: String, reached_at: (String, i32)) -> Peer {
+        Peer { address, reached_at, end: AtomicI64::new(i64::MAX) }
     }
 
-    /// Has to come before the event of the same name.
-    pub fn is_gone(&self) {
-        self.gone.store(true, SeqCst);
+    /// The connection has ended. Has to be known here before the core hears of it.
+    pub fn hang_up(&self, now: Now) {
+        self.end.store(now.steady, SeqCst);
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.end.load(SeqCst) < i64::MAX
+    }
+
+    /// The last moment until now at which somebody was there.
+    fn last_seen(&self, now: i64) -> i64 {
+        self.end.load(SeqCst).min(now)
     }
 }
 
@@ -217,10 +219,34 @@ impl Call {
     }
 }
 
-/// Nearly all events are calls, so to put these somewhere else would only cost time.
+/// One batch for a partition.
+pub struct Append {
+    pub to: Address,
+    pub slot: u64,
+    /// The server sets the time of its records.
+    pub stamp: bool,
+    pub batch: Batch,
+    /// Nobody else has these bytes, so what the server decides about the batch is written right there.
+    pub bytes: Bytes,
+}
+
+/// What a request needs the core for.
+pub enum Ask {
+    /// Everything.
+    Call(Box<Call>),
+    /// To find offsets by time. Each has the place of the partition in the request, its slot, and the time.
+    Find(Vec<(u32, u64, i64)>),
+    /// To delete all records before an offset, although they are not old yet. Place, slot and offset.
+    Cut(Vec<(u32, u64, i64)>),
+    /// To create topics, because somebody asked for them.
+    Make(Vec<Box<str>>),
+}
+
+/// Nearly all events are batches, so to put these somewhere else would only cost time.
 #[allow(clippy::large_enum_variant)]
 pub enum Event {
-    Call(Call),
+    Append(Append),
+    Ask(Address, Ask),
     /// A connection has ended.
     Gone(u64),
     /// A journal write is done.
@@ -231,16 +257,41 @@ pub enum Event {
     Expired(Vec<(u64, i64)>),
 }
 
+type Outside = dyn FnOnce(&Archive) -> io::Result<Answer> + Send;
+
 pub enum Answer {
     Bytes(Vec<u8>),
     /// To write it down takes time, so that happens outside too.
     Later(Box<dyn FnOnce() -> Vec<u8> + Send>),
+    /// It takes so long that nobody else should have to wait for it, or it needs old records.
+    Outside(Box<Outside>),
     Fetched(Box<Fetched>),
-    Listed(Box<Listed>),
     /// The producer asked for no answer.
     Nothing,
     /// The connection has to end.
     Close,
+    /// These are parts of an answer, and the front knows the rest: about a batch, about what `Ask::Find` and `Ask::Cut` say, and how many topics
+    /// were looked at.
+    Stored(Result<Stored, Error>),
+    Found(Vec<(u32, Result<Found, Error>)>),
+    Cut(Vec<(u32, Result<i64, Error>)>),
+    Made(usize),
+}
+
+/// A batch is stored: its first offset, the time of its records if the server set it, and the first offset the partition still has.
+#[derive(Debug, Clone, Copy)]
+pub struct Stored {
+    pub base: i64,
+    pub time: i64,
+    pub start: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Found {
+    /// An offset and its time, as far as the records in memory tell.
+    pub at: Option<(i64, i64)>,
+    /// Older records may hold a better answer: the slot, its first offset, and the time to look for.
+    pub older: Option<(u64, i64, i64)>,
 }
 
 impl Answer {
@@ -250,9 +301,20 @@ impl Answer {
             Answer::Bytes(b) => Some(b),
             Answer::Later(f) => Some(f()),
             Answer::Fetched(f) => Some(f.bytes()),
-            Answer::Listed(l) => Some(l.encode()),
-            Answer::Nothing | Answer::Close => None,
+            _ => None,
         }
+    }
+
+    /// Does what takes a while.
+    pub fn outside(self, archive: &Archive) -> io::Result<Answer> {
+        Ok(match self {
+            Answer::Outside(f) => f(archive)?,
+            Answer::Fetched(mut f) => {
+                f.fill(archive)?;
+                Answer::Fetched(f)
+            }
+            other => other,
+        })
     }
 }
 
@@ -266,7 +328,7 @@ pub struct Reply {
 pub struct Out {
     pub replies: Vec<Reply>,
     /// Answers that need records from a segment first.
-    pub cold: Vec<Reply>,
+    pub slow: Vec<Reply>,
     pub clean: Option<Clean>,
     /// Memory that is not needed any more. To give it back takes time, so that happens outside too.
     pub freed: Vec<Bytes>,
@@ -330,12 +392,14 @@ struct Log {
 }
 
 pub struct Core {
-    settings: Settings,
+    settings: Arc<Settings>,
     /// Where changes go. It belongs to whoever runs the core at the moment.
     hand: Hand,
     now: Now,
     random: Random,
     topics: Topics,
+    /// What the others know about topics.
+    directory: Arc<Directory>,
     /// By slot. A slot is one partition, for as long as the data directory exists, and the next one gets this number.
     parts: Map<u64, Box<Part>>,
     slots: u64,
@@ -346,9 +410,11 @@ pub struct Core {
     log: Log,
     /// Answers that wait until the journal has reached an entry. The second number keeps those for the same entry in order.
     held: BTreeMap<(u64, u64), Held>,
-    /// Calls that wait for their turn: those with records, which also wait while too much is on its way to the disk, and all others.
-    records: Turns,
-    others: Turns,
+    /// The same for batches. Their entries only grow, so this needs no sorting.
+    stored: VecDeque<(u64, Address, Stored)>,
+    /// What waits for its turn: batches, which also wait while too much is on its way to the disk, and all others.
+    records: Turns<Append>,
+    others: Turns<(Address, Ask)>,
     /// The work done in this round, and whether there is more to do at once.
     spent: u64,
     busy: bool,
@@ -365,11 +431,12 @@ pub struct Core {
 
 impl Core {
     pub fn new(settings: Settings, journal: Arc<Journal>) -> Core {
-        let seed = Seed(settings.seed);
+        let seed = settings.hashes();
         Core {
             now: Now::default(),
             random: Random(settings.seed),
             topics: Topics::new(seed),
+            directory: Arc::new(Directory::new(seed)),
             parts: Map::with_hasher(seed),
             slots: 0,
             producers: Producers::new(seed, settings.most_producers),
@@ -378,8 +445,9 @@ impl Core {
             log: Log::default(),
             hand: Hand::new(journal),
             held: BTreeMap::new(),
-            records: Turns::new(0),
-            others: Turns::new(1),
+            stored: VecDeque::new(),
+            records: Turns::new(seed),
+            others: Turns::new(seed),
             spent: 0,
             busy: false,
             old: VecDeque::new(),
@@ -388,8 +456,13 @@ impl Core {
             timers: BTreeMap::new(),
             counter: 0,
             ids: (0, 0),
-            settings,
+            settings: Arc::new(settings),
         }
+    }
+
+    /// The part of the server that one thread has for itself. It asks the core questions that are at most `piece` work.
+    pub fn front(&self, piece: usize) -> Front {
+        Front::new(self.settings.clone(), self.directory.clone(), piece)
     }
 
     // ---- Starting: the state after the last segment, then the journal, group by group.
@@ -411,19 +484,12 @@ impl Core {
         let mut w = Writer::default();
         let old = self.now.wall - FORGET;
         Change::Slots { next: self.slots }.write(&mut w);
-        for t in self.topics.sorted() {
-            let configs = t.configs.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
-            let mut runs = t.slots.chunk_by(|a, b| a + 1 == *b);
-            let first = runs.next().unwrap_or(&[]);
-            Change::NewTopic {
-                id: t.id,
-                name: &t.name,
-                first: first.first().copied().unwrap_or(0),
-                count: first.len() as u32,
-                configs,
-            }
-            .write(&mut w);
-            runs.for_each(|r| Change::MorePartitions { id: t.id, first: r[0], count: r.len() as u32 }.write(&mut w));
+        for (t, configs) in self.topics.sorted() {
+            let configs = configs.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
+            let mut runs = t.runs();
+            let (first, count) = runs.next().unwrap();
+            Change::NewTopic { id: t.id, name: &t.name, first, count, configs }.write(&mut w);
+            runs.for_each(|(first, count)| Change::MorePartitions { id: t.id, first, count }.write(&mut w));
         }
         let mut table = Vec::new();
         let mut parts: Vec<_> = self.parts.iter_mut().map(|(slot, p)| (*slot, p)).collect();
@@ -460,6 +526,7 @@ impl Core {
     pub fn ready(&mut self, now: Now) {
         self.now = now;
         self.log.chunk = self.hand.journal.chunk();
+        self.topics.publish(u64::MAX, &self.directory);
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
     }
@@ -481,11 +548,19 @@ impl Core {
     pub fn handle(&mut self, now: Now, event: Event, out: &mut Out) {
         self.now = now;
         match event {
-            Event::Call(call) => {
-                let records = matches!(call.request.body(), Body::Produce(_));
-                let full = self.spent >= self.settings.slice || records && self.stuck();
-                let turns = if records { &mut self.records } else { &mut self.others };
-                if full || !turns.is_empty() { turns.push(call) } else { self.call(call, out) }
+            Event::Append(a) => {
+                if self.spent >= self.settings.slice || self.stuck() || !self.records.is_empty() {
+                    self.records.push(a.to.host, a.to.connection, a)
+                } else {
+                    self.take_batch(a, out)
+                }
+            }
+            Event::Ask(from, ask) => {
+                if self.spent >= self.settings.slice || !self.others.is_empty() {
+                    self.others.push(from.host, from.connection, (from, ask))
+                } else {
+                    self.ask(from, ask, out)
+                }
             }
             Event::Gone(connection) => {
                 // Nobody waits for it any more, but the requests behind it do.
@@ -540,7 +615,7 @@ impl Core {
         self.spent = 0;
     }
 
-    /// Works on the calls that wait, at least on one. Both kinds get the same share of the time.
+    /// Works on what waits, at least on one thing. Both kinds get the same share of the time.
     fn take_turns(&mut self, out: &mut Out) {
         let mut done = [0; 2];
         loop {
@@ -548,17 +623,20 @@ impl Core {
             if ready == [false; 2] || self.spent >= self.settings.slice && done != [0; 2] {
                 return;
             }
-            let records = ready[0] && (!ready[1] || done[0] <= done[1]);
-            let call = if records { self.records.next() } else { self.others.next() }.unwrap();
-            let (before, bytes) = (self.spent, if records { call.request.size() as u64 } else { 0 });
-            self.call(call, out);
-            // A disk takes about as long for these bytes as one step of work.
-            let cost = self.spent - before + bytes / 256;
-            done[!records as usize] += cost;
-            if records {
+            let before = self.spent;
+            if ready[0] && (!ready[1] || done[0] <= done[1]) {
+                let a = self.records.next().unwrap();
+                let bytes = a.bytes.len() as u64;
+                self.take_batch(a, out);
+                // A disk takes about as long for these bytes as one step of work.
+                let cost = self.spent - before + bytes / 256;
                 self.records.charge(cost);
+                done[0] += cost;
             } else {
-                self.others.charge(cost);
+                let (from, ask) = self.others.next().unwrap();
+                self.ask(from, ask, out);
+                self.others.charge(self.spent - before);
+                done[1] += self.spent - before;
             }
         }
     }
@@ -566,6 +644,12 @@ impl Core {
     /// There is more to do: `finish` wants to run again as soon as the results of this round are out.
     pub fn busy(&self) -> bool {
         self.busy
+    }
+
+    /// Whether everything is begun that was asked. For tests.
+    #[doc(hidden)]
+    pub fn is_idle(&self) -> bool {
+        self.records.is_empty() && self.others.is_empty()
     }
 
     /// Fails if parts of the state do not fit together. For tests.
@@ -600,26 +684,36 @@ impl Core {
         at
     }
 
+    fn ask(&mut self, from: Address, ask: Ask, out: &mut Out) {
+        self.spent += EVENT;
+        match ask {
+            Ask::Call(call) => self.call(*call, out),
+            Ask::Find(all) => {
+                self.spent += all.len() as u64;
+                let found = all.into_iter().map(|(place, slot, time)| (place, self.find(slot, time))).collect();
+                self.reply(from, Answer::Found(found), out)
+            }
+            Ask::Cut(all) => {
+                self.spent += EVENT * all.len() as u64;
+                let starts = all.into_iter().map(|(place, slot, offset)| (place, self.cut(slot, offset))).collect();
+                self.reply_after(self.log.added, from, Answer::Cut(starts), out)
+            }
+            Ask::Make(names) => {
+                self.spent += 10 * EVENT * names.len() as u64;
+                self.make(from, &names, out)
+            }
+        }
+    }
+
     fn call(&mut self, call: Call, out: &mut Out) {
-        self.spent += EVENT + call.request.work() as u64;
+        self.spent += call.request.work() as u64;
         match call.request.body() {
-            Body::Produce(r) => self.produce(&call, r, out),
             // What it changes has to fit into a chunk.
             _ if call.request.len() > self.settings.batch() / 2 => self.reply(call.from, Answer::Close, out),
             Body::Fetch(_) => self.fetch(call, out),
-            Body::ListOffsets(r) => self.list_offsets(&call, r, out),
-            Body::Metadata(r) => self.metadata(&call, r, out),
-            Body::ApiVersions(_) => {
-                let answer = answer(&call, &api_versions(0));
-                self.reply(call.from, answer, out)
-            }
-            Body::FindCoordinator(r) => self.find_coordinator(&call, r, out),
-            Body::DescribeCluster(_) => self.describe_cluster(&call, out),
             Body::CreateTopics(r) => self.create_topics(&call, r, out),
             Body::DeleteTopics(r) => self.delete_topics(&call, r, out),
             Body::CreatePartitions(r) => self.create_partitions(&call, r, out),
-            Body::DeleteRecords(r) => self.delete_records(&call, r, out),
-            Body::DescribeConfigs(r) => self.describe_configs(&call, r, out),
             Body::AlterConfigs(r) => self.alter_configs(&call, r, out),
             Body::IncrementalAlterConfigs(r) => self.change_configs(&call, r, out),
             Body::InitProducerId(r) => self.init_producer(&call, r, out),
@@ -633,6 +727,14 @@ impl Core {
             Body::ListGroups(r) => self.list_groups(&call, r, out),
             Body::DescribeGroups(r) => self.describe_groups(&call, r, out),
             Body::DeleteGroups(r) => self.delete_groups(&call, r, out),
+            Body::Produce(_)
+            | Body::ListOffsets(_)
+            | Body::DeleteRecords(_)
+            | Body::Metadata(_)
+            | Body::ApiVersions(_)
+            | Body::FindCoordinator(_)
+            | Body::DescribeCluster(_)
+            | Body::DescribeConfigs(_) => unreachable!("the front takes care of these"),
         }
     }
 
@@ -659,20 +761,20 @@ impl Core {
     /// Looks for records that are older than their topic allows.
     fn check(&mut self, out: &mut Out) {
         self.timer(self.settings.check, Timer::Check);
-        let (mut checks, mut gone, mut starts) = (Vec::new(), Vec::new(), Map::with_hasher(Seed(self.settings.seed)));
-        for t in self.topics.sorted().into_iter().filter(|t| t.limits.delete) {
+        let (mut checks, mut gone, mut starts) = (Vec::new(), Vec::new(), Map::with_hasher(self.settings.hashes()));
+        for (t, _) in self.topics.sorted().into_iter().filter(|t| t.0.limits.delete) {
             let time = if t.limits.retention_ms < 0 { i64::MIN } else { self.now.wall - t.limits.retention_ms };
-            for slot in &t.slots {
-                let Some(p) = self.parts.get(slot) else { continue };
+            for slot in t.slots() {
+                let Some(p) = self.parts.get(&slot) else { continue };
                 let bytes = if t.limits.retention_bytes < 0 { -1 } else { p.bytes - t.limits.retention_bytes };
                 if p.recent.front().map_or(p.durable, |s| s.base) > p.start {
-                    checks.push((*slot, time, bytes));
+                    checks.push((slot, time, bytes));
                 } else {
                     // Everything it has is still in memory.
                     let old = p.recent.iter().take_while(|s| s.max_time < time).last().map_or(0, |s| s.end);
                     let many = if bytes > 0 { p.newest(t.limits.retention_bytes) } else { 0 };
                     if old.max(many) > p.start {
-                        gone.push((*slot, old.max(many)));
+                        gone.push((slot, old.max(many)));
                     }
                 }
             }
@@ -681,6 +783,8 @@ impl Core {
             self.change(&Change::Start { slot, offset });
         }
         starts.extend(self.parts.iter().map(|(slot, p)| (*slot, p.start)));
+        // A partition can appear in a free slot before the segments are looked at.
+        starts.extend(self.topics.free().map(|slot| (slot, 0)));
         // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
         let clean = Clean { checks, starts, known: self.slots };
         if self.log.durable == self.log.added {
@@ -749,23 +853,23 @@ impl Core {
         match change {
             Change::NewTopic { id, name, first, count, configs } => {
                 let own = configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect();
-                self.topics.add(*id, name, own);
-                self.add_parts(*id, *first, *count);
-                self.topics.changed(*id, entry);
+                self.topics.add(*id, name, own, (*first, *count), entry);
+                self.add_parts(*first, *count);
             }
             Change::MorePartitions { id, first, count } => {
-                self.add_parts(*id, *first, *count);
-                self.topics.changed(*id, entry);
+                if self.topics.grow(*id, (*first, *count), entry) {
+                    self.add_parts(*first, *count);
+                }
             }
             Change::NoTopic { id } => {
-                for slot in self.topics.remove(*id, entry) {
-                    self.parts.remove(&slot);
+                if let Some(topic) = self.topics.remove(*id, entry) {
+                    topic.slots().for_each(|slot| drop(self.parts.remove(&slot)));
                 }
                 self.forget_topic(*id);
             }
             Change::Configs { id, configs } => {
-                self.topics.configure(*id, configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect());
-                self.topics.changed(*id, entry);
+                let own = configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect();
+                self.topics.configure(*id, own, entry);
             }
             Change::Start { slot, offset } => {
                 if let Some(p) = self.part(*slot) {
@@ -788,14 +892,10 @@ impl Core {
         self.parts.get_mut(&slot).map(|p| &mut **p)
     }
 
-    fn add_parts(&mut self, id: Uuid, first: u64, count: u32) {
+    fn add_parts(&mut self, first: u64, count: u32) {
         let end = first + count as u64;
         self.slots = self.slots.max(end);
-        for slot in first..end {
-            if self.topics.grow(id, slot) {
-                self.parts.insert(slot, Box::new(Part::new()));
-            }
-        }
+        self.parts.extend((first..end).map(|slot| (slot, Box::new(Part::new()))));
     }
 
     // ---- What is on disk.
@@ -820,7 +920,12 @@ impl Core {
                 }
             }
         }
+        // Before anybody hears that a topic exists, everybody can know it.
+        self.topics.publish(self.log.durable, &self.directory);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
+        while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {
+            out.replies.push(Reply { to, answer: Answer::Stored(Ok(stored)) });
+        }
         while let Some(e) = self.held.first_entry().filter(|e| e.key().0 <= self.log.durable) {
             match e.remove() {
                 Held::Reply(r) => out.replies.push(r),

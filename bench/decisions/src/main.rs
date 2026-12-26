@@ -1,50 +1,58 @@
-//! What a decision costs: the core alone on one processor, without sockets, disk or other threads.
+//! What a request costs: the front and the core on one processor, without sockets, disk or other threads.
 //!
-//! Everything that happens outside of the core in the real server also happens outside of the measured time here.
+//! The two are measured one by one, because every network thread has a front of its own, and all share the core.
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use stream_engine::{
     buf::Buf,
-    core::{Address, Call, Core, Event, Host, Now, Out, Peer, Settings},
+    core::{Address, Answer, Core, Event, Now, Out, Peer, Settings},
+    front::{Front, State},
     journal::{self, Hand, Journal, Mark, Next, Place},
+    memory::Memory,
     protocol::{batch, messages::*, request, request::Request, wire::Message, wire::Records},
 };
 
 #[global_allocator]
-static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static MEMORY: Memory = Memory;
 
 const CLIENTS: usize = 256;
 
 struct Bench {
     core: Core,
+    front: Front,
     journal: Arc<Journal>,
     hand: Hand,
     out: Out,
-    peers: Vec<Arc<Peer>>,
+    peer: Arc<Peer>,
+    /// The requests that wait for the core, by number.
+    open: Vec<(u64, State)>,
     asked: u64,
-    spent: Duration,
+    /// The time in the front and in the core.
+    spent: [Duration; 2],
     events: Vec<Event>,
     begin: Instant,
 }
 
 impl Bench {
     fn new(partitions: i32) -> Bench {
-        let host = Arc::new(Host::new(1));
-        let peer = |_| Arc::new(Peer::new(host.clone(), "/client".into(), ("server".into(), 9092)));
         let settings = Settings { most_partitions: 2_000_000, ..Default::default() };
         let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::default()));
-        let first = journal::begin(Place { chunk: 1, ..Default::default() }, 0, 1, 1, &Mark::default());
+        let run = Mark { run: 1, counts: vec![0], ..Default::default() };
+        let first = journal::begin(Place { chunk: 1, ..Default::default() }, 0, &run, &Mark::default());
         journal.start(first.gather(4096).1);
+        let core = Core::new(settings, journal.clone());
         let mut b = Bench {
-            core: Core::new(settings, journal.clone()),
+            front: core.front(1000),
+            core,
             hand: Hand::new(journal.clone()),
             journal,
             out: Out::default(),
-            peers: (0..CLIENTS).map(peer).collect(),
+            peer: Arc::new(Peer::new("/client".into(), ("server".into(), 9092))),
+            open: Vec::new(),
             asked: 0,
-            spent: Duration::ZERO,
+            spent: Default::default(),
             events: Vec::new(),
             begin: Instant::now(),
         };
@@ -61,7 +69,7 @@ impl Bench {
             b.round();
         }
         while b.round() {}
-        b.spent = Duration::ZERO;
+        b.spent = Default::default();
         b
     }
 
@@ -72,15 +80,22 @@ impl Bench {
 
     fn ask<'a>(&mut self, client: usize, message: &impl Message<'a>, version: i16) {
         let bytes = request::ask(message, version, 1, "bench");
-        let request = Request::read(Arc::new(Buf::copy(&bytes[4..]))).unwrap();
+        let frame = Arc::new(Buf::copy(&bytes[4..]));
         let from = Address { connection: client as u64, order: self.asked, ..Default::default() };
+        (self.front.now, self.front.spent) = (self.now(), 0);
+        let begin = Instant::now();
+        let state = self.front.begin(from, &self.peer, Request::read(frame).unwrap());
+        self.spent[0] += begin.elapsed();
+        if !matches!(state, State::Ready(_)) {
+            self.open.push((self.asked, state));
+        }
         self.asked += 1;
-        self.events.push(Event::Call(Call { from, peer: self.peers[client].clone(), request }));
     }
 
     /// Hands over what there is, as a network thread does. Returns whether something came out of it.
     fn round(&mut self) -> bool {
-        let events = std::mem::take(&mut self.events);
+        let mut events = std::mem::take(&mut self.events);
+        events.append(&mut self.front.events);
         let begin = Instant::now();
         let now = self.now();
         self.core.with(&mut self.hand, |core| {
@@ -89,9 +104,17 @@ impl Bench {
             }
             core.finish(now, &mut self.out);
         });
-        self.spent += begin.elapsed();
+        self.spent[1] += begin.elapsed();
         self.hand.submit();
         let out = std::mem::take(&mut self.out);
+        let more = !out.replies.is_empty();
+        let begin = Instant::now();
+        for r in out.replies {
+            let i = self.open.binary_search_by_key(&r.to.order, |o| o.0).unwrap();
+            self.front.go_on(&mut self.open[i].1, r.to, r.answer);
+        }
+        self.open.retain(|o| !matches!(o.1, State::Ready(Answer::Bytes(_))));
+        self.spent[0] += begin.elapsed();
         while let Some(job) = self.journal.take(now.wall) {
             self.events.push(Event::Written(self.journal.done(job.gather(4096).1)));
         }
@@ -100,7 +123,7 @@ impl Bench {
             Next::Ask(chunk, _) => self.events.push(Event::End(chunk)),
             Next::Settle(jobs) => self.journal.settled(jobs.last().unwrap().chunk),
         }
-        !out.replies.is_empty() || !self.events.is_empty() || self.core.busy()
+        more || !self.events.is_empty() || self.core.busy()
     }
 }
 
@@ -109,7 +132,9 @@ const PER_TOPIC: i32 = 1000;
 
 fn main() {
     let records = batch::build(&[(1_700_000_000_000, b"", &[7; 100])], -1, -1, -1);
-    println!("nanoseconds of the core for each request, by partitions and by requests that come at the same time");
+    println!(
+        "nanoseconds in the front and in the core for each request, by partitions and by requests at the same time"
+    );
     for partitions in [1, 1000, 100_000, 1_000_000] {
         for together in [1, 16, 256] {
             let mut b = Bench::new(partitions);
@@ -131,8 +156,9 @@ fn main() {
                 }
             }
             while b.round() {}
-            line += &format!("  produce {:>5.0}", b.spent.as_nanos() as f64 / count as f64);
-            b.spent = Duration::ZERO;
+            let each = |spent: [Duration; 2]| spent.map(|s| s.as_nanos() as usize / count);
+            line += &format!("  produce {:>5?}", each(b.spent));
+            b.spent = Default::default();
             for i in 0..count {
                 let ask = HeartbeatRequest { group_id: "nobody", member_id: "nobody", ..Default::default() };
                 b.ask(i % CLIENTS, &ask, 3);
@@ -140,7 +166,7 @@ fn main() {
                     b.round();
                 }
             }
-            line += &format!("  heartbeat {:>5.0}", b.spent.as_nanos() as f64 / count as f64);
+            line += &format!("  heartbeat {:>5?}", each(b.spent));
             println!("{line}");
         }
     }

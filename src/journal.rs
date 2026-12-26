@@ -64,7 +64,11 @@ pub struct Entry {
 
 impl Entry {
     fn cell(&self, cells: u64) -> u32 {
-        if self.kind == BATCH { (self.slot % cells) as u32 } else { self.slot as u32 }
+        match self.kind {
+            BATCH if cells == 1 => 0,
+            BATCH => (self.slot % cells) as u32,
+            _ => self.slot as u32,
+        }
     }
 }
 
@@ -72,6 +76,8 @@ impl Entry {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Mark {
     pub run: u64,
+    /// The `span` of this run, see `Shape`. Later runs may have another one.
+    pub span: u64,
     pub counts: Vec<u64>,
 }
 
@@ -117,6 +123,8 @@ pub struct Job {
     cells: u64,
     head: Vec<u8>,
     changes: Vec<(Entry, Bytes)>,
+    /// How they lie on the disk: a partition, a number, and which change that is.
+    places: Vec<((u64, u64), u32)>,
 }
 
 /// A group on disk, as it stays in memory.
@@ -136,9 +144,18 @@ pub struct Kept {
 }
 
 impl Kept {
-    fn new(place: Place, len: usize, time: i64, run: u64, parts: Vec<(Entry, u32, Bytes)>, cells: u64) -> Kept {
+    /// `order` has all parts, probably by cell and number already.
+    fn new(
+        place: Place,
+        len: usize,
+        time: i64,
+        run: u64,
+        parts: Vec<(Entry, u32, Bytes)>,
+        mut order: Vec<u32>,
+        cells: u64,
+    ) -> Kept {
         let key = |i: &u32| (parts[*i as usize].0.cell(cells), parts[*i as usize].0.number);
-        let mut order: Vec<u32> = (0..parts.len() as u32).filter(|i| parts[*i as usize].0.kind != RUN).collect();
+        order.retain(|i| parts[*i as usize].0.kind != RUN);
         order.sort_unstable_by_key(key);
         let (mut each, mut at) = (Vec::new(), 0);
         for c in order.chunk_by(|a, b| key(a).0 == key(b).0) {
@@ -146,6 +163,14 @@ impl Kept {
             at += c.len() as u32;
         }
         Kept { place, len, time, run, seq: 0, parts, order, cells: each }
+    }
+
+    /// If a run begins with this group: how that run begins, and how far the one before it had come.
+    pub fn begins(&self) -> Result<Option<[Mark; 2]>, Malformed> {
+        // Only the server itself writes to the start of a file, so no record can pretend to be that.
+        let start = (self.place.lane, self.place.pos) == (0, 0);
+        let first = self.parts.first().filter(|p| start && p.0.kind == RUN);
+        first.map(|p| beginning(self.run, &p.2)).transpose()
     }
 
     /// The cells with changes in this group, and where their changes are. See `change`.
@@ -167,9 +192,12 @@ pub fn length(entries: usize, payload: usize) -> usize {
 /// Finishes a group: the write that brings it to the disk.
 fn close(run: u64, cells: u64, time: i64, place: Place, group: Group) -> Job {
     let len = group.size();
-    let mut changes = group.changes;
-    // The batches of a partition lie next to each other, so that they can later be read in one go.
-    changes.sort_unstable_by_key(|(e, _)| (e.kind, e.slot, e.number));
+    let changes = group.changes;
+    // The batches of a partition lie next to each other, so that they can later be read in one go. Only their numbers are sorted, because
+    // moving the changes themselves takes several times as long.
+    let key = |e: &Entry| ((e.kind as u64) << 56 | e.slot, e.number);
+    let mut places: Vec<_> = changes.iter().map(|c| key(&c.0)).zip(0..).collect();
+    places.sort_unstable();
     let mut h = Vec::with_capacity(HEAD + ENTRY * changes.len());
     h.extend_from_slice(&MAGIC.to_le_bytes());
     h.extend_from_slice(&[0; 4]);
@@ -180,7 +208,8 @@ fn close(run: u64, cells: u64, time: i64, place: Place, group: Group) -> Job {
     h.extend_from_slice(&(len as u64).to_le_bytes());
     h.extend_from_slice(&(changes.len() as u64).to_le_bytes());
     h.extend_from_slice(&cells.to_le_bytes());
-    for (e, _) in &changes {
+    for (_, i) in &places {
+        let e = &changes[*i as usize].0;
         h.extend_from_slice(&(e.kind as u64 | e.slot << 8).to_le_bytes());
         h.extend_from_slice(&e.number.to_le_bytes());
         h.extend_from_slice(&e.base.to_le_bytes());
@@ -189,10 +218,15 @@ fn close(run: u64, cells: u64, time: i64, place: Place, group: Group) -> Job {
     }
     let crc = crc32c::crc32c(&h[8..]);
     h[4..8].copy_from_slice(&crc.to_le_bytes());
-    Job { place, len, time, run, cells, head: h, changes }
+    Job { place, len, time, run, cells, head: h, changes, places }
 }
 
 impl Job {
+    /// The changes as they lie on the disk.
+    fn placed(&self) -> impl Iterator<Item = &(Entry, Bytes)> {
+        self.places.iter().map(|p| &self.changes[p.1 as usize])
+    }
+
     /// The pieces to write one after the other, and what stays in memory. Payloads of at least `large` bytes are written from where they are,
     /// the others are copied next to each other.
     pub fn gather(&self, large: usize) -> (Vec<Bytes>, Kept) {
@@ -201,7 +235,7 @@ impl Job {
         buf[..self.head.len()].copy_from_slice(&self.head);
         let mut end = self.head.len();
         // The first offset and the leader epoch are not part of the producer's checksum: they are for the server to fill in.
-        for (e, b) in &self.changes {
+        for (e, b) in self.placed() {
             if b.len() < large {
                 let to = &mut buf[end..end + b.len()];
                 to.copy_from_slice(b);
@@ -221,7 +255,7 @@ impl Job {
         buf[end..].fill(0);
         let (buf, mut pieces, mut parts) = (Arc::new(buf), Vec::new(), Vec::with_capacity(self.changes.len()));
         let (mut from, mut to, mut at) = (0, self.head.len(), self.head.len());
-        for (e, b) in &self.changes {
+        for (e, b) in self.placed() {
             let bytes = if b.len() < large {
                 to += b.len();
                 Bytes::new(&buf, to - b.len(), b.len())
@@ -239,7 +273,10 @@ impl Job {
         if buf.len() > from {
             pieces.push(Bytes::new(&buf, from, buf.len() - from));
         }
-        (pieces, Kept::new(self.place, self.len, self.time, self.run, parts, self.cells))
+        // A thread makes its changes in the order of their numbers.
+        let mut order = vec![0; parts.len()];
+        self.places.iter().zip(0..).for_each(|((_, i), place)| order[*i as usize] = place);
+        (pieces, Kept::new(self.place, self.len, self.time, self.run, parts, order, self.cells))
     }
 }
 
@@ -329,8 +366,10 @@ pub fn read(
     }
     let (run, time, cells) = (u64_at(&group, 8), u64_at(&group, 32) as i64, u64_at(&group, 56).max(1));
     let group = Arc::new(group);
-    let parts = entries(&group).map(|(e, at)| (e, at, Bytes::new(&group, at as usize, e.len as usize))).collect();
-    Ok(Some(Kept::new(place, len as usize, time, run, parts, cells)))
+    let part = |(e, at): (Entry, u32)| (e, at, Bytes::new(&group, at as usize, e.len as usize));
+    let parts: Vec<_> = entries(&group).map(part).collect();
+    let order = (0..parts.len() as u32).collect();
+    Ok(Some(Kept::new(place, len as usize, time, run, parts, order, cells)))
 }
 
 /// A chunk that an earlier run has left, with only those changes in it that count.
@@ -349,24 +388,18 @@ pub fn assemble(mut mark: Mark, chunks: Vec<(u64, Vec<Kept>)>) -> Result<Vec<Old
     let mut all: Vec<Old> = Vec::with_capacity(chunks.len());
     let mut chunks = chunks.into_iter().peekable();
     while chunks.peek().is_some() {
-        // The chunks of one run. Its first one may say where it began. Only the server itself writes to the start of a file, so no record can
-        // pretend to be that.
-        let begins = |c: &[Kept]| {
-            let first =
-                c.iter().find(|g| (g.place.lane, g.place.pos) == (0, 0)).and_then(|g| Some((g, g.parts.first()?)));
-            let run = first.filter(|f| f.1.0.kind == RUN);
-            run.map(|(g, p)| Ok((g.run, beginning(&p.2)?))).transpose()
-        };
-        if let Some((run, (cells, before))) = begins(&chunks.peek().unwrap().1)? {
+        // The chunks of one run. Its first one may say where it began.
+        let begins = |c: &[Kept]| c.first().map_or(Ok(None), Kept::begins);
+        if let Some([run, before]) = begins(&chunks.peek().unwrap().1)? {
             if before != mark {
                 return Err(Malformed);
             }
-            mark = Mark { run, counts: vec![0; cells as usize] };
+            mark = run;
         }
         let mut own = vec![chunks.next().unwrap()];
         let mut limit = vec![u64::MAX; mark.counts.len()];
         while let Some(c) = chunks.peek() {
-            if let Some((_, (_, before))) = begins(&c.1)? {
+            if let Some([_, before]) = begins(&c.1)? {
                 if before.run != mark.run || before.counts.len() != limit.len() {
                     return Err(Malformed);
                 }
@@ -416,22 +449,27 @@ pub fn assemble(mut mark: Mark, chunks: Vec<(u64, Vec<Kept>)>) -> Result<Vec<Old
 }
 
 /// The first group of a run. It has to be on disk before anything else is written.
-pub fn begin(place: Place, time: i64, run: u64, cells: u32, before: &Mark) -> Job {
+pub fn begin(place: Place, time: i64, run: &Mark, before: &Mark) -> Job {
     let mut w = Writer::default();
-    w.u32(cells);
+    w.u32(run.counts.len() as u32);
+    w.u64(run.span);
     w.u64(before.run);
+    w.u64(before.span);
     w.list(Some(&before.counts), true, |w, n| w.u64(*n));
     let mut group = Group { chunk: place.chunk, ..Default::default() };
     let (len, crc) = (w.buf.len() as u32, crc32c::crc32c(&w.buf));
     group.add(Entry { kind: RUN, slot: 0, number: 0, base: 0, len, crc }, w.buf[..].into());
-    close(run, cells as u64, time, place, group)
+    close(run.run, run.counts.len() as u64, time, place, group)
 }
 
-fn beginning(b: &[u8]) -> Result<(u32, Mark), Malformed> {
+fn beginning(run: u64, b: &[u8]) -> Result<[Mark; 2], Malformed> {
     let mut r = Reader::new(b);
-    let cells = r.u32()?;
-    let mark = Mark { run: r.u64()?, counts: r.list(true, |r| r.u64())? };
-    if cells == 0 || cells > 1 << 16 { Err(Malformed) } else { Ok((cells, mark)) }
+    let (cells, span) = (r.u32()?, r.u64()?);
+    let before = Mark { run: r.u64()?, span: r.u64()?, counts: r.list(true, |r| r.u64())? };
+    if cells == 0 || cells > 1 << 16 {
+        return Err(Malformed);
+    }
+    Ok([Mark { run, span, counts: vec![0; cells as usize] }, before])
 }
 
 // ---- Writing it.
@@ -451,6 +489,7 @@ pub struct Shape {
     /// Most bytes in one write, unless a single batch is larger.
     pub write: usize,
     /// No write starts further than this behind the oldest one that is on its way in the same file. So a start knows where to stop looking.
+    /// `u64::MAX` if the system brings writes to the disk whenever it likes, and in any order.
     pub span: u64,
     /// Groups stay in memory up to this many bytes once they are in a segment, for consumers that are a little behind.
     pub cache: u64,
@@ -817,7 +856,7 @@ impl Journal {
             }
             c.settling = true;
             let ends: Vec<_> = c.ends.drain(..).flatten().collect();
-            let mark = Mark { run: self.run, counts: ends.iter().map(|e| e.0).collect() };
+            let mark = Mark { run: self.run, span: self.shape.span, counts: ends.iter().map(|e| e.0).collect() };
             let snapshot = together(ends.into_iter().map(|e| e.1));
             ready.push(Settle { chunk, groups: std::mem::take(&mut c.written), snapshot, mark });
         }
@@ -994,7 +1033,8 @@ mod tests {
         long[4..8].copy_from_slice(&crc.to_le_bytes());
         assert!(found(&[vec![0; BLOCK], long].concat(), at(1, BLOCK)).is_none());
 
-        let first = begin(at(1, 0), 0, RUN_1, 1, &Mark::default()).gather(0).1;
+        let run = Mark { run: RUN_1, span: 9, counts: vec![0] };
+        let first = begin(at(1, 0), 0, &run, &Mark::default()).gather(0).1;
         let mut groups = vec![first];
         for (i, kind) in [CHANGE, RUN].into_iter().enumerate() {
             let disk = [vec![0; (i + 1) * BLOCK], fake((i + 1) * BLOCK, 9, kind)].concat();
@@ -1004,18 +1044,23 @@ mod tests {
         groups.push(found(&real, at(1, 3 * BLOCK)).unwrap());
         let all = assemble(Mark::default(), vec![(1, groups)]).unwrap();
         assert_eq!(all[0].groups.iter().map(|g| g.place.pos).collect::<Vec<_>>(), [0, 3 * BLOCK as u64]);
-        assert_eq!((&all[0].order[..], &all[0].mark), (&[(1, 0)][..], &Mark { run: RUN_1, counts: vec![1] }));
+        assert_eq!((&all[0].order[..], &all[0].mark), (&[(1, 0)][..], &Mark { counts: vec![1], ..run }));
     }
 
     /// A chunk with groups of these changes, each a cell and a number. The first group of a run says what came before it.
     fn chunk(number: u64, run: u64, cells: u32, before: Option<&Mark>, groups: &[&[(u64, u64)]]) -> (u64, Vec<Kept>) {
-        let first = before.map(|m| begin(at(number, 0), 0, run, cells, m).gather(0).1);
+        let own = Mark { counts: vec![0; cells as usize], ..mark(run, &[]) };
+        let first = before.map(|m| begin(at(number, 0), 0, &own, m).gather(0).1);
         let others = groups.iter().enumerate().map(|(i, g)| {
             let changes = g.iter().map(|(cell, n)| change(*cell, *n, vec![1])).collect();
             let place = at(number, (i + 1) * BLOCK);
             found(&[vec![0; place.pos as usize], written(run, cells as u64, place, changes)].concat(), place).unwrap()
         });
         (number, first.into_iter().chain(others).collect())
+    }
+
+    fn mark(run: u64, counts: &[u64]) -> Mark {
+        Mark { run, span: run * 100, counts: counts.to_vec() }
     }
 
     fn orders(all: &[Old]) -> Vec<Vec<(u64, u64)>> {
@@ -1034,7 +1079,7 @@ mod tests {
             // Of cell 0 the fifth change got lost, of cell 1 the third.
             vec![first, chunk(2, 5, 2, None, &[&[(1, 5), (0, 6)], &[(0, 4), (1, 4)]])]
         };
-        let found = Mark { run: 5, counts: vec![4, 2] };
+        let found = mark(5, &[4, 2]);
         let all = assemble(none.clone(), one()).unwrap();
         assert_eq!(orders(&all), [vec![(0, 1), (0, 2), (0, 3), (1, 1), (1, 2)], vec![(0, 4)]]);
         assert_eq!((&all[0].mark.counts[..], &all[1].mark), (&[3, 2][..], &found));
@@ -1048,15 +1093,15 @@ mod tests {
         };
         let all = assemble(none.clone(), two(&found)).unwrap();
         assert_eq!(orders(&all)[1..], [vec![(0, 4)], vec![], vec![(0, 1), (0, 2)]]);
-        assert_eq!(all[3].mark, Mark { run: 6, counts: vec![2] });
+        assert_eq!(all[3].mark, mark(6, &[2]));
         // If it has found more than there is now, something is missing, and the same if the run before it is.
-        assert!(assemble(none.clone(), two(&Mark { run: 5, counts: vec![4, 3] })).is_err());
-        assert!(assemble(none.clone(), two(&Mark { run: 7, counts: vec![4, 2] })).is_err());
+        assert!(assemble(none.clone(), two(&mark(5, &[4, 3]))).is_err());
+        assert!(assemble(none.clone(), two(&mark(7, &[4, 2]))).is_err());
 
         // What is in a segment already does not count again.
-        let all = assemble(Mark { run: 5, counts: vec![1, 1] }, one().split_off(1)).unwrap();
+        let all = assemble(mark(5, &[1, 1]), one().split_off(1)).unwrap();
         assert_eq!(orders(&all), [vec![]], "the changes of the first chunk are missing");
-        let all = assemble(Mark { run: 5, counts: vec![3, 2] }, one().split_off(1)).unwrap();
+        let all = assemble(mark(5, &[3, 2]), one().split_off(1)).unwrap();
         assert_eq!((orders(&all), &all[0].mark), (vec![vec![(0, 4)]], &found));
     }
 }

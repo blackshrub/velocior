@@ -6,7 +6,8 @@ Kafka clients and tools work with it unchanged. Other protocols on the same data
 This document says how it is built and why. Parts that do not exist yet are marked *planned*. Numbers come from `bench/` and name the machine
 they were taken on.
 
-*Being built right now:* many cells, the directory and readers. Until they are here, one lock holds all decisions.
+*Being built right now:* many cells and readers. Until they are here, one lock holds all decisions, and only those: the directory and the front
+work without it.
 
 ## What has to be true
 
@@ -67,6 +68,20 @@ A topic holds its partitions as runs of numbers, called *slots*: "partitions 0 t
 The cell of a partition follows from its slot. A partition takes memory in its cell once it gets its first record, so a million partitions that
 nobody has used yet cost as much as one.
 
+### The front
+
+Each network thread has a *front*. It reads a request, finds the slots it means, checks the checksum and the limits of every batch, and answers at
+once what everybody may know. A cell only gets small messages with what it has to decide, such as "this batch for that slot". When all results
+are there, the front writes the answer. Of the time that a request with one small record takes, 0.7 µs go to the front and 0.2 µs to the cell
+(`bench/decisions`).
+
+Whoever shares a thread with somebody waits for him. So the front works in slices, and a connection whose request is long goes on with it once
+the others had their turn. Three kinds of work go to other threads:
+
+- Requests with more than 1 MB of records or 64 KB of names go unread to a *helper*, a thread with a front and no connections.
+- Long answers are written by helpers too.
+- Old records are read from the disk by threads that do nothing else. A slow disk holds up only those who asked for them.
+
 ### One journal for all partitions
 
 Kafka keeps files per partition and leaves it to the operating system when they reach the disk. Asking Kafka to flush each batch means one
@@ -93,7 +108,8 @@ their way at the same time, and no group waits for another one. Every change has
 These numbers make one order out of all groups. After a crash any of the last writes can be missing while others behind them are there. A start
 collects every complete group and puts the changes together, cell by cell, by number. What counts is an unbroken beginning of every cell. For the
 same reason a record is confirmed once its own write and those with earlier changes of the same cell are done. It never waits for the write of a
-stranger. One rule tells a start where to stop looking: no write begins more than 8 MB behind the oldest one that is still on its way.
+stranger. One rule tells a start where to stop looking: no write begins more than 8 MB behind the oldest one that is still on its way. Every
+run writes down the distance it keeps, so what a start finds never depends on the options of today.
 
 Each start of the server begins a *run* with a random number that no client ever sees. A group names its run and its place. So an old group from
 an earlier use of a file is never taken for a new one, and neither is a record that somebody made to look like a group.
@@ -160,7 +176,8 @@ partitions hear about it. A partition repeats nothing that it has heard before, 
 - **Pieces.** A request with long lists goes through the cells in pieces. Others come in between.
 - **Memory** (*planned*): one number for the whole server. An address may hold as much as is still free, so a server that is alone with one client
   gives it a lot, and a crowd shares.
-- **Dead clients** take their waiting requests with them.
+- **Dead clients** take their waiting requests with them. The end of a connection is noticed at once, also while the server is busy with what came
+  before. What only the sender would have heard is not done any more, and a group does not wait for a member that never got its id.
 
 ## More kinds of work on the same records (planned)
 
@@ -205,7 +222,7 @@ tidy up its memory first, and a request of 76 bytes then took 150 ms.
 - **Simulation** (`tests/simulation`). The real cells, the real code for files and segments and the real order of requests on a connection run on
   a disk in memory that loses, tears and reorders what was not durable. Random clients produce, consume, retry, join groups, and one of them does
   whatever it can to do harm. The server crashes at any moment. After every crash each confirmed record is there once, in order, and nothing
-  was made up. One number replays one story.
+  was made up. One number replays one story. Moments that chance hardly finds have tests of their own.
 - **Threads** (`tests/connections.rs`). The real server with sockets, hundreds of clients, and rules that make everything happen in small steps.
 - **Real programs.** Kafka's own command line tools run against the real binary. The common client libraries follow.
 - **Real crashes.** The process is killed under load, started again, and every confirmed record is compared (`bench/lab.sh kill`).

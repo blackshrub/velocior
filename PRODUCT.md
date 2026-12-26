@@ -29,7 +29,12 @@ A language of its own for clients, a hosted service, running connectors inside t
 | Group commit | All records that go to the journal in one write |
 | Segment | A chunk with an index, or its records sorted by partition. It never changes |
 | Settle | Turn a full chunk into a segment |
-| Core | The part that makes all decisions, one thread at a time |
+| Cell | A part of all partitions and groups that makes its decisions alone, under one lock. There is one so far, called the core in the code |
+| Home | The cell that also decides about topics and their settings |
+| Directory | What everybody may know about topics. Threads read it without asking a cell |
+| Front | What a network thread does with a request before and after the decision |
+| Helper | A thread that reads large requests and writes long answers |
+| Run | The time from one start of the server to the next |
 
 ## Decisions
 
@@ -38,4 +43,6 @@ A language of its own for clients, a hosted service, running connectors inside t
 - 2026-12-26 A chunk of the journal becomes the segment. Reason: large streams are written once.
 - 2026-12-26 Kafka's promise as a choice (`--confirm system`), on disk stays the default. Reason: a fair comparison, and it is what Kafka users have.
 - 2026-12-25 Messages generated from Kafka's definitions. Reason: every version right, no dependency.
+- 2026-12-26 Many cells instead of one lock. Reason: with one lock, 16 cores were slower than 8.
+- 2026-12-26 Everything that is no decision happens in the network threads. Reason: the lock was held 90% of the time at 8 cores.
 - 2026-12-25 No async runtime. Network threads wait on sockets directly, so it also runs where io_uring is blocked, as in Docker by default.

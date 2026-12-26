@@ -1,8 +1,9 @@
-//! Topics and partitions, and the requests that create, describe and delete them.
+//! The home: topics, and the requests that create, change and delete them. What it has decided appears in the directory once it is safe.
 use super::{
-    Call, Core, Out, answer,
+    Address, Answer, Call, Core, Out, answer,
     change::Change,
     configs::{self, Limits},
+    directory::{Configs, Directory, Entry, NAME, Topic},
 };
 use crate::{
     buf::Bytes,
@@ -11,55 +12,52 @@ use crate::{
 };
 use std::{
     collections::{BTreeSet, VecDeque},
+    ops::Range,
     sync::Arc,
 };
 
 /// Most partitions one request may ask for.
 const MOST: i32 = 100_000;
-/// The longest name of a topic.
-const NAME: usize = 249;
 
-pub struct Topic {
-    pub id: Uuid,
-    pub name: Arc<str>,
-    pub slots: Vec<u64>,
-    pub configs: Vec<(String, String)>,
-    pub limits: Limits,
-    /// The entry in the journal that last changed it.
+/// What the home knows about a topic.
+struct Known {
+    entry: Entry,
+    /// The change that last had to do with it.
     changed: u64,
+    /// Slots that are kept free for more partitions.
+    room: Range<u64>,
 }
 
+/// All topics, with changes that are not safe yet.
 pub struct Topics {
-    list: Vec<Option<Topic>>,
-    free: Vec<u32>,
-    by_name: Map<Arc<str>, u32>,
-    by_id: Map<Uuid, u32>,
-    /// The entries in the journal that last changed any topic, and that last deleted one.
+    names: Map<Arc<str>, Uuid>,
+    all: Map<Uuid, Known>,
+    /// The changes that last had to do with any topic, and that last deleted one.
     pub last: u64,
     pub(super) deleted: u64,
+    /// What the directory does not know yet, and the change with which it may: a topic, or the id of one that is gone.
+    news: VecDeque<(u64, Result<Entry, Uuid>)>,
 }
 
 impl Topics {
     pub fn new(seed: Seed) -> Topics {
-        Topics {
-            list: Vec::new(),
-            free: Vec::new(),
-            by_name: Map::with_hasher(seed),
-            by_id: Map::with_hasher(seed),
-            last: 0,
-            deleted: 0,
-        }
+        let (names, all) = (Map::with_hasher(seed), Map::with_hasher(seed));
+        Topics { names, all, last: 0, deleted: 0, news: VecDeque::new() }
     }
 
     pub fn named(&self, name: &str) -> Option<&Topic> {
         if name.len() > NAME {
             return None;
         }
-        self.by_name.get(name).and_then(|i| self.list[*i as usize].as_ref())
+        self.names.get(name).and_then(|id| self.with_id(*id))
     }
 
     pub fn with_id(&self, id: Uuid) -> Option<&Topic> {
-        self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_ref())
+        self.all.get(&id).map(|k| &*k.entry.0)
+    }
+
+    pub fn configs(&self, id: Uuid) -> Option<&Configs> {
+        self.all.get(&id).map(|k| &*k.entry.1)
     }
 
     /// Newer requests name a topic by its id, older ones by its name.
@@ -71,59 +69,64 @@ impl Topics {
         }
     }
 
-    /// The entry in the journal that an answer about this topic is based on. If there is no such topic, it may have been deleted just now.
-    pub fn based_on(&self, name: &str, id: Uuid) -> u64 {
-        self.find(name, id).map_or(self.deleted, |t| t.changed)
+    /// The change that an answer about this topic is based on. If there is no such topic, it may have been deleted just now.
+    fn based_on(&self, name: &str) -> u64 {
+        self.names.get(name).and_then(|id| self.all.get(id)).map_or(self.deleted, |k| k.changed)
     }
 
-    pub fn changed(&mut self, id: Uuid, entry: u64) {
-        self.last = entry;
-        if let Some(t) = self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_mut()) {
-            t.changed = entry;
-        }
+    /// Slots that no partition has yet, although later ones may be in use.
+    pub fn free(&self) -> impl Iterator<Item = u64> {
+        self.all.values().flat_map(|k| k.room.clone())
     }
 
-    pub fn sorted(&self) -> Vec<&Topic> {
-        let mut all: Vec<&Topic> = self.list.iter().flatten().collect();
-        all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    pub fn sorted(&self) -> Vec<&Entry> {
+        let mut all: Vec<&Entry> = self.all.values().map(|k| &k.entry).collect();
+        all.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
         all
     }
 
-    pub fn add(&mut self, id: Uuid, name: &str, configs: Vec<(String, String)>) {
-        let name: Arc<str> = name.into();
-        let limits = Limits::new(&configs);
-        let topic = Some(Topic { id, name: name.clone(), slots: Vec::new(), configs, limits, changed: 0 });
-        let i = self.free.pop().unwrap_or(self.list.len() as u32);
-        if i as usize == self.list.len() {
-            self.list.push(topic);
-        } else {
-            self.list[i as usize] = topic;
-        }
-        self.by_name.insert(name, i);
-        self.by_id.insert(id, i);
+    fn put(&mut self, topic: Topic, configs: Arc<Configs>, change: u64) {
+        let (id, entry) = (topic.id, (Arc::new(topic), configs));
+        self.last = change;
+        self.news.push_back((change, Ok(entry.clone())));
+        self.names.insert(entry.0.name.clone(), id);
+        let room = self.all.remove(&id).map_or(0..0, |k| k.room);
+        self.all.insert(id, Known { entry, changed: change, room });
     }
 
-    /// Returns the slots of its partitions.
-    pub fn remove(&mut self, id: Uuid, entry: u64) -> Vec<u64> {
-        (self.last, self.deleted) = (entry, entry);
-        let Some(i) = self.by_id.remove(&id) else { return Vec::new() };
-        self.free.push(i);
-        let topic = self.list[i as usize].take().unwrap();
-        self.by_name.remove(&topic.name);
-        topic.slots
+    pub fn add(&mut self, id: Uuid, name: &str, configs: Configs, slots: (u64, u32), change: u64) {
+        self.put(Topic::new(id, name, Limits::new(&configs), slots.0, slots.1), Arc::new(configs), change);
     }
 
-    pub fn configure(&mut self, id: Uuid, configs: Vec<(String, String)>) {
-        if let Some(t) = self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_mut()) {
-            t.limits = Limits::new(&configs);
-            t.configs = configs;
+    /// Changes one thing about a topic. False if there is no such topic.
+    pub fn grow(&mut self, id: Uuid, slots: (u64, u32), change: u64) -> bool {
+        let Some((topic, configs)) = self.all.get(&id).map(|k| k.entry.clone()) else { return false };
+        self.put(topic.grown(slots.0, slots.1), configs, change);
+        true
+    }
+
+    pub fn configure(&mut self, id: Uuid, configs: Configs, change: u64) {
+        if let Some(topic) = self.with_id(id).map(|t| t.with(Limits::new(&configs))) {
+            self.put(topic, Arc::new(configs), change);
         }
     }
 
-    /// Adds a partition. False if there is no such topic.
-    pub fn grow(&mut self, id: Uuid, slot: u64) -> bool {
-        let topic = self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_mut());
-        topic.map(|t| t.slots.push(slot)).is_some()
+    pub fn remove(&mut self, id: Uuid, change: u64) -> Option<Arc<Topic>> {
+        (self.last, self.deleted) = (change, change);
+        let topic = self.all.remove(&id)?.entry.0;
+        self.names.remove(&topic.name);
+        self.news.push_back((change, Err(id)));
+        Some(topic)
+    }
+
+    /// Tells everybody about the changes up to this one.
+    pub fn publish(&mut self, change: u64, to: &Directory) {
+        while let Some((_, news)) = self.news.pop_front_if(|n| n.0 <= change) {
+            match news {
+                Ok(entry) => to.put(entry),
+                Err(id) => to.remove(id),
+            }
+        }
     }
 }
 
@@ -171,7 +174,7 @@ impl Part {
     }
 }
 
-fn allowed(name: &str) -> bool {
+pub fn allowed(name: &str) -> bool {
     let letters = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-');
     (1..=NAME).contains(&name.len()) && name != "." && name != ".." && name.bytes().all(letters)
 }
@@ -185,12 +188,6 @@ pub(super) fn twice<T: Ord + Copy>(all: impl Iterator<Item = T>) -> BTreeSet<T> 
 }
 
 impl Core {
-    /// The address this client should use for the server.
-    pub(super) fn address<'a>(&'a self, call: &'a Call) -> (&'a str, i32) {
-        let a = self.settings.advertised.as_ref().unwrap_or(&call.peer.reached_at);
-        (&a.0, a.1)
-    }
-
     fn new_topic(&mut self, name: &str, count: u32, configs: Vec<(&str, &str)>) -> Uuid {
         let id = loop {
             let id = Uuid((((self.random.draw() as u128) << 64) | self.random.draw() as u128).to_be_bytes());
@@ -203,78 +200,27 @@ impl Core {
         id
     }
 
-    pub(super) fn metadata(&mut self, call: &Call, r: &MetadataRequest<'_>, out: &mut Out) {
-        use metadata_response::*;
-        let version = call.request.version;
-        let create = self.settings.auto_create && (version < 4 || r.allow_auto_topic_creation);
-        let wanted = r.topics.as_deref().filter(|t| !(t.is_empty() && version == 0));
-        self.spent += if wanted.is_none() { self.parts.len() as u64 / 4 } else { 0 };
-        for name in wanted.unwrap_or(&[]).iter().filter(|_| create).filter_map(|t| t.name) {
-            if allowed(name)
-                && self.topics.named(name).is_none()
-                && self.room_for(self.settings.partitions as i64).is_ok()
-            {
-                self.new_topic(name, self.settings.partitions, Vec::new());
+    /// Creates topics because somebody has asked for them. The answer does not say which of them could not be created.
+    pub(super) fn make(&mut self, from: Address, names: &[Box<str>], out: &mut Out) {
+        let count = self.settings.partitions;
+        for name in names {
+            if allowed(name) && self.topics.named(name).is_none() && self.room_for(count as i64).is_ok() {
+                self.new_topic(name, count, Vec::new());
             }
         }
-        let node = self.settings.node;
-        let describe = |t| describe(t, node);
-        let topics = match wanted {
-            None => self.topics.sorted().into_iter().map(describe).collect(),
-            Some(list) => list
-                .iter()
-                .map(|t| {
-                    let error = |e: Error| MetadataResponseTopic {
-                        error_code: e.code(),
-                        name: t.name,
-                        topic_id: t.topic_id,
-                        ..Default::default()
-                    };
-                    match self.topics.find(t.name.unwrap_or(""), t.topic_id) {
-                        Ok(t) => describe(t),
-                        Err(_) if t.name.is_some_and(|n| !allowed(n)) => error(Error::InvalidTopic),
-                        Err(e) => error(e),
-                    }
-                })
-                .collect(),
-        };
-        let after = wanted.map_or(self.topics.last, |list| {
-            list.iter().map(|t| self.topics.based_on(t.name.unwrap_or(""), t.topic_id)).max().unwrap_or(0)
-        });
-        let (host, port) = self.address(call);
-        let message = MetadataResponse {
-            brokers: vec![MetadataResponseBroker { node_id: node, host, port, rack: None }],
-            cluster_id: Some(&self.settings.cluster),
-            controller_id: node,
-            topics,
-            ..Default::default()
-        };
-        let answer = answer(call, &message);
-        self.reply_after(after, call.from, answer, out);
+        let after = names.iter().map(|n| self.topics.based_on(n)).max().unwrap_or(0);
+        self.reply_after(after, from, Answer::Made(names.len()), out);
     }
 
-    pub(super) fn describe_cluster(&mut self, call: &Call, out: &mut Out) {
-        use describe_cluster_response::*;
-        let (host, port) = self.address(call);
-        let message = DescribeClusterResponse {
-            cluster_id: &self.settings.cluster,
-            controller_id: self.settings.node,
-            brokers: vec![DescribeClusterBroker { broker_id: self.settings.node, host, port, ..Default::default() }],
-            ..Default::default()
-        };
-        let answer = answer(call, &message);
-        self.reply(call.from, answer, out);
-    }
-
-    /// One server is the coordinator of every group.
-    pub(super) fn find_coordinator(&mut self, call: &Call, r: &FindCoordinatorRequest<'_>, out: &mut Out) {
-        use find_coordinator_response::*;
-        let (host, port) = self.address(call);
-        let node_id = self.settings.node;
-        let one = |key| Coordinator { key, node_id, host, port, ..Default::default() };
-        let coordinators = r.coordinator_keys.iter().map(|k| one(*k)).collect();
-        let answer = answer(call, &FindCoordinatorResponse { node_id, host, port, coordinators, ..Default::default() });
-        self.reply(call.from, answer, out);
+    /// Slots for new partitions of a topic. If it needs a new run of them, that is as long as all it has. So it has only a few, however it grows.
+    fn slots_for(&mut self, id: Uuid, more: u32) -> u64 {
+        let t = self.topics.all.get_mut(&id).unwrap();
+        if t.room.end - t.room.start < more as u64 {
+            t.room = self.slots..self.slots + more.max(t.entry.0.count()) as u64;
+            self.slots = t.room.end;
+        }
+        t.room.start += more as u64;
+        t.room.start - more as u64
     }
 
     /// Whether the server may hold so many more partitions. Every one takes memory, and a client that makes them without end must not stop
@@ -400,7 +346,7 @@ impl Core {
                 }
             })
             .collect();
-        let after = r.topics.iter().map(|t| self.topics.based_on(t.name, Uuid::ZERO)).max().unwrap_or(0);
+        let after = r.topics.iter().map(|t| self.topics.based_on(t.name)).max().unwrap_or(0);
         let answer = answer(call, &CreateTopicsResponse { topics, ..Default::default() });
         self.reply_after(after, call.from, answer, out);
     }
@@ -416,8 +362,9 @@ impl Core {
                 self.plan_more(t)
             };
             if let (Ok((id, old)), false) = (&plan, r.validate_only) {
-                let (id, old, first) = (*id, *old, self.slots);
-                self.change(&Change::MorePartitions { id, first, count: (t.count - old) as u32 });
+                let (id, old, more) = (*id, *old, (t.count - *old) as u32);
+                let first = self.slots_for(id, more);
+                self.change(&Change::MorePartitions { id, first, count: more });
                 self.welcome(id, t.name, old..t.count);
             }
             results.push((t.name, plan.err()));
@@ -434,7 +381,7 @@ impl Core {
     /// Which topic gets more partitions, and how many it has.
     fn plan_more(&self, t: &create_partitions_request::CreatePartitionsTopic<'_>) -> Result<(Uuid, i32), Refusal> {
         let topic = self.topics.find(t.name, Uuid::ZERO).map_err(|e| (e, e.text().to_string()))?;
-        let old = topic.slots.len() as i32;
+        let old = topic.count() as i32;
         let more = t.count.saturating_sub(old);
         if more <= 0 {
             let text = format!("The topic has {old} partitions already, and a topic cannot get fewer.");
@@ -452,47 +399,6 @@ impl Core {
         Ok((topic.id, old))
     }
 
-    /// Records before an offset go, although they are not old yet.
-    pub(super) fn delete_records(&mut self, call: &Call, r: &DeleteRecordsRequest<'_>, out: &mut Out) {
-        use delete_records_response::*;
-        let mut after = 0;
-        let mut topics = Vec::new();
-        for t in &r.topics {
-            let mut partitions = Vec::new();
-            for p in &t.partitions {
-                let result = self.cut(t.name, p.partition_index, p.offset);
-                after = if result.is_ok() { self.log.added } else { after };
-                partitions.push(DeleteRecordsPartitionResult {
-                    partition_index: p.partition_index,
-                    low_watermark: *result.as_ref().unwrap_or(&-1),
-                    error_code: result.err().unwrap_or(Error::None).code(),
-                });
-            }
-            topics.push(DeleteRecordsTopicResult { name: t.name, partitions });
-        }
-        let answer = answer(call, &DeleteRecordsResponse { topics, ..Default::default() });
-        self.reply_after(after, call.from, answer, out);
-    }
-
-    /// Returns where the partition begins now. -1 stands for everything that is there.
-    fn cut(&mut self, name: &str, number: i32, offset: i64) -> Result<i64, Error> {
-        let topic = self.topics.find(name, Uuid::ZERO)?;
-        if !topic.limits.delete {
-            return Err(Error::PolicyViolation);
-        }
-        let slot = usize::try_from(number).ok().and_then(|n| topic.slots.get(n)).copied();
-        let part = slot.and_then(|s| self.parts.get(&s)).ok_or(Error::UnknownTopicOrPartition)?;
-        let offset = if offset == -1 { part.durable } else { offset };
-        if offset < 0 || offset > part.durable {
-            return Err(Error::OffsetOutOfRange);
-        }
-        let start = part.start.max(offset);
-        if start > part.start {
-            self.change(&Change::Start { slot: slot.unwrap(), offset });
-        }
-        Ok(start)
-    }
-
     pub(super) fn delete_topics(&mut self, call: &Call, r: &DeleteTopicsRequest<'_>, out: &mut Out) {
         use delete_topics_response::*;
         let old = r.topic_names.iter().map(|n| (Some(*n), Uuid::ZERO));
@@ -500,10 +406,12 @@ impl Core {
         let mut responses = Vec::new();
         let mut waiting = Vec::new();
         for (name, id) in named {
-            let found = self.topics.find(name.unwrap_or(""), id).map(|t| (t.id, t.name.clone(), t.slots.clone()));
+            let found = self.topics.find(name.unwrap_or(""), id).map(|t| {
+                t.slots().filter_map(|s| self.parts.get(&s)).for_each(|p| waiting.extend(&p.waiting));
+                (t.id, t.name.clone())
+            });
             responses.push(match found {
-                Ok((id, text, slots)) => {
-                    slots.iter().filter_map(|s| self.parts.get(s)).for_each(|p| waiting.extend(&p.waiting));
+                Ok((id, text)) => {
                     self.change(&Change::NoTopic { id });
                     (Some(text), id, Error::None)
                 }
@@ -527,22 +435,4 @@ fn too_many_copies(n: i16) -> String {
     format!(
         "Unable to replicate the partition {n} time(s): The target replication factor of {n} cannot be reached because only 1 broker(s) are registered."
     )
-}
-
-fn describe(t: &Topic, node: i32) -> metadata_response::MetadataResponseTopic<'_> {
-    use metadata_response::*;
-    let one = |partition_index| MetadataResponsePartition {
-        partition_index,
-        leader_id: node,
-        leader_epoch: 0,
-        replica_nodes: vec![node],
-        isr_nodes: vec![node],
-        ..Default::default()
-    };
-    MetadataResponseTopic {
-        name: Some(&t.name),
-        topic_id: t.id,
-        partitions: (0..t.slots.len() as i32).map(one).collect(),
-        ..Default::default()
-    }
 }

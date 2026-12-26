@@ -14,7 +14,7 @@
 //! Only the outcome goes to the journal: a group that is stable, or empty again. After a start of the server its members go on as if nothing had
 //! happened. A round that was not over begins again.
 use super::{
-    Answer, Asked, At, Call, Core, Out, Timer, answer,
+    Answer, Asked, At, Call, Core, Out, Peer, Timer, answer,
     change::{self, Change},
     topics::Topics,
 };
@@ -73,6 +73,17 @@ enum Step {
     Sync,
 }
 
+/// Whether a member has asked what to read in this generation.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Asks {
+    /// It has not heard of this generation. Only one with a name of its own can stay without that.
+    #[default]
+    Unheard,
+    /// It has heard of it, and is out if it does not ask until then.
+    Until(i64),
+    Done,
+}
+
 #[derive(Default)]
 struct Member {
     /// A name that the member keeps when its program starts again. Then it gets back what it had, without a new round.
@@ -86,15 +97,18 @@ struct Member {
     assignment: Vec<u8>,
     /// Its request that waits, until everybody has joined or until the leader has decided.
     waits: Option<(Step, Asked)>,
-    /// It asked what to read in this generation.
-    synced: bool,
+    /// The connection of the last request that waited.
+    peer: Option<Arc<Peer>>,
+    /// The client hears its id with the first answer. If it never gets that, nobody can come back as this member.
+    unheard: bool,
+    asks: Asks,
     /// Without a sign of life until then it is out. The timer looks after it.
     deadline: i64,
     timer: At,
 }
 
 impl Member {
-    fn new(r: &JoinGroupRequest<'_>, call: &Call) -> Member {
+    fn new(r: &JoinGroupRequest<'_>, call: &Call, now: i64) -> Member {
         Member {
             instance: r.group_instance_id.map(String::from),
             client: call.request.client().into(),
@@ -104,12 +118,28 @@ impl Member {
             rebalance: if r.rebalance_timeout_ms < 0 { r.session_timeout_ms } else { r.rebalance_timeout_ms },
             protocols: protocols(r, call),
             waits: Some((Step::Join, call.asked())),
+            peer: Some(call.peer.clone()),
+            unheard: r.member_id.is_empty() && r.group_instance_id.is_none(),
+            deadline: now + r.session_timeout_ms as i64,
             ..Default::default()
         }
     }
 
     fn is(&self, step: Step) -> bool {
         self.waits.is_some_and(|w| w.0 == step)
+    }
+
+    fn is_lost(&self) -> bool {
+        self.unheard && self.is(Step::Join) && self.peer.as_ref().is_some_and(|p| p.is_gone())
+    }
+
+    /// The group has kept it waiting, so its session begins again: now, or when its connection ended.
+    fn waited(&mut self, now: i64) {
+        self.deadline = self.peer.as_ref().map_or(now, |p| p.last_seen(now)) + self.session as i64;
+    }
+
+    fn asks_until(&self) -> Option<i64> {
+        if let Asks::Until(t) = self.asks { Some(t) } else { None }
     }
 
     /// What it says about itself for this protocol, such as the topics it reads.
@@ -466,7 +496,8 @@ impl Core {
         }
         g.came = true;
         let timer = self.timer(r.session_timeout_ms as i64, Timer::Session(id.clone(), new.clone()));
-        self.group(id).members.put(new, Member { timer, ..Member::new(r, call) });
+        let member = Member { timer, ..Member::new(r, call, self.now.steady) };
+        self.group(id).members.put(new, member);
         self.gather(id, out);
     }
 
@@ -476,7 +507,7 @@ impl Core {
         let g = self.groups.get_mut(id).unwrap();
         let m = g.members.get_mut(member).unwrap();
         m.deadline = now + m.session as i64;
-        let next = Member::new(r, call);
+        let next = Member::new(r, call, now);
         let again = match g.phase {
             Phase::Joining => true,
             Phase::Assigning => m.protocols != next.protocols,
@@ -486,6 +517,14 @@ impl Core {
         if !again {
             // It did not get the last answer, or it has started again.
             let answer = g.joined(member, call.asked());
+            let after = g.patience();
+            let first = g.members[member].asks == Asks::Unheard;
+            if first {
+                g.members.get_mut(member).unwrap().asks = Asks::Until(now + after);
+            }
+            if first && g.timer.is_none() {
+                self.wait_for_group(id, after, Timer::Assigning);
+            }
             return self.reply(call.from, answer, out);
         }
         let (member, old) = g.members.take(member).unwrap();
@@ -513,7 +552,8 @@ impl Core {
         if leads {
             g.leader = new.clone();
         }
-        let next = Member { assignment: before.assignment, synced: true, timer, ..Member::new(r, call) };
+        let next =
+            Member { assignment: before.assignment, asks: Asks::Done, timer, ..Member::new(r, call, self.now.steady) };
         g.members.put(new.clone(), next);
         let same = g.phase == Phase::Stable && Some(g.vote()) == g.protocol;
         self.timers.remove(&before.timer);
@@ -583,6 +623,11 @@ impl Core {
                 has(at, if g.phase == Phase::Joining { Timer::Joining } else { Timer::Assigning }(id.clone()));
             }
             assert!(g.phase != Phase::Joining || g.timer.is_some(), "nobody ends the round of {id}");
+            let ask = g.members.values().filter_map(Member::asks_until).min().filter(|_| g.phase != Phase::Joining);
+            assert!(
+                ask.is_none_or(|t| g.timer.is_some_and(|at| at.0 <= t)),
+                "nobody waits until all of {id} have asked"
+            );
             timers += g.members.len() + g.invited.len() + g.timer.is_some() as usize;
         }
         timers
@@ -615,7 +660,8 @@ impl Core {
     fn begin(&mut self, id: &Arc<str>, out: &mut Out) {
         let now = self.now;
         // One with a name of its own may come back, so it keeps its place until its session is over.
-        self.put_out(id, |m| !m.is(Step::Join) && (m.instance.is_none() || m.deadline <= now.steady));
+        let late = |m: &Member| !m.is(Step::Join) && (m.instance.is_none() || m.deadline <= now.steady);
+        self.put_out(id, |m| late(m) || m.is_lost(), out);
         let g = self.groups.get_mut(id).unwrap();
         if let Some(old) = g.timer.take() {
             self.timers.remove(&old);
@@ -638,15 +684,16 @@ impl Core {
         }
         g.next_generation();
         (g.phase, g.protocol) = (Phase::Assigning, Some(g.vote()));
-        g.members.all.values_mut().for_each(|m| m.synced = false);
+        let after = g.patience();
+        g.members.all.values_mut().for_each(|m| m.asks = Asks::Unheard);
         let waiting = g.members.end_waits(Step::Join);
-        // Whoever is silent gets no more time because of the others.
         for (id, _) in &waiting {
             let m = g.members.get_mut(id).unwrap();
-            m.deadline = now.steady + m.session as i64;
+            m.asks = Asks::Until(now.steady + after);
+            // Whoever is silent gets no more time because of the others.
+            m.waited(now.steady);
         }
         let answers: Vec<_> = waiting.into_iter().map(|(id, asked)| (asked.from, g.joined(&id, asked))).collect();
-        let after = g.patience();
         self.wait_for_group(id, after, Timer::Assigning);
         for (to, answer) in answers {
             self.reply(to, answer, out);
@@ -654,14 +701,17 @@ impl Core {
     }
 
     /// Takes members out of a group, together with their timers.
-    fn put_out(&mut self, id: &str, which: impl Fn(&Member) -> bool) -> usize {
-        let g = self.groups.get_mut(id).unwrap();
-        let gone: Vec<Arc<str>> = g.members.iter().filter(|m| which(m.1)).map(|m| m.0.clone()).collect();
-        for member in &gone {
-            let (_, m) = g.members.take(member).unwrap();
+    fn put_out(&mut self, id: &str, which: impl Fn(&Member) -> bool, out: &mut Out) -> usize {
+        let members = &mut self.groups.get_mut(id).unwrap().members;
+        let ids: Vec<Arc<str>> = members.iter().filter(|m| which(m.1)).map(|m| m.0.clone()).collect();
+        let all: Vec<Member> = ids.iter().map(|m| members.take(m).unwrap().1).collect();
+        for m in &all {
             self.timers.remove(&m.timer);
+            if let Some((_, asked)) = m.waits {
+                self.reply(asked.from, Answer::Nothing, out);
+            }
         }
-        gone.len()
+        all.len()
     }
 
     // ---- Assigning.
@@ -691,14 +741,14 @@ impl Core {
             Phase::Empty => return Err(Error::UnknownMember),
             Phase::Joining => return Err(Error::RebalanceInProgress),
             Phase::Stable => {
-                m.synced = true;
+                m.asks = Asks::Done;
                 let (after, answer) = (g.changed, g.assigned(&g.members[r.member_id], asked));
                 self.reply_after(after, asked.from, answer, out);
                 return Ok(());
             }
             Phase::Assigning => {}
         }
-        m.synced = true;
+        (m.asks, m.peer) = (Asks::Done, Some(call.peer.clone()));
         if let Some((_, asked)) = g.members.wait(r.member_id, Some((Step::Sync, asked))) {
             self.reply(asked.from, not_assigned(asked, Error::RebalanceInProgress), out);
         }
@@ -718,10 +768,7 @@ impl Core {
         let stored = self.store(&id);
         let g = self.groups.get_mut(&id).unwrap();
         let (after, waiting) = (g.changed, g.members.end_waits(Step::Sync));
-        for (id, _) in &waiting {
-            let m = g.members.get_mut(id).unwrap();
-            m.deadline = now + m.session as i64;
-        }
+        waiting.iter().for_each(|w| g.members.get_mut(&w.0).unwrap().waited(now));
         let answers: Vec<_> = waiting
             .into_iter()
             .map(|(id, asked)| {
@@ -739,13 +786,17 @@ impl Core {
         Ok(())
     }
 
-    /// Whoever has not asked by now what to read is out.
+    /// Whoever should have asked by now what to read is out.
     pub(super) fn assigning_ends(&mut self, id: &Arc<str>, out: &mut Out) {
+        let now = self.now.steady;
         let Some(g) = self.groups.get_mut(id) else { return };
         g.timer = None;
         self.spent += g.members.len() as u64 / 8;
-        if self.put_out(id, |m| !m.synced) > 0 {
+        if self.put_out(id, |m| m.asks_until().is_some_and(|t| t <= now), out) > 0 {
             self.gather(id, out);
+        } else if let Some(next) = self.groups[id].members.values().filter_map(Member::asks_until).min() {
+            // Somebody heard of this generation later than the others.
+            self.wait_for_group(id, next - now, Timer::Assigning);
         }
     }
 
@@ -775,7 +826,7 @@ impl Core {
         let Some(m) = self.groups.get_mut(id).and_then(|g| g.members.get_mut(member)) else { return };
         if m.waits.is_some() {
             // It is the group that takes its time.
-            m.deadline = now + m.session as i64;
+            m.waited(now);
         }
         if m.deadline > now {
             let left = m.deadline - now;
@@ -962,7 +1013,7 @@ impl Core {
         for (id, g) in &mut self.groups {
             g.skip = if self.settings.durable { 0 } else { self.random.below(1 << 16) as i32 };
             for (member, m) in &mut g.members.all {
-                (m.synced, m.deadline) = (true, now + m.session as i64);
+                (m.asks, m.deadline) = (Asks::Done, now + m.session as i64);
                 self.counter += 1;
                 m.timer = (m.deadline, self.counter);
                 self.timers.insert(m.timer, Timer::Session(id.clone(), member.clone()));
@@ -978,7 +1029,7 @@ impl Core {
         let (mut list, mut count, mut changes) = (Vec::new(), 0, Vec::new());
         let mut topics = Vec::new();
         for t in &r.topics {
-            let topic = self.topics.find(t.name, t.topic_id).map(|x| (x.id, x.slots.len()));
+            let topic = self.topics.find(t.name, t.topic_id).map(|x| (x.id, x.count() as usize));
             let (mut answers, mut good) = (Vec::with_capacity(t.partitions.len()), Vec::new());
             for p in &t.partitions {
                 let note = p.committed_metadata.unwrap_or("");
@@ -1123,7 +1174,7 @@ impl Core {
             let read = topic.is_some() && reads.as_ref().is_some_and(|r| r.as_ref().is_none_or(|r| r.contains(t.name)));
             let check = |p: &offset_delete_request::OffsetDeleteRequestPartition| {
                 let error = match topic {
-                    Some(x) if (0..x.slots.len() as i32).contains(&p.partition_index) => {
+                    Some(x) if (0..x.count() as i32).contains(&p.partition_index) => {
                         if read {
                             Error::GroupSubscribedToTopic
                         } else {
@@ -1271,7 +1322,7 @@ impl Core {
             let read = if g.phase == Phase::Stable { g.topics() } else { None };
             let useless = |&(topic, partition): &(Uuid, i32), o: &Offset| {
                 let Some(t) = self.topics.with_id(topic) else { return true };
-                let part = t.slots.get(partition as usize).and_then(|s| self.parts.get(s));
+                let part = t.slot(partition).and_then(|s| self.parts.get(&s));
                 let away = if empty { g.since < old } else { read.as_ref().is_some_and(|r| !r.contains(&*t.name)) };
                 away && part.is_none_or(|p| o.offset < p.start)
             };

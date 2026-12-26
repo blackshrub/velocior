@@ -1,0 +1,232 @@
+//! Requests that have to do with records: which partitions they mean, and their answers.
+use super::{Front, HEAVY, Parts, State};
+use crate::{
+    archive::{Archive, unless_gone},
+    core::{Address, Answer, Append, Ask, Event, Found, Reply, Stored},
+    front::Slow,
+    protocol::{
+        batch::Batch,
+        error::Error,
+        messages::*,
+        request::{Body, Request, respond},
+        wire::Uuid,
+    },
+};
+use std::io;
+
+impl Front {
+    // ---- Produce.
+
+    /// Begins with the batches of a request, as far as there is time and the core has not too many of them already.
+    pub(super) fn produce(&mut self, to: Address, state: &mut State) {
+        let State::Produce(parts) = state else { return };
+        let Parts { request, results, left } = parts;
+        let mut untaken = request.untaken();
+        let (Body::Produce(r), mut batches) = request.batches() else { unreachable!() };
+        let (now, largest) = (self.now.wall, self.settings.batch());
+        let mut begun = results.len();
+        'all: for t in &r.topic_data {
+            if begun >= t.partition_data.len() {
+                begun -= t.partition_data.len();
+                continue;
+            }
+            let topic = self.topics.find(t.name, t.topic_id);
+            for p in &t.partition_data[std::mem::take(&mut begun)..] {
+                if self.spent >= self.share || *left - untaken >= self.piece {
+                    break 'all;
+                }
+                let Some(batch) = batches.next() else { break 'all };
+                untaken -= 1;
+                let place = |b: &Batch| {
+                    let topic = topic.as_ref().map_err(|e| *e)?;
+                    let slot = topic.slot(p.index).ok_or(Error::UnknownTopicOrPartition)?;
+                    let limits = &topic.limits;
+                    if b.len > limits.message || b.len as usize > largest {
+                        return Err(Error::MessageTooLarge);
+                    }
+                    let early = b.first_time < now.saturating_sub(limits.early);
+                    if !limits.stamp && (early || b.max_time > now.saturating_add(limits.late)) {
+                        return Err(Error::InvalidTimestamp);
+                    }
+                    Ok((slot, limits.stamp))
+                };
+                self.spent += 2 + batch.as_ref().map_or(0, |b| b.1.len() / 2048);
+                let result = match batch {
+                    _ if !(-1..=1).contains(&r.acks) => Err(Error::InvalidRequiredAcks),
+                    Err(e) => Err(e),
+                    Ok((batch, bytes)) => place(&batch).map(|(slot, stamp)| {
+                        let to = Address { piece: results.len() as u32, ..to };
+                        Append { to, slot, stamp, batch, bytes }
+                    }),
+                };
+                *left -= result.is_err() as usize;
+                results.push(Err(result.as_ref().err().copied().unwrap_or(Error::Unknown)));
+                self.events.extend(result.map(Event::Append));
+            }
+        }
+        self.produced(to, state);
+    }
+
+    /// The answer can be given when every batch has a result.
+    pub(super) fn produced(&mut self, to: Address, state: &mut State) {
+        if let State::Produce(Parts { left: 0, .. }) = state
+            && let State::Produce(p) = std::mem::replace(state, State::Whole)
+        {
+            *state = self.write(to, p.results.len() > HEAVY * self.piece, move || p.stored());
+        }
+    }
+
+    // ---- Requests that ask one thing about each partition.
+
+    /// Finds the slots, and asks the core in pieces. Each partition is one entry: its number, and what the request says about it.
+    fn ask_each<'a, T>(
+        &mut self,
+        from: Address,
+        topics: impl Iterator<Item = (&'a str, Vec<(i32, i64)>)>,
+        only_if: fn(&crate::core::configs::Limits) -> Result<(), Error>,
+        kind: fn(Vec<(u32, u64, i64)>) -> Ask,
+    ) -> (Vec<Result<T, Error>>, usize) {
+        let (mut results, mut asked) = (Vec::new(), Vec::new());
+        for (name, partitions) in topics {
+            let topic = self.topics.find(name, Uuid::ZERO).and_then(|t| only_if(&t.limits).map(|_| t));
+            for (partition, value) in partitions {
+                let slot = topic
+                    .as_ref()
+                    .map_err(|e| *e)
+                    .and_then(|t| t.slot(partition).ok_or(Error::UnknownTopicOrPartition));
+                asked.extend(slot.map(|slot| (results.len() as u32, slot, value)));
+                results.push(Err(slot.err().unwrap_or(Error::Unknown)));
+            }
+        }
+        for part in asked.chunks(self.piece) {
+            self.events.push(Event::Ask(from, kind(part.to_vec())));
+        }
+        (results, asked.len())
+    }
+
+    pub(super) fn list_offsets(&mut self, from: Address, request: Request) -> State {
+        let Body::ListOffsets(r) = request.body() else { unreachable!() };
+        let topics =
+            r.topics.iter().map(|t| (t.name, t.partitions.iter().map(|p| (p.partition_index, p.timestamp)).collect()));
+        let (results, left) = self.ask_each(from, topics, |_| Ok(()), Ask::Find);
+        let parts = Parts { request, results, left };
+        if left == 0 { self.found(from, parts) } else { State::List(parts) }
+    }
+
+    /// The offsets are there, but older records may hold better ones.
+    pub(super) fn found(&mut self, from: Address, mut parts: Parts<Found>) -> State {
+        if !parts.results.iter().flatten().any(|f| f.older.is_some()) {
+            return self.write(from, parts.results.len() > HEAVY * self.piece, move || parts.listed());
+        }
+        let search = move |archive: &Archive| {
+            parts.results.iter_mut().flatten().try_for_each(|f| search(f, archive))?;
+            Ok(parts.listed())
+        };
+        self.slow.push(Slow::Read(Reply { to: from, answer: Answer::Outside(Box::new(search)) }));
+        State::Whole
+    }
+
+    pub(super) fn delete_records(&mut self, from: Address, request: Request) -> State {
+        let Body::DeleteRecords(r) = request.body() else { unreachable!() };
+        let topics =
+            r.topics.iter().map(|t| (t.name, t.partitions.iter().map(|p| (p.partition_index, p.offset)).collect()));
+        // Of a topic that keeps the last record of each key, nothing can be cut off.
+        let only_if = |limits: &crate::core::configs::Limits| limits.delete.then_some(()).ok_or(Error::PolicyViolation);
+        let (results, left) = self.ask_each(from, topics, only_if, Ask::Cut);
+        let parts = Parts { request, results, left };
+        if left == 0 { State::Ready(parts.cut()) } else { State::Cut(parts) }
+    }
+}
+
+/// Looks for a better offset in records that are not in memory any more.
+fn search(f: &mut Found, archive: &Archive) -> io::Result<()> {
+    let Some((slot, start, time)) = f.older.take() else { return Ok(()) };
+    let found = if time == -3 {
+        // Of two that are equally new, the one that comes first counts.
+        unless_gone(archive.find_latest(slot, start))?.filter(|l| f.at.is_none_or(|at| at.1 <= l.1))
+    } else {
+        unless_gone(archive.find_time(slot, start, time))?
+    };
+    f.at = found.or(f.at);
+    Ok(())
+}
+
+impl Parts<Stored> {
+    pub(super) fn stored(&self) -> Answer {
+        use produce_response::*;
+        let Body::Produce(r) = self.request.body() else { unreachable!() };
+        if r.acks == 0 {
+            // Closing is the only way to tell a producer that listens to nothing.
+            return if self.results.iter().any(Result::is_err) { Answer::Close } else { Answer::Nothing };
+        }
+        let mut results = self.results.iter();
+        let one = |(p, result): (&produce_request::PartitionProduceData<'_>, &Result<Stored, Error>)| match result {
+            Ok(s) => PartitionProduceResponse {
+                index: p.index,
+                base_offset: s.base,
+                log_append_time_ms: s.time,
+                log_start_offset: s.start,
+                ..Default::default()
+            },
+            Err(e) => PartitionProduceResponse {
+                index: p.index,
+                error_code: e.code(),
+                base_offset: -1,
+                error_message: e.message(),
+                ..Default::default()
+            },
+        };
+        let topics = r.topic_data.iter().map(|t| TopicProduceResponse {
+            name: t.name,
+            topic_id: t.topic_id,
+            partition_responses: t.partition_data.iter().zip(&mut results).map(one).collect(),
+        });
+        let message = ProduceResponse { responses: topics.collect(), ..Default::default() };
+        Answer::Bytes(respond(&message, self.request.version, self.request.correlation).buf)
+    }
+}
+
+impl Parts<Found> {
+    fn listed(&self) -> Answer {
+        use list_offsets_response::*;
+        let Body::ListOffsets(r) = self.request.body() else { unreachable!() };
+        let mut results = self.results.iter();
+        let one = |(p, result): (&list_offsets_request::ListOffsetsPartition, &Result<Found, Error>)| {
+            let found = result.as_ref().ok().and_then(|f| f.at);
+            let (offset, timestamp) = found.unwrap_or((-1, -1));
+            ListOffsetsPartitionResponse {
+                partition_index: p.partition_index,
+                error_code: result.as_ref().err().map_or(0, |e| e.code()),
+                offset,
+                timestamp,
+                leader_epoch: if found.is_some() { 0 } else { -1 },
+            }
+        };
+        let topics = r.topics.iter().map(|t| ListOffsetsTopicResponse {
+            name: t.name,
+            partitions: t.partitions.iter().zip(&mut results).map(one).collect(),
+        });
+        let message = ListOffsetsResponse { topics: topics.collect(), ..Default::default() };
+        Answer::Bytes(respond(&message, self.request.version, self.request.correlation).buf)
+    }
+}
+
+impl Parts<i64> {
+    pub(super) fn cut(&self) -> Answer {
+        use delete_records_response::*;
+        let Body::DeleteRecords(r) = self.request.body() else { unreachable!() };
+        let mut results = self.results.iter();
+        let topics = r.topics.iter().map(|t| DeleteRecordsTopicResult {
+            name: t.name,
+            partitions: (t.partitions.iter().zip(&mut results))
+                .map(|(p, result)| DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: *result.as_ref().unwrap_or(&-1),
+                    error_code: result.as_ref().err().map_or(0, |e| e.code()),
+                })
+                .collect(),
+        });
+        let message = DeleteRecordsResponse { topics: topics.collect(), ..Default::default() };
+        Answer::Bytes(respond(&message, self.request.version, self.request.correlation).buf)
+    }
+}

@@ -7,7 +7,12 @@ use std::{
 };
 use stream_engine::{
     core::Settings,
-    protocol::{batch, messages::*, request, wire::Message, wire::Records},
+    protocol::{
+        batch,
+        messages::{join_group_request::*, sync_group_request::*, *},
+        request,
+        wire::{Message, Records},
+    },
     server::{Options, start},
 };
 
@@ -52,10 +57,23 @@ impl Client {
 
     fn produce(&mut self, index: i32) {
         let records = batch::build(&[(now(), b"", b"content")], -1, -1, -1);
-        let partition = produce_request::PartitionProduceData { index, records: Records::Here(&records) };
+        self.produce_all(TOPIC, -1, [(index, &records[..])]);
+    }
+
+    fn produce_all<'a>(&mut self, name: &'a str, acks: i16, all: impl IntoIterator<Item = (i32, &'a [u8])>) {
+        use produce_request::*;
+        let data = |(index, b)| PartitionProduceData { index, records: Records::Here(b) };
         let topic =
-            produce_request::TopicProduceData { name: TOPIC, partition_data: vec![partition], ..Default::default() };
-        self.say(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data: vec![topic], ..Default::default() }, 7);
+            TopicProduceData { name, partition_data: all.into_iter().map(data).collect(), ..Default::default() };
+        self.say(&ProduceRequest { acks, timeout_ms: 1000, topic_data: vec![topic], ..Default::default() }, 7);
+    }
+
+    fn create(&mut self, name: &str, num_partitions: i32, configs: &[(&str, &str)]) {
+        use create_topics_request::*;
+        let configs = configs.iter().map(|(name, value)| CreatableTopicConfig { name, value: Some(value) }).collect();
+        let topic = CreatableTopic { name, num_partitions, replication_factor: 1, configs, ..Default::default() };
+        self.say(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        assert_eq!(self.hear::<CreateTopicsResponse<'_>>(5).topics[0].error_code, 0);
     }
 
     /// Where the oldest record without a confirmation is now.
@@ -95,20 +113,12 @@ fn now() -> i64 {
 
 /// The server runs until the test program ends, so its folder stays there until the next time.
 fn server(name: &str, settings: Settings) -> SocketAddr {
-    let data = std::env::temp_dir().join(format!("stream-engine-{name}"));
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
     let options = Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 4, memory: 64 << 20, settings };
     let address = start(options).unwrap();
     let mut c = Client::new(address);
-    let new = create_topics_request::CreatableTopic {
-        name: TOPIC,
-        num_partitions: CLIENTS,
-        replication_factor: 1,
-        ..Default::default()
-    };
-    c.say(&CreateTopicsRequest { topics: vec![new], timeout_ms: 1000, ..Default::default() }, 5);
-    let r: CreateTopicsResponse<'_> = c.hear(5);
-    assert_eq!(r.topics[0].error_code, 0);
+    c.create(TOPIC, CLIENTS, &[]);
     address
 }
 
@@ -155,4 +165,136 @@ fn every_request_gets_its_own_answer() {
 #[test]
 fn every_request_gets_its_own_answer_from_the_disk() {
     everybody_hears_what_they_asked_for(true);
+}
+
+/// A helper reads the large ones, and in the meantime nothing on the same connection may overtake them.
+#[test]
+fn large_requests_keep_their_place() {
+    let mut c = Client::new(server("large", Settings { durable: false, ..Default::default() }));
+    // One long batch, and many short ones after it. The last of them is damaged.
+    let long = batch::build(&[(now(), b"", &vec![1; 1_000_000])], -1, -1, -1);
+    let short = batch::build(&[(now(), b"", b"content"), (now(), b"", b"more")], -1, -1, -1);
+    let mut damaged = [short.clone(), long.clone()];
+    damaged.iter_mut().for_each(|b| *b.last_mut().unwrap() ^= 1);
+    let mut all = vec![(0, &long[..])];
+    all.extend(vec![(0, &short[..]); 20_000]);
+    all.extend(damaged.iter().map(|b| (0, &b[..])));
+    let names: Vec<String> = (0..50_000).map(|n| format!("nothing-{n}")).collect();
+    for round in 0..3 {
+        c.produce(0);
+        c.produce_all(TOPIC, -1, all.iter().copied());
+        c.produce(0);
+        let topics = names.iter().map(|n| topic(n)).chain([topic(TOPIC), topic(TOPIC)]).collect();
+        c.say(&MetadataRequest { topics: Some(topics), allow_auto_topic_creation: false, ..Default::default() }, 9);
+        c.produce(0);
+
+        let first = round * 40_004;
+        assert_eq!(c.stored(), first);
+        let r: ProduceResponse<'_> = c.hear(7);
+        let parts = &r.responses[0].partition_responses;
+        let errors = [parts[20_001].error_code, parts[20_002].error_code];
+        assert_eq!((parts.len(), parts[0].base_offset, errors), (20_003, first + 1, [2, 2]));
+        assert!((1..=20_000).all(|i| parts[i as usize].base_offset == first + 2 * i));
+        assert_eq!(c.stored(), first + 40_002);
+        let r: MetadataResponse<'_> = c.hear(9);
+        // A name that is there twice is answered once.
+        assert_eq!(r.topics.len(), 50_001);
+        assert!(r.topics[..50_000].iter().all(|t| t.error_code == 3));
+        assert_eq!((r.topics[50_000].name, r.topics[50_000].partitions.len()), (Some(TOPIC), CLIENTS as usize));
+        assert_eq!(c.stored(), first + 40_003);
+    }
+    // What nobody can read ends the connection, after everything before it is answered.
+    c.produce(0);
+    c.stream.write_all(&(200_000u32).to_be_bytes()).unwrap();
+    c.stream.write_all(&[&3i16.to_be_bytes()[..], &9i16.to_be_bytes(), &[255; 199_996]].concat()).unwrap();
+    assert_eq!(c.stored(), 3 * 40_004);
+    assert_eq!(c.stream.read(&mut [0; 1]).unwrap(), 0);
+}
+
+fn topic(name: &str) -> metadata_request::MetadataRequestTopic<'_> {
+    metadata_request::MetadataRequestTopic { name: Some(name), ..Default::default() }
+}
+
+#[test]
+fn a_producer_has_to_keep_to_the_rules_of_the_topic() {
+    let mut c = Client::new(server("rules", Settings { durable: false, ..Default::default() }));
+    let second = [("message.timestamp.before.max.ms", "1000"), ("message.timestamp.after.max.ms", "1000")];
+    let rules = [("max.message.bytes", "200"), ("cleanup.policy", "compact")];
+    c.create("strict", 1, &[&second[..], &rules].concat());
+    c.create("stamped", 1, &[&second[..], &[("message.timestamp.type", "LogAppendTime")]].concat());
+
+    let now = now();
+    let one = |time, size| batch::build(&[(time, b"key", &vec![1; size])], -1, -1, -1);
+    let mut damaged = one(now, 10);
+    *damaged.last_mut().unwrap() ^= 1;
+    let all = [one(now, 10), one(now, 300), one(now - 5000, 10), one(now + 5000, 10), damaged, one(now, 20)];
+    let mut result = |name, acks, partition| {
+        c.produce_all(name, acks, all.iter().map(|b| (partition, &b[..])));
+        let r: ProduceResponse<'_> = c.hear(7);
+        let parts = &r.responses[0].partition_responses;
+        parts.iter().map(|p| (p.error_code, p.base_offset, p.log_append_time_ms)).collect::<Vec<_>>()
+    };
+    let refused = |error| (error, -1, -1);
+    let strict = [(0, 0, -1), refused(10), refused(32), refused(32), refused(2), (0, 1, -1)];
+    assert_eq!(result("strict", -1, 0), strict);
+    // Where the server sets the time, it does not matter what the producer thinks.
+    let stamped = result("stamped", 1, 0);
+    assert_eq!(
+        stamped.iter().map(|r| (r.0, r.1)).collect::<Vec<_>>(),
+        [(0, 0), (0, 1), (0, 2), (0, 3), (2, -1), (0, 4)]
+    );
+    assert!(stamped.iter().all(|r| r.0 != 0 || (now..now + 20_000).contains(&r.2)));
+    let unknown = |error| [error, error, error, error, 2, error].map(refused);
+    assert_eq!((result("strict", -1, 1), result("nothing", -1, 0)), (unknown(3).to_vec(), unknown(3).to_vec()));
+    assert_eq!(result("strict", 2, 0), [refused(21); 6]);
+
+    // What keeps the last record of each key cannot be cut off, or a key would be lost.
+    let mut cut = |name| {
+        use delete_records_request::*;
+        let partitions = vec![DeleteRecordsPartition { partition_index: 0, offset: 1 }];
+        let topics = vec![DeleteRecordsTopic { name, partitions }];
+        c.say(&DeleteRecordsRequest { topics, timeout_ms: 1000 }, 1);
+        let r: DeleteRecordsResponse<'_> = c.hear(1);
+        (r.topics[0].partitions[0].error_code, r.topics[0].partitions[0].low_watermark)
+    };
+    assert_eq!((cut("strict"), cut("stamped")), ((44, -1), (0, 1)));
+}
+
+/// Kafka's older clients get their id with the first answer. Whoever hangs up before that cannot come back, so nobody has to wait for them.
+#[test]
+fn whoever_hangs_up_while_joining_is_not_waited_for() {
+    let address = server("members", Settings { durable: false, ..Default::default() });
+    let (mut lost, mut member, mut c) = (Client::new(address), Client::new(address), Client::new(address));
+    let protocols = vec![JoinGroupRequestProtocol { name: "range", metadata: b"topics" }];
+    let join = JoinGroupRequest {
+        group_id: "g",
+        session_timeout_ms: 30_000,
+        rebalance_timeout_ms: 30_000,
+        protocol_type: "consumer",
+        protocols,
+        ..Default::default()
+    };
+    (0..50).for_each(|_| lost.say(&join, 1));
+    let joined = |c: &mut Client| {
+        c.say(&DescribeGroupsRequest { groups: vec!["g"], ..Default::default() }, 0);
+        c.hear::<DescribeGroupsResponse<'_>>(0).groups[0].members.len()
+    };
+    while joined(&mut c) == 0 {}
+    drop(lost);
+
+    member.say(&join, 1);
+    let r: JoinGroupResponse<'_> = member.hear(1);
+    assert_eq!((r.error_code, r.members.len()), (0, 1));
+    let (generation_id, member_id) = (r.generation_id, r.member_id.to_owned());
+    let assignments = vec![SyncGroupRequestAssignment { member_id: &member_id, assignment: b"all" }];
+    c.say(
+        &SyncGroupRequest { group_id: "g", generation_id, member_id: &member_id, assignments, ..Default::default() },
+        0,
+    );
+    assert_eq!(c.hear::<SyncGroupResponse<'_>>(0).assignment, b"all");
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(50));
+        c.say(&HeartbeatRequest { group_id: "g", generation_id, member_id: &member_id, ..Default::default() }, 0);
+        assert_eq!(c.hear::<HeartbeatResponse>(0).error_code, 0, "somebody disturbs the group");
+    }
 }

@@ -1,5 +1,6 @@
 //! Record batches, format 2. The server stores them as they come: it checks the header and the checksum and fills in the offset.
 use super::{error::Error, wire::Reader};
+use crate::buf::Bytes;
 
 /// Bytes before the first record.
 pub const HEAD: usize = 61;
@@ -64,6 +65,11 @@ impl Batch {
         self.attributes & 7 != 0
     }
 
+    /// All records have the time when the batch arrived.
+    pub fn stamped(&self) -> bool {
+        self.attributes & 8 != 0
+    }
+
     /// Everything a producer has to get right. One request holds one batch for each partition.
     pub fn check(b: &[u8]) -> Result<Batch, Error> {
         let batch = Batch::read(b).ok_or(Error::InvalidRecord)?;
@@ -77,12 +83,32 @@ impl Batch {
     }
 }
 
-/// Gives a batch the time it arrived, which changes its checksum.
-pub fn stamp(b: &mut [u8], time: i64) {
-    b[22] |= 8;
-    b[35..43].copy_from_slice(&time.to_be_bytes());
-    let crc = crc32c::crc32c(&b[COVERED..]);
-    b[17..21].copy_from_slice(&crc.to_be_bytes());
+/// Gives a batch the time it arrived, right where it lies. What the checksum covers begins with the few bytes that change, so for a long batch
+/// the new one follows from the old one, without reading everything again.
+///
+/// # Safety
+/// Nobody else may look at these bytes at the same time.
+pub unsafe fn stamp(bytes: &Bytes, batch: &Batch, time: i64) -> Batch {
+    const HEAD: std::ops::Range<usize> = COVERED..43;
+    const LONG: usize = 128 << 10;
+    let mut head: [u8; 22] = bytes[HEAD].try_into().unwrap();
+    let old = crc32c::crc32c(&head);
+    let attributes = batch.attributes | 8;
+    head[..2].copy_from_slice(&attributes.to_be_bytes());
+    head[14..].copy_from_slice(&time.to_be_bytes());
+    let new = crc32c::crc32c(&head);
+    let rest = &bytes[HEAD.end..batch.len as usize];
+    let crc = if rest.len() < LONG {
+        crc32c::crc32c_append(new, rest)
+    } else {
+        batch.crc ^ crc32c::crc32c_combine(old ^ new, 0, rest.len())
+    };
+    // SAFETY: the caller makes sure of it.
+    unsafe {
+        bytes.patch(17, &crc.to_be_bytes());
+        bytes.patch(HEAD.start, &head);
+    }
+    Batch { crc, attributes, max_time: time, ..*batch }
 }
 
 /// Splits bytes that hold whole batches one after the other. A piece at the end is left out.
@@ -124,7 +150,8 @@ pub fn records(b: &[u8]) -> impl Iterator<Item = Record<'_>> {
         let (batch, len) = (batch?, varint(&mut all).filter(|_| all.left() > 0)?);
         let mut r = Reader::new(all.take(usize::try_from(len).ok()?).ok()?);
         r.i8().ok()?;
-        let (time, offset) = (batch.first_time + varint(&mut r)?, batch.base + varint(&mut r)?);
+        let (time, offset) = (batch.first_time.checked_add(varint(&mut r)?)?, batch.base.checked_add(varint(&mut r)?)?);
+        let time = if batch.stamped() { batch.max_time } else { time };
         let mut text = || -> Option<Option<&[u8]>> {
             usize::try_from(varint(&mut r)?).map_or(Some(None), |n| r.take(n).ok().map(Some))
         };
@@ -132,9 +159,23 @@ pub fn records(b: &[u8]) -> impl Iterator<Item = Record<'_>> {
     })
 }
 
-/// The first record in an uncompressed batch that is at least as new as `time`: its offset and time.
-pub fn find_time(b: &[u8], time: i64) -> Option<(i64, i64)> {
-    records(b).find(|r| r.time >= time).map(|r| (r.offset, r.time))
+/// The first record of a batch from `start` on that is at least as new as `time`: its offset and time. A compressed batch is not opened: the
+/// consumer skips to the right record itself.
+pub fn find_time(b: &[u8], start: i64, time: i64) -> Option<(i64, i64)> {
+    let head = Batch::read(b).filter(|h| h.end() > start && h.max_time >= time)?;
+    let found = records(b).find(|r| r.offset >= start && r.time >= time).map(|r| (r.offset, r.time));
+    // The one that was meant can lie before the start, and then the search goes on in the next batch.
+    let deleted = head.base < start && !head.compressed();
+    found.or((!deleted).then_some((head.base.max(start), head.max_time)))
+}
+
+/// The latest time of the records of a batch from `start` on.
+pub fn latest(b: &[u8], start: i64) -> Option<i64> {
+    let head = Batch::read(b).filter(|h| h.end() > start)?;
+    if head.base >= start || head.compressed() {
+        return Some(head.max_time);
+    }
+    records(b).filter(|r| r.offset >= start).map(|r| r.time.min(head.max_time)).max()
 }
 
 /// Writes an uncompressed batch. The server itself needs it only in tests and in the load tool.
@@ -193,15 +234,30 @@ mod tests {
             (batch.count, batch.first_time, batch.max_time, batch.producer, batch.last_sequence()),
             (3, 100, 250, 7, 7)
         );
-        assert_eq!(find_time(&b, 95), Some((0, 100)));
-        assert_eq!(find_time(&b, 101), Some((2, 250)));
-        assert_eq!(find_time(&b, 251), None);
+        assert_eq!([95, 101, 251].map(|time| find_time(&b, 0, time)), [Some((0, 100)), Some((2, 250)), None]);
+        // What lies before the start is deleted.
+        assert_eq!([(1, 80), (1, 95), (3, 80)].map(|x| find_time(&b, x.0, x.1)), [Some((1, 90)), Some((2, 250)), None]);
+        let c = build(&[(300, b"", b"deleted"), (200, b"", b"there")], -1, -1, -1);
+        assert_eq!((find_time(&c, 1, 201), find_time(&c, 1, 200)), (None, Some((1, 200))));
+        assert_eq!([0, 1, 2].map(|start| latest(&c, start)), [Some(300), Some(200), None]);
         let two = [&b[..], &b[..], &b[..30]].concat();
         assert_eq!(split(&two).count(), 2);
         *b.last_mut().unwrap() ^= 1;
         assert_eq!(Batch::check(&b), Err(Error::CorruptMessage));
         assert_eq!(Batch::check(&b[..b.len() - 1]), Err(Error::InvalidRecord));
         assert_eq!(Batch::check(&[]), Err(Error::InvalidRecord));
+    }
+
+    #[test]
+    fn a_stamp_changes_the_time_and_the_checksum_follows() {
+        for size in [1, 100, 5000, 128 << 10, 3_000_000] {
+            let records = Bytes::from(&build(&[(5, b"", &vec![7; size]), (9, b"k", b"v")], 3, 1, 8)[..]);
+            let before = Batch::check(&records).unwrap();
+            // SAFETY: nobody else has these bytes.
+            let after = unsafe { stamp(&records, &before, 1_700_000_000_000) };
+            assert_eq!(Batch::check(&records), Ok(after), "{size}");
+            assert_eq!(after, Batch { crc: after.crc, attributes: 8, max_time: 1_700_000_000_000, ..before });
+        }
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub struct Topic {
     gone: Option<u64>,
 }
 
+#[derive(Clone)]
 struct Wanted {
     name: String,
     parts: usize,
@@ -84,12 +85,16 @@ struct Producer {
 enum Asked {
     Create(Wanted),
     Delete(Uuid),
-    Grow(Uuid),
+    /// So many partitions a topic shall have.
+    Grow(Uuid, usize),
+    /// Which topics there are, and the last fact when that was asked.
+    Topics(u64),
     Cut(Uuid, i32, i64),
     Produce(Uuid, Vec<(i32, u64)>),
     Again(usize, u64),
     Fetch(Uuid, i32, i64),
-    Offset(Uuid, i32, i64),
+    /// The offset for a time, and the last fact when that was asked.
+    Offset(Uuid, i32, i64, u64),
     Id(usize),
 }
 
@@ -104,6 +109,8 @@ pub struct Clients {
     facts: u64,
     /// The last fact that no crash can take away.
     pub sure: u64,
+    /// Topic, partition, the time that was asked for, and where a better answer begins. It must be deleted by now.
+    suspects: Vec<(Uuid, i32, i64, i64)>,
     /// The flush that was begun last, and the facts at that time.
     flush: (u64, u64),
     /// How large the batches are, for the whole run.
@@ -140,6 +147,7 @@ impl Clients {
             ids: BTreeSet::new(),
             facts: 0,
             sure: 0,
+            suspects: Vec::new(),
             flush: (0, 0),
             size: [200, 3000, 60_000][w.random.below(3) as usize],
             lost: false,
@@ -197,6 +205,7 @@ impl Clients {
             90..92 => self.grow(w),
             92..95 => self.cut(w),
             95 => self.delete(w),
+            96..98 => self.look_at_topics(w),
             _ => {}
         }
     }
@@ -206,8 +215,8 @@ impl Clients {
             return;
         }
         // Sometimes a name comes back that a deleted topic had.
-        let name = |t: &Topic| t.ending.then(|| t.name.clone());
-        let taken = |n: &String| self.topics.values().any(|t| t.name == *n && !t.ending);
+        let name = |t: &Topic| t.gone.map(|_| t.name.clone());
+        let taken = |n: &String| self.topics.values().any(|t| t.name == *n && t.gone.is_none());
         let asked = |n: &String| self.asked.values().any(|a| matches!(&a.1, Asked::Create(w) if w.name == *n));
         let old = self.topics.values().filter_map(name).find(|n| !taken(n) && !asked(n));
         let name = old.filter(|_| w.random.below(2) == 0).unwrap_or_else(|| {
@@ -250,6 +259,7 @@ impl Clients {
         self.topics.get_mut(&id).unwrap().ending = true;
         let topics = vec![DeleteTopicState { name: None, topic_id: id }];
         let number = w.send(&DeleteTopicsRequest { topics, timeout_ms: 1000, ..Default::default() }, 6);
+        trace!("{id:?} shall be deleted, request {number}");
         self.asked.insert(number, (6, Asked::Delete(id)));
     }
 
@@ -263,7 +273,13 @@ impl Clients {
         let r = CreatePartitionsRequest { topics: vec![topic], timeout_ms: 1000, validate_only: false };
         let number = w.send(&r, version);
         trace!("{id:?} shall have {} partitions, request {number}", t.asked.len());
-        self.asked.insert(number, (version, Asked::Grow(id)));
+        let count = t.asked.len();
+        self.asked.insert(number, (version, Asked::Grow(id, count)));
+    }
+
+    fn look_at_topics(&mut self, w: &mut World) {
+        let number = w.send(&MetadataRequest { topics: None, ..Default::default() }, 13);
+        self.asked.insert(number, (13, Asked::Topics(self.facts)));
     }
 
     fn cut(&mut self, w: &mut World) {
@@ -447,14 +463,19 @@ impl Clients {
     fn find_offset(&mut self, w: &mut World) {
         let Some(id) = self.any_topic(w) else { return };
         let part = w.random.below(self.topics[&id].parts.len() as u64) as i32;
-        let time = match w.random.below(4) {
+        let p = &self.topics[&id].parts[part as usize];
+        let time = match w.random.below(8) {
             0 => -1,
             1 => -2,
-            2 => -3,
+            2 | 3 => -3,
+            4 | 5 if !p.known.is_empty() => {
+                let k = p.known.values().nth(w.random.below(p.known.len() as u64) as usize).unwrap();
+                p.sent[&k.batch].max_time - 1 + w.random.below(3) as i64
+            }
             _ => w.now.wall - w.random.below(100_000) as i64,
         };
         let (number, version) = self.send_offset(w, id, part, time);
-        self.asked.insert(number, (version, Asked::Offset(id, part, time)));
+        self.asked.insert(number, (version, Asked::Offset(id, part, time, self.facts)));
     }
 
     fn send_offset(&mut self, w: &mut World, id: Uuid, part: i32, time: i64) -> (u64, i16) {
@@ -489,6 +510,12 @@ impl Clients {
             let bytes = answer.bytes().expect("the server closed a connection");
             self.answer(w, number, version, asked, &bytes);
         }
+        for (id, part, time, base) in std::mem::take(&mut self.suspects) {
+            if self.topics.get(&id).is_some_and(|t| !t.ending) {
+                let Some(start) = self.first(w, id, part) else { return };
+                assert!(base < start, "the records at {base} fit {time} better, and the partition begins at {start}");
+            }
+        }
         if w.durable() {
             self.sure = self.facts;
         }
@@ -499,24 +526,30 @@ impl Clients {
             Asked::Create(wanted) => {
                 let r: CreateTopicsResponse = read(bytes, version);
                 assert_eq!(r.topics[0].error_code, 0, "a topic could not be created: {:?}", r.topics[0]);
-                self.new_topic(r.topics[0].topic_id, wanted);
+                if !self.topics.contains_key(&r.topics[0].topic_id) {
+                    self.new_topic(r.topics[0].topic_id, wanted);
+                }
             }
             Asked::Delete(id) => {
                 let r: DeleteTopicsResponse = read(bytes, version);
                 assert_eq!(r.responses[0].error_code, 0, "a topic could not be deleted: {:?}", r.responses[0]);
                 let fact = self.fact();
+                trace!("fact {fact}: {id:?} is deleted");
                 self.topics.get_mut(&id).unwrap().gone = Some(fact);
             }
-            Asked::Grow(id) => {
+            Asked::Grow(id, count) => {
                 let r: CreatePartitionsResponse = read(bytes, version);
                 let fact = self.fact();
                 let t = self.topics.get_mut(&id).unwrap();
-                assert!(r.results[0].error_code == 0 || t.ending, "no new partitions: {:?}", r.results[0]);
+                let error = r.results[0].error_code;
+                let more = error == Error::InvalidPartitions.code() && t.asked.len() > count;
+                assert!(error == 0 || t.ending || more, "no new partitions: {:?}", r.results[0]);
                 if r.results[0].error_code == 0 {
                     // Another request may have asked for even more in the meantime, but at least one more is certain.
                     t.parts.push(Part { fact, ..Default::default() });
                 }
             }
+            Asked::Topics(before) => self.saw(&read(bytes, version), before),
             Asked::Cut(id, part, offset) => {
                 let r: DeleteRecordsResponse = read(bytes, version);
                 let p = &r.topics[0].partitions[0];
@@ -563,7 +596,7 @@ impl Clients {
                 let r: FetchResponse = read(bytes, version);
                 self.fetched(id, part, offset, &r);
             }
-            Asked::Offset(id, part, time) => {
+            Asked::Offset(id, part, time, before) => {
                 let r: ListOffsetsResponse = read(bytes, version);
                 let a = &r.topics[0].partitions[0];
                 assert_eq!(a.partition_index, part);
@@ -575,6 +608,21 @@ impl Clients {
                     let found = p.known.range(..=a.offset).next_back().filter(|k| k.1.end > a.offset);
                     assert!(found.is_none_or(|k| new(k.1)), "an offset whose records are older than asked for");
                     assert!(a.timestamp >= time, "the time of the offset is too old");
+                }
+                if a.error_code == 0 {
+                    let p = &self.topics[&id].parts[part as usize];
+                    let deleted = p.starts.iter().filter(|s| s.1 <= before).map(|s| s.0).max().unwrap_or(0);
+                    assert!(a.offset < 0 || a.offset >= deleted, "{} is the answer to {time}, and deleted", a.offset);
+                    // Batches that were there when somebody asked, and would have been a better answer.
+                    let better = |(_, k): &(&i64, &Known)| match (p.sent[&k.batch].max_time, time) {
+                        _ if k.fact > before => false,
+                        (_, -1) => k.end > a.offset,
+                        (_, -2) => false,
+                        (new, -3) => new > a.timestamp,
+                        (new, _) => new >= time && (a.offset < 0 || k.end <= a.offset),
+                    };
+                    let better = p.known.iter().rfind(better).map(|k| (id, part, time, *k.0));
+                    self.suspects.extend(better);
                 }
             }
             Asked::Id(i) => {
@@ -602,6 +650,43 @@ impl Clients {
             gone: None,
         };
         assert!(self.topics.insert(id, topic).is_none(), "a topic id was given out twice");
+    }
+
+    /// Everything that was confirmed before somebody asked is in the answer, and whatever is in it counts from then on.
+    fn saw(&mut self, r: &MetadataResponse, before: u64) {
+        let there: BTreeMap<Uuid, _> =
+            r.topics.iter().map(|t| (t.topic_id, (t.name.unwrap(), t.partitions.len()))).collect();
+        let fact = self.fact();
+        for (id, t) in &mut self.topics {
+            let certain = t.parts.iter().filter(|p| p.fact <= before).count();
+            match there.get(id) {
+                Some((name, count)) => {
+                    assert!(t.gone.is_none_or(|g| g > before), "{name} is deleted, and somebody sees it");
+                    assert!(*count >= certain, "somebody sees {count} partitions of {name}, and there are {certain}");
+                    assert!(*count <= t.asked.len(), "somebody sees partitions of {name} that nobody asked for");
+                    t.parts.resize_with(t.parts.len().max(*count), || Part { fact, ..Default::default() });
+                }
+                None if t.fact > before => {}
+                None => {
+                    assert!(t.ending, "somebody does not see {}", t.name);
+                    if t.gone.is_none() {
+                        trace!("fact {fact}: {id:?} is gone, as somebody does not see it");
+                        t.gone = Some(fact);
+                    }
+                }
+            }
+        }
+        for (id, (name, count)) in there.into_iter().filter(|t| t.1.0.starts_with("topic-")) {
+            if !self.topics.contains_key(&id) {
+                // Whoever wanted it has not heard back yet.
+                let wanted = self.asked.values().find_map(|a| match &a.1 {
+                    Asked::Create(w) if w.name == name => Some(w.clone()),
+                    _ => None,
+                });
+                self.new_topic(id, wanted.unwrap_or_else(|| panic!("nobody asked for the topic {name}")));
+                assert_eq!(self.topics[&id].parts.len(), count);
+            }
+        }
     }
 
     /// A batch lies here, says the server. That must never change.
@@ -758,7 +843,7 @@ impl Clients {
             let (sure, fact) = (self.sure, self.facts + 1);
             let x = self.topics.get_mut(&id).unwrap();
             assert_eq!(x.name, name);
-            assert!(x.gone.is_none_or(|g| g > sure), "the topic {name} is back");
+            assert!(x.gone.is_none_or(|g| g > sure), "{name} is back, {id:?}, deleted as fact {:?} of {sure}", x.gone);
             (x.gone, x.ending) = (None, false);
             let certain = x.parts.iter().filter(|p| p.fact <= sure).count();
             assert!(t.partitions.len() >= certain, "{name} has {} partitions, not {certain}", t.partitions.len());

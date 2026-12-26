@@ -62,11 +62,13 @@ pub struct Request {
     pub correlation: i32,
     client: Option<&'static str>,
     // SAFETY: `body` and `client` point into the buffer of `frame`. That buffer is never moved while an `Arc` to it exists, and this struct holds
-    // one. It is not changed either while the request exists: see `keep`. Both are private and only lent out for as long as the request itself is
-    // borrowed.
+    // one. Where they point to it is not changed either: that happens only to records, and those are in `records`. All of it is private and only
+    // lent out for as long as the request itself is borrowed.
     body: Body<'static>,
-    /// For a produce request, what the network thread found out about each batch, in the order of the request.
-    pub batches: Vec<Result<Batch, Error>>,
+    /// The records of a produce request in its order, and what somebody who checked them already has found. They are not in the body any more,
+    /// and leave this list too when it is their turn: the first offset of a batch is filled in later, right where it lies, and that may happen
+    /// while the request is still in use.
+    records: std::vec::IntoIter<(Records<'static>, Option<Result<(), Error>>)>,
     frame: Frame,
     size: usize,
     work: usize,
@@ -76,6 +78,11 @@ pub struct Request {
 
 /// The largest request that brings no records. Naming 200,000 partitions takes a third of that.
 pub const SMALL: usize = 16 << 20;
+
+/// Whether requests of this kind can start before others of it that came first are answered. The answer is never longer than the request.
+pub fn overlaps(key: i16) -> bool {
+    matches!(key, ProduceRequest::KEY | OffsetCommitRequest::KEY | HeartbeatRequest::KEY)
+}
 
 /// Why a request cannot be read.
 #[derive(Debug, PartialEq)]
@@ -113,20 +120,53 @@ impl Request {
         if version >= api.4 {
             r.skip_tags()?;
         }
-        let body = body(key, version, &mut r)?;
-        let batches = match &body {
+        let mut body = body(key, version, &mut r)?;
+        let records = match &mut body {
             Body::Produce(p) => {
-                p.topic_data.iter().flat_map(|t| &t.partition_data).map(|p| check(&p.records)).collect()
+                let all = p.topic_data.iter_mut().flat_map(|t| &mut t.partition_data);
+                all.map(|p| (std::mem::replace(&mut p.records, Records::Null), None)).collect()
             }
             _ => Vec::new(),
         };
-        let size = frame.len() + r.taken + size_of_val(&batches[..]);
+        let size = frame.len() + r.taken + size_of_val(&records[..]);
         let work = pieces::work(&body, r.entries());
-        Ok(Request { key, version, correlation, client, body, batches, frame, size, work, goes_on: 0 })
+        let records = records.into_iter();
+        Ok(Request { key, version, correlation, client, body, records, frame, size, work, goes_on: 0 })
     }
 
     pub fn body(&self) -> &Body<'_> {
         &self.body
+    }
+
+    /// Whether it is worth nothing if its sender does not hear the answer. A member that joins a group unheard would only be in the way there.
+    pub fn is_only_for_sender(&self) -> bool {
+        use Body::*;
+        let reads = matches!(self.body, Fetch(_) | ListOffsets(_) | OffsetFetch(_) | Metadata(_) | FindCoordinator(_));
+        let describes =
+            matches!(self.body, DescribeGroups(_) | DescribeConfigs(_) | DescribeCluster(_) | ListGroups(_));
+        reads || describes || matches!(self.body, JoinGroup(_) | Heartbeat(_) | InitProducerId(_) | ApiVersions(_))
+    }
+
+    /// What it says, and those of its batches that nobody has taken yet.
+    pub fn batches(&mut self) -> (&Body<'_>, Batches<'_>) {
+        (&self.body, Batches { records: &mut self.records, frame: &self.frame })
+    }
+
+    /// So many batches are left.
+    pub fn untaken(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Checks those batches that take a while.
+    pub fn check_long(&mut self) {
+        const LONG: usize = 64 << 10;
+        for (records, checked) in self.records.as_mut_slice() {
+            if let Records::Here(b) = records
+                && b.len() > LONG
+            {
+                *checked = Some(Batch::check(b).map(drop));
+            }
+        }
     }
 
     /// Its length in bytes.
@@ -140,11 +180,6 @@ impl Request {
         self.size
     }
 
-    /// Whether it can start before others of its kind that came first are answered. The answer is never longer than the request.
-    pub fn overlaps(&self) -> bool {
-        matches!(self.key, ProduceRequest::KEY | OffsetCommitRequest::KEY | HeartbeatRequest::KEY)
-    }
-
     /// How much work it is, in steps of about a quarter of a microsecond.
     pub fn work(&self) -> usize {
         self.work
@@ -155,18 +190,13 @@ impl Request {
         if self.work <= most {
             return vec![self];
         }
-        let Request { key, version, correlation, client, body, batches, frame, size, work, .. } = self;
-        let mut batches = batches.into_iter();
+        let Request { key, version, correlation, client, body, frame, size, work, .. } = self;
         let bodies = pieces::cut(body, most);
         let all = bodies.len();
         let one = |(goes_on, body)| {
-            let count = match &body {
-                Body::Produce(p) => p.topic_data.iter().map(|t| t.partition_data.len()).sum(),
-                _ => 0,
-            };
-            let (batches, work) = (batches.by_ref().take(count).collect(), if all > 1 { work.min(most) } else { work });
-            let (frame, size) = (frame.clone(), size / all);
-            Request { key, version, correlation, client, body, batches, frame, size, work, goes_on }
+            let (frame, size, work) = (frame.clone(), size / all, if all > 1 { work.min(most) } else { work });
+            let records = Vec::new().into_iter();
+            Request { key, version, correlation, client, body, records, frame, size, work, goes_on }
         };
         bodies.into_iter().map(one).collect()
     }
@@ -175,23 +205,40 @@ impl Request {
         self.client.unwrap_or("")
     }
 
-    /// The same bytes, kept alive together with the frame they lie in. The first offset of a batch is filled in later, right there, but only
-    /// when the request itself is gone.
+    /// The same bytes, kept alive together with the frame they lie in.
     pub fn keep(&self, bytes: &[u8]) -> Bytes {
-        Bytes::new(&self.frame, bytes.as_ptr() as usize - self.frame.as_ptr() as usize, bytes.len())
+        part_of(&self.frame, bytes)
     }
 }
 
-fn check(records: &Records<'_>) -> Result<Batch, Error> {
-    match records {
-        Records::Here(b) => Batch::check(b),
-        _ => Err(Error::InvalidRecord),
+fn part_of(frame: &Frame, bytes: &[u8]) -> Bytes {
+    Bytes::new(frame, bytes.as_ptr() as usize - frame.as_ptr() as usize, bytes.len())
+}
+
+/// The batches of a request, one for each partition. Each is checked when it is its turn.
+pub struct Batches<'a> {
+    records: &'a mut std::vec::IntoIter<(Records<'static>, Option<Result<(), Error>>)>,
+    frame: &'a Frame,
+}
+
+impl Iterator for Batches<'_> {
+    type Item = Result<(Batch, Bytes), Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (records, checked) = self.records.next()?;
+        let Records::Here(b) = records else { return Some(Err(Error::InvalidRecord)) };
+        let batch = match checked {
+            None => Batch::check(b),
+            Some(result) => result.and_then(|_| Batch::read(b).ok_or(Error::InvalidRecord)),
+        };
+        Some(batch.map(|batch| (batch, part_of(self.frame, b))))
     }
 }
 
 /// Writes a whole response with its length and header.
 pub fn respond<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32) -> Writer {
-    let mut w = Writer::default();
+    // Enough for nearly every answer without records, so that it does not grow in many small steps.
+    let mut w = Writer { buf: Vec::with_capacity(256), gaps: Vec::new() };
     w.i32(0);
     w.i32(correlation);
     // Clients read the answer to ApiVersions before they know what the server can do, so its header never changed.

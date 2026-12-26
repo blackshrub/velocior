@@ -127,9 +127,8 @@ pub struct Disk {
     data: PathBuf,
     /// Where all chunks and segments are.
     log: PathBuf,
-    /// Bytes in a chunk, and how far behind the start of the oldest write on its way another one may begin.
+    /// Bytes in a chunk.
     size: u64,
-    span: u64,
     /// A write is on disk before it counts.
     pub durable: bool,
     /// Every segment up to this one is on disk for certain.
@@ -201,12 +200,15 @@ impl Reader {
     }
 
     /// All groups in the file. Any of the last writes can be missing, and others behind it are there. Whatever lies between them is skipped.
-    /// Where nothing comes for `span` bytes, nothing comes any more.
-    fn all(mut self, span: u64, found: &mut Vec<Kept>) -> io::Result<()> {
+    /// Where nothing comes for `span` bytes, nothing comes any more. A run that begins here has its own.
+    fn all(mut self, span: &mut u64, found: &mut Vec<Kept>) -> io::Result<()> {
         let mut end = 0;
-        while self.place.pos < self.size && self.place.pos - end <= span {
+        while self.place.pos < self.size && self.place.pos - end <= *span {
             match self.group()? {
                 Some(group) => {
+                    if let Ok(Some([run, _])) = group.begins() {
+                        *span = run.span;
+                    }
                     self.place.pos += group.len as u64;
                     end = self.place.pos;
                     found.push(group);
@@ -241,7 +243,6 @@ impl Disk {
             data: data.into(),
             log: data.join("log"),
             size: shape.chunk,
-            span: shape.span,
             durable: shape.durable,
             flushed: AtomicU64::new(flushed),
             chunks: Mutex::default(),
@@ -281,8 +282,12 @@ impl Disk {
 
     // ---- The journal.
 
-    /// Reads the journal from behind the last segment on: every chunk with all groups in it that are complete.
-    pub fn recover(&self, segment: u64) -> io::Result<Vec<(u64, Vec<Kept>)>> {
+    /// Reads the journal from behind the last segment on: every chunk with all groups in it that are complete. `span` is that of the run that
+    /// wrote the end of this segment.
+    ///
+    /// What is found may only depend on what lies there, never on the settings of today. Earlier starts have read the same, and the runs after
+    /// them were built on that.
+    pub fn recover(&self, segment: u64, mut span: u64) -> io::Result<Vec<(u64, Vec<Kept>)>> {
         let (mut lanes, mut indexes) = (BTreeSet::new(), BTreeSet::new());
         for path in self.files.list(&self.log)? {
             match kind(&path) {
@@ -300,16 +305,15 @@ impl Disk {
         }
         let mut found = Vec::new();
         for number in segment + 1..=chunks.files.keys().last().map_or(segment, |l| l.0) {
-            let (mut groups, mut blank) = (Vec::new(), false);
+            let mut groups = Vec::new();
             for (&(chunk, lane), c) in chunks.files.range((number, 0)..(number + 1, 0)) {
                 let (place, size) = (Place { chunk, lane, pos: 0 }, c.file.size()?);
-                // Only one that was made ahead of time is that long. What earlier uses left there needs no look.
-                blank = size >= self.size;
                 let reader = Reader { chunk: c.clone(), place, size, ahead: Buf::new(STEP), from: 0, have: 0 };
-                reader.all(if blank { self.span } else { u64::MAX }, &mut groups)?;
+                reader.all(&mut span, &mut groups)?;
             }
-            // No write goes to a chunk before something is in the one before it.
-            if blank && groups.is_empty() {
+            // No write goes to a chunk before something is in the one before it. But where the system decides when a write gets to the disk, a
+            // chunk can be lost with the power and the next one be there.
+            if groups.is_empty() && span < u64::MAX {
                 break;
             }
             found.push((number, groups));

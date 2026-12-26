@@ -1,5 +1,5 @@
-//! A request that names very many things would keep everybody else waiting while it is worked on. It is cut into pieces here, each of them small
-//! and a request of its own, and their answers are joined again. Both happen outside the core.
+//! A request that names very many things would keep everybody else waiting while the core works on it. It is cut into pieces here, each of them
+//! small and a request of its own, and their answers are joined again. Both happen outside the core, and only for requests that it does itself.
 use super::{
     messages::*,
     request::{Body, hear, respond},
@@ -78,20 +78,11 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Part<Body<'static>>> {
         }};
     }
     match body {
-        Body::Produce(mut r) => {
-            parts!(Produce ProduceRequest r.topic_data: nested(topic_data, most, |t| &mut t.partition_data))
-        }
-        Body::ListOffsets(mut r) => {
-            parts!(ListOffsets ListOffsetsRequest r.topics: nested(topics, most, |t| &mut t.partitions))
-        }
         Body::OffsetCommit(mut r) => {
             parts!(OffsetCommit OffsetCommitRequest r.topics: nested(topics, most, |t| &mut t.partitions))
         }
         Body::OffsetDelete(mut r) => {
             parts!(OffsetDelete OffsetDeleteRequest r.topics: nested(topics, most, |t| &mut t.partitions))
-        }
-        Body::DeleteRecords(mut r) => {
-            parts!(DeleteRecords DeleteRecordsRequest r.topics: nested(topics, most, |t| &mut t.partitions))
         }
         Body::OffsetFetch(mut r) if r.groups.is_empty() => match r.topics.take() {
             None => vec![(0, Body::OffsetFetch(r))],
@@ -112,22 +103,8 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Part<Body<'static>>> {
             let work = |g: &Group| 1 + g.topics.iter().flatten().map(|t| 1 + t.partition_indexes.len()).sum::<usize>();
             parts!(OffsetFetch OffsetFetchRequest r.groups: pack(groups.into_iter().flat_map(one), most, work))
         }
-        Body::Metadata(mut r) => match r.topics.take() {
-            None => vec![(0, Body::Metadata(r))],
-            // An empty list has a meaning of its own.
-            Some(topics) if topics.is_empty() => {
-                vec![(0, Body::Metadata(MetadataRequest { topics: Some(topics), ..r }))]
-            }
-            Some(topics) => flat(topics, most, |_| 1)
-                .into_iter()
-                .map(|(n, topics)| (n, Body::Metadata(MetadataRequest { topics: Some(topics), ..r.clone() })))
-                .collect(),
-        },
         Body::CreateTopics(mut r) => {
             parts!(CreateTopics CreateTopicsRequest r.topics: flat(topics, most, |t| SETTINGS + t.configs.len() + t.assignments.len()))
-        }
-        Body::DescribeConfigs(mut r) => {
-            parts!(DescribeConfigs DescribeConfigsRequest r.resources: flat(resources, most, |t| SETTINGS + t.configuration_keys.as_ref().map_or(0, Vec::len)))
         }
         Body::AlterConfigs(mut r) => {
             parts!(AlterConfigs AlterConfigsRequest r.resources: flat(resources, most, |t| 1 + t.configs.len()))
@@ -149,9 +126,6 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Part<Body<'static>>> {
         }
         Body::DeleteGroups(mut r) => {
             parts!(DeleteGroups DeleteGroupsRequest r.groups_names: flat(groups_names, most, |_| 1))
-        }
-        Body::FindCoordinator(mut r) => {
-            parts!(FindCoordinator FindCoordinatorRequest r.coordinator_keys: flat(coordinator_keys, most, |_| 1))
         }
         Body::LeaveGroup(mut r) => {
             parts!(LeaveGroup LeaveGroupRequest r.members: flat(members, most, |_| 1))
@@ -191,18 +165,8 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
         *one = if *one == 0 { next } else { *one };
     }
     match key {
-        ProduceRequest::KEY => {
-            joined!(ProduceResponse, |a, b, n| close_up(&mut a.responses, b.responses, n > 0, |t| &mut t
-                .partition_responses))
-        }
-        ListOffsetsRequest::KEY => {
-            joined!(ListOffsetsResponse, |a, b, n| close_up(&mut a.topics, b.topics, n > 0, |t| &mut t.partitions))
-        }
         OffsetCommitRequest::KEY => {
             joined!(OffsetCommitResponse, |a, b, n| close_up(&mut a.topics, b.topics, n > 0, |t| &mut t.partitions))
-        }
-        DeleteRecordsRequest::KEY => {
-            joined!(DeleteRecordsResponse, |a, b, n| close_up(&mut a.topics, b.topics, n > 0, |t| &mut t.partitions))
         }
         OffsetDeleteRequest::KEY => joined!(OffsetDeleteResponse, |a, b, n| {
             worst(&mut a.error_code, b.error_code);
@@ -226,9 +190,7 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
             worst(&mut a.error_code, b.error_code);
             a.members.append(&mut b.members)
         }),
-        MetadataRequest::KEY => joined!(MetadataResponse, |a, b, _n| a.topics.append(&mut b.topics)),
         CreateTopicsRequest::KEY => joined!(CreateTopicsResponse, |a, b, _n| a.topics.append(&mut b.topics)),
-        DescribeConfigsRequest::KEY => joined!(DescribeConfigsResponse, |a, b, _n| a.results.append(&mut b.results)),
         AlterConfigsRequest::KEY => joined!(AlterConfigsResponse, |a, b, _n| a.responses.append(&mut b.responses)),
         IncrementalAlterConfigsRequest::KEY => {
             joined!(IncrementalAlterConfigsResponse, |a, b, _n| a.responses.append(&mut b.responses))
@@ -239,9 +201,6 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
         DeleteTopicsRequest::KEY => joined!(DeleteTopicsResponse, |a, b, _n| a.responses.append(&mut b.responses)),
         DescribeGroupsRequest::KEY => joined!(DescribeGroupsResponse, |a, b, _n| a.groups.append(&mut b.groups)),
         DeleteGroupsRequest::KEY => joined!(DeleteGroupsResponse, |a, b, _n| a.results.append(&mut b.results)),
-        FindCoordinatorRequest::KEY => {
-            joined!(FindCoordinatorResponse, |a, b, _n| a.coordinators.append(&mut b.coordinators))
-        }
         _ => unreachable!("no request of this kind is cut"),
     }
 }
@@ -251,10 +210,7 @@ mod tests {
     use super::*;
     use crate::{
         buf::Buf,
-        protocol::{
-            request::{Request, ask},
-            wire::Records,
-        },
+        protocol::request::{Request, ask},
     };
     use std::sync::Arc;
 
@@ -298,27 +254,5 @@ mod tests {
         let all: Vec<_> = answer.topics.iter().map(|t| (t.name, t.partitions.len())).collect();
         assert_eq!(all, [("a", 25), ("b", 0), ("b", 3), ("d", 4), ("d", 9)]);
         assert!((0..25).eq(answer.topics[0].partitions.iter().map(|p| p.partition_index)));
-    }
-
-    #[test]
-    fn each_piece_keeps_its_batches() {
-        use produce_request::*;
-        let good = crate::protocol::batch::build(&[(0, b"", b"x")], -1, -1, -1);
-        let part = |index| PartitionProduceData {
-            index,
-            // Every third is no batch.
-            records: if index % 3 == 0 { Records::Here(b"nothing") } else { Records::Here(&good) },
-        };
-        let topic =
-            |name, n| TopicProduceData { name, partition_data: (0..n).map(part).collect(), ..Default::default() };
-        let whole = ProduceRequest { acks: 1, topic_data: vec![topic("a", 7), topic("b", 8)], ..Default::default() };
-        let pieces = read(&whole, 9).pieces(4);
-        assert!(pieces.len() > 3);
-        for p in &pieces {
-            let Body::Produce(r) = p.body() else { panic!() };
-            let parts: Vec<_> = r.topic_data.iter().flat_map(|t| &t.partition_data).collect();
-            assert_eq!(parts.len(), p.batches.len());
-            parts.iter().zip(&p.batches).for_each(|(p, b)| assert_eq!(b.is_err(), p.index % 3 == 0));
-        }
     }
 }

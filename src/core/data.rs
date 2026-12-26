@@ -1,25 +1,21 @@
-//! Records go in and come out: produce, fetch and list offsets.
+//! Records go in and come out.
 use super::{
-    Answer, At, Call, Core, Out, Reply, Timer, answer,
-    topics::{Part, Topic},
+    Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Stored, Timer, answer, directory::Topic,
+    topics::Part,
 };
 use crate::{
-    archive::Archive,
+    archive::{Archive, unless_gone},
     buf::Bytes,
     journal::BATCH,
     protocol::{
-        batch::{self, Batch},
+        batch,
         error::Error,
         messages::*,
         request::{Body, respond},
         wire::{Records, Uuid, Writer},
     },
 };
-use std::{
-    io,
-    ops::Range,
-    sync::{Arc, atomic::Ordering::SeqCst},
-};
+use std::{io, ops::Range, sync::Arc};
 
 /// A fetch that waits for more records.
 pub(super) struct Wait {
@@ -36,7 +32,7 @@ pub struct Fetched {
     correlation: i32,
     committed: bool,
     topics: Vec<(Option<Arc<str>>, Uuid, Range<usize>)>,
-    parts: Vec<Found>,
+    parts: Vec<Place>,
     slices: Vec<Bytes>,
     cold: Vec<Cold>,
 }
@@ -50,7 +46,7 @@ struct Cold {
     limit: usize,
 }
 
-struct Found {
+struct Place {
     index: i32,
     error: Error,
     high: i64,
@@ -62,7 +58,7 @@ impl Fetched {
     /// The bytes of the response with gaps where the slices belong, in the same order.
     pub fn encode(&self) -> Writer {
         use fetch_response::*;
-        let part = |p: &Found| PartitionData {
+        let part = |p: &Place| PartitionData {
             partition_index: p.index,
             error_code: p.error.code(),
             high_watermark: p.high,
@@ -127,104 +123,40 @@ impl Fetched {
 impl Core {
     /// A partition of a topic, and its slot.
     fn place(&self, topic: &Topic, number: i32) -> Result<(u64, &Part), Error> {
-        let slot = usize::try_from(number).ok().and_then(|n| topic.slots.get(n));
-        slot.and_then(|s| Some((*s, &**self.parts.get(s)?))).ok_or(Error::UnknownTopicOrPartition)
+        let slot = topic.slot(number).ok_or(Error::UnknownTopicOrPartition)?;
+        Ok((slot, self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?))
     }
 
     // ---- Produce.
 
-    pub(super) fn produce(&mut self, call: &Call, r: &ProduceRequest<'_>, out: &mut Out) {
-        use produce_response::*;
-        let mut batches = call.request.batches.iter();
-        let (mut stored, mut failed) = (false, false);
-        let mut responses = Vec::with_capacity(r.topic_data.len());
-        for t in &r.topic_data {
-            let mut partition_responses = Vec::with_capacity(t.partition_data.len());
-            for p in &t.partition_data {
-                let result = match (batches.next(), &p.records) {
-                    _ if !(-1..=1).contains(&r.acks) => Err(Error::InvalidRequiredAcks),
-                    (Some(Ok(batch)), Records::Here(bytes)) => {
-                        self.append(call, t.name, t.topic_id, p.index, *batch, bytes)
-                    }
-                    (Some(Err(e)), _) => Err(*e),
-                    _ => Err(Error::InvalidRecord),
-                };
-                stored |= result.is_ok();
-                failed |= result.is_err();
-                partition_responses.push(match result {
-                    Ok((base_offset, log_append_time_ms, log_start_offset)) => PartitionProduceResponse {
-                        index: p.index,
-                        base_offset,
-                        log_append_time_ms,
-                        log_start_offset,
-                        ..Default::default()
-                    },
-                    Err(e) => PartitionProduceResponse {
-                        index: p.index,
-                        error_code: e.code(),
-                        base_offset: -1,
-                        error_message: e.message(),
-                        ..Default::default()
-                    },
-                });
-            }
-            responses.push(TopicProduceResponse { name: t.name, topic_id: t.topic_id, partition_responses });
+    pub(super) fn take_batch(&mut self, a: Append, out: &mut Out) {
+        self.spent += EVENT;
+        let to = a.to;
+        match self.append(a) {
+            // It may be one that came before and is still on its way to the disk, so this waits for everything.
+            Ok(stored) if self.log.added > self.log.durable => self.stored.push_back((self.log.added, to, stored)),
+            result => self.reply(to, Answer::Stored(result), out),
         }
-        // A batch may be one that came before and is still on its way to the disk, so this waits for everything.
-        let after = if stored { self.log.added } else { 0 };
-        if r.acks == 0 {
-            // Closing is the only way to tell a producer that listens to nothing.
-            // Until its records are on disk the request counts as unanswered, which keeps such a producer from filling the memory.
-            let answer = if failed { Answer::Close } else { Answer::Nothing };
-            return self.reply_after(after, call.from, answer, out);
-        }
-        let answer = answer(call, &ProduceResponse { responses, ..Default::default() });
-        self.reply_after(after, call.from, answer, out);
     }
 
-    /// Returns the first offset, the time if the server set it, and the first offset the partition still has.
-    fn append(
-        &mut self,
-        call: &Call,
-        name: &str,
-        id: Uuid,
-        number: i32,
-        mut b: Batch,
-        bytes: &[u8],
-    ) -> Result<(i64, i64, i64), Error> {
-        let topic = self.topics.find(name, id)?;
-        let (slot, part) = self.place(topic, number)?;
-        let limits = &topic.limits;
-        if b.len > limits.message || b.len as usize > self.settings.batch() {
-            return Err(Error::MessageTooLarge);
-        }
-        if !limits.stamp
-            && (b.max_time > self.now.wall.saturating_add(limits.late)
-                || b.first_time < self.now.wall.saturating_sub(limits.early))
-        {
-            return Err(Error::InvalidTimestamp);
-        }
-        let stamp = if limits.stamp { self.now.wall } else { -1 };
+    fn append(&mut self, a: Append) -> Result<Stored, Error> {
+        let (slot, mut b, now) = (a.slot, a.batch, self.now.wall);
+        let start = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?.start;
+        let time = if a.stamp { now } else { -1 };
         if let Some(base) = self.producers.check(slot, &b)? {
-            return Ok((base, stamp, part.start));
+            return Ok(Stored { base, time, start });
         }
-        let payload: Bytes = if limits.stamp {
-            let mut own = bytes.to_vec();
-            batch::stamp(&mut own, self.now.wall);
-            b = Batch::read(&own).ok_or(Error::InvalidRecord)?;
-            own[..].into()
-        } else {
-            call.request.keep(bytes)
-        };
-        let wall = self.now.wall;
+        if a.stamp {
+            // SAFETY: a batch that is not stored yet belongs to this event alone.
+            b = unsafe { batch::stamp(&a.bytes, &b, now) };
+        }
         self.make_room(b.len as usize);
         let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
         part.took(&b);
-        let start = part.start;
-        self.producers.took(slot, &b, wall, &mut self.random);
-        self.push(BATCH, slot, b.base, b.crc, payload);
-        Ok((b.base, stamp, start))
+        self.producers.took(slot, &b, now, &mut self.random);
+        self.push(BATCH, slot, b.base, b.crc, a.bytes);
+        Ok(Stored { base: b.base, time, start })
     }
 
     pub(super) fn init_producer(&mut self, call: &Call, r: &InitProducerIdRequest<'_>, out: &mut Out) {
@@ -277,7 +209,7 @@ impl Core {
             let topic = self.topics.find(t.topic, t.topic_id);
             for p in &t.partitions {
                 let from = found.slices.len();
-                let mut one = Found { index: p.partition, error: Error::None, high: -1, start: -1, slices: from..from };
+                let mut one = Place { index: p.partition, error: Error::None, high: -1, start: -1, slices: from..from };
                 match topic.and_then(|t| self.place(t, p.partition)) {
                     Ok((slot, part)) => {
                         (one.high, one.start) = (part.durable, part.start);
@@ -336,7 +268,7 @@ impl Core {
         let (found, bytes, slots, failed) = self.look(&call, r);
         let need = r.min_bytes.min(r.max_bytes).max(0) as usize;
         let wait = r.max_wait_ms;
-        if failed || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.gone.load(SeqCst) {
+        if failed || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.is_gone() {
             return fetched(call.from, found, out);
         }
         let timer = self.timer(wait as i64, Timer::Fetch(self.counter + 1));
@@ -373,120 +305,45 @@ impl Core {
 
     // ---- List offsets.
 
-    pub(super) fn list_offsets(&mut self, call: &Call, r: &ListOffsetsRequest<'_>, out: &mut Out) {
-        type Topic<'a> = Result<&'a super::topics::Topic, Error>;
-        let one = |t: Topic, p: &list_offsets_request::ListOffsetsPartition| match t
-            .and_then(|t| self.place(t, p.partition_index))
-        {
-            Err(error) => Listing { index: p.partition_index, error, found: None, search: None },
-            Ok((slot, part)) => Listing {
-                index: p.partition_index,
-                error: Error::None,
-                found: self.find_offset(part, p.timestamp),
-                search: (p.timestamp >= 0 || p.timestamp == -3)
-                    .then_some((slot, part.start, p.timestamp))
-                    .filter(|_| part.start < part.recent.front().map_or(part.durable, |s| s.base)),
-            },
-        };
-        let topics: Vec<_> = r
-            .topics
-            .iter()
-            .map(|t| {
-                let topic = self.topics.find(t.name, Uuid::ZERO);
-                (t.name.into(), t.partitions.iter().map(|p| one(topic, p)).collect::<Vec<_>>())
-            })
-            .collect();
-        let cold = topics.iter().any(|t: &(String, _)| t.1.iter().any(|p| p.search.is_some()));
-        let listed = Listed { version: call.request.version, correlation: call.request.correlation, topics };
-        if cold {
-            out.cold.push(Reply { to: call.from, answer: Answer::Listed(Box::new(listed)) });
-        } else {
-            self.reply(call.from, Answer::Bytes(listed.encode()), out);
-        }
+    pub(super) fn find(&self, slot: u64, time: i64) -> Result<Found, Error> {
+        let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let first = part.recent.front().map_or(part.durable, |s| s.base);
+        let older = (time >= 0 || time == -3) && part.start < first;
+        Ok(Found { at: self.find_offset(part, time), older: older.then_some((slot, part.start, time)) })
     }
 
     /// An offset and its time, for one of the protocol's special values or for a time of day. Looks only at what is in memory.
     fn find_offset(&self, part: &Part, time: i64) -> Option<(i64, i64)> {
-        let exact = |s: &super::topics::Span, time| {
-            let b = &s.bytes;
-            // Records in a compressed batch are not looked at one by one: the consumer skips to the right one itself.
-            let found = Batch::read(b).filter(|b| !b.compressed()).and_then(|_| batch::find_time(b, time));
-            found.unwrap_or((s.base, s.max_time))
-        };
-        let visible = || part.recent.iter().filter(|s| s.end > part.start);
+        let (start, all) = (part.start, || part.recent.iter());
+        let find = |time| all().filter(|s| s.max_time >= time).find_map(|s| batch::find_time(&s.bytes, start, time));
+        // Of one batch, some records can be deleted.
+        let latest =
+            |s: &super::topics::Span| if s.base < start { batch::latest(&s.bytes, start) } else { Some(s.max_time) };
         match time {
             -1 => Some((part.durable, -1)),
             -2 | -4 => Some((part.start, -1)),
-            -3 => visible().max_by_key(|s| (s.max_time, std::cmp::Reverse(s.base))).map(|s| exact(s, s.max_time)),
-            0.. => visible().find(|s| s.max_time >= time).map(|s| exact(s, time)),
+            -3 => all().filter_map(latest).max().and_then(find),
+            0.. => find(time),
             _ => None,
         }
+    }
+
+    /// Records before an offset go, although they are not old yet. Returns where the partition begins now. -1 stands for everything there is.
+    pub(super) fn cut(&mut self, slot: u64, offset: i64) -> Result<i64, Error> {
+        let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let offset = if offset == -1 { part.durable } else { offset };
+        if offset < 0 || offset > part.durable {
+            return Err(Error::OffsetOutOfRange);
+        }
+        let start = part.start.max(offset);
+        if start > part.start {
+            self.change(&Change::Start { slot, offset });
+        }
+        Ok(start)
     }
 }
 
 fn fetched(to: super::Address, found: Fetched, out: &mut Out) {
-    let list = if found.cold.is_empty() { &mut out.replies } else { &mut out.cold };
+    let list = if found.cold.is_empty() { &mut out.replies } else { &mut out.slow };
     list.push(Reply { to, answer: Answer::Fetched(Box::new(found)) });
-}
-
-/// A segment can be deleted while somebody is on the way to it. Then there is nothing to find, and the client asks again.
-fn unless_gone<T: Default>(found: io::Result<T>) -> io::Result<T> {
-    found.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(T::default()) } else { Err(e) })
-}
-
-/// The answer to list offsets.
-pub struct Listed {
-    version: i16,
-    correlation: i32,
-    topics: Vec<(String, Vec<Listing>)>,
-}
-
-struct Listing {
-    index: i32,
-    error: Error,
-    /// Offset and time, as far as the records in memory tell.
-    found: Option<(i64, i64)>,
-    /// Older records may hold a better answer: slot, first offset and time to look for.
-    search: Option<(u64, i64, i64)>,
-}
-
-impl Listed {
-    pub fn fill(&mut self, archive: &Archive) -> io::Result<()> {
-        for p in self.topics.iter_mut().flat_map(|t| &mut t.1) {
-            let Some((slot, start, time)) = p.search.take() else { continue };
-            let time = if time == -3 {
-                let Some(latest) =
-                    unless_gone(archive.latest(slot, start))?.filter(|t| p.found.is_none_or(|f| f.1 <= *t))
-                else {
-                    continue;
-                };
-                latest
-            } else {
-                time
-            };
-            p.found = unless_gone(archive.find_time(slot, start, time))?.or(p.found);
-        }
-        Ok(())
-    }
-
-    pub fn encode(&self) -> Vec<u8> {
-        use list_offsets_response::*;
-        let one = |p: &Listing| {
-            let (offset, timestamp) = p.found.unwrap_or((-1, -1));
-            let leader_epoch = if p.found.is_some() { 0 } else { -1 };
-            ListOffsetsPartitionResponse {
-                partition_index: p.index,
-                error_code: p.error.code(),
-                offset,
-                timestamp,
-                leader_epoch,
-            }
-        };
-        let topics = self
-            .topics
-            .iter()
-            .map(|t| ListOffsetsTopicResponse { name: &t.0, partitions: t.1.iter().map(one).collect() })
-            .collect();
-        respond(&ListOffsetsResponse { topics, ..Default::default() }, self.version, self.correlation).buf
-    }
 }

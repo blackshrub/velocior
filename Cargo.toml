@@ -16,7 +16,7 @@ license.workspace = true
 [dependencies]
 crc32c = "0.6.9"
 libc = "0.2.192"
-mimalloc = { version = "0.1", default-features = false, features = ["no_thp"] }
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["no_thp"] }
 mio = { version = "1.2.6", features = ["os-poll", "net"] }
 
 [profile.release]

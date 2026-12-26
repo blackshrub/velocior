@@ -1,8 +1,8 @@
 use std::{net::SocketAddr, path::PathBuf, process::exit, time::Instant};
-use stream_engine::{core::Settings, server};
+use stream_engine::{core::Settings, memory::Memory, server};
 
 #[global_allocator]
-static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static MEMORY: Memory = Memory;
 
 const HELP: &str = "An event streaming server that speaks the Kafka protocol.
 

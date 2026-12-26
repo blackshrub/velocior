@@ -5,11 +5,10 @@
 use crate::{
     any,
     clients::Clients,
-    world::{HOSTILE, World, read},
+    world::{HOSTILE, World, frame, read},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use stream_engine::{
-    core::Answer,
     hash::Random,
     protocol::{
         batch,
@@ -232,16 +231,17 @@ impl Hostile {
         let (key, version) = (first.key, first.version);
         // Pieces of one entry, and a hundred requests with ten thousand each, would take the whole day.
         let times = if r.below(20) == 0 { 1 + r.below(100) } else { 1 };
-        let times = times.min(10_000 / first.pieces(w.piece).len() as u64);
-        let all: Vec<Request> = (0..times).filter_map(|_| read(&bytes).ok()).collect();
-        if all.is_empty() {
+        let times = times.min(2_000_000 / first.work().max(1) as u64);
+        let parts = first.untaken() / w.piece + first.pieces(w.piece).len();
+        let times = times.min(10_000 / parts as u64);
+        if times == 0 {
             return;
         }
         if self.lines.is_empty() || r.below(4) == 0 {
             self.lines.push(w.connect(HOSTILE));
         }
         let line = self.lines[r.below(self.lines.len() as u64) as usize];
-        let numbers = w.hand(line, all);
+        let numbers = w.hand(line, (0..times).map(|_| frame(&bytes)).collect());
         trace!("evil {key} in version {version}, {} bytes, requests {numbers:?} on {line}", bytes.len());
         self.asked.extend(numbers.map(|n| (n, (line, key, version))));
         if r.below(10) == 0 {
@@ -309,37 +309,23 @@ impl Hostile {
         self.asked.clear();
         for _ in 0..200 {
             let r = MetadataRequest { topics: None, ..Default::default() };
-            let bytes = self.wait(w, &r, 13);
+            let bytes = w.ask(&r, 13);
             let r: MetadataResponse = hear(&bytes, 13).unwrap().1;
             let old = r.topics.iter().filter(|t| !honest(t.name.unwrap()));
             let topics: Vec<_> =
                 old.map(|t| delete_topics_request::DeleteTopicState { name: None, topic_id: t.topic_id }).collect();
-            let bytes = self.wait(w, &ListGroupsRequest::default(), 5);
+            let bytes = w.ask(&ListGroupsRequest::default(), 5);
             let r: ListGroupsResponse = hear(&bytes, 5).unwrap().1;
             let groups: BTreeSet<&str> = r.groups.iter().map(|g| g.group_id).filter(|g| !honest(g)).collect();
             if topics.is_empty() && groups.is_empty() {
                 return;
             }
-            self.wait(w, &DeleteTopicsRequest { topics, timeout_ms: 1000, ..Default::default() }, 6);
-            self.wait(w, &DeleteGroupsRequest { groups_names: groups.into_iter().collect() }, 2);
+            w.ask(&DeleteTopicsRequest { topics, timeout_ms: 1000, ..Default::default() }, 6);
+            w.ask(&DeleteGroupsRequest { groups_names: groups.into_iter().collect() }, 2);
             // Members that say nothing any more are out after half an hour at the latest, and a group waits a month for nobody.
             w.pass(1_900_000);
         }
         panic!("what somebody made cannot be deleted");
-    }
-
-    fn wait<'a, M: Message<'a>>(&mut self, w: &mut World, message: &M, version: i16) -> Vec<u8> {
-        let number = w.send(message, version);
-        for _ in 0..200_000 {
-            if let Some((_, answer)) = w.answers.extract_if(.., |a| a.0 == number).next() {
-                let Answer::Bytes(b) = answer else { panic!() };
-                return b[4..].to_vec();
-            }
-            if !w.turn() {
-                w.pass(1);
-            }
-        }
-        panic!("no answer to a request of kind {}", M::KEY);
     }
 }
 

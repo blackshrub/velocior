@@ -1,9 +1,5 @@
 //! Topic settings: the names Kafka knows, their defaults, which values are allowed, and the requests that show and change them.
-use super::{
-    Call, Core, Out, answer,
-    change::Change,
-    topics::{Topic, twice},
-};
+use super::{Call, Core, Out, answer, change::Change, directory::Configs, topics::twice};
 use crate::protocol::{error::Error, messages::*, wire::Uuid};
 use Kind::*;
 
@@ -132,29 +128,30 @@ pub fn check(name: &str, value: &str) -> Option<String> {
 }
 
 /// The kinds of things that have settings, as the protocol numbers them.
-const OF_TOPIC: i8 = 2;
-const OF_SERVER: i8 = 4;
+pub const OF_TOPIC: i8 = 2;
+pub const OF_SERVER: i8 = 4;
 /// Where a value comes from.
-const SET: i8 = 1;
-const GIVEN_AT_START: i8 = 4;
-const DEFAULT: i8 = 5;
+pub const SET: i8 = 1;
+pub const GIVEN_AT_START: i8 = 4;
+pub const DEFAULT: i8 = 5;
 
 type Refusal = (Error, String);
 
 /// One value and everything a client may want to know about it.
-struct Shown<'a> {
-    name: &'a str,
-    value: &'a str,
-    source: i8,
-    kind: Kind,
-    about: &'a str,
+#[derive(Clone)]
+pub struct Shown<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
+    pub source: i8,
+    pub kind: Kind,
+    pub about: &'a str,
     /// What it would be if nobody had set it.
-    default: Option<&'a str>,
+    pub default: Option<&'a str>,
 }
 
-/// All settings of a topic: those Kafka knows, then its labels.
-fn of_topic(t: &Topic) -> Vec<Shown<'_>> {
-    let own = |name: &str| t.configs.iter().find(|c| c.0 == name).map(|c| c.1.as_str());
+/// All settings of a topic, when these were set: those Kafka knows, then its labels.
+pub fn of_topic(set: &Configs) -> Vec<Shown<'_>> {
+    let own = |name: &str| set.iter().find(|c| c.0 == name).map(|c| c.1.as_str());
     let known = TOPIC.iter().map(|k| Shown {
         name: k.name,
         value: own(k.name).unwrap_or(k.default),
@@ -163,7 +160,7 @@ fn of_topic(t: &Topic) -> Vec<Shown<'_>> {
         about: k.text(),
         default: Option::Some(k.default),
     });
-    let labels = t.configs.iter().filter(|c| c.0.starts_with(LABEL)).map(|c| Shown {
+    let labels = set.iter().filter(|c| c.0.starts_with(LABEL)).map(|c| Shown {
         name: &c.0,
         value: &c.1,
         source: SET,
@@ -199,85 +196,6 @@ fn combine(k: &Known, old: &str, operation: i8, value: Option<&str>) -> Result<O
 }
 
 impl Core {
-    pub(super) fn describe_configs(&mut self, call: &Call, r: &DescribeConfigsRequest<'_>, out: &mut Out) {
-        use describe_configs_response::*;
-        let node = self.settings.node.to_string();
-        let partitions = self.settings.partitions.to_string();
-        let server =
-            |name, value, kind, about| Shown { name, value, source: GIVEN_AT_START, kind, about, default: None };
-        let own = [
-            server("node.id", &node, Int(0), "The number of this server."),
-            server("num.partitions", &partitions, Int(1), "How many partitions a topic gets if nobody says."),
-            server(
-                "auto.create.topics.enable",
-                if self.settings.auto_create { "true" } else { "false" },
-                Bool,
-                "Whether a topic is created when somebody asks for it.",
-            ),
-            server("delete.topic.enable", "true", Bool, "Topics can be deleted."),
-            server("default.replication.factor", "1", Int(1), "One server keeps one copy."),
-            server("min.insync.replicas", "1", Int(1), "One server keeps one copy."),
-        ];
-        let mut after = 0;
-        let results = r.resources.iter().map(|x| {
-            let found = match x.resource_type {
-                OF_TOPIC => {
-                    after = after.max(self.topics.based_on(x.resource_name, Uuid::ZERO));
-                    self.topics.find(x.resource_name, Uuid::ZERO).map(of_topic).map_err(|e| (e, e.text().to_string()))
-                }
-                OF_SERVER if x.resource_name.is_empty() || x.resource_name == node => {
-                    Ok(own.iter().map(|s| Shown { ..*s }).collect())
-                }
-                OF_SERVER => Err((Error::InvalidRequest, format!("There is no server {}.", x.resource_name))),
-                n => Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),
-            };
-            let base = DescribeConfigsResult {
-                resource_type: x.resource_type,
-                resource_name: x.resource_name,
-                ..Default::default()
-            };
-            (base, found)
-        });
-        let results: Vec<_> = results.collect();
-        let wanted =
-            |i: usize, name: &str| r.resources[i].configuration_keys.as_ref().is_none_or(|k| k.contains(&name));
-        let results = results.iter().enumerate().map(|(i, (base, found))| match found {
-            Err((e, text)) => {
-                DescribeConfigsResult { error_code: e.code(), error_message: Option::Some(text), ..base.clone() }
-            }
-            Ok(all) => DescribeConfigsResult {
-                configs: all
-                    .iter()
-                    .filter(|s| wanted(i, s.name))
-                    .map(|s| DescribeConfigsResourceResult {
-                        name: s.name,
-                        value: Option::Some(s.value),
-                        read_only: s.source == GIVEN_AT_START,
-                        config_source: s.source,
-                        config_type: s.kind.code(),
-                        documentation: r.include_documentation.then_some(s.about),
-                        synonyms: if r.include_synonyms {
-                            let own = (s.source != DEFAULT).then_some((s.value, s.source));
-                            let all = own.into_iter().chain(s.default.map(|d| (d, DEFAULT)));
-                            all.map(|(v, source)| DescribeConfigsSynonym {
-                                name: s.name,
-                                value: Option::Some(v),
-                                source,
-                            })
-                            .collect()
-                        } else {
-                            Vec::new()
-                        },
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..base.clone()
-            },
-        });
-        let answer = answer(call, &DescribeConfigsResponse { results: results.collect(), ..Default::default() });
-        self.reply_after(after, call.from, answer, out);
-    }
-
     /// Gives a topic new settings. `plan` gets the old ones, and says which there will be or what is wrong.
     fn configure(
         &mut self,
@@ -295,7 +213,7 @@ impl Core {
             n => return Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),
         }
         let topic = self.topics.find(name, Uuid::ZERO).map_err(|e| (e, e.text().to_string()))?;
-        let (id, new) = (topic.id, plan(&topic.configs)?);
+        let (id, new) = (topic.id, plan(self.topics.configs(topic.id).map_or(&[], |c| &c[..]))?);
         if let Option::Some(problem) = new.iter().find_map(|(name, value)| check(name, value)) {
             return Err((Error::InvalidConfig, problem));
         }
@@ -371,7 +289,7 @@ impl Core {
 }
 
 /// The settings the server acts on, read once and kept as numbers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
     pub message: u32,
     pub retention_ms: i64,

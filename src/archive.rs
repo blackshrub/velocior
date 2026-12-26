@@ -27,7 +27,7 @@ use std::{
 };
 
 const MAGIC: u64 = 0x3354_4e45_4d47_4553;
-const FOOT: usize = 72;
+const FOOT: usize = 80;
 /// One mark for at least this many bytes of a run.
 const STEP: u64 = 64 << 10;
 /// Batches of a partition that lie next to each other are a long piece from this many bytes on. Finding a piece costs a disk about as much time
@@ -157,6 +157,19 @@ impl Index {
         })
     }
 
+    /// Where the records of a partition from `start` on lie: a mark, and the position where the next piece begins.
+    fn pieces(&self, slot: u64, start: i64) -> impl Iterator<Item = (&Mark, u64)> {
+        self.runs(slot).flat_map(move |(run, marks)| {
+            let next = |n: usize| marks.get(n + 1).map_or((run.end, run.pos + run.len), |m| (m.first, m.pos));
+            marks
+                .iter()
+                .enumerate()
+                .map(move |(n, m)| (m, next(n)))
+                .filter(move |x| x.1.0 > start)
+                .map(|(m, x)| (m, x.1))
+        })
+    }
+
     fn row(&self, slot: u64) -> Option<&Row> {
         self.table.binary_search_by_key(&slot, |r| r.slot).ok().map(|i| &self.table[i])
     }
@@ -168,6 +181,7 @@ impl Index {
 
 struct Foot {
     run: u64,
+    span: u64,
     index: u64,
     /// Runs, marks, rows and cells.
     counts: [u32; 4],
@@ -180,7 +194,7 @@ struct Foot {
 impl Foot {
     fn write(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(FOOT);
-        [MAGIC, self.run, self.index, self.changes, self.len]
+        [MAGIC, self.run, self.span, self.index, self.changes, self.len]
             .iter()
             .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         let [runs, marks, rows, cells] = self.counts;
@@ -194,15 +208,16 @@ impl Foot {
     fn read(b: &[u8]) -> Option<Foot> {
         let (long, int) = (
             |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap()),
-            |i: usize| u32::from_le_bytes(b[40 + i * 4..][..4].try_into().unwrap()),
+            |i: usize| u32::from_le_bytes(b[48 + i * 4..][..4].try_into().unwrap()),
         );
         (b.len() == FOOT && long(0) == MAGIC && int(7) == crc32c::crc32c(&b[..FOOT - 4])).then(|| Foot {
             run: long(1),
-            index: long(2),
+            span: long(2),
+            index: long(3),
             counts: [int(0), int(1), int(2), int(3)],
             index_crc: int(4),
-            changes: long(3),
-            len: long(4),
+            changes: long(4),
+            len: long(5),
             changes_crc: int(5),
         })
     }
@@ -278,7 +293,8 @@ impl Archive {
             return Err(damaged(id, "the state does not match its checksum"));
         }
         let (index, counts) = archive.load(id, &foot)?;
-        Ok((archive, Some((Snapshot { table: index.table, changes }, id, Position { run: foot.run, counts }))))
+        let mark = Position { run: foot.run, span: foot.span, counts };
+        Ok((archive, Some((Snapshot { table: index.table, changes }, id, mark))))
     }
 
     /// Reads a whole segment and compares it with its checksums.
@@ -449,6 +465,7 @@ impl Archive {
         let parts = [raw(&index.runs), raw(&index.marks), raw(&index.table), raw(counts)];
         let foot = Foot {
             run: job.mark.run,
+            span: job.mark.span,
             index: pos,
             counts: [index.runs.len(), index.marks.len(), index.table.len(), counts.len()].map(|n| n as u32),
             index_crc: parts.iter().fold(0, |c, p| crc32c::crc32c_append(c, p)),
@@ -526,35 +543,53 @@ impl Archive {
         Ok(found)
     }
 
+    /// The batches from a mark up to where the next piece begins.
+    fn piece(&self, id: u64, (mark, end): (&Mark, u64)) -> io::Result<Buf> {
+        let mut buf = Buf::new((end - mark.pos) as usize);
+        self.store.read(id, mark.pos, &mut buf)?;
+        Ok(buf)
+    }
+
     /// The first record from `start` on that is at least as new as `time`: its offset and time.
     pub fn find_time(&self, slot: u64, start: i64, time: i64) -> io::Result<Option<(i64, i64)>> {
         let Some((i, segments)) = self.first(slot, |r| r.max_time >= time && r.end > start)? else { return Ok(None) };
         for &id in &segments[i..] {
             let index = self.index(id)?;
-            for (run, marks) in index.runs(slot).filter(|r| r.0.max_time >= time && r.0.end > start) {
-                for (n, m) in marks.iter().enumerate().filter(|m| m.1.max_time >= time) {
-                    let end = marks.get(n + 1).map_or(run.pos + run.len, |m| m.pos);
-                    let mut buf = Buf::new((end - m.pos) as usize);
-                    self.store.read(id, m.pos, &mut buf)?;
-                    if let Some((b, bytes)) = batch::split(&buf).find(|(b, _)| b.max_time >= time && b.end() > start) {
-                        let exact = (!b.compressed()).then(|| batch::find_time(bytes, time)).flatten();
-                        return Ok(Some(exact.unwrap_or((b.base, b.max_time))));
-                    }
+            for piece in index.pieces(slot, start).filter(|p| p.0.max_time >= time) {
+                let buf = self.piece(id, piece)?;
+                let found = batch::split(&buf).find_map(|(_, b)| batch::find_time(b, start, time));
+                if found.is_some() {
+                    return Ok(found);
                 }
             }
         }
         Ok(None)
     }
 
-    /// The latest time of any record from `start` on.
-    pub fn latest(&self, slot: u64, start: i64) -> io::Result<Option<i64>> {
+    /// The latest record from `start` on: its offset and time.
+    pub fn find_latest(&self, slot: u64, start: i64) -> io::Result<Option<(i64, i64)>> {
+        let segments = self.segments.read().unwrap().clone();
+        let Some(&last) = segments.last() else { return Ok(None) };
+        // The table counts deleted records too, but nearly always the latest one is still there. Then this finds it at once.
+        let Some(newest) = self.index(last)?.row(slot).map(|r| r.max_time) else { return Ok(None) };
+        if let Some(found) = self.find_time(slot, start, newest)? {
+            return Ok(Some(found));
+        }
         let Some((i, segments)) = self.first(slot, |r| r.end > start)? else { return Ok(None) };
         let mut latest = None;
         for &id in &segments[i..] {
             let index = self.index(id)?;
-            latest = latest.max(index.runs(slot).filter(|r| r.0.end > start).map(|r| r.0.max_time).max());
+            for piece in index.pieces(slot, start) {
+                let time = if piece.0.first >= start {
+                    Some(piece.0.max_time)
+                } else {
+                    let buf = self.piece(id, piece)?;
+                    batch::split(&buf).filter_map(|(_, b)| batch::latest(b, start)).max()
+                };
+                latest = latest.max(time);
+            }
         }
-        Ok(latest)
+        latest.map_or(Ok(None), |time| self.find_time(slot, start, time))
     }
 
     // ---- Cleaning.
@@ -606,4 +641,8 @@ impl Archive {
     pub fn segments(&self) -> usize {
         self.segments.read().unwrap().len()
     }
+}
+/// A segment can be deleted while somebody is on the way to it. Then there is nothing to find, and the client asks again.
+pub fn unless_gone<T: Default>(found: io::Result<T>) -> io::Result<T> {
+    found.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(T::default()) } else { Err(e) })
 }

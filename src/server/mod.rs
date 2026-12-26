@@ -6,22 +6,26 @@
 pub mod disk;
 pub mod files;
 mod net;
-pub mod talk;
 
 use crate::{
     archive::Archive,
-    core::{Answer, Clean, Core, Event, Host, Now, Out, Reply, Settings},
-    journal::{self, Hand, Job, Journal, Next, Place, assemble},
+    core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings},
+    front::{Front, Helped, Slow},
+    hash::Seed,
+    journal::{self, Hand, Job, Journal, Mark, Next, Place, assemble},
+    protocol::pieces::PIECE,
+    turns::Turns,
 };
 use disk::{Disk, Queue};
 use files::Files;
 use std::{
-    collections::HashMap,
-    fs, io,
+    fs,
+    hash::BuildHasher,
+    io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst},
     },
     thread,
@@ -45,7 +49,8 @@ pub struct Shared {
     /// Writes that have to wait.
     later: Queue<Job>,
     cleans: Queue<Clean>,
-    cold: Queue<Reply>,
+    readers: Pool,
+    helpers: Pool,
     archive: Archive,
     disk: Arc<Disk>,
     clock: Instant,
@@ -53,7 +58,7 @@ pub struct Shared {
     alarm: AtomicI64,
     /// The core has more to do right now.
     busy: AtomicBool,
-    hosts: Mutex<Hosts>,
+    seed: Seed,
     /// How many connections there were so far. This is where they get their numbers from.
     connections: AtomicU64,
     /// Bytes of requests that are not answered yet.
@@ -63,45 +68,31 @@ pub struct Shared {
 
 /// Threads that get old records from segments.
 const READERS: usize = 4;
+/// One thread that reads large requests and writes long answers for so many that own sockets.
+const NETS_PER_HELPER: usize = 4;
+/// What the work of such a thread counts at first, in microseconds. The rest is known when it is done.
+const HELP: u64 = 200;
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
 const ROUND_TIME: Duration = Duration::from_millis(2);
-
-/// The machines that clients run on, each once for all threads.
-#[derive(Default)]
-struct Hosts {
-    all: HashMap<IpAddr, Weak<Host>>,
-    count: u64,
-    /// Those without a connection go when there are twice as many as after the last time.
-    sweep: usize,
-}
 
 fn now(clock: Instant) -> Now {
     let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
     Now { wall, steady: clock.elapsed().as_millis() as i64 }
 }
 
+/// Work for some threads. The addresses it comes from take turns.
+struct Pool(Mutex<Turns<Slow>>, Condvar);
+
 impl Shared {
     /// Everybody behind one address shares one place in the order of who comes next. A home or a company gets a whole network of IPv6
     /// addresses, so there it is the network that counts.
-    fn host(&self, address: IpAddr) -> Arc<Host> {
-        let key = match address.to_canonical() {
+    fn host(&self, address: IpAddr) -> u64 {
+        self.seed.hash_one(match address.to_canonical() {
             IpAddr::V6(a) => IpAddr::V6((u128::from(a) >> 64 << 64).into()),
             v4 => v4,
-        };
-        let mut hosts = self.hosts.lock().unwrap();
-        if let Some(h) = hosts.all.get(&key).and_then(Weak::upgrade) {
-            return h;
-        }
-        if hosts.all.len() >= hosts.sweep {
-            hosts.all.retain(|_, h| h.strong_count() > 0);
-            hosts.sweep = 1024.max(2 * hosts.all.len());
-        }
-        hosts.count += 1;
-        let host = Arc::new(Host::new(hosts.count));
-        hosts.all.insert(key, Arc::downgrade(&host));
-        host
+        })
     }
 
     fn now(&self) -> Now {
@@ -127,11 +118,10 @@ impl Shared {
             if let Ok(mut core) = core {
                 let todo = std::mem::take(&mut *self.inbox.lock().unwrap());
                 let mut out = Out::default();
+                let now = self.now();
                 core.with(hand, |core| {
-                    for event in todo {
-                        core.handle(self.now(), event, &mut out);
-                    }
-                    core.finish(self.now(), &mut out);
+                    todo.into_iter().for_each(|event| core.handle(now, event, &mut out));
+                    core.finish(now, &mut out);
                 });
                 let deadline = core.deadline().unwrap_or(i64::MAX);
                 busy = core.busy();
@@ -163,7 +153,7 @@ impl Shared {
     }
 
     fn deliver(&self, out: Out, me: Option<u32>, mine: &mut Vec<Reply>) {
-        out.cold.into_iter().for_each(|r| self.cold.push(r));
+        self.leave(out.slow.into_iter().map(Slow::Read));
         out.clean.into_iter().for_each(|c| self.cleans.push(c));
         let mut others: Vec<Vec<Reply>> = Vec::new();
         for r in out.replies {
@@ -235,19 +225,32 @@ impl Shared {
 }
 
 impl Shared {
-    fn read_cold(&self) {
+    /// Leaves work to others who may take their time.
+    fn leave(&self, work: impl Iterator<Item = Slow>) {
+        for s in work {
+            let (to, pool) = (s.to(), if let Slow::Read(_) = s { &self.readers } else { &self.helpers });
+            pool.0.lock().unwrap().push(to.host, to.connection, s);
+            pool.1.notify_one();
+        }
+    }
+
+    fn help(&self, pool: &Pool, mut front: Front) {
         loop {
-            let mut reply = self.cold.next();
-            let result = match &mut reply.answer {
-                Answer::Fetched(f) => f.fill(&self.archive),
-                Answer::Listed(l) => l.fill(&self.archive),
-                _ => Ok(()),
-            };
-            if let Err(e) = result {
+            let waiting = pool.0.lock().unwrap();
+            let mut waiting = pool.1.wait_while(waiting, |w| w.is_empty()).unwrap();
+            let work = waiting.next().unwrap();
+            waiting.charge(HELP);
+            drop(waiting);
+            let (to, begin) = (work.to(), Instant::now());
+            front.now = self.now();
+            let done = front.help(work, &self.archive).unwrap_or_else(|e| {
                 eprintln!("Old records cannot be read: {e}");
-                reply.answer = Answer::Close;
-            }
-            self.mail[reply.to.thread as usize].post(|p| p.replies.push(reply));
+                Helped::Answer(Reply { to, answer: Answer::Close })
+            });
+            self.mail[to.thread as usize].post(|p| p.helped.push(done));
+            self.leave(front.slow.drain(..));
+            let spent = begin.elapsed().as_micros() as u64;
+            pool.0.lock().unwrap().charge_to(to.host, to.connection, spent);
         }
     }
 
@@ -330,14 +333,15 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     let journal = Arc::new(Journal::new(shape, run, segment, disk.hurry.clone()));
     let mut core = Core::new(settings, journal.clone());
     core.restore(&snapshot).map_err(strange)?;
-    for old in assemble(mark.clone(), disk.recover(segment)?).map_err(strange)? {
+    for old in assemble(mark.clone(), disk.recover(segment, mark.span)?).map_err(strange)? {
         let groups = journal.adopt(old.chunk, old.groups);
         old.order.iter().try_for_each(|(g, i)| core.replay(&groups[*g as usize], *i)).map_err(strange)?;
         mark = old.mark;
         journal.adopted(old.chunk, mark.clone(), core.snapshot());
     }
     let place = Place { chunk: journal.chunk() + 1, ..Default::default() };
-    journal.start(disk.run(&journal::begin(place, now.wall, run, shape.cells, &mark))?);
+    let first = Mark { run, span: shape.span, counts: vec![0; shape.cells as usize] };
+    journal.start(disk.run(&journal::begin(place, now.wall, &first, &mark))?);
     core.ready(now);
     Ok(Opened { disk, archive, journal, core })
 }
@@ -350,13 +354,16 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
     #[cfg(unix)]
     make_room_for_files(&lock);
-    let (flights, durable) = (settings.flights, settings.durable);
+    let (flights, durable, seed) = (settings.flights, settings.durable, settings.hashes());
     let clock = Instant::now() - Duration::from_millis(1);
     let Opened { disk, archive, journal, core } = open(Arc::new(files::System), &data, settings, now(clock))?;
     let listener = mio::net::TcpListener::bind(listen)?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
+    let fronts: Vec<_> = polls.into_iter().map(|poll| (core.front(PIECE), poll)).collect();
+    let helpers = READERS + fronts.len().div_ceil(NETS_PER_HELPER);
+    let helpers: Vec<_> = (0..helpers).map(|_| core.front(PIECE).of_helper()).collect();
     let shared = Arc::new(Shared {
         core: Mutex::new(core),
         inbox: Mutex::default(),
@@ -364,13 +371,14 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         journal,
         later: Queue::default(),
         cleans: Queue::default(),
-        cold: Queue::default(),
+        readers: Pool(Mutex::new(Turns::new(seed)), Condvar::new()),
+        helpers: Pool(Mutex::new(Turns::new(seed)), Condvar::new()),
         archive,
         disk,
         clock,
         alarm: AtomicI64::new(i64::MAX),
         busy: AtomicBool::new(false),
-        hosts: Mutex::default(),
+        seed,
         connections: AtomicU64::new(0),
         load: AtomicUsize::new(0),
         memory,
@@ -394,16 +402,22 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
             }
         })?;
     }
-    for i in 0..READERS {
-        spawn(format!("reader-{i}"), Shared::read_cold)?;
+    for (i, front) in helpers.into_iter().enumerate() {
+        let shared = shared.clone();
+        let (name, reads) = (if i < READERS { "reader" } else { "helper" }, i < READERS);
+        thread::Builder::new()
+            .name(format!("{name}-{i}"))
+            .spawn(move || shared.help(if reads { &shared.readers } else { &shared.helpers }, front))?;
     }
     spawn("settler".into(), Shared::settle)?;
     spawn("cleaner".into(), Shared::remove_old)?;
     spawn("later".into(), Shared::write_later)?;
     let mut listener = Some(listener);
-    for (i, poll) in polls.into_iter().enumerate() {
+    for (i, (front, poll)) in fronts.into_iter().enumerate() {
         let (shared, listener) = (shared.clone(), listener.take());
-        thread::Builder::new().name(format!("net-{i}")).spawn(move || net::run(shared, i as u32, poll, listener))?;
+        thread::Builder::new()
+            .name(format!("net-{i}"))
+            .spawn(move || net::run(shared, front, i as u32, poll, listener))?;
     }
     // Held until the process ends.
     std::mem::forget(lock);

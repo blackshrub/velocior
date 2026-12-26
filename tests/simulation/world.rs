@@ -16,17 +16,17 @@ use std::{
 use stream_engine::{
     archive::{Archive, Settle},
     buf::Buf,
-    core::{Address, Answer, Clean, Core, Event, Host, Now, Out, Peer, Reply, Settings},
+    core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
+    front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
     journal::{Hand, Job, Journal, Kept, Next},
     protocol::{
-        request::{Refused, Request, ask},
+        request::{Frame, Refused, Request, ask},
         wire::Message,
     },
     server::{
         self, Opened,
         disk::{Disk, Flusher},
-        talk::Talk,
     },
 };
 
@@ -36,7 +36,7 @@ enum Role {
     Writer,
     Settler,
     Cleaner,
-    Reader,
+    Helper,
     Maker,
     Flusher,
 }
@@ -45,11 +45,16 @@ enum Done {
     Written(Job, io::Result<Kept>),
     Settled(Vec<Settle>, io::Result<()>),
     Cleaned(io::Result<Vec<(u64, i64)>>),
-    Read(Reply, io::Result<()>),
+    Helped(Front, io::Result<Helped>),
     Made(io::Result<bool>),
     /// The second part says whether everything was taken that had been written before.
     Flushed(Flusher, bool, io::Result<()>),
 }
+
+/// Everybody else waits for as long as one step takes.
+const MOST: Duration = Duration::from_millis(50);
+/// After this long the server forgets the number of a producer.
+const DAY: i64 = 86_400_000;
 
 /// The machines that clients run on.
 pub const HONEST: usize = 0;
@@ -60,7 +65,7 @@ struct Line {
     talk: Talk,
     /// The numbers of the requests on it: those that wait for an answer, and those that the server has not looked at.
     started: VecDeque<u64>,
-    behind: VecDeque<(u64, Request)>,
+    behind: VecDeque<(u64, Frame)>,
     /// It ends with its last answer.
     once: bool,
     /// The client is gone.
@@ -72,6 +77,8 @@ struct Server {
     journal: Arc<Journal>,
     /// Those of the threads that run the core. One that is not empty belongs to a thread that stopped just before it could hand it over.
     hands: Vec<Hand>,
+    /// Those of two threads with connections. What they have for the core stays there until such a thread goes on.
+    fronts: [Front; 2],
     /// Events that the core has not seen yet.
     inbox: Vec<Event>,
     lines: BTreeMap<u64, Line>,
@@ -84,7 +91,11 @@ struct Server {
     jobs: VecDeque<Job>,
     settles: Vec<Settle>,
     cleans: VecDeque<Clean>,
-    cold: VecDeque<Reply>,
+    outside: VecDeque<Slow>,
+    /// Those of the helpers that have nothing to do.
+    helpers: Vec<Front>,
+    /// Connections that have used up their turn.
+    tired: BTreeSet<u64>,
     tasks: BTreeMap<u64, Role>,
 }
 
@@ -109,7 +120,6 @@ pub struct World {
     server: Option<Server>,
     done: Arc<Mutex<Vec<(u64, Done)>>>,
     number: u64,
-    hosts: [Arc<Host>; 2],
     /// Requests with more entries than this are cut.
     pub piece: usize,
 }
@@ -124,7 +134,6 @@ impl World {
         let mut speeds = [1; 7];
         speeds.iter_mut().for_each(|s| *s = [1, 10, 100][random.below(3) as usize]);
         let settings = Settings {
-            span: 4096 << random.below(8),
             auto_create: random.below(2) == 0,
             partitions: 1 + random.below(3) as u32,
             most_partitions: 1000,
@@ -150,7 +159,6 @@ impl World {
             server: None,
             done: Arc::default(),
             number: 0,
-            hosts: [1, 2].map(|id| Arc::new(Host::new(id))),
             piece,
         }
     }
@@ -193,7 +201,7 @@ impl World {
             trace!("START {}, {:?}", self.starts, self.now);
             (self.settings.seed, self.settings.run) = (self.random.draw(), self.random.draw());
             // Another version, or other options.
-            if self.random.below(8) == 0 {
+            if self.random.below(4) == 0 {
                 self.settings = shape(&mut self.random, self.settings.clone());
             }
             self.now.steady = 1;
@@ -201,6 +209,9 @@ impl World {
             match server::open(disk, Path::new("/data"), self.settings.clone(), self.now) {
                 Ok(Opened { disk, archive, journal, core }) => {
                     self.server = Some(Server {
+                        fronts: [(); 2].map(|_| core.front(self.piece)),
+                        helpers: Vec::from([(); 4].map(|_| core.front(self.piece).of_helper())),
+                        tired: BTreeSet::new(),
                         core,
                         hands: (0..self.hands).map(|_| Hand::new(journal.clone())).collect(),
                         journal,
@@ -213,7 +224,7 @@ impl World {
                         jobs: VecDeque::new(),
                         settles: Vec::new(),
                         cleans: VecDeque::new(),
-                        cold: VecDeque::new(),
+                        outside: VecDeque::new(),
                         tasks: BTreeMap::new(),
                     });
                     self.begin();
@@ -244,9 +255,33 @@ impl World {
         self.send_on(line, message, version)
     }
 
+    /// Sends a request and waits for the answer. Nothing may go wrong with the server until then.
+    pub fn ask<'a, M: Message<'a>>(&mut self, message: &M, version: i16) -> Vec<u8> {
+        let number = self.send(message, version);
+        self.hear(number)
+    }
+
+    /// The answer to a request.
+    pub fn hear(&mut self, number: u64) -> Vec<u8> {
+        for _ in 0..200_000 {
+            if let Some((_, answer)) = self.answers.extract_if(.., |a| a.0 == number).next() {
+                return answer.bytes().expect("no answer")[4..].to_vec();
+            }
+            if !self.turn() {
+                self.pass(1);
+            }
+        }
+        panic!("no answer to request {number}: {}", self.state());
+    }
+
+    /// Whoever looks for old records gets no further, or goes on.
+    pub fn hold_cleaner(&mut self, hold: bool) {
+        self.speeds[Role::Cleaner as usize] = !hold as u64;
+    }
+
     pub fn send_on<'a, M: Message<'a>>(&mut self, line: u64, message: &M, version: i16) -> u64 {
         let bytes = ask(message, version, 7, "test");
-        self.hand(line, vec![read(&bytes[4..]).expect("the server cannot read a request")]).start
+        self.hand(line, vec![frame(&bytes[4..])]).start
     }
 
     fn line(&mut self, id: u64) -> Option<&mut Line> {
@@ -256,8 +291,9 @@ impl World {
     /// Opens a connection. It lasts until one of its ends goes.
     pub fn connect(&mut self, host: usize) -> u64 {
         self.number += 1;
-        let peer = Peer::new(self.hosts[host].clone(), "/test".into(), Default::default());
-        let talk = Talk::new(Address { connection: self.number, ..Default::default() }, Arc::new(peer), self.piece);
+        let peer = Peer::new("/test".into(), Default::default());
+        let here = Address { connection: self.number, host: host as u64, ..Default::default() };
+        let talk = Talk::new(here, Arc::new(peer));
         let line = Line { talk, started: VecDeque::new(), behind: VecDeque::new(), once: false, gone: false };
         if let Some(s) = &mut self.server {
             s.lines.insert(self.number, line);
@@ -266,7 +302,7 @@ impl World {
     }
 
     /// Sends requests that arrive at the same moment. Returns their numbers.
-    pub fn hand(&mut self, line: u64, requests: Vec<Request>) -> Range<u64> {
+    pub fn hand(&mut self, line: u64, requests: Vec<Frame>) -> Range<u64> {
         let first = self.number + 1;
         self.number += requests.len() as u64;
         if let Some(l) = self.line(line) {
@@ -285,24 +321,57 @@ impl World {
         let Some(s) = &mut self.server else { return };
         let Some(l) = s.lines.get_mut(&line) else { return };
         l.gone = true;
-        l.talk.hang_up(&mut s.inbox);
+        let front = &mut s.fronts[line as usize % 2];
+        front.now = self.now;
+        l.talk.hang_up(front);
         s.slow.remove(&line);
         self.go_on(line);
     }
 
-    /// Starts the requests on a connection that do not have to wait any more.
+    /// The connection on which somebody asked this breaks, and the server notices.
+    pub fn break_off(&mut self, number: u64) {
+        let has = |l: &Line| l.started.contains(&number) || l.behind.iter().any(|b| b.0 == number);
+        let line = self.server.as_ref().and_then(|s| s.lines.iter().find(|l| has(l.1)).map(|l| *l.0));
+        line.into_iter().for_each(|l| self.hang_up(l));
+    }
+
+    /// Starts the requests on a connection that do not have to wait any more, and gives the client the answers that are there.
     fn go_on(&mut self, id: u64) {
         let Some(s) = &mut self.server else { return };
         let Some(l) = s.lines.get_mut(&id) else { return };
-        let quiet = !s.slow.contains(&id);
-        l.talk.go_on(quiet, &mut s.inbox);
-        while !l.talk.waits()
-            && let Some((number, request)) = l.behind.pop_front()
-        {
-            l.started.push_back(number);
-            l.talk.ask(request, quiet, &mut s.inbox);
+        let front = &mut s.fronts[id as usize % 2];
+        (front.now, front.spent) = (self.now, 0);
+        loop {
+            let (quiet, begin) = (!s.slow.contains(&id), worked());
+            l.talk.go_on(quiet, front);
+            while !l.talk.waits()
+                && !front.is_tired()
+                && let Some((number, request)) = l.behind.pop_front()
+            {
+                l.started.push_back(number);
+                l.talk.hear(request, quiet, front).expect("the server cannot read a request");
+            }
+            assert!(worked() - begin < MOST, "the front took {:?}", worked() - begin);
+            let before = l.started.len();
+            while let Some((_, answer)) = l.talk.next_answer() {
+                let number = l.started.pop_front().unwrap();
+                if !l.gone {
+                    self.answers.push((number, answer));
+                    self.given.insert(number, self.now.steady);
+                    if self.random.below(8) == 0 {
+                        s.slow.insert(id);
+                    }
+                }
+            }
+            if front.is_tired() {
+                s.tired.insert(id);
+                break;
+            }
+            if l.started.len() == before {
+                break;
+            }
         }
-        if (l.once || l.gone) && l.started.is_empty() {
+        if (l.once || l.gone) && l.started.is_empty() && l.behind.is_empty() {
             s.lines.remove(&id);
         }
     }
@@ -312,32 +381,32 @@ impl World {
         let s = self.server.as_mut().unwrap();
         let id = reply.to.connection;
         let l = s.lines.get_mut(&id).expect("an answer for a connection that is not there");
-        l.talk.answer(reply.to, reply.answer);
-        while let Some((_, answer)) = l.talk.next_answer() {
-            let number = l.started.pop_front().unwrap();
-            if !l.gone {
-                self.answers.push((number, answer));
-                self.given.insert(number, self.now.steady);
-                if self.random.below(8) == 0 {
-                    s.slow.insert(id);
-                }
-            }
-        }
+        l.talk.answer(reply.to, reply.answer, &mut s.fronts[id as usize % 2]);
         self.go_on(id);
     }
 
     /// Hands everything that came in to the core, like a thread of the server.
     fn round(&mut self) {
-        // Everybody else waits for as long as one of these takes.
-        const MOST: Duration = Duration::from_millis(150);
+        let Some(server) = &mut self.server else { return };
+        std::mem::take(&mut server.tired).into_iter().for_each(|id| self.go_on(id));
         let Some(server) = &mut self.server else { return };
         let mut out = Out::default();
         let hand = &mut server.hands[self.random.below(self.hands) as usize];
         hand.submit();
+        for f in &mut server.fronts {
+            if self.random.below(4) > 0 {
+                server.inbox.append(&mut f.events);
+            }
+            server.outside.extend(f.slow.drain(..));
+        }
         let events = std::mem::take(&mut server.inbox);
         server.core.with(hand, |core| {
             for e in events {
-                let what = if let Event::Call(c) = &e { (c.request.key, c.request.len()) } else { (-1, 0) };
+                let what = match &e {
+                    Event::Ask(_, Ask::Call(c)) => (c.request.key, c.request.len()),
+                    Event::Append(a) => (-1, a.bytes.len()),
+                    _ => (-2, 0),
+                };
                 let begin = worked();
                 core.handle(self.now, e, &mut out);
                 let time = worked() - begin;
@@ -356,7 +425,7 @@ impl World {
             server.journal.audit();
         }
         server.cleans.extend(out.clean);
-        server.cold.extend(out.cold);
+        server.outside.extend(out.slow.into_iter().map(Slow::Read));
         out.replies.into_iter().for_each(|r| self.arrive(r));
         self.begin();
     }
@@ -396,17 +465,16 @@ impl World {
             } else if !s.cleans.is_empty() && busy(Role::Cleaner) == 0 {
                 let clean = s.cleans.pop_front().unwrap();
                 (Role::Cleaner, Box::new(move || Done::Cleaned(clean.run(&archive))))
-            } else if !s.cold.is_empty() && busy(Role::Reader) < 4 {
-                let mut reply = s.cold.pop_front().unwrap();
+            } else if !s.outside.is_empty()
+                && let Some(mut front) = s.helpers.pop()
+            {
+                let work = s.outside.pop_front().unwrap();
+                front.now = self.now;
                 let run = move || {
-                    let result = match &mut reply.answer {
-                        Answer::Fetched(f) => f.fill(&archive),
-                        Answer::Listed(l) => l.fill(&archive),
-                        _ => Ok(()),
-                    };
-                    Done::Read(reply, result)
+                    let done = front.help(work, &archive);
+                    Done::Helped(front, done)
                 };
-                (Role::Reader, Box::new(run))
+                (Role::Helper, Box::new(run))
             } else if self.settings.durable && busy(Role::Maker) == 0 && s.disk.wants_file() {
                 (Role::Maker, Box::new(move || Done::Made(disk.make_next())))
             } else if !self.settings.durable && s.flusher.is_some() && (self.late || self.random.below(20) == 0) {
@@ -439,7 +507,8 @@ impl World {
         let speed = |n: &u64| self.server.as_ref().map_or(1, |s| self.speeds[s.tasks[n] as usize]);
         let threads = waiting.iter().map(speed).sum();
         let (core, slow) = self.server.as_ref().map_or((0, 0), |s| {
-            let ready = s.core.busy() || !s.inbox.is_empty() || s.hands.iter().any(|h| !h.is_empty());
+            let asks = !s.tired.is_empty() || s.fronts.iter().any(|f| !f.events.is_empty() || !f.slow.is_empty());
+            let ready = asks || s.core.busy() || !s.inbox.is_empty() || s.hands.iter().any(|h| !h.is_empty());
             (if ready { self.speeds[6] } else { 0 }, s.slow.len() as u64)
         });
         if threads + core + slow == 0 {
@@ -503,8 +572,24 @@ impl World {
                 Some(Event::Expired(starts))
             }
             Done::Cleaned(Err(e)) => panic!("old segments cannot be removed: {e}"),
-            Done::Read(reply, Ok(())) => return self.arrive(reply),
-            Done::Read(_, Err(e)) => panic!("old records cannot be read: {e}"),
+            Done::Helped(mut front, Ok(helped)) => {
+                s.outside.extend(front.slow.drain(..));
+                s.helpers.push(front);
+                match helped {
+                    Helped::Answer(reply) => self.arrive(reply),
+                    Helped::Begun(to, state, events) => {
+                        s.lines
+                            .get_mut(&to.connection)
+                            .expect("the connection waits for its request")
+                            .talk
+                            .begun(*state);
+                        s.fronts[to.connection as usize % 2].events.extend(events);
+                        self.go_on(to.connection);
+                    }
+                }
+                return self.begin();
+            }
+            Done::Helped(_, Err(e)) => panic!("old records cannot be read: {e}"),
             Done::Made(Ok(_)) => {
                 s.disk.stale().into_iter().for_each(|chunk| s.journal.leave(chunk));
                 return self.begin();
@@ -556,8 +641,25 @@ impl World {
         }
     }
 
+    /// The server has not begun with everything that it was asked.
+    fn is_at_work(&self) -> bool {
+        self.server.as_ref().is_some_and(|s| {
+            let helps = !s.outside.is_empty() || s.tasks.values().any(|t| *t == Role::Helper);
+            let asks = !s.tired.is_empty() || s.fronts.iter().any(|f| !f.events.is_empty() || !f.slow.is_empty());
+            helps || asks || !s.inbox.is_empty() || !s.core.is_idle()
+        })
+    }
+
     /// Time passes, and what waited for it happens.
-    pub fn pass(&mut self, time: i64) {
+    pub fn pass(&mut self, mut time: i64) {
+        // What was asked before is done by then, if the disk has room.
+        while time > 1000 && self.is_at_work() && self.turn() {}
+        if self.is_at_work() {
+            time = time.min(DAY / 2);
+        }
+        if let Some(s) = &mut self.server {
+            s.fronts.iter_mut().for_each(|f| s.inbox.append(&mut f.events));
+        }
         (self.now.wall, self.now.steady) = (self.now.wall + time, self.now.steady + time);
         self.late |= time > 10_000;
         crate::CLOCK.store(self.now.steady, std::sync::atomic::Ordering::Relaxed);
@@ -569,7 +671,7 @@ impl World {
     /// What the server is doing, for the message of a failed check.
     pub fn state(&self) -> String {
         let Some(s) = &self.server else { return format!("the server does not run, durable {}", self.durable()) };
-        let (jobs, settles, cleans, cold) = (s.jobs.len(), s.settles.len(), s.cleans.len(), s.cold.len());
+        let (jobs, settles, cleans, cold) = (s.jobs.len(), s.settles.len(), s.cleans.len(), s.outside.len());
         let (time, next) = (self.now.steady, s.core.deadline());
         let places: Vec<_> = s.jobs.iter().map(|j| (j.place.chunk, j.place.lane, j.place.pos, j.len)).collect();
         let c = &self.settings;
@@ -588,7 +690,9 @@ impl World {
             c.cache,
             c.queue,
             c.check
-        ) + &format!(", slice {}, pieces of {}", c.slice, self.piece)
+        ) + &format!(", slice {}, pieces of {}, {} events, ", c.slice, self.piece, s.inbox.len())
+            + &format!("tired {:?}, full hands {}, ", s.tired, s.hands.iter().filter(|h| !h.is_empty()).count())
+            + &format!("fronts {:?}", s.fronts.iter().map(|f| (f.events.len(), f.slow.len())).collect::<Vec<_>>())
     }
 
     /// Gives threads another try that stopped because the disk was full.
@@ -608,17 +712,22 @@ fn shape(random: &mut Random, settings: Settings) -> Settings {
         lanes: 1 + random.below(4) as usize,
         flights: 1 + random.below(8) as usize,
         write: 4096 << random.below(6),
+        span: 4096 << random.below(8),
         cache: [0, 64 << 10, 1 << 20][random.below(3) as usize],
         queue: 16384 << random.below(5),
         ..settings
     }
 }
 
-/// What the server makes of these bytes.
-pub fn read(bytes: &[u8]) -> Result<Request, Refused> {
+pub fn frame(bytes: &[u8]) -> Frame {
     let mut frame = Buf::new(bytes.len());
     frame.copy_from_slice(bytes);
-    Request::read(Arc::new(frame))
+    Arc::new(frame)
+}
+
+/// What the server makes of these bytes.
+pub fn read(bytes: &[u8]) -> Result<Request, Refused> {
+    Request::read(frame(bytes))
 }
 
 /// How long this thread has been at work. What else goes on in the machine does not count.
