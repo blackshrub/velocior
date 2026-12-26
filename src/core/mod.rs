@@ -122,10 +122,13 @@ pub struct Now {
 /// request comes in several pieces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Address {
+    /// The network thread, and the place of the connection in its list.
     pub thread: u32,
-    pub piece: u32,
+    pub place: u32,
+    /// No other connection ever has the same number, on no thread.
     pub connection: u64,
     pub order: u64,
+    pub piece: u32,
 }
 
 /// A machine that clients run on. All its connections share one.

@@ -78,6 +78,7 @@ impl Turns {
         let house = place(&mut self.houses, &host.tag, kind, host.id, now, new);
         let new = || Line { peer: peer.clone(), calls: VecDeque::new() };
         let line = place(&mut house.lines, &peer.tag, kind, call.from.connection, host.clock.get(kind), new);
+        debug_assert!(Arc::ptr_eq(&line.peer, &peer), "two connections have the same number");
         line.calls.push_back(call);
     }
 

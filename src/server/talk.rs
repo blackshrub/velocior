@@ -6,8 +6,8 @@ use crate::{
 use std::{collections::VecDeque, sync::Arc};
 
 pub struct Talk {
-    thread: u32,
-    id: u64,
+    /// Where answers go.
+    here: Address,
     peer: Arc<Peer>,
     /// The size of a piece.
     piece: usize,
@@ -52,13 +52,12 @@ impl Joiner {
 }
 
 impl Talk {
-    /// No other connection has the same number.
-    pub fn new(thread: u32, id: u64, peer: Arc<Peer>, piece: usize) -> Talk {
-        Talk { thread, id, peer, piece, asked: 0, answers: VecDeque::new(), kind: -1, next: None }
+    pub fn new(here: Address, peer: Arc<Peer>, piece: usize) -> Talk {
+        Talk { here, peer, piece, asked: 0, answers: VecDeque::new(), kind: -1, next: None }
     }
 
     pub fn id(&self) -> u64 {
-        self.id
+        self.here.connection
     }
 
     /// Requests that were started, and whose answers are not all here.
@@ -105,7 +104,7 @@ impl Talk {
         });
         self.answers.push_back(Waiting { bytes, answer: None, joiner });
         for (piece, request) in (0..).zip(pieces) {
-            let from = Address { thread: self.thread, piece, connection: self.id, order: self.asked };
+            let from = Address { piece, order: self.asked, ..self.here };
             events.push(Event::Call(Call { from, peer: self.peer.clone(), request }));
         }
         self.asked += 1;
@@ -137,7 +136,7 @@ impl Talk {
     pub fn hang_up(&mut self, events: &mut Vec<Event>) {
         self.peer.is_gone();
         if !self.answers.is_empty() {
-            events.push(Event::Gone(self.id));
+            events.push(Event::Gone(self.id()));
         }
     }
 }

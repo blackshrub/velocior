@@ -22,7 +22,7 @@ use std::{
     sync::{
         Arc, Mutex, Weak,
         atomic::{
-            AtomicBool, AtomicI64, AtomicUsize,
+            AtomicBool, AtomicI64, AtomicU64, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
     },
@@ -57,6 +57,8 @@ pub struct Shared {
     /// The core has more to do right now.
     busy: AtomicBool,
     hosts: Mutex<Hosts>,
+    /// How many connections there were so far. This is where they get their numbers from.
+    connections: AtomicU64,
     /// Bytes of requests that are not answered yet.
     load: AtomicUsize,
     memory: usize,
@@ -152,7 +154,7 @@ impl Shared {
             {
                 // Such a write only copies, so it would take longer to wake up a thread for it. If there are more, somebody else can help.
                 if !self.jobs.is_empty() {
-                    self.mail.iter().any(|m| m.wake());
+                    self.mail.iter().any(|m| m.is_asleep() && m.wake());
                 }
                 if self.disk.has_room() {
                     self.write(job).into_iter().for_each(|w| self.inbox.lock().unwrap().push(w));
@@ -360,6 +362,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         alarm: AtomicI64::new(i64::MAX),
         busy: AtomicBool::new(false),
         hosts: Mutex::default(),
+        connections: AtomicU64::new(0),
         load: AtomicUsize::new(0),
         memory,
     });

@@ -16,7 +16,7 @@ use std::{
 use stream_engine::{
     archive::{Archive, Settle},
     buf::Buf,
-    core::{Answer, Clean, Core, Event, Host, Now, Out, Peer, Reply, Settings},
+    core::{Address, Answer, Clean, Core, Event, Host, Now, Out, Peer, Reply, Settings},
     hash::Random,
     journal::{Job, Kept},
     protocol::{
@@ -251,7 +251,7 @@ impl World {
     pub fn connect(&mut self, host: usize) -> u64 {
         self.number += 1;
         let peer = Peer::new(self.hosts[host].clone(), "/test".into(), Default::default());
-        let talk = Talk::new(0, self.number, Arc::new(peer), self.piece);
+        let talk = Talk::new(Address { connection: self.number, ..Default::default() }, Arc::new(peer), self.piece);
         let line = Line { talk, started: VecDeque::new(), behind: VecDeque::new(), once: false, gone: false };
         if let Some(s) = &mut self.server {
             s.lines.insert(self.number, line);

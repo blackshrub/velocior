@@ -3,7 +3,7 @@
 use super::{Shared, talk::Talk};
 use crate::{
     buf::{Buf, Bytes},
-    core::{Answer, Event, Peer, REQUEST, Reply, api_versions},
+    core::{Address, Answer, Event, Peer, REQUEST, Reply, api_versions},
     protocol::{
         error::Error,
         pieces::PIECE,
@@ -17,7 +17,10 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{
+            AtomicU8,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     time::Duration,
 };
@@ -42,8 +45,13 @@ const COPY: usize = 1024;
 pub struct Mail {
     post: Mutex<Post>,
     waker: Waker,
-    asleep: AtomicBool,
+    state: AtomicU8,
 }
+
+/// What a network thread does. Whoever is called while it is awake looks through everything once more before it sleeps, so no call gets lost.
+const AWAKE: u8 = 0;
+const ASLEEP: u8 = 1;
+const CALLED: u8 = 2;
 
 #[derive(Default)]
 pub struct Post {
@@ -55,7 +63,7 @@ impl Mail {
     pub fn new() -> io::Result<(Poll, Mail)> {
         let poll = Poll::new()?;
         let waker = Waker::new(poll.registry(), WAKE)?;
-        Ok((poll, Mail { post: Mutex::default(), waker, asleep: AtomicBool::new(false) }))
+        Ok((poll, Mail { post: Mutex::default(), waker, state: AtomicU8::new(AWAKE) }))
     }
 
     pub fn post(&self, put: impl FnOnce(&mut Post)) {
@@ -65,11 +73,20 @@ impl Mail {
 
     /// Returns whether the thread was asleep.
     pub fn wake(&self) -> bool {
-        let asleep = self.asleep.swap(false, SeqCst);
+        let asleep = self.state.swap(CALLED, SeqCst) == ASLEEP;
         if asleep {
             let _ = self.waker.wake();
         }
         asleep
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        self.state.load(SeqCst) == ASLEEP
+    }
+
+    /// Returns whether somebody has called since the thread woke up. Then it must not sleep yet.
+    fn sleep(&self) -> bool {
+        self.state.swap(ASLEEP, SeqCst) == CALLED
     }
 }
 
@@ -95,7 +112,6 @@ impl Piece {
 
 struct Connection {
     stream: TcpStream,
-    /// Its number is the place in the list below, and in the upper half one that no other connection in this place had.
     talk: Talk,
     /// Bytes that came with a request which has to wait. They wait too.
     behind: Vec<u8>,
@@ -126,7 +142,6 @@ struct Net {
     poll: Poll,
     connections: Vec<Option<Connection>>,
     free: Vec<usize>,
-    counter: u64,
     /// Connections with something to do in this round.
     todo: Vec<usize>,
     events: Vec<Event>,
@@ -143,7 +158,6 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
         poll,
         connections: Vec::new(),
         free: Vec::new(),
-        counter: 0,
         todo: Vec::new(),
         events: Vec::new(),
         scratch: vec![0; SCRATCH],
@@ -153,13 +167,13 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
     loop {
         let shared = net.shared.clone();
         let mail = &shared.mail[me as usize];
-        mail.asleep.store(true, SeqCst);
+        let called = mail.sleep();
         let post = {
             let mut p = mail.post.lock().unwrap();
             (!p.replies.is_empty() || !p.streams.is_empty()).then(|| std::mem::take(&mut *p))
         };
         let alarm = if me == 0 { shared.alarm.load(SeqCst) } else { i64::MAX };
-        let wait = if post.is_some() || again || !net.todo.is_empty() {
+        let wait = if called || post.is_some() || again || !net.todo.is_empty() {
             Some(Duration::ZERO)
         } else if alarm != i64::MAX {
             Some(Duration::from_millis((alarm - shared.now().steady).max(0) as u64))
@@ -168,9 +182,8 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
         };
         if let Err(e) = net.poll.poll(&mut events, wait) {
             assert_eq!(e.kind(), io::ErrorKind::Interrupted, "waiting for sockets failed: {e}");
-            continue;
         }
-        mail.asleep.store(false, SeqCst);
+        mail.state.store(AWAKE, SeqCst);
         for e in &events {
             match e.token() {
                 WAKE => {}
@@ -233,17 +246,18 @@ impl Shared {
 impl Net {
     fn add(&mut self, mut stream: TcpStream) {
         let _ = stream.set_nodelay(true);
-        let (Ok(there), Ok(here)) = (stream.peer_addr(), stream.local_addr()) else { return };
+        let (Ok(there), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else { return };
         let i = self.free.pop().unwrap_or(self.connections.len());
         if self.poll.registry().register(&mut stream, Token(i), Interest::READABLE | Interest::WRITABLE).is_err() {
             return self.free.push(i);
         }
-        self.counter += 1;
-        let reached_at = (here.ip().to_canonical().to_string(), here.port() as i32);
+        let reached_at = (local.ip().to_canonical().to_string(), local.port() as i32);
         let peer = Peer::new(self.shared.host(there.ip()), format!("/{}", there.ip()), reached_at);
+        let connection = self.shared.connections.fetch_add(1, Relaxed);
+        let here = Address { thread: self.me, place: i as u32, connection, ..Default::default() };
         let connection = Connection {
             stream,
-            talk: Talk::new(self.me, self.counter << 32 | i as u64, Arc::new(peer), PIECE),
+            talk: Talk::new(here, Arc::new(peer), PIECE),
             behind: Vec::new(),
             used: 0,
             length: Vec::with_capacity(4),
@@ -350,7 +364,7 @@ impl Net {
 
     /// Puts an answer in its place in the order of the connection.
     fn place(&mut self, r: Reply) {
-        let i = r.to.connection as u32 as usize;
+        let i = r.to.place as usize;
         let Some(c) = self.connections.get_mut(i).and_then(|c| c.as_mut()).filter(|c| c.talk.id() == r.to.connection)
         else {
             return;
