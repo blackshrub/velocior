@@ -482,9 +482,11 @@ impl World {
                 }
             }
             if !self.settings.durable && self.random.below(5) == 0 && s.journal.was_busy() {
-                let (there, room) = (s.journal.there(), s.disk.room());
+                let (there, room) = (s.journal.done_so_far().0, s.disk.room());
                 s.put.1 = there + room.0;
-                if s.journal.allow(there, room) {
+                s.journal.allow(there, room);
+                let share = (self.random.below(3) > 0).then(|| 1 << self.random.below(24));
+                if s.journal.pace(share, 1 << self.random.below(24)) {
                     continue;
                 }
             }
@@ -523,8 +525,10 @@ impl World {
                 self.late = false;
                 // A flush does not wait for the writes that are on their way.
                 self.flushes.0 += self.model.is_calm() as u64;
+                let early = self.random.below(4) == 0;
                 let run = move || {
-                    let result = disk.flush_now(&mut behind);
+                    let result =
+                        if early { disk.write_early(&mut 0) } else { Ok(()) }.and_then(|_| disk.flush_now(&mut behind));
                     Done::Flushed(behind, result)
                 };
                 (Role::Flusher, Box::new(run))
@@ -553,7 +557,12 @@ impl World {
             (if ready { self.speeds[CORE] } else { 0 }, s.slow.len() as u64)
         });
         if threads + core + slow == 0 {
-            return false;
+            // A group can still wait for its share of the room, and the server gives it one after a while.
+            let short = self.server.as_ref().is_some_and(|s| s.journal.pace(None, 0));
+            if short {
+                self.begin();
+            }
+            return short;
         }
         let mut left = self.random.below(threads + core + slow);
         if left >= threads + core {

@@ -72,6 +72,9 @@ const QUIET: Duration = Duration::from_secs(1);
 /// Without the promise that everything is on disk before it is confirmed: the shortest and the longest time between two flushes.
 const REST: Duration = Duration::from_millis(100);
 const LONG_REST: Duration = Duration::from_secs(10);
+/// If this part of what the system takes into its memory is used, the disk has to begin with it. The system itself waits for seconds before that,
+/// or until there is so much that it holds up everybody who writes.
+const EARLY: u64 = 8;
 struct Chunk {
     path: PathBuf,
     file: Arc<dyn File>,
@@ -155,6 +158,11 @@ pub struct Behind {
     old: Vec<u64>,
     /// Files got a name.
     names: bool,
+    /// Chunks that a flush has taken, or that an earlier run may have flushed. What they have is not lost any more, whatever happens. So their
+    /// files are needed until their segments are on disk.
+    sure: BTreeSet<u64>,
+    /// Much waits for the disk.
+    much: bool,
 }
 
 impl Behind {
@@ -164,6 +172,12 @@ impl Behind {
             && self.unused.is_empty()
             && self.old.is_empty()
             && !self.names
+    }
+
+    /// The files of all segments behind this one, and of their chunks if they need those. Nothing will be written to them any more.
+    fn complete(&self, last: u64) -> Vec<Arc<dyn File>> {
+        let new = self.segments.iter().filter(|s| s.id > last);
+        new.flat_map(|s| [Some(&s.file), self.files.get(&s.id)]).flatten().cloned().collect()
     }
 }
 
@@ -183,6 +197,8 @@ pub struct Disk {
     flights: Mutex<Flights>,
     behind: Mutex<Behind>,
     written: Condvar,
+    /// `Behind::much` was set.
+    early: Condvar,
     /// Complete segments that still have to get their name.
     closed: Mutex<Vec<Closed>>,
     /// Recently read files, the last one first, and all others that somebody still has.
@@ -297,6 +313,7 @@ impl Disk {
             flights: Mutex::default(),
             behind: Mutex::default(),
             written: Condvar::new(),
+            early: Condvar::new(),
             closed: Mutex::default(),
             open: Mutex::default(),
             lent: Mutex::default(),
@@ -419,6 +436,7 @@ impl Disk {
         // else is on disk for certain.
         let mut behind = Behind { names: true, ..Default::default() };
         behind.files.extend(chunks.files.range(..=last).map(|(number, c)| (*number, c.file.clone())));
+        behind.sure.extend(behind.files.keys());
         for id in self.list()?.into_iter().filter(|id| *id > flushed) {
             let index = indexes.contains(&id);
             if index {
@@ -715,7 +733,12 @@ impl Disk {
 
     /// See `Files::room`.
     pub fn room(&self) -> (u64, u64) {
-        self.files.room()
+        let room = self.files.room();
+        if room.1 - room.0.min(room.1) > room.1 / EARLY {
+            self.behind.lock().unwrap().much = true;
+            self.early.notify_one();
+        }
+        room
     }
 
     /// Puts a group together in its file, or begins to write it. That goes on by itself, and `back` says when it is over.
@@ -823,7 +846,7 @@ impl Disk {
 
     /// Flushes behind the writes for as long as the server runs. Only for those that do not wait for the disk.
     pub fn flush(&self) -> io::Result<()> {
-        let (mut taken, mut told) = (Behind::default(), false);
+        let (mut taken, mut told, mut last) = (Behind::default(), false, 0);
         loop {
             if taken.is_empty() {
                 drop(self.written.wait_while(self.behind.lock().unwrap(), |b| b.is_empty()).unwrap());
@@ -841,8 +864,34 @@ impl Disk {
                 }
             }
             // It takes a tenth of the time at most.
-            thread::sleep(((self.files.clock() - begin) * 9).clamp(REST, LONG_REST));
+            let now = self.files.clock();
+            let end = now + ((now - begin) * 9).clamp(REST, LONG_REST);
+            while let left = end.saturating_sub(self.files.clock())
+                && !left.is_zero()
+            {
+                let behind = self.behind.lock().unwrap();
+                drop(self.early.wait_timeout_while(behind, left, |b| !std::mem::take(&mut b.much)).unwrap());
+                self.write_early(&mut last)?;
+            }
         }
+    }
+
+    /// Has the disk write everything that is complete, from behind the segment `last` on. Nothing is certain after that, but it is done.
+    pub fn write_early(&self, last: &mut u64) -> io::Result<()> {
+        let (files, newest) = {
+            let b = self.behind.lock().unwrap();
+            (b.complete(*last), b.segments.last().map_or(*last, |s| s.id))
+        };
+        self.on_disk(&files.iter().map(|f| &**f).collect::<Vec<_>>(), |all| {
+            self.files.all(all.len(), &|i| all[i].bring())
+        })?;
+        *last = newest;
+        Ok(())
+    }
+
+    fn on_disk(&self, files: &[&dyn File], work: impl Fn(&[&dyn File]) -> io::Result<()>) -> io::Result<()> {
+        // The system can drop what it could not write, so its notes say nothing any more.
+        work(files).inspect_err(|_| files.iter().for_each(|f| f.mark(false)))
     }
 
     /// Makes certain that everything is on disk that was written before. What is left if this fails stays in `taken`.
@@ -854,6 +903,8 @@ impl Disk {
         };
         {
             let mut b = self.behind.lock().unwrap();
+            let numbers: Vec<u64> = b.files.keys().copied().collect();
+            b.sure.extend(numbers);
             taken.files.append(&mut b.files);
             taken.segments.append(&mut b.segments);
             taken.unused.append(&mut b.unused);
@@ -872,10 +923,7 @@ impl Disk {
     fn flush_all(&self, taken: &mut Behind) -> io::Result<()> {
         let all = taken.files.values().chain(taken.segments.iter().map(|s| &s.file));
         let all: Vec<&dyn File> = all.map(|f| &**f).collect();
-        self.files.sync(&all).inspect_err(|_| {
-            // The system can drop what it could not write, so its notes say nothing any more.
-            all.iter().for_each(|f| f.mark(false));
-        })?;
+        self.on_disk(&all, |all| self.files.sync(all))?;
         taken.files.clear();
         if taken.names {
             self.files.sync_folder(&self.log)?;
@@ -975,20 +1023,31 @@ impl Store for Disk {
             self.files.sync_folder(&self.log)?;
         }
         self.signs.files.lock().unwrap().retain(|n, _| !ids.contains(n));
+        self.signs.twice.store(closed.last().is_some_and(|c| !c.index), Relaxed);
         let mut chunks = self.chunks.lock().unwrap();
         for c in closed.iter_mut().filter(|c| ids.contains(&c.id)) {
             c.all = chunks.files.remove(&c.id).is_some() && !c.index;
         }
         drop(chunks);
         if self.durable {
-            self.discard(closed.iter().filter(|c| c.all).map(|c| c.id))?;
-        } else {
+            return self.discard(closed.iter().filter(|c| c.all).map(|c| c.id));
+        }
+        let mut free = Vec::new();
+        {
             let mut b = self.behind.lock().unwrap();
+            for c in &mut closed {
+                // Until something is flushed, a power cut may take it, and then it does not matter whether it was in the chunk or in the segment.
+                // So most small records only reach the disk once: the chunk goes before anybody has written it.
+                if !b.sure.remove(&c.id) && std::mem::take(&mut c.all) {
+                    b.files.remove(&c.id);
+                    free.push(c.id);
+                }
+            }
             b.segments.extend(closed);
             b.names = true;
             self.written.notify_one();
         }
-        Ok(())
+        self.discard(free)
     }
 
     fn wait(&self) {

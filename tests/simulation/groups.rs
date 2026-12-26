@@ -828,23 +828,25 @@ impl Groups {
         r: &OffsetCommitResponse,
     ) {
         assert_eq!(r.topics.len(), list.len());
-        let mut last = 0;
+        // What the answer says about the member that asked. Nothing, if the topics are gone.
+        let mut last = None;
         for ((place, serial), t) in list.into_iter().zip(&r.topics) {
             let error = t.partitions[0].error_code;
             if error == 0 {
                 assert!(!refused, "somebody who was replaced has stored an offset for {place:?}");
                 self.certain(c, place, serial, false);
                 self.commits += 1;
+                last.get_or_insert(0);
             } else {
                 self.refused(place, serial);
                 let gone = UNKNOWN.contains(&error) && c.topics.get(&place.1).is_none_or(|t| t.ending);
-                last = if gone { last } else { error };
+                last = if gone { last } else { Some(error) };
             }
         }
-        if let Some((number, when)) = who
+        if let (Some((number, when)), Some(error)) = (who, last)
             && let Some(i) = self.at(number)
         {
-            self.told(i, last, when, now);
+            self.told(i, error, when, now);
         }
     }
 

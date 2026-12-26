@@ -7,6 +7,7 @@ pub mod disk;
 pub mod files;
 mod flights;
 mod net;
+mod pace;
 mod room;
 
 use crate::{
@@ -20,6 +21,7 @@ use crate::{
 };
 use disk::{Begun, Disk};
 use files::Files;
+use pace::{Look, Pace};
 use std::{
     collections::VecDeque,
     fs,
@@ -81,6 +83,10 @@ const LOOK: Duration = Duration::from_millis(5);
 const LONG_LOOK: Duration = Duration::from_millis(100);
 const FASTEST: f64 = 4e9;
 const QUIET: Duration = Duration::from_secs(1);
+
+/// If groups go faster than the system can take them for long, they get their share so often, and never more than that of `BURST` at once.
+const STEP: Duration = Duration::from_millis(1);
+const BURST: Duration = Duration::from_millis(4);
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
@@ -167,7 +173,7 @@ impl Shared {
             if let Some(job) = self.journal.take(self.now().wall) {
                 // To begin a write takes less time than to wake up a thread for it. If there are more, somebody else can help.
                 if self.journal.has_job() {
-                    self.mail.iter().any(|m| m.is_asleep() && m.wake());
+                    self.wake_one();
                 }
                 self.write(job).into_iter().for_each(|w| self.inbox.lock().unwrap().push(w));
             } else if !free || !busy && self.inbox.lock().unwrap().is_empty() {
@@ -175,6 +181,11 @@ impl Shared {
             }
         }
         true
+    }
+
+    /// Wakes a network thread, if one sleeps.
+    fn wake_one(&self) -> bool {
+        self.mail.iter().any(|m| m.is_asleep() && m.wake())
     }
 
     fn deliver(&self, out: Out, me: Option<u32>, mine: &mut Vec<Reply>) {
@@ -271,21 +282,43 @@ impl Shared {
     fn watch(&self) {
         loop {
             self.journal.wait_until_busy();
-            let mut quiet = Duration::ZERO;
+            let (mut pace, mut quiet, mut short) = (Pace::default(), Duration::ZERO, false);
             while quiet < QUIET {
                 // Whatever comes between the two looks counts twice, so it is never too much.
-                let there = self.journal.there();
+                let (put, landed) = self.journal.done_so_far();
                 let room = self.disk.room();
-                if self.journal.allow(there, room) {
-                    self.tell(None);
-                }
+                self.journal.allow(put, room);
+                let begin = self.clock.elapsed();
+                let speed = pace.after(Look { time: begin, put, landed, room });
                 let rest = Duration::from_secs_f64(room.0 as f64 / FASTEST).clamp(LOOK, LONG_LOOK);
-                thread::sleep(rest);
+                short = self.share_out(speed, begin + rest, short);
                 quiet = if self.journal.was_busy() { Duration::ZERO } else { quiet + rest };
             }
             // Until the next look nobody knows what others need.
             self.journal.allow(0, (0, 0));
+            self.journal.pace(None, 0);
         }
+    }
+
+    /// Until that time groups go with so many bytes a second. `short` is whether they would go faster if they could, and so is the answer.
+    fn share_out(&self, speed: f64, end: Duration, mut short: bool) -> bool {
+        let (mut last, bytes) = (self.clock.elapsed(), |time: Duration| (speed * time.as_secs_f64()) as u64);
+        while let now = self.clock.elapsed()
+            && now < end
+        {
+            // If nobody has to wait, all of it can be given at once.
+            let all = bytes(end - now);
+            let (more, burst) = if short { (bytes(now - last), bytes(BURST)) } else { (all, all) };
+            last = now;
+            if self.journal.pace(Some(more), burst) && !self.wake_one() {
+                self.tell(None);
+            }
+            if short {
+                thread::sleep(STEP.min(end - now));
+            }
+            short = self.journal.is_short_within(if short { Duration::ZERO } else { end - now });
+        }
+        short
     }
 }
 

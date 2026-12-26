@@ -129,9 +129,15 @@ There are two ways to give a group to the system:
 Kafka knows the page cache only. The system lets only so much wait there for the disk. Then it stops everybody who writes, and that takes
 seconds. So a thread keeps asking the system how much more it takes, for the whole machine and for the limits of the container. As long as more
 than an eighth of that room is left, every group goes into the page cache. After that the disk is behind, and groups are sent to it as well, at
-most 8 MB at a time. With more, every write only waits longer in the queue of the disk, and so does everybody else who needs that disk. The other
-groups take the rest of the room. Beyond that they wait in the server, and producers slow down evenly instead of standing still. Chunks have half
-the size here, so that memory is free again sooner.
+most 8 MB at a time. With more, every write only waits longer in the queue of the disk, and so does everybody else who needs that disk. Chunks
+have half the size here, so that memory is free again sooner.
+
+Producers slow down before the room is gone, and evenly instead of standing still. The rest of the room is given out a little slower with every
+second, until groups go exactly as fast as the disk takes them. 64 MB stay free, because no disk works evenly. Meanwhile the clients take turns, so
+nobody waits much longer than the others.
+
+The system begins to write when it has much, or after five seconds. By then most of the room can be gone. So the server has the disk begin much
+earlier, with the files that are complete.
 
 Two details keep the file system from standing still as well:
 
@@ -153,7 +159,8 @@ A full chunk turns into a segment, and there are two ways:
 - **Long pieces stay.** If most records of the chunk already lie together in pieces of 32 KB or more, its file stays where it is. A small one
   is added: a sorted copy of the short pieces and an index. These records are written once.
 - **Short pieces are sorted.** With many partitions and small batches, the records are written again, each partition in one piece. The records
-  are still in memory at that point, so nothing is read back. The file of the chunk is used again for the journal.
+  are still in memory at that point, so nothing is read back. The file of the chunk is used again for the journal. With the weaker promise most
+  of these files are gone before the system has written them, so the disk gets the records once.
 
 Finding a piece costs a disk about as much time as reading 32 KB, so reading stays fast both ways, and large streams do not pay for a second
 write.

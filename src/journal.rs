@@ -35,6 +35,7 @@ use std::{
             Ordering::{Acquire, Relaxed, Release},
         },
     },
+    time::Duration,
 };
 
 const MAGIC: u32 = 0x4c4e_524a;
@@ -525,6 +526,8 @@ pub struct Open {
 pub struct Signs {
     /// Chunks wait to become segments, so work in the background has to be done soon.
     pub hurry: AtomicBool,
+    /// The last chunk went into its segment as a whole. If the next ones do so too, whatever reaches the disk with them gets there twice.
+    pub twice: AtomicBool,
     /// Chunks whose file is there.
     pub files: Mutex<BTreeMap<u64, Open>>,
 }
@@ -592,6 +595,13 @@ struct State {
     there: u64,
     most: u64,
     plenty: u64,
+    /// Bytes of all groups that got a place, and up to how many it may be now as long as there is room for them. Without this limit they would use
+    /// that up at once, and then come in jumps. A group had to wait because of it.
+    gone: u64,
+    pace: u64,
+    short: bool,
+    /// Bytes that were sent and have reached the disk.
+    landed: u64,
     /// A group began since somebody asked for this.
     busy: bool,
     /// Groups on disk whose content is still in memory: their chunk and size. The last one has the number `seq`.
@@ -640,6 +650,10 @@ impl Journal {
             put: 0,
             there: 0,
             most: 0,
+            gone: 0,
+            pace: u64::MAX,
+            short: false,
+            landed: 0,
             plenty: 0,
             busy: false,
             memory: VecDeque::new(),
@@ -806,6 +820,7 @@ impl Journal {
         let (place, way) = next?;
         let group = s.queue.pop_front().unwrap();
         let len = group.size() as u64;
+        s.gone += len;
         if way == Way::Put {
             s.put += len;
         } else {
@@ -842,11 +857,21 @@ impl Journal {
         }
         let open = *self.signs.files.lock().unwrap().get(&chunk)?;
         let (room, plenty) = (s.put + size <= s.most, s.put + size <= s.plenty);
+        if room && open.put && s.gone + size > s.pace {
+            if !std::mem::replace(&mut s.short, true) {
+                self.begun.notify_one();
+            }
+            return None;
+        }
         let c = s.of(chunk);
         let behind = c.end + if c.row > 0 && c.row + size > ROW { BLOCK as u64 } else { 0 };
         let put =
             (open.put && room && behind + size <= shape.chunk).then_some((Place { chunk, pos: behind }, Way::Put));
         if plenty && put.is_some() {
+            return put;
+        }
+        // The chunk may be gone before the system has written it, but not before a write that was sent.
+        if put.is_some() && self.signs.twice.load(Relaxed) {
             return put;
         }
         let most = if small { shape.flights.div_ceil(2) } else { shape.flights };
@@ -874,9 +899,27 @@ impl Journal {
         std::mem::take(&mut self.state().busy)
     }
 
-    /// Bytes that were put into files so far.
-    pub fn there(&self) -> u64 {
-        self.state().there
+    /// Bytes that were put into files so far, and those that were sent and have reached the disk.
+    pub fn done_so_far(&self) -> (u64, u64) {
+        let s = self.state();
+        (s.there, s.landed)
+    }
+
+    /// As long as the system has room, groups with so many more bytes can go, but never more than `burst` at once: whoever was slower has saved up
+    /// nothing. Without a number they are free to go. True if one can go now.
+    pub fn pace(&self, more: Option<u64>, burst: u64) -> bool {
+        let mut s = self.state();
+        let next = s.queue.front().map_or(0, |g| g.size() as u64);
+        let before = if s.pace == u64::MAX { s.gone } else { s.pace.max(s.gone) };
+        s.pace = more.map_or(u64::MAX, |m| before.saturating_add(m).min(s.gone.saturating_add(burst.max(next))));
+        s.short = false;
+        self.place(&mut s).is_some()
+    }
+
+    /// Waits for this long, or until a group has to wait for `pace`. True in that case.
+    pub fn is_short_within(&self, time: Duration) -> bool {
+        let s = self.state();
+        self.begun.wait_timeout_while(s, time, |s| !s.short).unwrap().0.short
     }
 
     /// After the first `there` bytes, the system takes so many more before it holds up somebody, and so many if everything was on the disk. True if
@@ -929,6 +972,7 @@ impl Journal {
             } else {
                 s.flights -= 1;
                 s.flying -= after.len;
+                s.landed += after.len;
             }
         }
     }
@@ -1162,21 +1206,31 @@ mod tests {
         assert_eq!((&all[0].order[..], &all[0].mark), (&[(1, 0)][..], &Mark { counts: vec![1], ..run }));
     }
 
-    #[test]
-    fn a_group_goes_wherever_it_does_not_have_to_wait() {
+    /// Room for 1024 blocks and for two writes at a time. The first block has the beginning of the run.
+    fn memory_first() -> Arc<Journal> {
         let shape = Settings { durable: false, chunk: 8 << 20, ..Default::default() }.shape();
         let journal = Arc::new(Journal::new(Shape { flights: 2, ..shape }, RUN_1, 0, Arc::default()));
         journal.signs.files.lock().unwrap().insert(1, Open { send: true, put: true });
         let run = Mark { run: RUN_1, span: shape.span, counts: vec![0] };
         journal.start(begin(1, 0, &run, &Mark::default()).write(None).group.unwrap());
-        // Groups of 75 blocks. The first block of the chunk has the beginning of the run.
-        let (mut hand, len) = (Hand::new(journal.clone()), 75 * BLOCK - HEAD - ENTRY);
-        let mut next = |number| {
+        journal
+    }
+
+    /// Hands in groups of so many blocks, one after the other, and takes one each time if it can go.
+    fn groups(journal: &Arc<Journal>, blocks: usize) -> impl FnMut(u64) -> Option<Job> {
+        let (journal, mut hand, len) = (journal.clone(), Hand::new(journal.clone()), blocks * BLOCK - HEAD - ENTRY);
+        move |number| {
             let (e, b) = change(0, number, vec![1; len]);
             hand.group(len, 1).add(e, b);
             hand.submit();
             journal.take(0)
-        };
+        }
+    }
+
+    #[test]
+    fn a_group_goes_wherever_it_does_not_have_to_wait() {
+        let journal = memory_first();
+        let mut next = groups(&journal, 75);
         let seen = |j: Option<Job>| j.map(|j| (j.way, j.place.pos / BLOCK as u64));
         let first = next(1).unwrap();
         assert_eq!((first.way, first.place.pos, first.len), (Way::Send, BLOCK as u64, 75 * BLOCK));
@@ -1196,7 +1250,7 @@ mod tests {
         assert_eq!([seen(next(8)), seen(next(9))], [Some((Way::Put, 527)), Some((Way::Put, 602))]);
         assert_eq!([seen(next(10)), seen(next(11))], [Some((Way::Put, 677)), None], "there was room for seven");
         // What is there after a look counts, and what is on its way counts as if the system did not know it yet.
-        assert_eq!(journal.there(), 0);
+        assert_eq!(journal.done_so_far(), (0, 75 * BLOCK as u64));
         assert!(!allow(0, 8 * 75 * BLOCK as u64 - 1) && allow(1, 8 * 75 * BLOCK as u64 - 1));
         // With plenty of room a group goes into memory although a write could start.
         journal.done(seventh.write(None).group.unwrap());
@@ -1204,6 +1258,34 @@ mod tests {
         assert_eq!(seen(journal.take(0)), Some((Way::Put, 753)));
         assert_eq!(seen(next(12)), Some((Way::Put, 828)));
         assert_eq!(seen(next(13)), Some((Way::Send, 903)), "the memory has no room any more");
+        journal.audit();
+    }
+
+    #[test]
+    fn groups_go_with_their_share_of_the_room() {
+        let (journal, size) = (memory_first(), 10 * BLOCK as u64);
+        let mut next = groups(&journal, 10);
+        let way = |j: Option<Job>| j.map(|j| j.way);
+        journal.allow(0, (u64::MAX / 2, u64::MAX / 2));
+        assert_eq!(way(next(1)), Some(Way::Put), "there is no limit yet");
+        assert!(!journal.pace(Some(size - 1), size) && !journal.is_short_within(Duration::ZERO));
+        assert_eq!(way(next(2)), None);
+        assert!(journal.is_short_within(Duration::MAX), "it would go faster if it could");
+        assert!(journal.pace(Some(1), size) && !journal.is_short_within(Duration::ZERO));
+        assert_eq!(way(journal.take(0)), Some(Way::Put));
+        // What nobody has used does not add up.
+        (0..9).for_each(|_| assert!(!journal.pace(Some(size), size)));
+        assert_eq!([way(next(3)), way(next(4))], [Some(Way::Put), None]);
+        // A group can be larger than what may go at once.
+        assert!(!journal.pace(Some(size - 1), 1) && journal.pace(Some(1), 1));
+        assert_eq!([way(journal.take(0)), way(next(5))], [Some(Way::Put), None]);
+        // Without room the group goes around the memory, and nobody has to slow it down.
+        assert!(journal.allow(0, (0, 0)));
+        assert_eq!(way(journal.take(0)), Some(Way::Send));
+        journal.allow(0, (u64::MAX / 2, u64::MAX / 2));
+        assert_eq!(way(next(6)), None);
+        assert!(journal.pace(None, 0));
+        assert_eq!([way(journal.take(0)), way(next(7))], [Some(Way::Put); 2]);
         journal.audit();
     }
 

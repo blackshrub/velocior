@@ -42,6 +42,9 @@ impl Room {
             self.groups = groups().unwrap_or_default();
             self.since = Some(Instant::now());
         }
+        // The numbers of a group can be old: while only the disk works, they change once for every 17 MB, and otherwise after two seconds. Whoever
+        // asks for the time its programs have used gets that one up to date, and all others with it. Later versions of Linux keep them apart.
+        let _ = self.groups.first().map(|g| fs::read(g.join("cpu.stat")));
         let group = self.groups.first().and_then(|g| fs::read_to_string(g.join("memory.stat")).ok());
         let free = self.groups.iter().filter_map(|g| free(g)).fold(f64::MAX, f64::min);
         room(&self.limits, &fs::read_to_string("/proc/meminfo").ok()?, group.map(|g| (g, free)))

@@ -37,8 +37,10 @@ pub trait Files: Send + Sync {
     fn settle(&self, path: &Path) -> io::Result<()>;
     /// Does some work for each of the numbers up to `count`, for many of them at once.
     fn all(&self, count: usize, work: &(dyn Fn(usize) -> io::Result<()> + Sync)) -> io::Result<()>;
-    /// Has these files on disk when it returns. All at once, because the disk can then answer them with one flush.
+    /// Has these files on disk when it returns. All at once, because the disk can then answer them with one flush. The file system has a journal
+    /// too, and it would write to that for each file that still has something to bring. If all the content is there before, once is enough.
     fn sync(&self, files: &[&dyn File]) -> io::Result<()> {
+        self.all(files.len(), &|i| files[i].bring())?;
         self.all(files.len(), &|i| files[i].sync())
     }
     /// Waits until some of the writes are over that began with `File::send`. Returns their numbers, and how they ended.
@@ -76,6 +78,10 @@ pub trait File: Source {
     fn map(&self, size: u64) -> Option<Arc<Map>>;
     /// Somebody has filled a part of that memory. A real system does not have to be told, it is the same memory.
     fn filled(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
+    /// What was written to it is on its way to the disk, and this waits for that. After a power cut the file system may still not find it.
+    fn bring(&self) -> io::Result<()> {
+        Ok(())
+    }
     /// Everything that was written to it is on disk, together with its size.
     fn sync(&self) -> io::Result<()>;
     /// Has the system note something about the file where it also has what has not reached the disk yet: in its memory. It loses both together.
@@ -417,6 +423,21 @@ impl File for Open {
 
     fn filled(&self, _: u64, _: &[u8]) -> io::Result<()> {
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bring(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        // SAFETY: a plain system call on an open file. Zero means up to its end.
+        match unsafe { libc::sync_file_range(self.file.as_raw_fd(), 0, 0, all) } {
+            0 => Ok(()),
+            // The system tells an error only once, so this one counts. Some file systems do not have the call.
+            _ => Err(io::Error::last_os_error()).or_else(|e| match e.kind() {
+                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput => Ok(()),
+                _ => Err(e),
+            }),
+        }
     }
 
     fn sync(&self) -> io::Result<()> {

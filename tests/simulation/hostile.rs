@@ -316,12 +316,19 @@ impl Hostile {
                 old.map(|t| delete_topics_request::DeleteTopicState { name: None, topic_id: t.topic_id }).collect();
             let bytes = w.ask(&ListGroupsRequest::default(), 5);
             let r: ListGroupsResponse = hear(&bytes, 5).unwrap().1;
-            let groups: BTreeSet<&str> = r.groups.iter().map(|g| g.group_id).filter(|g| !honest(g)).collect();
+            // If the chunks were larger before, the longest names can be more than a request may have now.
+            let most = w.batch() / 2 - 100;
+            let old = |g: &&str| !honest(g) && g.len() < most;
+            let groups: BTreeSet<&str> = r.groups.iter().map(|g| g.group_id).filter(old).collect();
             if topics.is_empty() && groups.is_empty() {
                 return;
             }
             w.ask(&DeleteTopicsRequest { topics, timeout_ms: 1000, ..Default::default() }, 6);
-            w.ask(&DeleteGroupsRequest { groups_names: groups.into_iter().collect() }, 2);
+            // Together they can be more than that, too.
+            let (long, short): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| g.len() > 1000);
+            for groups_names in [short].into_iter().chain(long.into_iter().map(|g| vec![g])) {
+                w.ask(&DeleteGroupsRequest { groups_names }, 2);
+            }
             // Members that say nothing any more are out after half an hour at the latest, and a group waits a month for nobody.
             w.pass(1_900_000);
         }
