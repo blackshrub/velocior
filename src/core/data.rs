@@ -4,8 +4,7 @@ use super::{
     topics::Part,
 };
 use crate::{
-    archive::{Archive, unless_gone},
-    buf::Bytes,
+    archive::{Archive, Slice, unless_gone},
     journal::BATCH,
     protocol::{
         batch,
@@ -33,7 +32,7 @@ pub struct Fetched {
     committed: bool,
     topics: Vec<(Option<Arc<str>>, Uuid, Range<usize>)>,
     parts: Vec<Place>,
-    slices: Vec<Bytes>,
+    slices: Vec<Slice>,
     cold: Vec<Cold>,
 }
 
@@ -98,7 +97,7 @@ impl Fetched {
         Ok(())
     }
 
-    pub fn slices(&self) -> &[Bytes] {
+    pub fn slices(&self) -> &[Slice] {
         &self.slices
     }
 
@@ -111,7 +110,10 @@ impl Fetched {
             at = pos;
             while len > 0 {
                 let s = slices.next().unwrap();
-                out.extend_from_slice(s);
+                match s {
+                    Slice::Here(b) => out.extend_from_slice(b),
+                    Slice::There(p) => out.extend_from_slice(&p.read().expect("records that were there")),
+                }
                 len -= s.len();
             }
         }
@@ -250,14 +252,14 @@ impl Core {
     }
 
     /// Adds the batches from `offset` on, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck.
-    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, slices: &mut Vec<Bytes>) -> usize {
+    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, slices: &mut Vec<Slice>) -> usize {
         let mut bytes = 0;
         let start = part.recent.partition_point(|s| s.end <= offset);
         for s in part.recent.range(start..) {
             if bytes + s.bytes.len() > limit && !(first && bytes == 0) {
                 break;
             }
-            slices.push(s.bytes.clone());
+            slices.push(Slice::Here(s.bytes.clone()));
             bytes += s.bytes.len();
         }
         bytes

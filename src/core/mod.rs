@@ -66,6 +66,9 @@ pub struct Settings {
     pub write: usize,
     pub span: u64,
     pub cache: u64,
+    /// Batches of a partition that lie next to each other are a long piece from this many bytes on. Finding a piece costs a disk about as much
+    /// time as reading this many bytes.
+    pub long: usize,
     /// Producers wait while more than this is queued for the journal.
     pub queue: usize,
     pub auto_create: bool,
@@ -96,6 +99,7 @@ impl Default for Settings {
             write: 1 << 20,
             span: 8 << 20,
             cache: 64 << 20,
+            long: 32 << 10,
             queue: 32 << 20,
             auto_create: true,
             partitions: 1,

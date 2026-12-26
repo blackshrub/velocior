@@ -16,6 +16,7 @@ use std::{
     time::Duration,
 };
 use velocior::{
+    archive::Source,
     buf::{BLOCK, Bytes, Map},
     hash::Random,
     server::files::{File, Files},
@@ -435,9 +436,10 @@ impl Files for Disk {
         Some(self.0.free)
     }
 
-    fn room(&self) -> u64 {
+    fn room(&self) -> (u64, u64) {
         let random = &mut self.0.state.lock().unwrap().random;
-        (4096 << random.below(9)) * random.below(3)
+        let room = (4096 << random.below(9)) * random.below(3);
+        (room, room << random.below(5))
     }
 
     fn read_maps(&self, _: &Path) {}
@@ -538,6 +540,22 @@ impl Node {
                 self.late.entry(sector).or_default().push(content);
             }
         }
+    }
+}
+
+impl Source for Handle {
+    fn copy(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        // The system does this, whatever the server does meanwhile.
+        out.copy_from_slice(&self.model.state.lock().unwrap().nodes[&self.node].now[at as usize..][..out.len()]);
+        Ok(())
+    }
+
+    fn file(&self) -> Option<&std::fs::File> {
+        None
+    }
+
+    fn is_near(&self, _: &Range<u64>) -> bool {
+        self.model.state.lock().unwrap().random.below(3) > 0
     }
 }
 

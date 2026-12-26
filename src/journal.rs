@@ -46,6 +46,9 @@ const ENTRY: usize = 32;
 /// this half done, and nobody can change anything in the file system for as long, which can be seconds. It does not wait for a row that fits into
 /// one request to the disk.
 const ROW: u64 = 1 << 20;
+/// Groups go into the memory of the system first, where consumers that come later find them without the disk. When only this part of the room there
+/// is left, the disk is behind, and it is faster to leave as many as possible out of that.
+const RESERVE: u64 = 8;
 
 /// What an entry holds.
 pub const BATCH: u8 = 1;
@@ -583,18 +586,19 @@ struct State {
     /// Writes that are on their way, and their bytes.
     flights: usize,
     flying: u64,
-    /// Bytes for which groups got a place in the memory of a file, those that are there, and how many it may be before the system holds up
-    /// somebody. All of them count from the start of the run.
+    /// Bytes for which groups got a place in the memory of a file, those that are there, how many it may be before the system holds up somebody,
+    /// and up to how many there is plenty of room. All of them count from the start of the run.
     put: u64,
     there: u64,
     most: u64,
-    /// A group had no place among the writes since somebody asked for this.
-    behind: bool,
+    plenty: u64,
+    /// A group began since somebody asked for this.
+    busy: bool,
     /// Groups on disk whose content is still in memory: their chunk and size. The last one has the number `seq`.
     memory: VecDeque<(u64, u64)>,
     seq: u64,
     cached: u64,
-    /// Somebody sleeps until the disk is behind, and others until a chunk is complete.
+    /// Somebody sleeps until there are groups, and others until a chunk is complete.
     asleep: bool,
     settlers: usize,
 }
@@ -603,8 +607,8 @@ pub struct Journal {
     pub run: u64,
     pub shape: Shape,
     state: Mutex<State>,
-    /// The disk is behind. Something happened that may make a chunk complete.
-    held: Condvar,
+    /// There are groups again. Something happened that may make a chunk complete.
+    begun: Condvar,
     complete: Condvar,
     pub signs: Arc<Signs>,
     /// Bytes that wait for their write.
@@ -636,7 +640,8 @@ impl Journal {
             put: 0,
             there: 0,
             most: 0,
-            behind: false,
+            plenty: 0,
+            busy: false,
             memory: VecDeque::new(),
             seq: 0,
             cached: 0,
@@ -647,7 +652,7 @@ impl Journal {
             run,
             shape,
             state: Mutex::new(state),
-            held: Condvar::new(),
+            begun: Condvar::new(),
             complete: Condvar::new(),
             signs,
             queued: AtomicUsize::new(0),
@@ -794,11 +799,9 @@ impl Journal {
         }
         let mut s = self.state();
         let next = self.place(&mut s);
-        if !s.queue.is_empty() && next.is_none_or(|n| n.1 == Way::Put) {
-            s.behind = true;
-            if std::mem::take(&mut s.asleep) {
-                self.held.notify_one();
-            }
+        s.busy = true;
+        if std::mem::take(&mut s.asleep) {
+            self.begun.notify_one();
         }
         let (place, way) = next?;
         let group = s.queue.pop_front().unwrap();
@@ -838,8 +841,14 @@ impl Journal {
             return None;
         }
         let open = *self.signs.files.lock().unwrap().get(&chunk)?;
-        let room = s.put + size <= s.most;
+        let (room, plenty) = (s.put + size <= s.most, s.put + size <= s.plenty);
         let c = s.of(chunk);
+        let behind = c.end + if c.row > 0 && c.row + size > ROW { BLOCK as u64 } else { 0 };
+        let put =
+            (open.put && room && behind + size <= shape.chunk).then_some((Place { chunk, pos: behind }, Way::Put));
+        if plenty && put.is_some() {
+            return put;
+        }
         let most = if small { shape.flights.div_ceil(2) } else { shape.flights };
         if flights < most && flying < shape.flying {
             let near = c.writes.first().is_none_or(|w| c.end <= w.pos.saturating_add(shape.span));
@@ -848,22 +857,21 @@ impl Journal {
             return near.then_some((Place { chunk, pos: c.end }, way));
         }
         // The disk is behind. This group does not have to wait for it as long as the system has memory for it.
-        let pos = c.end + if c.row > 0 && c.row + size > ROW { BLOCK as u64 } else { 0 };
-        (open.put && room && pos + size <= shape.chunk).then_some((Place { chunk, pos }, Way::Put))
+        put
     }
 
-    /// Waits until the disk is behind. From then on it matters how much the system takes into its memory.
-    pub fn wait_until_behind(&self) {
+    /// Waits until there are groups. From then on it matters how much the system takes into its memory.
+    pub fn wait_until_busy(&self) {
         let mut s = self.state();
-        while !std::mem::take(&mut s.behind) {
+        while !std::mem::take(&mut s.busy) {
             s.asleep = true;
-            s = self.held.wait(s).unwrap();
+            s = self.begun.wait(s).unwrap();
         }
     }
 
-    /// Whether the disk was behind since somebody asked for it.
-    pub fn was_behind(&self) -> bool {
-        std::mem::take(&mut self.state().behind)
+    /// Whether a group began since somebody asked for it.
+    pub fn was_busy(&self) -> bool {
+        std::mem::take(&mut self.state().busy)
     }
 
     /// Bytes that were put into files so far.
@@ -871,10 +879,11 @@ impl Journal {
         self.state().there
     }
 
-    /// After the first `there` bytes, the system takes so many more before it holds up somebody. True if a group can go now.
-    pub fn allow(&self, there: u64, room: u64) -> bool {
+    /// After the first `there` bytes, the system takes so many more before it holds up somebody, and so many if everything was on the disk. True if
+    /// a group can go now.
+    pub fn allow(&self, there: u64, (room, all): (u64, u64)) -> bool {
         let mut s = self.state();
-        s.most = there + room;
+        (s.most, s.plenty) = (there + room, there + room.saturating_sub(all / RESERVE));
         self.place(&mut s).is_some()
     }
 
@@ -1173,19 +1182,28 @@ mod tests {
         assert_eq!((first.way, first.place.pos, first.len), (Way::Send, BLOCK as u64, 75 * BLOCK));
         assert_eq!(seen(next(2)), Some((Way::Send, 76)));
         assert_eq!(seen(next(3)), None, "nobody has said how much room there is");
-        assert!(journal.was_behind() && !journal.was_behind());
-        assert!(!journal.allow(0, 74 * BLOCK as u64) && journal.allow(0, 7 * 75 * BLOCK as u64));
+        assert!(journal.was_busy() && !journal.was_busy());
+        // Nearly all the room there is was used.
+        let allow = |there, bytes| journal.allow(there, (bytes, u64::MAX));
+        assert!(!allow(0, 74 * BLOCK as u64) && allow(0, 7 * 75 * BLOCK as u64));
         assert_eq!(seen(journal.take(0)), Some((Way::Put, 151)));
         assert_eq!([seen(next(4)), seen(next(5))], [Some((Way::Put, 226)), Some((Way::Put, 301))]);
         assert_eq!(seen(next(6)), Some((Way::Put, 377)), "a block stays empty after about a megabyte");
         // One of the writes is over. The next group goes the same way, and begins a new row.
         journal.done(first.write(None).group.unwrap());
-        assert_eq!(seen(next(7)), Some((Way::Send, 452)));
+        let seventh = next(7).unwrap();
+        assert_eq!((seventh.way, seventh.place.pos), (Way::Send, 452 * BLOCK as u64));
         assert_eq!([seen(next(8)), seen(next(9))], [Some((Way::Put, 527)), Some((Way::Put, 602))]);
         assert_eq!([seen(next(10)), seen(next(11))], [Some((Way::Put, 677)), None], "there was room for seven");
         // What is there after a look counts, and what is on its way counts as if the system did not know it yet.
         assert_eq!(journal.there(), 0);
-        assert!(!journal.allow(0, 8 * 75 * BLOCK as u64 - 1) && journal.allow(1, 8 * 75 * BLOCK as u64 - 1));
+        assert!(!allow(0, 8 * 75 * BLOCK as u64 - 1) && allow(1, 8 * 75 * BLOCK as u64 - 1));
+        // With plenty of room a group goes into memory although a write could start.
+        journal.done(seventh.write(None).group.unwrap());
+        assert!(journal.allow(0, (9 * 75 * BLOCK as u64, 0)));
+        assert_eq!(seen(journal.take(0)), Some((Way::Put, 753)));
+        assert_eq!(seen(next(12)), Some((Way::Put, 828)));
+        assert_eq!(seen(next(13)), Some((Way::Send, 903)), "the memory has no room any more");
         journal.audit();
     }
 

@@ -481,9 +481,9 @@ impl World {
                     Next::Settle(jobs) => s.settles = jobs,
                 }
             }
-            if !self.settings.durable && self.random.below(5) == 0 && s.journal.was_behind() {
+            if !self.settings.durable && self.random.below(5) == 0 && s.journal.was_busy() {
                 let (there, room) = (s.journal.there(), s.disk.room());
-                s.put.1 = there + room;
+                s.put.1 = there + room.0;
                 if s.journal.allow(there, room) {
                     continue;
                 }
@@ -637,6 +637,7 @@ impl World {
                 s.helpers.push(front);
                 match helped {
                     Helped::Answer(reply) => self.arrive(reply),
+                    Helped::Loaded(..) => unreachable!("only sockets ask for that"),
                     Helped::Begun(to, state, events) => {
                         s.lines
                             .get_mut(&to.connection)
@@ -739,7 +740,7 @@ impl World {
         let c = &self.settings;
         format!(
             "{:?}, {jobs} writes, {settles} settles, {cleans} cleans, {cold} reads, time {time}, next {next:?}, {places:?}, {} segments, \
-             durable {}, chunk {}, chunks {}, flights {}, write {}, span {}, cache {}, queue {}, check {}",
+             durable {}, chunk {}, chunks {}, flights {}, write {}, span {}, cache {}, long {}, queue {}, check {}",
             s.tasks,
             s.archive.segments(),
             c.durable,
@@ -749,6 +750,7 @@ impl World {
             c.write,
             c.span,
             c.cache,
+            c.long,
             c.queue,
             c.check
         ) + &format!(", slice {}, pieces of {}, {} events, ", c.slice, self.piece, s.inbox.len())
@@ -777,6 +779,7 @@ fn shape(random: &mut Random, settings: Settings) -> Settings {
         write: 4096 << random.below(6),
         span: 4096 << random.below(8),
         cache: [0, 64 << 10, 1 << 20][random.below(3) as usize],
+        long: [1, 500, 5000, 32 << 10][random.below(4) as usize],
         queue: 16384 << random.below(5),
         ..settings
     }

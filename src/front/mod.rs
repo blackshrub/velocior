@@ -10,7 +10,8 @@ mod records;
 pub mod talk;
 
 use crate::{
-    archive::Archive,
+    archive::{Archive, Part},
+    buf::Bytes,
     core::{
         Address, Answer, Ask, Call, Event, Found, Now, Peer, Reply, Settings, Stored, api_versions,
         directory::{Directory, Lately},
@@ -54,13 +55,15 @@ pub enum Slow {
     Write(Reply),
     /// This request is large. Nobody has looked into it yet.
     Request(Address, Arc<Peer>, Frame),
+    /// A client was so slow to take these records that the system does not have them in its memory any more.
+    Load(Address, Part),
 }
 
 impl Slow {
     pub fn to(&self) -> Address {
         match self {
             Slow::Read(r) | Slow::Write(r) => r.to,
-            Slow::Request(to, ..) => *to,
+            Slow::Request(to, ..) | Slow::Load(to, _) => *to,
         }
     }
 }
@@ -70,6 +73,7 @@ pub enum Helped {
     Answer(Reply),
     /// A request has begun, and the core has to do this for it.
     Begun(Address, Box<State>, Vec<Event>),
+    Loaded(Address, io::Result<Bytes>),
 }
 
 /// How far the answer to a request is.
@@ -152,6 +156,7 @@ impl Front {
                 };
                 Helped::Begun(to, Box::new(state), std::mem::take(&mut self.events))
             }
+            Slow::Load(to, part) => Helped::Loaded(to, part.read()),
         })
     }
 

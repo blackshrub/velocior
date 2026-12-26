@@ -31,8 +31,8 @@ struct Limits {
 }
 
 impl Room {
-    /// None if the system does not say it.
-    pub fn now(&mut self) -> Option<u64> {
+    /// What it takes now, and what it would take if everything was on the disk. None if the system does not say it.
+    pub fn now(&mut self) -> Option<(u64, u64)> {
         if self.since.is_none_or(|t| t.elapsed() > OLD) {
             let one = |name| fs::read_to_string(Path::new("/proc/sys/vm").join(name)).ok()?.trim().parse().ok();
             self.limits = Limits {
@@ -49,7 +49,7 @@ impl Room {
 }
 
 /// `machine` is what the system tells about all memory. `group` is the same about that of the memory group, and how much more it can get.
-fn room(limits: &Limits, machine: &str, group: Option<(String, f64)>) -> Option<u64> {
+fn room(limits: &Limits, machine: &str, group: Option<(String, f64)>) -> Option<(u64, u64)> {
     let all = |name| Some(number(machine, name)? * 1024.0);
     let busy = all("Dirty:")? + all("Writeback:")?;
     let most = all("MemFree:")? + all("Active(file):")? + all("Inactive(file):")?;
@@ -59,16 +59,19 @@ fn room(limits: &Limits, machine: &str, group: Option<(String, f64)>) -> Option<
     };
     let (low, high) = (part(0), part(1));
     let stop = (if low < high { low } else { high / 2.0 } + high) / 2.0 * (1.0 - MARGIN);
-    let mut room = stop * most - busy;
+    let mut room = (stop * most - busy, stop * most);
     if let Some((stat, free)) = group {
         let own = |name| number(&stat, name);
         let (files, own_busy) =
             (own("active_file ")? + own("inactive_file ")?, own("file_dirty ")? + own("file_writeback ")?);
         // Memory that is free or that others only use for files counts too, as far as the group can get it.
         let others = most - busy - (files - own_busy).max(0.0);
-        room = room.min(stop * (files + others.clamp(0.0, free)) - own_busy);
+        let all = stop * (files + others.clamp(0.0, free));
+        if all - own_busy < room.0 {
+            room = (all - own_busy, all);
+        }
     }
-    Some(room.max(0.0) as u64)
+    Some((room.0.max(0.0) as u64, room.1 as u64))
 }
 
 /// What comes after a name in a list with one entry in each line.
@@ -98,7 +101,7 @@ mod tests {
         const MB: f64 = 1048576.0;
         let machine = "MemTotal: 9999999 kB\nMemFree: 512000 kB\nActive(file): 204800 kB\nInactive(file): 307200 kB\nDirty: 10240 kB\n\
                        Writeback: 20480 kB\nWritebackTmp: 7 kB\n";
-        let mb = |limits: &Limits, group| (room(limits, machine, group).unwrap() as f64 / MB).round();
+        let mb = |limits: &Limits, group| (room(limits, machine, group).unwrap().0 as f64 / MB).round();
         let percent = Limits { bytes: [0; 2], percent: [10, 20] };
         // It could use 1000 MB for this. At 15 percent it stops programs, 3 percent of that are left alone, and 30 MB are not on disk yet.
         assert_eq!(mb(&percent, None), (1000.0 * 0.15 * 0.97 - 30.0_f64).round());
@@ -111,7 +114,9 @@ mod tests {
         };
         assert_eq!(mb(&percent, Some((stat(), 300.0 * MB))), (400.0 * 0.15 * 0.97 - 20.0_f64).round());
         assert_eq!(mb(&percent, Some((stat(), f64::MAX))), mb(&percent, None), "a group without a limit");
-        assert_eq!(room(&percent, machine, Some((stat(), 0.0))), Some(0));
+        assert_eq!(room(&percent, machine, Some((stat(), 0.0))).unwrap().0, 0);
+        let all = |group| (room(&percent, machine, group).unwrap().1 as f64 / MB).round();
+        assert_eq!((all(None), all(Some((stat(), 300.0 * MB)))), ((1000.0 * 0.15 * 0.97_f64).round(), 58.0));
         assert_eq!(room(&percent, "MemFree: 7 kB", None), None);
     }
 }

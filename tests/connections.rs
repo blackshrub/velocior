@@ -167,6 +167,82 @@ fn every_request_gets_its_own_answer_from_the_disk() {
     everybody_hears_what_they_asked_for(true);
 }
 
+/// The system has to read the files from the disk again, as if other programs had needed its memory.
+fn forget(folder: &std::path::Path) {
+    for entry in std::fs::read_dir(folder).unwrap().flatten() {
+        if entry.path().is_dir() {
+            forget(&entry.path());
+            continue;
+        }
+        // The server may have removed it in the meantime.
+        let Ok(file) = std::fs::File::open(entry.path()) else { continue };
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            file.sync_data().unwrap();
+            // SAFETY: a plain system call on an open file. It is only advice.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+        let _ = file;
+    }
+}
+
+/// Old records go from the file to the socket, and the server does not look at them. That has to work for clients that take their time, too.
+#[test]
+fn old_records_come_as_they_were_sent() {
+    const ALL: i64 = 1000;
+    // Each fetch gets so many of them.
+    const EACH: i64 = 21;
+    let batch = |n: i64| {
+        let value: Vec<u8> =
+            (0..6000).flat_map(|i| (n * 6000 + i).wrapping_mul(0x5851_f42d_4c95_7f2d).to_le_bytes()).collect();
+        batch::build(&[(1, b"", &value)], -1, -1, -1)
+    };
+    let name = "old";
+    let address = server(name, Settings { durable: false, chunk: 8 << 20, cache: 1 << 20, ..Default::default() });
+    let mut c = Client::new(address);
+    for n in 0..ALL {
+        c.produce_all(TOPIC, -1, [(0, &batch(n)[..])]);
+        if n >= WINDOW {
+            c.stored();
+        }
+    }
+    (0..WINDOW).for_each(|_| assert!(c.stored() < ALL));
+    let is_right = |c: &mut Client, first: i64| {
+        let r: FetchResponse<'_> = c.hear(11);
+        let Records::Here(records) = r.responses[0].partitions[0].records else { panic!("no records") };
+        let mut n = first;
+        for (b, bytes) in batch::split(records) {
+            assert!(b.base == n && bytes[batch::COVERED..] == batch(n)[batch::COVERED..], "record {n} is another one");
+            n += 1;
+        }
+        // It may end one earlier, where a long piece ends. The last ones are still in memory, and an answer may end before them.
+        assert!(n > first && (n >= first + EACH - 1 || first > ALL - 100), "{first} to {n}");
+    };
+    let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    thread::scope(|s| {
+        for reader in 0..12 {
+            let folder = &folder;
+            s.spawn(move || {
+                let mut c = Client::new(address);
+                let all: Vec<i64> = (reader * 7..ALL).step_by(EACH as usize).collect();
+                // Some have many requests on their way, and most answers to them have to wait in the server.
+                let window = if reader % 2 == 0 { 1 } else { 24 };
+                for (i, first) in all.iter().enumerate() {
+                    c.fetch(0, *first, 1);
+                    if i >= window {
+                        is_right(&mut c, all[i - window]);
+                    }
+                    if i % 10 == 0 && reader > 8 {
+                        forget(folder);
+                    }
+                }
+                all[all.len() - window..].iter().for_each(|first| is_right(&mut c, *first));
+            });
+        }
+    });
+}
+
 /// A helper reads the large ones, and in the meantime nothing on the same connection may overtake them.
 #[test]
 fn large_requests_keep_their_place() {

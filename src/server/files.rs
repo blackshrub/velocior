@@ -1,7 +1,10 @@
 //! What the server needs from a file system. There are two of them: the one of the machine, and one in the tests that forgets everything that was
 //! not flushed when the power goes.
 use super::{flights::Flights, room::Room};
-use crate::buf::{BLOCK, Bytes, Map};
+use crate::{
+    archive::Source,
+    buf::{BLOCK, Bytes, Map},
+};
 use std::{
     fs, io,
     ops::Range,
@@ -46,14 +49,15 @@ pub trait Files: Send + Sync {
     fn clock(&self) -> Duration;
     /// Bytes that are free on the disk with this folder, if the system says it.
     fn free(&self, folder: &Path) -> Option<u64>;
-    /// How many bytes in files the system would still take into its memory before it holds up whoever changes them.
-    fn room(&self) -> u64;
+    /// How many bytes in files the system would still take into its memory before it holds up whoever changes them, and how many if it had brought
+    /// everything to the disk.
+    fn room(&self) -> (u64, u64);
     /// Has the file system read its maps of free space, while the caller goes on. It would read one when it looks for space, too. But then
     /// everybody else has to wait until the disk answers, and that takes seconds if it is busy with a flush.
     fn read_maps(&self, folder: &Path);
 }
 
-pub trait File: Send + Sync {
+pub trait File: Source {
     /// It takes whole blocks from whole blocks of memory only.
     fn direct(&self) -> bool;
     fn size(&self) -> io::Result<u64>;
@@ -238,8 +242,8 @@ impl Files for System {
         None
     }
 
-    fn room(&self) -> u64 {
-        self.room.lock().unwrap().now().unwrap_or(0)
+    fn room(&self) -> (u64, u64) {
+        self.room.lock().unwrap().now().unwrap_or_default()
     }
 
     fn read_maps(&self, folder: &Path) {
@@ -258,6 +262,55 @@ impl Files for System {
         }
         let _ = folder;
     }
+}
+
+impl Source for Open {
+    fn copy(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        self.read(at, out)
+    }
+
+    fn file(&self) -> Option<&fs::File> {
+        Some(&self.file)
+    }
+
+    fn is_near(&self, part: &Range<u64>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            const PAGE: u64 = 4096;
+            /// The number of `cachestat`, the same on all machines this runs on.
+            const CACHESTAT: libc::c_long = 451;
+            // The first and the last byte, and five numbers from the system. The first is how many pages it has.
+            let (from, to) = (part.start / PAGE, part.end.div_ceil(PAGE));
+            let (question, mut answer) = ([from * PAGE, (to - from) * PAGE], [0u64; 5]);
+            // SAFETY: the call reads two numbers and writes five. Linux before 6.5 says that it does not know it.
+            let done = unsafe { libc::syscall(CACHESTAT, self.file.as_raw_fd(), &question, &mut answer, 0) } == 0;
+            done && answer[0] == to - from
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = part;
+            false
+        }
+    }
+}
+
+/// Sends a part of a file to a socket, and this program has no work with the bytes. Returns how many the socket has taken.
+#[cfg(target_os = "linux")]
+pub fn pass(file: &fs::File, at: u64, len: usize, to: &impl std::os::fd::AsRawFd) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let mut at = at as i64;
+    // SAFETY: both are open, and the call changes nothing but `at`.
+    match unsafe { libc::sendfile(to.as_raw_fd(), file.as_raw_fd(), &mut at, len) } {
+        n if n < 0 => Err(io::Error::last_os_error()),
+        0 => Err(io::ErrorKind::UnexpectedEof.into()),
+        n => Ok(n as usize),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pass<T>(_: &fs::File, _: u64, _: usize, _: &T) -> io::Result<usize> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 impl File for Open {

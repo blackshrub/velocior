@@ -119,18 +119,19 @@ an earlier use of a file is never taken for a new one, and neither is a record t
 With `--confirm system`, a record counts once the operating system has it, as in Kafka's default. It survives a crash of the program, but the
 last moments before a power cut may be lost. What is left then is still an unbroken beginning of every cell.
 
-There are two ways to give a group to the system. Each group takes the first one where it does not have to wait:
+There are two ways to give a group to the system:
 
+- **Put it into the file.** The file lies in memory (`mmap`), and the network thread puts the group together right there, in the page cache. The
+  bytes are copied once. A normal write to a file would copy them once more. Whoever reads these records later finds them in memory.
 - **Send it to the disk.** The write goes around the page cache. The system takes it, carries it out by itself, and says later that it is done.
-  From the moment it has the write, killing the program does not stop it any more. At most 8 MB are on their way at a time. With more, every
-  write only waits longer in the queue of the disk, and so does everybody else who needs that disk.
-- **Put it into the file.** If those 8 MB are on their way, the disk is behind. Then the file lies in memory (`mmap`), and the network thread puts
-  the group together right there, in the page cache. The bytes are copied once. A normal write to a file would copy them once more.
+  From the moment it has the write, killing the program does not stop it any more.
 
 Kafka knows the page cache only. The system lets only so much wait there for the disk. Then it stops everybody who writes, and that takes
-seconds. So while the disk is behind, a thread asks the system 200 times a second how much more it takes, for the whole machine and for the
-limits of the container. Up to there groups go into the page cache. Beyond that they wait in the server, and producers slow down evenly instead of
-standing still. Chunks have half the size here, so that memory is free again sooner.
+seconds. So a thread keeps asking the system how much more it takes, for the whole machine and for the limits of the container. As long as more
+than an eighth of that room is left, every group goes into the page cache. After that the disk is behind, and groups are sent to it as well, at
+most 8 MB at a time. With more, every write only waits longer in the queue of the disk, and so does everybody else who needs that disk. The other
+groups take the rest of the room. Beyond that they wait in the server, and producers slow down evenly instead of standing still. Chunks have half
+the size here, so that memory is free again sooner.
 
 Two details keep the file system from standing still as well:
 
@@ -196,6 +197,9 @@ more records are safe. So a question for news about ten thousand partitions cost
 
 Older records come from segments, and only threads for old records touch those. One consumer that reads from last week does not slow down
 anybody else.
+
+If the page cache has a long piece, the system sends it from there to the client (`sendfile`), and the server never has it in its own memory. It
+stays where it is until the client has it, also when its records become too old meanwhile: a file is not used again while somebody reads it.
 
 ### Requests for more than one cell
 

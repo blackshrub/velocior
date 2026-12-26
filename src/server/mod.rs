@@ -75,10 +75,12 @@ const READERS: usize = 4;
 const NETS_PER_HELPER: usize = 4;
 /// What the work of such a thread counts at first, in microseconds. The rest is known when it is done.
 const HELP: u64 = 200;
-/// While the disk is behind, somebody looks this often how much the system still takes into its memory. That ends after so many looks without
-/// need.
+/// As long as there are groups, somebody looks again and again how much the system still takes into its memory: often enough that nobody can use it
+/// up in between, even with so many bytes a second. That ends after a while without groups.
 const LOOK: Duration = Duration::from_millis(5);
-const LOOKS: usize = 200;
+const LONG_LOOK: Duration = Duration::from_millis(100);
+const FASTEST: f64 = 4e9;
+const QUIET: Duration = Duration::from_secs(1);
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
@@ -265,22 +267,24 @@ impl Shared {
         }
     }
 
-    /// Tells the journal how much the system takes into its memory, for as long as the disk is behind.
+    /// Tells the journal how much the system takes into its memory, for as long as there are groups.
     fn watch(&self) {
         loop {
-            self.journal.wait_until_behind();
-            let mut calm = 0;
-            while calm < LOOKS {
+            self.journal.wait_until_busy();
+            let mut quiet = Duration::ZERO;
+            while quiet < QUIET {
                 // Whatever comes between the two looks counts twice, so it is never too much.
                 let there = self.journal.there();
-                if self.journal.allow(there, self.disk.room()) {
+                let room = self.disk.room();
+                if self.journal.allow(there, room) {
                     self.tell(None);
                 }
-                thread::sleep(LOOK);
-                calm = if self.journal.was_behind() { 0 } else { calm + 1 };
+                let rest = Duration::from_secs_f64(room.0 as f64 / FASTEST).clamp(LOOK, LONG_LOOK);
+                thread::sleep(rest);
+                quiet = if self.journal.was_busy() { Duration::ZERO } else { quiet + rest };
             }
             // Until the next look nobody knows what others need.
-            self.journal.allow(0, 0);
+            self.journal.allow(0, (0, 0));
         }
     }
 }
@@ -289,7 +293,8 @@ impl Shared {
     /// Leaves work to others who may take their time.
     fn leave(&self, work: impl Iterator<Item = Slow>) {
         for s in work {
-            let (to, pool) = (s.to(), if let Slow::Read(_) = s { &self.readers } else { &self.helpers });
+            let (to, pool) =
+                (s.to(), if let Slow::Read(_) | Slow::Load(..) = s { &self.readers } else { &self.helpers });
             pool.0.lock().unwrap().push(to.host, to.connection, s);
             pool.1.notify_one();
         }
@@ -404,7 +409,7 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     let strange = |_| io::Error::other("the data comes from a newer version of this program, or is damaged");
     let (shape, run) = (settings.shape(), settings.run);
     let disk = Arc::new(Disk::open(files, data, &shape)?);
-    let (archive, last) = Archive::open(disk.clone())?;
+    let (archive, last) = Archive::open(disk.clone(), settings.long)?;
     let (snapshot, segment, mut mark) = last.unwrap_or_default();
     let journal = Arc::new(Journal::new(shape, run, segment, disk.signs.clone()));
     let mut core = Core::new(settings, journal.clone());

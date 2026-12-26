@@ -111,6 +111,11 @@ pub unsafe fn stamp(bytes: &Bytes, batch: &Batch, time: i64) -> Batch {
     Batch { crc, attributes, max_time: time, ..*batch }
 }
 
+/// The bytes of a whole batch, from its first ones.
+pub fn length(start: &[u8; 12]) -> usize {
+    12 + i32::from_be_bytes(at(start, 8)).max(0) as usize
+}
+
 /// Splits bytes that hold whole batches one after the other. A piece at the end is left out.
 pub fn split(mut b: &[u8]) -> impl Iterator<Item = (Batch, &[u8])> {
     std::iter::from_fn(move || {

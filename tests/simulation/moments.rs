@@ -1,13 +1,18 @@
 //! Moments that chance hardly ever finds. Each is told from beginning to end here, in worlds that differ in everything else.
 use crate::world::{HONEST, World};
-use velocior::protocol::{
-    batch,
-    messages::{
-        create_partitions_request::*, create_topics_request::*, fetch_request::*, join_group_request::*,
-        produce_request::*, sync_group_request::*, *,
+use velocior::{
+    archive::Slice,
+    core::Answer,
+    protocol::{
+        batch,
+        error::Error,
+        messages::{
+            create_partitions_request::*, create_topics_request::*, fetch_request::*, join_group_request::*,
+            produce_request::*, sync_group_request::*, *,
+        },
+        request::hear,
+        wire::Records,
     },
-    request::hear,
-    wire::Records,
 };
 
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.
@@ -52,6 +57,81 @@ fn a_new_partition_is_not_taken_for_a_deleted_one() {
         assert_eq!(batch::split(records).next().unwrap().0.base, 0);
     }
     assert!(worlds.next().is_some(), "too few of them keep everything on the disk");
+}
+
+/// Writes records that are all different to the first partition of a topic, until there are so many more segments.
+fn fill(w: &mut World, name: &str, more: usize) -> Vec<Vec<u8>> {
+    let (end, mut all) = (w.segments() + more, Vec::new());
+    while w.segments() < end {
+        // With what comes around them, they fill two blocks of the journal. So it pays to leave them where they are.
+        let value: Vec<u8> = (0..1000).flat_map(|_| w.random.draw().to_le_bytes()).collect();
+        let one = batch::build(&[(w.now.wall, b"", &value)], -1, -1, -1);
+        let partition_data = vec![PartitionProduceData { index: 0, records: Records::Here(&one) }];
+        let topic_data = vec![TopicProduceData { name, partition_data, ..Default::default() }];
+        let bytes = w.ask(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 7);
+        assert_eq!(hear::<ProduceResponse<'_>>(&bytes, 7).unwrap().1.responses[0].partition_responses[0].error_code, 0);
+        all.push(one);
+    }
+    all
+}
+
+/// Whether there are records in this answer. They have to be the first ones that were sent.
+fn is_right(bytes: &[u8], sent: &[Vec<u8>]) -> bool {
+    let r: FetchResponse<'_> = hear(bytes, 11).unwrap().1;
+    let p = &r.responses[0].partitions[0];
+    let Records::Here(records) = p.records else { panic!("no records") };
+    for ((i, (b, one)), sent) in batch::split(records).enumerate().zip(sent) {
+        assert!(b.base == i as i64 && one[batch::COVERED..] == sent[batch::COVERED..], "other records");
+    }
+    assert!([Error::None, Error::OffsetOutOfRange].iter().any(|e| e.code() == p.error_code));
+    !records.is_empty()
+}
+
+/// A client can take its time to read an answer. Until then its records can become too old, and their file is used for new ones.
+#[test]
+fn records_on_their_way_outlast_their_file() {
+    let mut count = 0;
+    for seed in 1..=16 {
+        let mut w = World::new(seed);
+        w.start(true);
+        w.hold_cleaner(true);
+        let (name, configs) = ("old", vec![CreatableTopicConfig { name: "retention.bytes", value: Some("1") }]);
+        let topic = CreatableTopic { name, num_partitions: 1, replication_factor: 1, configs, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        let all = fill(&mut w, name, 4);
+        let ask = |w: &mut World| {
+            let partitions = vec![FetchPartition { partition_max_bytes: 1 << 20, ..Default::default() }];
+            let topics = vec![FetchTopic { topic: name, partitions, ..Default::default() }];
+            w.send(&FetchRequest { max_bytes: 1 << 20, topics, ..Default::default() }, 11)
+        };
+        // Several at the same moment, for a file that nobody has read yet.
+        let mut asked: Vec<u64> = (0..3).map(|_| ask(&mut w)).collect();
+        while asked.iter().any(|n| w.answers.iter().all(|a| a.0 != *n)) {
+            if !w.turn() {
+                w.pass(1);
+            }
+        }
+        let is_there =
+            |a: &Answer| matches!(a, Answer::Fetched(f) if f.slices().iter().any(|s| matches!(s, Slice::There(_))));
+        let stays = w.model.names().iter().any(|p| p.extension().is_some_and(|x| x == "index"));
+        count += (stays && w.answers.iter().all(|a| is_there(&a.1))) as usize;
+
+        // Some of them have it by then.
+        asked.retain(|n| w.random.below(2) == 0 || !is_right(&w.hear(*n), &all));
+        w.hold_cleaner(false);
+        // The next chunks take the files that were free last.
+        for _ in 0..4 {
+            w.pass(11_000);
+            // Others come while the records are deleted.
+            asked.extend((0..3).map(|_| ask(&mut w)));
+            while w.turn() {}
+            fill(&mut w, name, 2);
+        }
+        for number in asked {
+            is_right(&w.hear(number), &all);
+        }
+    }
+    assert!(count >= 3, "only {count} times they came right from the file of a chunk");
 }
 
 /// Somebody in a group: the id it got, and the name it gave itself.

@@ -92,7 +92,8 @@ enum Asked {
     Cut(Uuid, i32, i64),
     Produce(Uuid, Vec<(i32, u64)>),
     Again(usize, u64),
-    Fetch(Uuid, i32, i64),
+    /// From this offset on, up to so many bytes.
+    Fetch(Uuid, i32, i64, i32),
     /// The offset for a time, and the last fact when that was asked.
     Offset(Uuid, i32, i64, u64),
     Id(usize),
@@ -440,7 +441,7 @@ impl Clients {
         let wait = w.random.below(300) as i32;
         let limit = 1 << w.random.below(20);
         let number = self.send_fetch(w, id, part as i32, offset, limit, wait);
-        self.asked.insert(number, (13, Asked::Fetch(id, part as i32, offset)));
+        self.asked.insert(number, (13, Asked::Fetch(id, part as i32, offset, limit)));
     }
 
     fn send_fetch(&mut self, w: &mut World, id: Uuid, part: i32, offset: i64, limit: i32, wait: i32) -> u64 {
@@ -595,9 +596,9 @@ impl Clients {
                     self.forget_producer(i);
                 }
             }
-            Asked::Fetch(id, part, offset) => {
+            Asked::Fetch(id, part, offset, limit) => {
                 let r: FetchResponse = read(bytes, version);
-                self.fetched(id, part, offset, &r);
+                self.fetched(id, part, (offset, limit), &r);
             }
             Asked::Offset(id, part, time, before) => {
                 let r: ListOffsetsResponse = read(bytes, version);
@@ -714,7 +715,8 @@ impl Clients {
     }
 
     /// Checks records and returns the offset after them, together with the end and the start of the partition.
-    fn fetched(&mut self, id: Uuid, part: i32, offset: i64, r: &FetchResponse) -> Option<(i64, i64, i64)> {
+    fn fetched(&mut self, id: Uuid, part: i32, from: (i64, i32), r: &FetchResponse) -> Option<(i64, i64, i64)> {
+        let (offset, limit) = from;
         assert_eq!(r.error_code, 0);
         let a = &r.responses[0].partitions[0];
         let topic = &self.topics[&id];
@@ -727,6 +729,8 @@ impl Clients {
         }
         assert_eq!(a.error_code, 0, "a fetch failed: {a:?}");
         let Records::Here(bytes) = a.records else { panic!() };
+        let one = batch::split(bytes).next().map_or(0, |b| b.1.len());
+        assert!(bytes.len() <= one.max(limit as usize), "{} bytes are more than {limit}", bytes.len());
         let mut next = offset;
         for (n, (b, one)) in batch::split(bytes).enumerate() {
             let right = if n == 0 { b.base <= offset && offset < b.end() } else { b.base == next };
@@ -891,7 +895,9 @@ impl Clients {
             let number = self.send_fetch(w, id, part, next, limit, 0);
             let bytes = self.wait(w, number)?;
             let r: FetchResponse = read(&bytes, 13);
-            let Some((after, end, first)) = self.fetched(id, part, next, &r) else { panic!("the topic is gone") };
+            let Some((after, end, first)) = self.fetched(id, part, (next, limit), &r) else {
+                panic!("the topic is gone")
+            };
             if round == 0 {
                 start = first;
             }

@@ -1,10 +1,11 @@
 //! Threads that own sockets. Each one splits what arrives into requests, checks the records in them, and sends the answers in the order the
 //! requests came in.
-use super::Shared;
+use super::{Shared, files::pass};
 use crate::{
+    archive::{Part, Slice},
     buf::{Buf, Bytes},
     core::{Address, Answer, Event, Peer, REQUEST, Reply},
-    front::{Front, Helped, State, refused, talk::Talk},
+    front::{Front, Helped, Slow, State, refused, talk::Talk},
     journal::Hand,
     protocol::request::Refused,
     turns::Turns,
@@ -42,6 +43,8 @@ const REQUESTS: usize = 1024;
 const BYTES: usize = 32 << 20;
 /// Pieces in one write to a socket.
 const PIECES: usize = 256;
+/// So much of a file goes to a socket with one call.
+const LOAD: usize = 1 << 20;
 /// Records shorter than this are copied next to each other instead of being sent as a piece of their own.
 const COPY: usize = 1024;
 
@@ -99,21 +102,68 @@ impl Mail {
 enum Piece {
     Own(Rc<Vec<u8>>, usize, usize),
     Records(Bytes, usize),
+    File(Part),
+    /// So many bytes that are not back from the disk yet.
+    Away(usize),
 }
 
 impl Piece {
-    fn bytes(&self) -> &[u8] {
+    /// None if they are not in the memory of this program.
+    fn bytes(&self) -> Option<&[u8]> {
         match self {
-            Piece::Own(b, from, to) => &b[*from..*to],
-            Piece::Records(s, from) => &s[*from..],
+            Piece::Own(b, from, to) => Some(&b[*from..*to]),
+            Piece::Records(s, from) => Some(&s[*from..]),
+            Piece::File(_) | Piece::Away(_) => None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Piece::File(p) => p.len(),
+            Piece::Away(n) => *n,
+            other => other.bytes().map_or(0, |b| b.len()),
         }
     }
 
     fn skip(&mut self, n: usize) {
         match self {
             Piece::Own(_, from, _) | Piece::Records(_, from) => *from += n,
+            Piece::File(p) => p.skip(n),
+            Piece::Away(_) => unreachable!("nobody has it yet"),
         }
     }
+}
+
+/// Sends as much of these pieces as the socket takes with one call.
+fn send(to: &mut TcpStream, out: &mut VecDeque<Piece>) -> io::Result<usize> {
+    if let Piece::File(p) = &out[0] {
+        let (file, at, len) = p.place();
+        let result = file.map_or(Err(io::ErrorKind::Unsupported.into()), |f| pass(f, at, len.min(LOAD), to));
+        let Err(e) = result else { return result };
+        // Not every file system can do that.
+        if !matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) {
+            return Err(e);
+        }
+        out[0] = Piece::Records(p.read()?, 0);
+    }
+    // Nearly always it is one short answer.
+    if out.len() == 1 {
+        return to.write(out[0].bytes().unwrap());
+    }
+    let slices: Vec<_> = out.iter().take(PIECES).map_while(|p| p.bytes()).map(IoSlice::new).collect();
+    #[cfg(target_os = "linux")]
+    if slices.len() < out.len() {
+        use std::os::fd::AsRawFd;
+        // SAFETY: zeros are good for all its fields, and it describes memory that is borrowed for the whole call.
+        let n = unsafe {
+            let mut all: libc::msghdr = std::mem::zeroed();
+            (all.msg_iov, all.msg_iovlen) = (slices.as_ptr() as *mut _, slices.len());
+            // More comes right after this, so it does not have to go out as a short packet.
+            libc::sendmsg(to.as_raw_fd(), &all, libc::MSG_NOSIGNAL | libc::MSG_MORE)
+        };
+        return if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) };
+    }
+    to.write_vectored(&slices)
 }
 
 struct Connection {
@@ -237,6 +287,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener:
                 match h {
                     Helped::Answer(r) => net.place(r),
                     Helped::Begun(to, state, events) => net.begun(to, *state, events),
+                    Helped::Loaded(to, bytes) => net.loaded(to, bytes),
                 }
             }
             replies = post.replies;
@@ -452,25 +503,46 @@ impl Net {
         });
     }
 
+    /// Records are back from the disk.
+    fn loaded(&mut self, to: Address, bytes: io::Result<Bytes>) {
+        let i = to.place as usize;
+        let c = self.connections.get_mut(i).and_then(|c| c.as_mut());
+        let Some(c) = c.filter(|c| c.talk.id() == to.connection && c.is_loading()) else { return };
+        match bytes {
+            Ok(b) => c.out[0] = Piece::Records(b, 0),
+            Err(e) => {
+                eprintln!("Old records cannot be read: {e}");
+                c.leave(&mut self.front);
+                c.ending = true;
+            }
+        }
+        self.queue(i);
+    }
+
     /// Sends what there is to send. Returns how many steps that took.
     fn write(&mut self, i: usize) -> usize {
         let Some(c) = &mut self.connections[i] else { return 0 };
         let (mut turn, mut calls) = (0, 0);
-        while c.writable && !c.out.is_empty() && turn < TURN {
+        while c.writable && !c.out.is_empty() && !c.is_loading() && turn < TURN {
             calls += 1;
-            // Nearly always it is one short answer.
-            let result = if c.out.len() == 1 {
-                c.stream.write(c.out[0].bytes())
-            } else {
-                let slices: Vec<_> = c.out.iter().take(PIECES).map(|p| IoSlice::new(p.bytes())).collect();
-                c.stream.write_vectored(&slices)
-            };
-            match result {
+            if let Piece::File(p) = &mut c.out[0]
+                && !p.is_near(LOAD)
+            {
+                // Nobody else may wait for the disk here.
+                let first = p.split(LOAD);
+                if p.len() == 0 {
+                    c.out.pop_front();
+                }
+                c.out.push_front(Piece::Away(first.len()));
+                self.shared.leave([Slow::Load(c.talk.here(), first)].into_iter());
+                break;
+            }
+            match send(&mut c.stream, &mut c.out) {
                 Ok(mut n) => {
                     turn += n;
                     c.unsent -= n;
-                    while n > 0 || c.out.front().is_some_and(|p| p.bytes().is_empty()) {
-                        let len = c.out[0].bytes().len();
+                    while n > 0 || c.out.front().is_some_and(|p| p.len() == 0) {
+                        let len = c.out[0].len();
                         if n < len {
                             c.out[0].skip(n);
                             break;
@@ -490,7 +562,7 @@ impl Net {
         }
         if c.ending && c.out.is_empty() && c.talk.working() == 0 {
             self.remove(i);
-        } else if c.writable && !c.out.is_empty() || !c.waits[READ] && c.can_go_on(&self.front) {
+        } else if c.writable && !c.out.is_empty() && !c.is_loading() || !c.waits[READ] && c.can_go_on(&self.front) {
             self.queue(i);
         }
         calls * CALL + turn / BYTES_PER_STEP
@@ -499,7 +571,7 @@ impl Net {
 
 impl Connection {
     fn push(&mut self, p: Piece) {
-        self.unsent += p.bytes().len();
+        self.unsent += p.len();
         self.out.push_back(p);
     }
 
@@ -521,20 +593,20 @@ impl Connection {
                         while len > 0 {
                             let s = slices.next().unwrap();
                             len -= s.len();
-                            if s.len() < COPY {
-                                own.extend_from_slice(s);
-                            } else {
-                                pieces.push((own.len(), s.clone()));
+                            match s {
+                                Slice::Here(b) if b.len() < COPY => own.extend_from_slice(b),
+                                Slice::Here(b) => pieces.push((own.len(), Piece::Records(b.clone(), 0))),
+                                Slice::There(p) => pieces.push((own.len(), Piece::File(p.clone()))),
                             }
                         }
                     }
                     own.extend_from_slice(&w.buf[at..]);
                     let (own, mut from) = (Rc::new(own), 0);
-                    for (to, s) in pieces {
+                    for (to, piece) in pieces {
                         if to > from {
                             self.push(Piece::Own(own.clone(), from, to));
                         }
-                        self.push(Piece::Records(s, 0));
+                        self.push(piece);
                         from = to;
                     }
                     self.push(Piece::Own(own.clone(), from, own.len()));
@@ -547,6 +619,11 @@ impl Connection {
                 }
             }
         }
+    }
+
+    /// What comes next is not back from the disk yet.
+    fn is_loading(&self) -> bool {
+        matches!(self.out.front(), Some(Piece::Away(_)))
     }
 
     /// There is no room for more until some requests are answered.

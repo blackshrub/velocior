@@ -9,10 +9,11 @@
 //! There are two promises. With the first, a write is on disk before it counts. With the second, a group counts once the system has it, as with
 //! Kafka. It survives a crash of this program but not of the machine.
 //!
-//! All writes of groups go around the page cache, and the system carries them out by itself. So with the second promise nobody waits for the disk.
-//! Only so many bytes are on their way at the same time. A group that finds no place among them is put together right in the memory of its
-//! file, the page cache, as long as the system has room for it. Once that is full, the system stops everybody who writes, often for seconds. So
-//! it never gets there, see `room`: groups wait here before that.
+//! With the first one, all writes of groups go around the page cache. The system carries them out by itself.
+//!
+//! With the second one, a group is put together right in the memory of its file, the page cache. Consumers that come later find it there. If that is
+//! nearly full, the disk is behind. Then groups go around it too, as many as the disk can take at the same time, and only the others into it. Once it
+//! is full, the system stops everybody who writes, often for seconds. So it never gets there, see `room`: groups wait here before that.
 //!
 //! A group that counts must not find its file without space. With the first promise a chunk is even only used once all its blocks were written
 //! before: a write into fresh space would make the file system record that the space is taken now, which costs a second write and a second flush
@@ -25,7 +26,7 @@
 //! checks what comes after it.
 use super::files::{File, Files};
 use crate::{
-    archive::{IN_CHUNK, Sink, Store},
+    archive::{IN_CHUNK, Sink, Source, Store},
     buf::{BLOCK, Buf, Map, blocks},
     journal::{self, Job, Kept, Open, Place, Shape, Signs, Way, Write},
 };
@@ -35,7 +36,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     thread,
@@ -184,8 +185,10 @@ pub struct Disk {
     written: Condvar,
     /// Complete segments that still have to get their name.
     closed: Mutex<Vec<Closed>>,
-    /// Recently read files, the last one first.
+    /// Recently read files, the last one first, and all others that somebody still has.
     open: Mutex<Vec<Opened>>,
+    /// Files of chunks that nobody needs any more. But some of their records can be on their way to a client.
+    lent: Mutex<BTreeMap<u64, Weak<dyn File>>>,
     pub signs: Arc<Signs>,
 }
 
@@ -296,6 +299,7 @@ impl Disk {
             written: Condvar::new(),
             closed: Mutex::default(),
             open: Mutex::default(),
+            lent: Mutex::default(),
             signs: Arc::default(),
         };
         disk.files.make_folder(&disk.log)?;
@@ -467,6 +471,15 @@ impl Disk {
                 continue;
             }
             let Some(size) = self.files.size(&path)? else { continue };
+            let lent = self.lent.lock().unwrap().get(&number).is_some_and(|f| f.strong_count() > 0);
+            if lent {
+                // Without its name the file stays only for those who have it.
+                self.files.remove(&path)?;
+            }
+            self.lent.lock().unwrap().remove(&number);
+            if lent {
+                continue;
+            }
             // The last writes of a chunk can go beyond its end.
             if size > self.size {
                 self.files.open(&path, true)?.resize(self.size)?;
@@ -701,7 +714,7 @@ impl Disk {
     // ---- Writes.
 
     /// See `Files::room`.
-    pub fn room(&self) -> u64 {
+    pub fn room(&self) -> (u64, u64) {
         self.files.room()
     }
 
@@ -898,23 +911,25 @@ impl Disk {
         self.discard(old)
     }
 
-    /// The segment's own file or the one of its chunk, for reading.
+    /// The segment's own file or the one of its chunk, for reading. Everybody gets the same one. So it is known whether somebody has it.
     fn file(&self, id: u64, chunk: bool) -> io::Result<Arc<dyn File>> {
-        let known = {
+        let known = |new: Option<Arc<dyn File>>| {
             let mut open = self.open.lock().unwrap();
-            open.iter().position(|o| o.0 == (id, chunk)).map(|i| open.remove(i).1)
+            let old = open.iter().position(|o| o.0 == (id, chunk)).map(|i| open.remove(i));
+            open.insert(0, old.or(new.map(|f| ((id, chunk), f)))?);
+            let mut count = 0;
+            open.retain(|o| {
+                count += 1;
+                count <= OPEN || Arc::strong_count(&o.1) > 1
+            });
+            Some(open[0].1.clone())
         };
+        if let Some(f) = known(None) {
+            return Ok(f);
+        }
         let look = |kind| self.files.look(&self.path(id, kind));
-        let f = match known {
-            Some(f) => f,
-            None if chunk => look(Kind::Chunk)?,
-            None => look(Kind::Segment).or_else(|_| look(Kind::Index))?,
-        };
-        let mut open = self.open.lock().unwrap();
-        open.retain(|o| o.0 != (id, chunk));
-        open.insert(0, ((id, chunk), f.clone()));
-        open.truncate(OPEN);
-        Ok(f)
+        let new = if chunk { look(Kind::Chunk)? } else { look(Kind::Segment).or_else(|_| look(Kind::Index))? };
+        Ok(known(Some(new)).unwrap())
     }
 }
 
@@ -1011,8 +1026,17 @@ impl Store for Disk {
         self.file(id, pos >= IN_CHUNK)?.read(pos % IN_CHUNK, out)
     }
 
+    fn near(&self, id: u64, pos: u64, len: u64) -> io::Result<Option<Arc<dyn Source>>> {
+        let (file, at) = (self.file(id, pos >= IN_CHUNK)?, pos % IN_CHUNK);
+        Ok(if file.is_near(&(at..at + len)) { Some(file) } else { None })
+    }
+
     fn remove(&self, id: u64) -> io::Result<()> {
-        self.open.lock().unwrap().retain(|o| o.0.0 != id);
+        let files: Vec<_> = self.open.lock().unwrap().extract_if(.., |o| o.0.0 == id).collect();
+        if let Some((_, chunk)) = files.iter().find(|f| f.0.1) {
+            self.lent.lock().unwrap().insert(id, Arc::downgrade(chunk));
+        }
+        drop(files);
         if self.durable {
             return self.delete(&[id]);
         }
