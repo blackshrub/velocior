@@ -1,11 +1,12 @@
 //! Threads that own sockets. Each one splits what arrives into requests, checks the records in them, and sends the answers in the order the
 //! requests came in.
-use super::Shared;
+use super::{Shared, talk::Talk};
 use crate::{
     buf::{Buf, Bytes},
-    core::{Address, Answer, Call, Event, Peer, REQUEST, Reply, api_versions},
+    core::{Answer, Event, Peer, REQUEST, Reply, api_versions},
     protocol::{
         error::Error,
+        pieces::PIECE,
         request::{Refused, Request, respond},
     },
 };
@@ -94,9 +95,11 @@ impl Piece {
 
 struct Connection {
     stream: TcpStream,
-    /// The place in the list below, and in the upper half a number that no other connection in this place had.
-    id: u64,
-    peer: Arc<Peer>,
+    /// Its number is the place in the list below, and in the upper half one that no other connection in this place had.
+    talk: Talk,
+    /// Bytes that came with a request which has to wait. They wait too.
+    behind: Vec<u8>,
+    used: usize,
     /// The length of the next request as far as it arrived, then the request itself.
     length: Vec<u8>,
     request: Buf,
@@ -104,15 +107,16 @@ struct Connection {
     /// The last request was a large one.
     large: bool,
     readable: bool,
-    /// Requests get numbers. Answers wait here until everything before them is sent.
-    asked: u64,
-    answers: VecDeque<(usize, Option<Answer>)>,
+    /// Bytes of requests that are not answered yet.
     working: usize,
     out: VecDeque<Piece>,
     unsent: usize,
     writable: bool,
     /// No more requests: the connection ends when the last answer is out.
     ending: bool,
+    /// The client does not listen any more, or it is gone. What it has sent until then is still done.
+    deaf: bool,
+    gone: bool,
     queued: bool,
 }
 
@@ -207,16 +211,22 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
             again = shared.run(&mut net.events, Some(me), &mut replies, None);
             replies.drain(..).for_each(|r| net.place(r));
         }
-        for i in round.into_iter().chain(std::mem::take(&mut net.todo)) {
-            net.write(i);
-        }
+        // Whoever is on the list again has its turn with those that came on it since.
+        let more = std::mem::take(&mut net.todo);
+        round
+            .into_iter()
+            .filter(|i| !net.is_queued(*i))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .chain(more)
+            .for_each(|i| net.write(i));
     }
 }
 
 impl Shared {
     /// Whether there is something to do that does not belong to a certain thread.
     fn has_work(&self) -> bool {
-        !self.inbox.lock().unwrap().is_empty() || !self.disk.durable && !self.jobs.is_empty()
+        self.busy.load(SeqCst) || !self.inbox.lock().unwrap().is_empty() || !self.disk.durable && !self.jobs.is_empty()
     }
 }
 
@@ -229,25 +239,25 @@ impl Net {
             return self.free.push(i);
         }
         self.counter += 1;
+        let reached_at = (here.ip().to_canonical().to_string(), here.port() as i32);
+        let peer = Peer::new(self.shared.host(there.ip()), format!("/{}", there.ip()), reached_at);
         let connection = Connection {
             stream,
-            id: self.counter << 32 | i as u64,
-            peer: Arc::new(Peer {
-                host: format!("/{}", there.ip()),
-                reached_at: (here.ip().to_canonical().to_string(), here.port() as i32),
-            }),
+            talk: Talk::new(self.me, self.counter << 32 | i as u64, Arc::new(peer), PIECE),
+            behind: Vec::new(),
+            used: 0,
             length: Vec::with_capacity(4),
             request: Buf::new(0),
             missing: 0,
             large: false,
             readable: true,
-            asked: 0,
-            answers: VecDeque::new(),
             working: 0,
             out: VecDeque::new(),
             unsent: 0,
             writable: true,
             ending: false,
+            deaf: false,
+            gone: false,
             queued: false,
         };
         if i == self.connections.len() {
@@ -256,6 +266,10 @@ impl Net {
             self.connections[i] = Some(connection);
         }
         self.queue(i);
+    }
+
+    fn is_queued(&self, i: usize) -> bool {
+        self.connections[i].as_ref().is_some_and(|c| c.queued)
     }
 
     fn queue(&mut self, i: usize) {
@@ -278,10 +292,20 @@ impl Net {
         let Some(c) = &mut self.connections[i] else { return };
         c.queued = false;
         let mut turn = 0;
-        while c.readable && !c.ending {
-            if c.answers.len() >= REQUESTS || c.working + c.unsent >= BYTES {
-                // Reading goes on when an answer is out: `place` and `write` put the connection back on the list.
-                return;
+        while c.can_go_on() {
+            c.talk.go_on(c.out.is_empty(), &mut self.events);
+            if c.used < c.behind.len() {
+                let behind = std::mem::take(&mut c.behind);
+                c.used += c.split(&behind[c.used..], &self.shared, &mut self.events);
+                if c.used < behind.len() {
+                    c.behind = behind;
+                } else {
+                    c.used = 0;
+                }
+                continue;
+            }
+            if c.talk.waits() || !c.readable {
+                continue;
             }
             if self.shared.load.load(SeqCst) > self.shared.memory && c.missing == 0 {
                 return self.queue(i);
@@ -299,44 +323,48 @@ impl Net {
                 c.stream.read(&mut self.scratch[..most]).map(|n| (n, n == most))
             };
             match result {
-                Ok((0, _)) => {
-                    c.readable = false;
-                    return self.remove(i);
-                }
+                Ok((0, _)) => c.leave(&mut self.events),
                 Ok((n, full)) => {
                     turn += n;
                     // Less than asked for means the socket is empty. The next bytes raise a new event.
                     c.readable = full || cfg!(windows);
                     if c.missing == 0 {
-                        c.split(&self.scratch[..n], self.me, &self.shared, &mut self.events);
+                        let used = c.split(&self.scratch[..n], &self.shared, &mut self.events);
+                        c.behind.extend_from_slice(&self.scratch[used..n]);
                     } else {
                         c.missing -= n;
                         if c.missing == 0 {
-                            c.accept(self.me, &self.shared, &mut self.events);
+                            c.accept(&self.shared, &mut self.events);
                         }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => c.readable = false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return self.remove(i),
+                Err(_) => c.leave(&mut self.events),
             }
+        }
+        if c.gone && !c.talk.waits() && c.used == c.behind.len() {
+            self.remove(i);
         }
     }
 
     /// Puts an answer in its place in the order of the connection.
     fn place(&mut self, r: Reply) {
         let i = r.to.connection as u32 as usize;
-        let Some(c) = self.connections.get_mut(i).and_then(|c| c.as_mut()).filter(|c| c.id == r.to.connection) else {
+        let Some(c) = self.connections.get_mut(i).and_then(|c| c.as_mut()).filter(|c| c.talk.id() == r.to.connection)
+        else {
             return;
         };
-        let first = c.asked - c.answers.len() as u64;
-        c.answers[(r.to.order - first) as usize].1 = Some(r.answer);
-        while let Some((_, Some(_))) = c.answers.front() {
-            let (bytes, answer) = c.answers.pop_front().unwrap();
+        c.talk.answer(r.to, r.answer);
+        while let Some((bytes, answer)) = c.talk.next_answer() {
             c.working -= bytes;
             self.shared.load.fetch_sub(bytes, SeqCst);
-            match answer.unwrap() {
-                Answer::Bytes(b) => {
+            match answer {
+                Answer::Close => c.ending = true,
+                Answer::Nothing => {}
+                _ if c.deaf => {}
+                words @ (Answer::Bytes(_) | Answer::Later(_) | Answer::Listed(_)) => {
+                    let b = words.bytes().unwrap();
                     let len = b.len();
                     c.push(Piece::Own(Rc::new(b), 0, len));
                 }
@@ -368,13 +396,6 @@ impl Net {
                     }
                     c.push(Piece::Own(own.clone(), from, own.len()));
                 }
-                Answer::Listed(l) => {
-                    let b = l.encode();
-                    let len = b.len();
-                    c.push(Piece::Own(Rc::new(b), 0, len));
-                }
-                Answer::Nothing => {}
-                Answer::Close => c.ending = true,
             }
         }
         self.queue(i);
@@ -401,14 +422,18 @@ impl Net {
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => c.writable = false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return self.remove(i),
+                Err(_) => {
+                    // What it sent before may still be there to read, and after that an error.
+                    c.out.clear();
+                    (c.unsent, c.deaf, c.readable) = (0, true, !c.gone);
+                }
             }
         }
-        if c.ending && c.out.is_empty() && c.answers.is_empty() {
+        if c.ending && c.out.is_empty() && c.talk.working() == 0 {
             return self.remove(i);
         }
         c.queued = false;
-        if c.readable {
+        if c.can_go_on() {
             self.queue(i);
         }
     }
@@ -420,21 +445,44 @@ impl Connection {
         self.out.push_back(p);
     }
 
-    /// Finds the requests in what arrived.
-    fn split(&mut self, mut b: &[u8], me: u32, shared: &Shared, events: &mut Vec<Event>) -> bool {
-        while !b.is_empty() {
+    /// There is no room for more until some requests are answered.
+    fn is_full(&self) -> bool {
+        self.talk.working() >= REQUESTS || self.working + self.unsent >= BYTES
+    }
+
+    /// Whether a request can start, or more can be read. An answer changes that, and so does a socket that takes bytes again.
+    fn can_go_on(&self) -> bool {
+        if self.talk.waits() {
+            return self.talk.can_start(self.out.is_empty());
+        }
+        !self.ending && !self.is_full() && (self.used < self.behind.len() || self.readable && !self.gone)
+    }
+
+    /// The client is gone. The requests that wait here are still done, and then the connection goes too.
+    fn leave(&mut self, events: &mut Vec<Event>) {
+        (self.readable, self.gone, self.deaf) = (false, true, true);
+        self.out.clear();
+        self.unsent = 0;
+        self.talk.hang_up(events);
+    }
+
+    /// Finds the requests in what arrived, until one has to wait. Returns how many bytes that took.
+    fn split(&mut self, b: &[u8], shared: &Shared, events: &mut Vec<Event>) -> usize {
+        let all = b.len();
+        let mut b = b;
+        while !b.is_empty() && !self.talk.waits() && !self.is_full() {
             let n = b.len().min(4 - self.length.len());
             self.length.extend_from_slice(&b[..n]);
             b = &b[n..];
             if self.length.len() < 4 {
-                return true;
+                break;
             }
             let len = i32::from_be_bytes(self.length[..].try_into().unwrap());
             self.length.clear();
             // Something else than a Kafka client, or a request beyond the limit.
             if len < 8 || len as usize > REQUEST {
-                self.ending = true;
-                return false;
+                self.stop(events);
+                return all;
             }
             let n = b.len().min(len as usize);
             // It costs memory only as its bytes come: the system hands out a new piece when it is first touched.
@@ -443,35 +491,37 @@ impl Connection {
             self.request[..n].copy_from_slice(&b[..n]);
             self.missing = len as usize - n;
             b = &b[n..];
-            if self.missing == 0 && !self.accept(me, shared, events) {
-                return false;
+            if self.missing == 0 {
+                self.accept(shared, events);
+            }
+            if self.ending {
+                return all;
             }
         }
-        true
+        all - b.len()
     }
 
     /// A request is complete.
-    fn accept(&mut self, me: u32, shared: &Shared, events: &mut Vec<Event>) -> bool {
+    fn accept(&mut self, shared: &Shared, events: &mut Vec<Event>) {
         let frame = Arc::new(std::mem::replace(&mut self.request, Buf::new(0)));
         let bytes = frame.len();
-        let from = Address { thread: me, connection: self.id, order: self.asked };
-        let request = Request::read(frame);
-        if matches!(request, Err(Refused::Malformed)) {
-            self.ending = true;
-            return false;
-        }
-        self.asked += 1;
-        self.working += bytes;
-        shared.load.fetch_add(bytes, SeqCst);
-        self.answers.push_back((bytes, None));
-        match request {
-            Ok(request) => events.push(Event::Call(Call { from, peer: self.peer.clone(), request })),
+        match Request::read(frame) {
+            Ok(request) => {
+                self.working += bytes;
+                shared.load.fetch_add(bytes, SeqCst);
+                self.talk.ask(request, self.out.is_empty(), events);
+            }
             Err(Refused::Versions { correlation }) => {
                 let b = respond(&api_versions(Error::UnsupportedVersion.code()), 0, correlation).buf;
-                self.answers.back_mut().unwrap().1 = Some(Answer::Bytes(b));
+                self.talk.know(Answer::Bytes(b));
             }
-            Err(Refused::Malformed) => unreachable!(),
+            Err(Refused::Malformed) => self.stop(events),
         }
-        true
+    }
+
+    /// Nobody can tell what the client means. What it asked for before is answered, and that is all.
+    fn stop(&mut self, events: &mut Vec<Event>) {
+        self.ending = true;
+        self.talk.hang_up(events);
     }
 }

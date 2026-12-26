@@ -8,6 +8,7 @@ mod data;
 mod groups;
 mod producers;
 mod topics;
+mod turns;
 
 use crate::{
     archive::{Archive, Last, Row, Settle, Snapshot},
@@ -27,12 +28,18 @@ use producers::{Producer, Producers};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
 };
 use topics::{Part, Span, Topics};
+use turns::{Tag, Turns};
 
 /// A producer that was silent for this many milliseconds is forgotten.
 const FORGET: i64 = 86_400_000;
+/// The work that comes with every call and every timer, in the steps of `Settings::slice`.
+const EVENT: u64 = 4;
 
 #[derive(Clone)]
 pub struct Settings {
@@ -65,6 +72,8 @@ pub struct Settings {
     pub most_producers: usize,
     /// How often old records are looked for, in milliseconds.
     pub check: i64,
+    /// How much work is done in one go, in steps of about a quarter of a microsecond. After that the results go out and new events come in.
+    pub slice: u64,
 }
 
 impl Default for Settings {
@@ -87,6 +96,7 @@ impl Default for Settings {
             most_partitions: 200_000,
             most_producers: 200_000,
             check: 300_000,
+            slice: 4000,
         }
     }
 }
@@ -108,19 +118,53 @@ pub struct Now {
     pub steady: i64,
 }
 
-/// Who sent a request and where the answer goes. `order` counts the requests of a connection, because answers have to keep that order.
+/// Who sent a request and where the answer goes. `order` counts the requests of a connection, because answers have to keep that order. A large
+/// request comes in several pieces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Address {
     pub thread: u32,
+    pub piece: u32,
     pub connection: u64,
     pub order: u64,
+}
+
+/// A machine that clients run on. All its connections share one.
+#[derive(Debug, Default)]
+pub struct Host {
+    /// No other one has the same number.
+    id: u64,
+    tag: Tag,
+    /// The tag of its connection that had the last turn.
+    clock: Tag,
+}
+
+impl Host {
+    pub fn new(id: u64) -> Host {
+        Host { id, ..Default::default() }
+    }
 }
 
 /// The two ends of a connection.
 #[derive(Debug, Default)]
 pub struct Peer {
-    pub host: String,
-    pub reached_at: (String, i32),
+    host: Arc<Host>,
+    /// The address of the client, and the one it reached the server at.
+    address: String,
+    reached_at: (String, i32),
+    /// The connection has ended, and nobody waits for answers any more.
+    gone: AtomicBool,
+    tag: Tag,
+}
+
+impl Peer {
+    pub fn new(host: Arc<Host>, address: String, reached_at: (String, i32)) -> Peer {
+        Peer { host, address, reached_at, ..Default::default() }
+    }
+
+    /// Has to come before the event of the same name.
+    pub fn is_gone(&self) {
+        self.gone.store(true, SeqCst);
+    }
 }
 
 #[derive(Debug)]
@@ -140,7 +184,11 @@ struct Asked {
 
 impl Asked {
     fn answer<'a, M: Message<'a>>(self, message: &M) -> Answer {
-        Answer::Bytes(respond(message, self.version, self.correlation).buf)
+        Answer::Bytes(self.bytes(message))
+    }
+
+    fn bytes<'a, M: Message<'a>>(self, message: &M) -> Vec<u8> {
+        respond(message, self.version, self.correlation).buf
     }
 }
 
@@ -152,6 +200,8 @@ impl Call {
 
 pub enum Event {
     Call(Call),
+    /// A connection has ended.
+    Gone(u64),
     /// A journal write is done.
     Written(Kept),
     /// Everything up to this group is in segments. The last one has this number.
@@ -165,12 +215,27 @@ pub enum Event {
 
 pub enum Answer {
     Bytes(Vec<u8>),
+    /// To write it down takes time, so that happens outside too.
+    Later(Box<dyn FnOnce() -> Vec<u8> + Send>),
     Fetched(Box<Fetched>),
     Listed(Box<Listed>),
     /// The producer asked for no answer.
     Nothing,
     /// The connection has to end.
     Close,
+}
+
+impl Answer {
+    /// The bytes to send. None if there is nothing to say.
+    pub fn bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Answer::Bytes(b) => Some(b),
+            Answer::Later(f) => Some(f()),
+            Answer::Fetched(f) => Some(f.bytes()),
+            Answer::Listed(l) => Some(l.encode()),
+            Answer::Nothing | Answer::Close => None,
+        }
+    }
 }
 
 pub struct Reply {
@@ -232,13 +297,16 @@ struct Fence {
 enum Timer {
     Fetch(u64),
     Check,
-    /// A group that everybody has to join, or where a member decides, and which time it is that somebody waits for it.
-    Joining(Arc<str>, u64),
-    Assigning(Arc<str>, u64),
+    /// A group that everybody has to join, or where a member decides.
+    Joining(Arc<str>),
+    Assigning(Arc<str>),
     /// A group and a member that may have fallen silent, or that got an id and may not come back with it.
     Session(Arc<str>, Arc<str>),
     Invited(Arc<str>, Arc<str>),
 }
+
+/// When a timer goes off, and a number of its own. Whoever does not need it any more takes it back, so that none is left behind.
+type At = (i64, u64);
 
 /// The journal, as the core sees it.
 struct Log {
@@ -285,10 +353,18 @@ pub struct Core {
     log: Log,
     /// Answers that wait until the journal has reached an entry. The second number keeps those for the same entry in order.
     held: BTreeMap<(u64, u64), Held>,
-    /// Produce requests that wait because too much is queued.
-    stalled: VecDeque<Call>,
+    /// Calls that wait for their turn: those with records, which also wait while too much is on its way to the disk, and all others.
+    records: Turns,
+    others: Turns,
+    /// The work done in this round, and whether there is more to do at once.
+    spent: u64,
+    busy: bool,
+    /// Partitions with records that are too old, and from where on they are not.
+    old: VecDeque<(u64, i64)>,
     waits: Map<u64, data::Wait>,
-    timers: BTreeMap<(i64, u64), Timer>,
+    /// The fetch that waits, by connection. There is one at most.
+    fetching: Map<u64, u64>,
+    timers: BTreeMap<At, Timer>,
     counter: u64,
     /// The next producer id, and the end of this run of numbers. See `producer_id`.
     ids: (i64, i64),
@@ -327,8 +403,13 @@ impl Core {
                 segment: 0,
             },
             held: BTreeMap::new(),
-            stalled: VecDeque::new(),
+            records: Turns::new(0),
+            others: Turns::new(1),
+            spent: 0,
+            busy: false,
+            old: VecDeque::new(),
             waits: Map::with_hasher(seed),
+            fetching: Map::with_hasher(seed),
             timers: BTreeMap::new(),
             counter: 0,
             ids: (0, 0),
@@ -439,54 +520,110 @@ impl Core {
     pub fn handle(&mut self, now: Now, event: Event, out: &mut Out) {
         self.now = now;
         match event {
-            // Producers wait their turn while too much is on its way to the disk.
-            Event::Call(call)
-                if matches!(call.request.body(), Body::Produce(_))
-                    && (self.log.queued >= self.settings.queue || !self.stalled.is_empty()) =>
-            {
-                self.stalled.push_back(call)
+            Event::Call(call) => {
+                let records = matches!(call.request.body(), Body::Produce(_));
+                let full = self.spent >= self.settings.slice || records && self.log.queued >= self.settings.queue;
+                let turns = if records { &mut self.records } else { &mut self.others };
+                if full || !turns.is_empty() { turns.push(call) } else { self.call(call, out) }
             }
-            Event::Call(call) => self.call(call, out),
-            Event::Written(group) => self.written(group, out),
-            Event::Settled { seq, segment } => {
-                (self.log.settled, self.log.segment) = (seq, segment);
-                self.evict(out);
-            }
-            Event::Expired(starts) => {
-                for (slot, offset) in starts {
-                    if self.part(slot).is_some_and(|p| p.start < offset && offset <= p.durable) {
-                        self.change(&Change::Start { slot, offset });
-                    }
+            Event::Gone(connection) => {
+                // Nobody waits for it any more, but the requests behind it do.
+                if let Some(w) = self.fetching.get(&connection).copied().and_then(|id| self.stop_waiting(id)) {
+                    self.reply(w.call.from, Answer::Nothing, out);
                 }
             }
+            Event::Written(group) => self.written(group, out),
+            Event::Settled { seq, segment } => (self.log.settled, self.log.segment) = (seq, segment),
+            Event::Expired(starts) => self.old.extend(starts),
         }
     }
 
-    /// Ends a round of events: whatever waited for its time happens, and the next writes start.
+    /// Ends a round of events: whatever waited for its time or its turn happens, and the next writes start.
     pub fn finish(&mut self, now: Now, out: &mut Out) {
         self.now = now;
-        while let Some(e) = self.timers.first_entry() {
-            if e.key().0 > now.steady {
-                break;
-            }
-            match e.remove() {
+        let due = |t: &BTreeMap<At, Timer>| t.first_key_value().is_some_and(|t| t.0.0 <= now.steady);
+        // A part of every round belongs to these two, however much came in.
+        let until = self.spent + self.settings.slice.div_ceil(4);
+        while self.spent < until && due(&self.timers) {
+            self.spent += EVENT;
+            match self.timers.pop_first().unwrap().1 {
                 Timer::Fetch(id) => self.end_wait(id, out),
                 Timer::Check => self.check(out),
-                Timer::Joining(group, round) => self.joining_ends(&group, round, out),
-                Timer::Assigning(group, round) => self.assigning_ends(&group, round, out),
+                Timer::Joining(group) => self.joining_ends(&group, out),
+                Timer::Assigning(group) => self.assigning_ends(&group, out),
                 Timer::Session(group, member) => self.session_ends(&group, &member, out),
                 Timer::Invited(group, member) => self.invitation_ends(&group, &member, out),
             }
         }
-        self.launch(out);
-        while self.log.queued < self.settings.queue
-            && let Some(call) = self.stalled.pop_front()
+        let until = self.spent + self.settings.slice.div_ceil(4);
+        while self.spent < until
+            && let Some((slot, offset)) = self.old.pop_front()
         {
-            self.call(call, out);
-            self.launch(out);
+            self.spent += 1;
+            if self.part(slot).is_some_and(|p| p.start < offset && offset <= p.durable) {
+                self.spent += EVENT;
+                self.change(&Change::Start { slot, offset });
+            }
         }
+        self.launch(out);
+        self.take_turns(out);
+        self.evict(out);
         // Mostly this happens after a write. But the last chunk that has a place may end without one, and then no other write can begin.
         self.pass_fences(out);
+        self.busy = due(&self.timers)
+            || !self.old.is_empty()
+            || !self.others.is_empty()
+            || !self.records.is_empty() && self.log.queued < self.settings.queue
+            || self.log.full(&self.settings);
+        self.spent = 0;
+    }
+
+    /// Works on the calls that wait, at least on one. Both kinds get the same share of the time.
+    fn take_turns(&mut self, out: &mut Out) {
+        let mut done = [0; 2];
+        loop {
+            let ready = [!self.records.is_empty() && self.log.queued < self.settings.queue, !self.others.is_empty()];
+            if ready == [false; 2] || self.spent >= self.settings.slice && done != [0; 2] {
+                return;
+            }
+            let records = ready[0] && (!ready[1] || done[0] <= done[1]);
+            let call = if records { self.records.next() } else { self.others.next() }.unwrap();
+            let (before, bytes) = (self.spent, if records { call.request.size() as u64 } else { 0 });
+            self.call(call, out);
+            // A disk takes about as long for these bytes as one step of work.
+            let cost = self.spent - before + bytes / 256;
+            done[!records as usize] += cost;
+            if records {
+                self.records.charge(cost);
+                self.launch(out);
+            } else {
+                self.others.charge(cost);
+            }
+        }
+    }
+
+    /// There is more to do: `finish` wants to run again as soon as the results of this round are out.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Fails if parts of the state do not fit together. For tests.
+    #[doc(hidden)]
+    pub fn audit(&self) {
+        for (id, w) in &self.waits {
+            assert_eq!(self.timers.get(&w.timer), Some(&Timer::Fetch(*id)), "a fetch without its timer");
+            assert_eq!(self.fetching.get(&w.call.from.connection), Some(id), "a fetch that its connection lost");
+            let known = |slot: &u64| self.parts.get(slot).is_none_or(|p| p.waiting.contains(id));
+            assert!(w.slots.iter().all(known), "a partition forgot who waits for it");
+        }
+        assert_eq!(self.fetching.len(), self.waits.len(), "a connection waits for a fetch that is not there");
+        let waiting = self.parts.values().flat_map(|p| &p.waiting);
+        assert!(waiting.into_iter().all(|id| self.waits.contains_key(id)), "a partition is waited for by nobody");
+        let timers = 1 + self.waits.len() + self.audit_groups();
+        assert_eq!(self.timers.len(), timers, "timers that belong to nobody: {:?}", self.timers);
+        let log = &self.log;
+        assert_eq!(log.queued, log.queue.iter().map(|g| g.payload).sum::<usize>(), "the bytes that wait");
+        assert_eq!(log.cached, log.memory.iter().map(|g| g.len as u64).sum::<u64>(), "the bytes in memory");
     }
 
     /// When `finish` has to run again even if nothing happens.
@@ -499,12 +636,15 @@ impl Core {
         self.log.chunk - self.log.segment > self.settings.chunks / 2
     }
 
-    fn timer(&mut self, after: i64, timer: Timer) {
+    fn timer(&mut self, after: i64, timer: Timer) -> At {
         self.counter += 1;
-        self.timers.insert((self.now.steady + after, self.counter), timer);
+        let at = (self.now.steady + after, self.counter);
+        self.timers.insert(at, timer);
+        at
     }
 
     fn call(&mut self, call: Call, out: &mut Out) {
+        self.spent += EVENT + call.request.work() as u64;
         match call.request.body() {
             Body::Produce(r) => self.produce(&call, r, out),
             // What it changes has to fit into a chunk.
@@ -774,7 +914,6 @@ impl Core {
             }
         }
         self.pass_fences(out);
-        self.evict(out);
     }
 
     /// A chunk with everything in it on disk can become a segment.
@@ -791,8 +930,10 @@ impl Core {
 
     /// Lets go of the oldest groups in memory once they are in a segment.
     fn evict(&mut self, out: &mut Out) {
-        while self.log.cached > self.settings.cache && self.log.first <= self.log.settled {
+        let mut parts = 0;
+        while self.log.full(&self.settings) && parts < 4 * self.settings.slice {
             let Some(group) = self.log.memory.pop_front() else { return };
+            parts += 1 + group.parts.len() as u64;
             for (e, ..) in group.parts.iter().filter(|p| p.0.kind == BATCH) {
                 if let Some(p) = self.parts.get_mut(&e.slot)
                     && p.recent.front().is_some_and(|s| s.group == self.log.first)
@@ -840,6 +981,11 @@ impl Core {
 }
 
 impl Log {
+    /// More groups stay in memory than should, and some of them may go.
+    fn full(&self, settings: &Settings) -> bool {
+        self.cached > settings.cache && self.first <= self.settled && !self.memory.is_empty()
+    }
+
     /// Turns to a chunk, if it is not the one that was written to last. All lanes of a new one are empty.
     fn open(&mut self, chunk: u64) {
         if self.open != chunk {

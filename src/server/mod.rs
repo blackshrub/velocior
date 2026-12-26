@@ -5,22 +5,24 @@
 pub mod disk;
 pub mod files;
 mod net;
+pub mod talk;
 
 use crate::{
     archive::{Archive, Settle},
-    core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings},
+    core::{Answer, Clean, Core, Event, Host, Now, Out, Reply, Settings},
     journal::{Cursor, Job},
 };
 use disk::{Disk, Queue};
 use files::Files;
 use std::{
+    collections::HashMap,
     fs, io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{
-            AtomicI64, AtomicUsize,
+            AtomicBool, AtomicI64, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
     },
@@ -52,6 +54,9 @@ pub struct Shared {
     clock: Instant,
     /// When the first network thread wakes up to let time pass in the core.
     alarm: AtomicI64,
+    /// The core has more to do right now.
+    busy: AtomicBool,
+    hosts: Mutex<Hosts>,
     /// Bytes of requests that are not answered yet.
     load: AtomicUsize,
     memory: usize,
@@ -63,10 +68,41 @@ const READERS: usize = 4;
 /// Files in a chunk, if writes only copy. As many threads can then write at the same time.
 const LANES: usize = 4;
 
-/// Rounds in a row that a thread works for others before it looks after its own sockets again.
+/// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
+const ROUND_TIME: Duration = Duration::from_millis(2);
+
+/// The machines that clients run on, each once for all threads.
+#[derive(Default)]
+struct Hosts {
+    all: HashMap<IpAddr, Weak<Host>>,
+    count: u64,
+    /// Those without a connection go when there are twice as many as after the last time.
+    sweep: usize,
+}
 
 impl Shared {
+    /// Everybody behind one address shares one place in the order of who comes next. A home or a company gets a whole network of IPv6
+    /// addresses, so there it is the network that counts.
+    fn host(&self, address: IpAddr) -> Arc<Host> {
+        let key = match address.to_canonical() {
+            IpAddr::V6(a) => IpAddr::V6((u128::from(a) >> 64 << 64).into()),
+            v4 => v4,
+        };
+        let mut hosts = self.hosts.lock().unwrap();
+        if let Some(h) = hosts.all.get(&key).and_then(Weak::upgrade) {
+            return h;
+        }
+        if hosts.all.len() >= hosts.sweep {
+            hosts.all.retain(|_, h| h.strong_count() > 0);
+            hosts.sweep = 1024.max(2 * hosts.all.len());
+        }
+        hosts.count += 1;
+        let host = Arc::new(Host::new(hosts.count));
+        hosts.all.insert(key, Arc::downgrade(&host));
+        host
+    }
+
     fn now(&self) -> Now {
         let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
         Now { wall, steady: self.clock.elapsed().as_millis() as i64 }
@@ -85,10 +121,15 @@ impl Shared {
         if !events.is_empty() {
             self.inbox.lock().unwrap().append(events);
         }
-        for _ in 0..ROUNDS {
+        let begin = self.clock.elapsed();
+        for round in 0..ROUNDS {
+            if round > 0 && self.clock.elapsed() - begin > ROUND_TIME {
+                return true;
+            }
             // Taken: whoever has it looks into the inbox once more after giving it back, so nothing is left behind.
             let core = self.core.try_lock();
             let free = core.is_ok();
+            let mut busy = false;
             if let Ok(mut core) = core {
                 let todo = std::mem::take(&mut *self.inbox.lock().unwrap());
                 let mut out = Out::default();
@@ -97,6 +138,8 @@ impl Shared {
                 }
                 core.finish(self.now(), &mut out);
                 let deadline = core.deadline().unwrap_or(i64::MAX);
+                busy = core.busy();
+                self.busy.store(busy, SeqCst);
                 self.disk.hurry.store(core.filling(), Relaxed);
                 drop(core);
                 self.deliver(out, me, mine, job.as_deref_mut());
@@ -116,7 +159,7 @@ impl Shared {
                 } else {
                     self.later.push(job);
                 }
-            } else if !free || self.inbox.lock().unwrap().is_empty() {
+            } else if !free || !busy && self.inbox.lock().unwrap().is_empty() {
                 return false;
             }
         }
@@ -315,6 +358,8 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         disk,
         clock: Instant::now() - Duration::from_millis(1),
         alarm: AtomicI64::new(i64::MAX),
+        busy: AtomicBool::new(false),
+        hosts: Mutex::default(),
         load: AtomicUsize::new(0),
         memory,
     });

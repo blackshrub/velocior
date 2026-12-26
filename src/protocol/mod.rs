@@ -2,6 +2,7 @@
 pub mod batch;
 pub mod error;
 pub mod messages;
+pub mod pieces;
 pub mod request;
 pub mod wire;
 

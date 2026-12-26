@@ -1,10 +1,12 @@
 //! The server as it is, but its threads take turns, time passes when the test says so, and the disk is one in memory.
+//!
+//! Clients talk over connections, as they do with the real one. Whoever sends requests one after the other uses the same one for all.
 use crate::{
     files::{self, End, Model},
     turns::Turns,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     ops::Range,
     path::Path,
@@ -14,7 +16,7 @@ use std::{
 use stream_engine::{
     archive::{Archive, Settle},
     buf::Buf,
-    core::{Address, Answer, Call, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
+    core::{Answer, Clean, Core, Event, Host, Now, Out, Peer, Reply, Settings},
     hash::Random,
     journal::{Job, Kept},
     protocol::{
@@ -24,6 +26,7 @@ use stream_engine::{
     server::{
         self,
         disk::{Disk, Flusher},
+        talk::Talk,
     },
 };
 
@@ -48,8 +51,29 @@ enum Done {
     Flushed(Flusher, bool, io::Result<()>),
 }
 
+/// The machines that clients run on.
+pub const HONEST: usize = 0;
+pub const HOSTILE: usize = 1;
+
+/// One connection.
+struct Line {
+    talk: Talk,
+    /// The numbers of the requests on it: those that wait for an answer, and those that the server has not looked at.
+    started: VecDeque<u64>,
+    behind: VecDeque<(u64, Request)>,
+    /// It ends with its last answer.
+    once: bool,
+    /// The client is gone.
+    gone: bool,
+}
+
 struct Server {
     core: Core,
+    /// Events that the core has not seen yet.
+    inbox: Vec<Event>,
+    lines: BTreeMap<u64, Line>,
+    /// Connections whose client has not taken the last answer.
+    slow: BTreeSet<u64>,
     disk: Arc<Disk>,
     archive: Arc<Archive>,
     flusher: Option<Flusher>,
@@ -67,19 +91,23 @@ pub struct World {
     pub durable: bool,
     /// Answers that arrived at the clients: the number of the request, and the bytes.
     pub answers: Vec<(u64, Answer)>,
+    /// When the server gave each of its answers. Its clients may hear them much later.
+    pub given: BTreeMap<u64, i64>,
     /// How often everything that was written up to some point went to the disk: counts begun and ended flushes.
     pub flushes: (u64, u64),
     /// So much time has passed that the next flush is certain.
     late: bool,
     pub starts: u64,
     turns: Arc<Turns>,
-    /// How often each role has its turn.
-    speeds: [u64; 6],
+    /// How often each role has its turn, and at the end the core.
+    speeds: [u64; 7],
     settings: Settings,
     server: Option<Server>,
     done: Arc<Mutex<Vec<(u64, Done)>>>,
     number: u64,
-    peer: Arc<Peer>,
+    hosts: [Arc<Host>; 2],
+    /// Requests with more entries than this are cut.
+    pub piece: usize,
 }
 
 impl World {
@@ -90,7 +118,7 @@ impl World {
         let limit = 1 << (12 + random.below(20));
         let model = Model::new(random.draw(), turns.clone(), random.below(3) > 0, limit);
         // In some runs one kind of thread is much slower than the others.
-        let mut speeds = [1; 6];
+        let mut speeds = [1; 7];
         speeds.iter_mut().for_each(|s| *s = [1, 10, 100][random.below(3) as usize]);
         let chunk = [64, 128, 256, 512][random.below(4) as usize] << 10;
         let settings = Settings {
@@ -106,14 +134,17 @@ impl World {
             partitions: 1 + random.below(3) as u32,
             most_partitions: 1000,
             check: [50, 500, 5000][random.below(3) as usize],
+            slice: [1, 30, 1000, 4000][random.below(4) as usize],
             ..Default::default()
         };
+        let piece = [1, 3, 50, 1000][random.below(4) as usize];
         World {
             random,
             model,
             now: Now { wall: 1_700_000_000_000, steady: 1 },
             durable,
             answers: Vec::new(),
+            given: BTreeMap::new(),
             flushes: (0, 0),
             late: false,
             starts: 0,
@@ -123,7 +154,8 @@ impl World {
             server: None,
             done: Arc::default(),
             number: 0,
-            peer: Arc::default(),
+            hosts: [1, 2].map(|id| Arc::new(Host::new(id))),
+            piece,
         }
     }
 
@@ -166,6 +198,9 @@ impl World {
                     core.ready(self.now);
                     self.server = Some(Server {
                         core,
+                        inbox: Vec::new(),
+                        lines: BTreeMap::new(),
+                        slow: BTreeSet::new(),
                         disk,
                         archive: Arc::new(archive),
                         flusher: Some(Flusher::default()),
@@ -194,38 +229,116 @@ impl World {
         self.model.end_after(calls, end);
     }
 
-    /// Sends a request. The answer comes later, with the number that is returned.
+    /// Sends a request on a connection of its own. The answer comes later, with the number that is returned.
     pub fn send<'a, M: Message<'a>>(&mut self, message: &M, version: i16) -> u64 {
+        let line = self.connect(HONEST);
+        if let Some(l) = self.line(line) {
+            l.once = true;
+        }
+        self.send_on(line, message, version)
+    }
+
+    pub fn send_on<'a, M: Message<'a>>(&mut self, line: u64, message: &M, version: i16) -> u64 {
         let bytes = ask(message, version, 7, "test");
-        self.hand(vec![read(&bytes[4..]).expect("the server cannot read a request")]).start
+        self.hand(line, vec![read(&bytes[4..]).expect("the server cannot read a request")]).start
+    }
+
+    fn line(&mut self, id: u64) -> Option<&mut Line> {
+        self.server.as_mut()?.lines.get_mut(&id)
+    }
+
+    /// Opens a connection. It lasts until one of its ends goes.
+    pub fn connect(&mut self, host: usize) -> u64 {
+        self.number += 1;
+        let peer = Peer::new(self.hosts[host].clone(), "/test".into(), Default::default());
+        let talk = Talk::new(0, self.number, Arc::new(peer), self.piece);
+        let line = Line { talk, started: VecDeque::new(), behind: VecDeque::new(), once: false, gone: false };
+        if let Some(s) = &mut self.server {
+            s.lines.insert(self.number, line);
+        }
+        self.number
     }
 
     /// Sends requests that arrive at the same moment. Returns their numbers.
-    pub fn hand(&mut self, requests: Vec<Request>) -> Range<u64> {
+    pub fn hand(&mut self, line: u64, requests: Vec<Request>) -> Range<u64> {
         let first = self.number + 1;
         self.number += requests.len() as u64;
-        let from = |order| Address { thread: 0, connection: 1, order };
-        let call = |(n, request)| Event::Call(Call { from: from(n), peer: self.peer.clone(), request });
-        let events = (first..).zip(requests).map(call).collect();
-        self.round(events);
+        if let Some(l) = self.line(line) {
+            l.behind.extend((first..).zip(requests));
+            self.go_on(line);
+            // Mostly the core looks at once, and sometimes it has something else to do.
+            if self.random.below(4) > 0 {
+                self.round();
+            }
+        }
         first..self.number + 1
     }
 
-    /// Hands events to the core, like a thread of the server.
-    fn round(&mut self, events: Vec<Event>) {
+    /// The client is gone, and hears nothing any more. What it asked for is still done.
+    pub fn hang_up(&mut self, line: u64) {
+        let Some(s) = &mut self.server else { return };
+        let Some(l) = s.lines.get_mut(&line) else { return };
+        l.gone = true;
+        l.talk.hang_up(&mut s.inbox);
+        s.slow.remove(&line);
+        self.go_on(line);
+    }
+
+    /// Starts the requests on a connection that do not have to wait any more.
+    fn go_on(&mut self, id: u64) {
+        let Some(s) = &mut self.server else { return };
+        let Some(l) = s.lines.get_mut(&id) else { return };
+        let quiet = !s.slow.contains(&id);
+        l.talk.go_on(quiet, &mut s.inbox);
+        while !l.talk.waits()
+            && let Some((number, request)) = l.behind.pop_front()
+        {
+            l.started.push_back(number);
+            l.talk.ask(request, quiet, &mut s.inbox);
+        }
+        if (l.once || l.gone) && l.started.is_empty() {
+            s.lines.remove(&id);
+        }
+    }
+
+    /// The server has an answer.
+    fn arrive(&mut self, reply: Reply) {
+        let s = self.server.as_mut().unwrap();
+        let id = reply.to.connection;
+        let l = s.lines.get_mut(&id).expect("an answer for a connection that is not there");
+        l.talk.answer(reply.to, reply.answer);
+        while let Some((_, answer)) = l.talk.next_answer() {
+            let number = l.started.pop_front().unwrap();
+            if !l.gone {
+                self.answers.push((number, answer));
+                self.given.insert(number, self.now.steady);
+                if self.random.below(8) == 0 {
+                    s.slow.insert(id);
+                }
+            }
+        }
+        self.go_on(id);
+    }
+
+    /// Hands everything that came in to the core, like a thread of the server.
+    fn round(&mut self) {
+        // Everybody else waits for as long as one of these takes.
+        const MOST: Duration = Duration::from_millis(150);
         let Some(server) = &mut self.server else { return };
         let mut out = Out::default();
-        for e in events {
+        for e in std::mem::take(&mut server.inbox) {
             let what = if let Event::Call(c) = &e { (c.request.key, c.request.len()) } else { (-1, 0) };
             let begin = worked();
             server.core.handle(self.now, e, &mut out);
             let time = worked() - begin;
-            // Everybody else waits for as long as this takes.
-            assert!(time < Duration::from_millis(200), "a request {what:?} (kind and size) took {time:?}");
+            assert!(time < MOST, "a request {what:?} (kind and size) took {time:?}");
         }
         let begin = worked();
         server.core.finish(self.now, &mut out);
-        assert!(worked() - begin < Duration::from_millis(200), "the end of a round took {:?}", worked() - begin);
+        assert!(worked() - begin < MOST, "the end of a round took {:?}", worked() - begin);
+        if self.random.below(50) == 0 {
+            server.core.audit();
+        }
         self.deliver(out);
     }
 
@@ -236,7 +349,7 @@ impl World {
         server.settles.extend(out.settle);
         server.cleans.extend(out.clean);
         server.cold.extend(out.cold);
-        self.answers.extend(out.replies.into_iter().map(|r| (r.to.order, r.answer)));
+        out.replies.into_iter().for_each(|r| self.arrive(r));
         self.begin();
     }
 
@@ -304,14 +417,31 @@ impl World {
         }
     }
 
-    /// One of the threads goes on until its next call to the disk. False if all have nothing to do.
+    /// One of the threads goes on until its next call to the disk, or the core goes on. False if all have nothing to do.
     pub fn turn(&mut self) -> bool {
         let waiting = self.turns.waiting();
-        if waiting.is_empty() {
+        let speed = |n: &u64| self.server.as_ref().map_or(1, |s| self.speeds[s.tasks[n] as usize]);
+        let threads = waiting.iter().map(speed).sum();
+        let (core, slow) = self.server.as_ref().map_or((0, 0), |s| {
+            let ready = s.core.busy() || !s.inbox.is_empty();
+            (if ready { self.speeds[6] } else { 0 }, s.slow.len() as u64)
+        });
+        if threads + core + slow == 0 {
             return false;
         }
-        let speed = |n: &u64| self.server.as_ref().map_or(1, |s| self.speeds[s.tasks[n] as usize]);
-        let mut left = self.random.below(waiting.iter().map(speed).sum());
+        let mut left = self.random.below(threads + core + slow);
+        if left >= threads + core {
+            // A client takes the answers that wait for it.
+            let s = self.server.as_mut().unwrap();
+            let line = *s.slow.iter().nth((left - threads - core) as usize).unwrap();
+            s.slow.remove(&line);
+            self.go_on(line);
+            return true;
+        }
+        if left >= threads {
+            self.round();
+            return true;
+        }
         let next = waiting.iter().find(|n| {
             let s = speed(n);
             let found = left < s;
@@ -354,7 +484,7 @@ impl World {
                 Event::Expired(starts)
             }
             Done::Cleaned(Err(e)) => panic!("old segments cannot be removed: {e}"),
-            Done::Read(reply, Ok(())) => return self.answers.push((reply.to.order, reply.answer)),
+            Done::Read(reply, Ok(())) => return self.arrive(reply),
             Done::Read(_, Err(e)) => panic!("old records cannot be read: {e}"),
             Done::Made(Ok(_)) => return self.begin(),
             Done::Made(Err(e)) if full(&e) => return,
@@ -370,7 +500,8 @@ impl World {
                 return;
             }
         };
-        self.round(vec![event]);
+        s.inbox.push(event);
+        self.round();
     }
 
     /// The server has ended. Whatever its threads were doing at that moment may still have an effect.
@@ -406,7 +537,7 @@ impl World {
         self.late |= time > 10_000;
         crate::CLOCK.store(self.now.steady, std::sync::atomic::Ordering::Relaxed);
         if self.server.as_ref().and_then(|s| s.core.deadline()).is_some_and(|d| d <= self.now.steady) {
-            self.round(Vec::new());
+            self.round();
         }
     }
 
@@ -431,7 +562,7 @@ impl World {
             c.cache,
             c.queue,
             c.check
-        )
+        ) + &format!(", slice {}, pieces of {}", c.slice, self.piece)
     }
 
     /// Gives threads another try that stopped because the disk was full.

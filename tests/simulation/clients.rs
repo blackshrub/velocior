@@ -2,17 +2,14 @@
 //!
 //! What a client heard is a fact, and facts are numbered. After a power cut all of them still have to hold, if a record is on disk before it is
 //! confirmed. If not, those hold that were known before the last flush began, and what is left is an earlier state without holes.
-use crate::world::World;
+use crate::world::{HONEST, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use stream_engine::{
-    core::Answer,
-    protocol::{
-        batch::{self, Batch},
-        error::Error,
-        messages::*,
-        request::hear,
-        wire::{Message, Records, Uuid},
-    },
+use stream_engine::protocol::{
+    batch::{self, Batch},
+    error::Error,
+    messages::*,
+    request::hear,
+    wire::{Message, Records, Uuid},
 };
 
 /// What a client sent: enough to recognize it, and to say when it may go.
@@ -77,6 +74,8 @@ struct Producer {
     topic: Uuid,
     part: i32,
     id: Option<i64>,
+    /// Its connection. Batches with numbers only stay in order if they come on one.
+    line: Option<u64>,
     asked: Option<u64>,
     sequence: i32,
     flights: VecDeque<Flight>,
@@ -343,7 +342,7 @@ impl Clients {
         if self.producers.len() < 3 {
             let Some(topic) = self.any_topic(w) else { return };
             let part = w.random.below(self.topics[&topic].parts.len() as u64) as i32;
-            let p = Producer { topic, part, id: None, asked: None, sequence: 0, flights: VecDeque::new() };
+            let p = Producer { topic, part, id: None, line: None, asked: None, sequence: 0, flights: VecDeque::new() };
             self.producers.push(p);
         }
         let i = w.random.below(self.producers.len() as u64) as usize;
@@ -355,11 +354,12 @@ impl Clients {
             }
             return;
         }
+        let line = *self.producers[i].line.get_or_insert_with(|| w.connect(HONEST));
         let Some(id) = self.producers[i].id else {
             if self.producers[i].asked.is_none() {
                 let version = version::<InitProducerIdRequest>(w, 0);
                 let r = InitProducerIdRequest { transactional_id: None, ..Default::default() };
-                let number = w.send(&r, version);
+                let number = w.send_on(line, &r, version);
                 self.producers[i].asked = Some(number);
                 self.asked.insert(number, (version, Asked::Id(i)));
             }
@@ -392,7 +392,7 @@ impl Clients {
         };
         let batch = f.batch;
         trace!("batch {batch} goes to {:?} {}, producer {id}, {:?}", p.topic, p.part, Batch::read(&f.bytes).unwrap());
-        let number = w.send(&r, 13);
+        let number = w.send_on(line, &r, 13);
         self.producers[i].flights[flight].request = Some(number);
         self.asked.insert(number, (13, Asked::Again(i, batch)));
     }
@@ -486,12 +486,7 @@ impl Clients {
         for (number, answer) in mine {
             // One of the answers before may have made this one meaningless.
             let Some((version, asked)) = self.asked.remove(&number) else { continue };
-            let bytes = match answer {
-                Answer::Bytes(b) => b,
-                Answer::Fetched(f) => f.bytes(),
-                Answer::Listed(l) => l.encode(),
-                Answer::Nothing | Answer::Close => panic!("the server closed a connection"),
-            };
+            let bytes = answer.bytes().expect("the server closed a connection");
             self.answer(w, number, version, asked, &bytes);
         }
         if w.durable {
@@ -668,7 +663,7 @@ impl Clients {
 
     /// Lets the server finish what it has to do. Every request has to get its answer.
     pub fn settle(&mut self, w: &mut World) {
-        for _ in 0..200_000 {
+        for _ in 0..1_000_000 {
             if !w.turn() {
                 if self.asked.is_empty() {
                     return;
@@ -725,7 +720,7 @@ impl Clients {
             }
         }
         for p in &mut self.producers {
-            p.asked = None;
+            (p.asked, p.line) = (None, None);
             p.flights.iter_mut().for_each(|f| f.request = None);
         }
         self.flush = (w.flushes.0, 0);
@@ -863,12 +858,7 @@ impl Clients {
     pub fn wait(&mut self, w: &mut World, number: u64) -> Option<Vec<u8>> {
         for _ in 0..1_000_000 {
             if let Some(i) = w.answers.iter().position(|a| a.0 == number) {
-                return Some(match w.answers.remove(i).1 {
-                    Answer::Bytes(b) => b,
-                    Answer::Fetched(f) => f.bytes(),
-                    Answer::Listed(l) => l.encode(),
-                    _ => panic!("the server closed a connection"),
-                });
+                return Some(w.answers.remove(i).1.bytes().expect("the server closed a connection"));
             }
             if !w.runs() {
                 return None;

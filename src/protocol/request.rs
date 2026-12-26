@@ -1,5 +1,5 @@
 //! From the bytes of one request to a message the core can work with, and the header of a response.
-use super::{batch::Batch, error::Error, messages::*, wire::*};
+use super::{batch::Batch, error::Error, messages::*, pieces, wire::*};
 use crate::buf::{Buf, Bytes};
 use std::sync::Arc;
 
@@ -69,6 +69,9 @@ pub struct Request {
     pub batches: Vec<Result<Batch, Error>>,
     frame: Frame,
     size: usize,
+    work: usize,
+    /// For a piece of a larger request: how far it goes on with the piece before. See `pieces`.
+    pub goes_on: u8,
 }
 
 /// The largest request that brings no records. Naming 200,000 partitions takes a third of that.
@@ -118,7 +121,8 @@ impl Request {
             _ => Vec::new(),
         };
         let size = frame.len() + r.taken + size_of_val(&batches[..]);
-        Ok(Request { key, version, correlation, client, body, batches, frame, size })
+        let work = pieces::work(&body, r.entries());
+        Ok(Request { key, version, correlation, client, body, batches, frame, size, work, goes_on: 0 })
     }
 
     pub fn body(&self) -> &Body<'_> {
@@ -134,6 +138,37 @@ impl Request {
     /// The memory it takes, with everything that was made of its bytes.
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    /// Whether it can start before others of its kind that came first are answered. The answer is never longer than the request.
+    pub fn overlaps(&self) -> bool {
+        matches!(self.key, ProduceRequest::KEY | OffsetCommitRequest::KEY | HeartbeatRequest::KEY)
+    }
+
+    /// How much work it is, in steps of about a quarter of a microsecond.
+    pub fn work(&self) -> usize {
+        self.work
+    }
+
+    /// Cuts a request that is more work than `most` into several.
+    pub fn pieces(self, most: usize) -> Vec<Request> {
+        if self.work <= most {
+            return vec![self];
+        }
+        let Request { key, version, correlation, client, body, batches, frame, size, work, .. } = self;
+        let mut batches = batches.into_iter();
+        let bodies = pieces::cut(body, most);
+        let all = bodies.len();
+        let one = |(goes_on, body)| {
+            let count = match &body {
+                Body::Produce(p) => p.topic_data.iter().map(|t| t.partition_data.len()).sum(),
+                _ => 0,
+            };
+            let (batches, work) = (batches.by_ref().take(count).collect(), if all > 1 { work.min(most) } else { work });
+            let (frame, size) = (frame.clone(), size / all);
+            Request { key, version, correlation, client, body, batches, frame, size, work, goes_on }
+        };
+        bodies.into_iter().map(one).collect()
     }
 
     pub fn client(&self) -> &str {

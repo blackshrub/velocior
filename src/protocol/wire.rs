@@ -82,6 +82,11 @@ impl<'a> Reader<'a> {
         self.left.len()
     }
 
+    /// How many entries all lists had until now. Only for bytes from outside.
+    pub fn entries(&self) -> usize {
+        ENTRIES - self.entries
+    }
+
     pub fn take(&mut self, n: usize) -> Read<&'a [u8]> {
         let (a, b) = self.left.split_at_checked(n).ok_or(Malformed)?;
         self.left = b;

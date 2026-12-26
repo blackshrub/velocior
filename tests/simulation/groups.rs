@@ -7,13 +7,10 @@ use crate::{
     world::World,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use stream_engine::{
-    core::Answer,
-    protocol::{
-        error::Error,
-        messages::*,
-        wire::{Reader, Uuid, Writer},
-    },
+use stream_engine::protocol::{
+    error::Error,
+    messages::*,
+    wire::{Reader, Uuid, Writer},
 };
 
 /// An offset may be forgotten after seven days without use.
@@ -54,6 +51,13 @@ struct Member {
     part: Vec<(String, i32)>,
 }
 
+/// When a member asked for something, and in which round it was then.
+#[derive(Clone, Copy)]
+struct When {
+    sent: i64,
+    round: u64,
+}
+
 /// One generation of a group.
 struct Round {
     number: u64,
@@ -67,6 +71,8 @@ struct Round {
     /// After which start of the server the last plan was made, and after which somebody heard last that this generation has begun.
     planned: u64,
     begun: u64,
+    /// When the server first told somebody of it, since its last start.
+    since: i64,
     /// Somebody got a part, so it is certain.
     fact: Option<u64>,
 }
@@ -77,8 +83,27 @@ struct Stored {
     offset: i64,
     note: String,
     time: i64,
-    /// Once it is certain that the server took it.
+    /// What was known when it was sent, and how often the server had started.
+    facts: u64,
+    life: u64,
     fact: Option<u64>,
+}
+
+impl Stored {
+    fn new(serial: u64, offset: i64, note: String) -> Stored {
+        Stored { serial, offset, note, time: 0, facts: 0, life: 0, fact: None }
+    }
+
+    /// Whether this is certain, if everything up to a fact is.
+    fn is_sure(&self, sure: u64) -> bool {
+        self.fact.is_some_and(|f| f <= sure)
+    }
+
+    /// Whether another one has taken its place for certain. Of two that were on their way at the same time either can be the last one.
+    fn replaced(&self, all: &[Stored], sure: u64) -> bool {
+        let before = |s: &Stored| self.fact.is_some_and(|f| f <= s.facts) || self.life < s.life;
+        all.iter().any(|s| s.serial != self.serial && s.is_sure(sure) && before(s))
+    }
 }
 
 type Place = (u64, Uuid, i32);
@@ -89,9 +114,9 @@ type Values = BTreeMap<(Uuid, i32), Vec<(i64, String)>>;
 enum Asked {
     Join(u64),
     Sync(u64, i64),
-    Heartbeat(u64, i64),
+    Heartbeat(u64, When),
     /// The third says whether it has to be refused.
-    Commit(Option<u64>, i64, bool, Vec<(Place, u64)>),
+    Commit(Option<(u64, When)>, bool, Vec<(Place, u64)>),
     Leave,
     Offsets(u64, Values),
     Delete(Vec<(Place, u64)>),
@@ -112,6 +137,8 @@ pub struct Groups {
     deleted: BTreeSet<u64>,
     /// Offsets that are gone, and that may only be if the records at them are too.
     suspects: Vec<(Place, i64)>,
+    /// Commits that named a topic and not its id: group, topic, partition, offset and note.
+    by_name: BTreeSet<(u64, String, i32, i64, String)>,
     count: u64,
     pub commits: u64,
 }
@@ -158,11 +185,8 @@ fn decode(bytes: &[u8]) -> Vec<(String, i32)> {
 
 impl Member {
     /// Whether the server has a reason not to know it any more.
-    fn excused(&self, sent: i64) -> bool {
-        self.doubt
-            || self.replaced
-            || self.kept.is_none()
-            || sent - self.seen >= self.session.min(self.rebalance) as i64
+    fn excused(&self, now: i64) -> bool {
+        self.doubt || self.replaced || self.kept.is_none() || now - self.seen >= self.session.min(self.rebalance) as i64
     }
 }
 
@@ -178,6 +202,7 @@ impl Groups {
             lost: None,
             deleted: BTreeSet::new(),
             suspects: Vec::new(),
+            by_name: BTreeSet::new(),
             count: 0,
             commits: 0,
         }
@@ -202,7 +227,7 @@ impl Groups {
     pub fn act(&mut self, w: &mut World, c: &mut Clients) {
         match w.random.below(100) {
             0..12 if self.members.len() < 12 => self.come(w, c),
-            12..14 => self.delete(w),
+            12..14 => self.delete(w, c),
             14..17 => self.commit_from_outside(w, c),
             17..24 => {
                 let group = w.random.below(GROUPS);
@@ -356,7 +381,7 @@ impl Groups {
         };
         let v = version::<HeartbeatRequest>(w, if m.instance.is_some() { 3 } else { 0 });
         let number = w.send(&r, v);
-        self.asked.insert(number, (v, Asked::Heartbeat(m.number, w.now.steady)));
+        self.asked.insert(number, (v, Asked::Heartbeat(m.number, When { sent: w.now.steady, round: m.round })));
         number
     }
 
@@ -408,8 +433,7 @@ impl Groups {
             let serial = self.next();
             let place = (group, id, *part);
             list.push((topic.clone(), id, *part, offset, format!("n{serial}")));
-            let one = Stored { serial, offset, note: format!("n{serial}"), time: w.now.wall, fact: None };
-            self.offsets.entry(place).or_default().push(one);
+            self.sent(w, c, place, Stored::new(serial, offset, format!("n{serial}")));
             stored.push((place, serial));
         }
         if list.is_empty() {
@@ -437,7 +461,16 @@ impl Groups {
         };
         let number = w.send(&r, v);
         trace!("commit {:?} for group {group} by {who:?}, request {number}", list);
-        self.asked.insert(number, (v, Asked::Commit(who.map(|w| w.0), w.now.steady, refused, stored)));
+        if v < 10 {
+            // If somebody deletes the topic now and makes a new one with this name, it may be the new one that gets the offset.
+            let one = |(name, _, part, offset, note)| (group, name, part, offset, note);
+            self.by_name.extend(list.into_iter().map(one));
+        }
+        let who = who.map(|m| {
+            let round = self.at(m.0).map_or(0, |i| self.members[i].round);
+            (m.0, When { sent: w.now.steady, round })
+        });
+        self.asked.insert(number, (v, Asked::Commit(who, refused, stored)));
     }
 
     /// Asks for the offsets of a group: those of all topics that are there, by name, by id, or simply for everything it has.
@@ -480,9 +513,9 @@ impl Groups {
     fn values(&self, c: &Clients, place: Place, sure: u64, now: i64) -> Vec<(i64, String)> {
         let none = Vec::new();
         let all = self.offsets.get(&place).unwrap_or(&none);
-        let from = all.iter().rposition(|s| s.fact.is_some_and(|f| f <= sure));
-        let mut values: Vec<_> = all[from.unwrap_or(0)..].iter().map(|s| (s.offset, s.note.clone())).collect();
-        if from.is_none() {
+        let left = all.iter().filter(|s| !s.replaced(all, sure));
+        let mut values: Vec<_> = left.map(|s| (s.offset, s.note.clone())).collect();
+        if !all.iter().any(|s| s.is_sure(sure)) {
             // A group that reads a topic begins with the first record of every partition that is new.
             let (asked, time) = c.topics[&place.1].asked[place.2 as usize];
             let fresh = |s: &Stored| s.offset >= 0 && time - s.time < FORGET;
@@ -502,20 +535,33 @@ impl Groups {
     }
 
     /// Somebody wants to delete a group with all its offsets.
-    fn delete(&mut self, w: &mut World) {
+    fn delete(&mut self, w: &mut World, c: &Clients) {
         let group = w.random.below(GROUPS);
         let v = version::<DeleteGroupsRequest>(w, 0);
         let mut list = Vec::new();
         for place in self.places(group) {
             let serial = self.next();
-            let one = Stored { serial, offset: -1, note: String::new(), time: w.now.wall, fact: None };
-            self.offsets.get_mut(&place).unwrap().push(one);
+            self.sent(w, c, place, Stored::new(serial, -1, String::new()));
             list.push((place, serial));
         }
         self.deleted.insert(group);
         let number = w.send(&DeleteGroupsRequest { groups_names: vec![&name(group)] }, v);
         trace!("somebody deletes group {group}, request {number}");
         self.asked.insert(number, (v, Asked::Delete(list)));
+    }
+
+    /// Notes what was sent. Whoever asks for the offsets right now may see it, if its question takes longer to get there.
+    fn sent(&mut self, w: &World, c: &Clients, place: Place, mut one: Stored) {
+        (one.time, one.facts, one.life) = (w.now.wall, c.facts(), w.starts);
+        for (_, asked) in self.asked.values_mut() {
+            if let Asked::Offsets(group, values) = asked
+                && *group == place.0
+                && let Some(allowed) = values.get_mut(&(place.1, place.2))
+            {
+                allowed.push((one.offset, one.note.clone()));
+            }
+        }
+        self.offsets.entry(place).or_default().push(one);
     }
 
     fn places(&self, group: u64) -> Vec<Place> {
@@ -531,8 +577,9 @@ impl Groups {
         for (number, answer) in mine {
             // One of the answers before may have made this one meaningless.
             let Some((v, asked)) = self.asked.remove(&number) else { continue };
-            let Answer::Bytes(bytes) = answer else { panic!("the server closed a connection") };
-            self.answer(w, c, v, asked, &bytes);
+            let bytes = answer.bytes().expect("the server closed a connection");
+            let given = w.given[&number];
+            self.answer(w, c, v, asked, given, &bytes);
         }
         for (place, offset) in std::mem::take(&mut self.suspects) {
             if c.topics.get(&place.1).is_some_and(|t| !t.ending) {
@@ -542,13 +589,13 @@ impl Groups {
         }
     }
 
-    fn answer(&mut self, w: &mut World, c: &mut Clients, v: i16, asked: Asked, bytes: &[u8]) {
+    fn answer(&mut self, w: &mut World, c: &mut Clients, v: i16, asked: Asked, given: i64, bytes: &[u8]) {
         match asked {
             Asked::Join(number) => {
                 let r: JoinGroupResponse = read(bytes, v);
                 let i = self.at(number).unwrap();
                 self.members[i].waits = None;
-                self.joined(w, c, i, &r);
+                self.joined(w, c, i, given, &r);
             }
             Asked::Sync(number, sent) => {
                 let r: SyncGroupResponse = read(bytes, v);
@@ -556,18 +603,18 @@ impl Groups {
                 self.members[i].waits = None;
                 self.synced(w, c, i, sent, &r);
             }
-            Asked::Heartbeat(number, sent) => {
+            Asked::Heartbeat(number, when) => {
                 let r: HeartbeatResponse = read(bytes, v);
                 if let Some(i) = self.at(number) {
                     let m = &mut self.members[i];
                     if r.error_code == 0 && m.state == State::Stable {
                         // Only this says that nobody has begun a new round.
-                        m.seen = m.seen.max(sent);
+                        m.seen = m.seen.max(when.sent);
                     }
-                    self.told(i, r.error_code, sent);
+                    self.told(i, r.error_code, when, w.now.steady);
                 }
             }
-            Asked::Commit(who, sent, refused, list) => self.committed(c, who, sent, refused, list, &read(bytes, v)),
+            Asked::Commit(who, refused, list) => self.committed(c, who, w.now.steady, refused, list, &read(bytes, v)),
             Asked::Leave => {
                 let r: LeaveGroupResponse = read(bytes, v);
                 let known = [0, Error::UnknownMember.code(), Error::FencedInstanceId.code()];
@@ -594,10 +641,9 @@ impl Groups {
             // After a crash an older fact may not count any more, but this one does.
             s.fact = Some(if again { fact } else { s.fact.unwrap_or(fact) });
         }
-        // What came before the last one that no crash can take away is of no interest any more.
-        if let Some(last) = all.iter().rposition(|s| s.fact.is_some_and(|f| f <= c.sure)) {
-            all.drain(..last);
-        }
+        // What came before one that no crash can take away is of no interest any more.
+        let old: Vec<u64> = all.iter().filter(|s| s.replaced(all, c.sure)).map(|s| s.serial).collect();
+        all.retain(|s| !old.contains(&s.serial));
     }
 
     fn refused(&mut self, place: Place, serial: u64) {
@@ -606,7 +652,7 @@ impl Groups {
         }
     }
 
-    fn joined(&mut self, w: &mut World, c: &mut Clients, i: usize, r: &JoinGroupResponse) {
+    fn joined(&mut self, w: &mut World, c: &mut Clients, i: usize, given: i64, r: &JoinGroupResponse) {
         let m = &mut self.members[i];
         trace!("member {} of group {} hears {} {} {:?}", m.number, m.group, r.error_code, r.generation_id, r.member_id);
         if r.error_code != 0 {
@@ -620,11 +666,15 @@ impl Groups {
             return;
         }
         assert!(!r.member_id.is_empty() && r.generation_id > 0, "{r:?}");
-        (m.id, m.generation, m.seen) = (r.member_id.into(), r.generation_id, w.now.steady);
+        // From then on the server waits for the next sign of life.
+        (m.id, m.generation, m.seen) = (r.member_id.into(), r.generation_id, given);
         let (group, leads) = (m.group, r.leader == r.member_id);
         let decides = leads && !r.skip_assignment;
-        let at = self.round(group, r, w.starts);
-        self.members[i].round = self.rounds[at].number;
+        let at = self.round(group, r, w.starts, given);
+        let (m, round) = (&mut self.members[i], &self.rounds[at]);
+        m.round = round.number;
+        // It may be too late to ask what to read, if the others were here long ago.
+        m.doubt |= w.now.steady - round.since >= m.rebalance as i64;
         if !decides {
             return self.sync(w, i, &BTreeMap::new());
         }
@@ -651,7 +701,7 @@ impl Groups {
 
     /// The round that an answer tells about. A group that is gone and comes back begins to count again, and the answers to its first life may
     /// arrive after those to the second one.
-    fn round(&mut self, group: u64, r: &JoinGroupResponse, start: u64) -> usize {
+    fn round(&mut self, group: u64, r: &JoinGroupResponse, start: u64, given: i64) -> usize {
         let ids: BTreeSet<&str> = r.members.iter().map(|m| m.member_id).chain([r.member_id, r.leader]).collect();
         let shares = |x: &Round| x.group == group && ids.iter().any(|id| x.ids.contains(*id));
         let known = self.rounds.iter().rposition(|x| x.generation == r.generation_id && shares(x));
@@ -659,11 +709,15 @@ impl Groups {
             self.count += 1;
             let (number, generation) = (self.count, r.generation_id);
             let (ids, plans) = Default::default();
-            let new = Round { number, group, generation, ids, life: number, plans, planned: 0, begun: 0, fact: None };
+            let since = given;
+            let new =
+                Round { number, group, generation, ids, life: number, plans, planned: 0, begun: 0, since, fact: None };
             self.rounds.push(new);
             self.rounds.len() - 1
         });
-        self.rounds[at].begun = start;
+        if std::mem::replace(&mut self.rounds[at].begun, start) != start {
+            self.rounds[at].since = given;
+        }
         let life = self.rounds[at].life;
         let same: BTreeSet<u64> = self.rounds.iter().filter(|x| shares(x)).map(|x| x.life).collect();
         self.rounds.iter_mut().filter(|x| same.contains(&x.life)).for_each(|x| x.life = life);
@@ -714,9 +768,10 @@ impl Groups {
     }
 
     /// An answer to a request that only members may send.
-    fn told(&mut self, i: usize, error: i16, sent: i64) {
+    fn told(&mut self, i: usize, error: i16, when: When, now: i64) {
         let m = &mut self.members[i];
-        if m.state != State::Stable {
+        if m.state != State::Stable || m.round != when.round {
+            // It belongs to something that is over.
             return;
         }
         if error == 0 {
@@ -724,11 +779,11 @@ impl Groups {
             return;
         }
         m.state = State::Out;
-        self.turned_away(i, error, sent);
+        self.turned_away(i, error, now);
     }
 
     /// The server refused something because of the state of the group. Is that right?
-    fn turned_away(&mut self, i: usize, error: i16, sent: i64) {
+    fn turned_away(&mut self, i: usize, error: i16, now: i64) {
         let m = &mut self.members[i];
         trace!("member {} of group {} is turned away with {error}", m.number, m.group);
         if error == Error::RebalanceInProgress.code() {
@@ -743,8 +798,8 @@ impl Groups {
         let known = [Error::UnknownMember.code(), Error::IllegalGeneration.code()];
         assert!(known.contains(&error), "a member hears error {error}");
         assert!(
-            m.excused(sent),
-            "member {} of group {} is thrown out with {error}, although it was there at {} and now it is {sent}",
+            m.excused(now),
+            "member {} of group {} is thrown out with {error}, although it was there at {} and now it is {now}",
             m.number,
             m.group,
             m.seen
@@ -757,8 +812,8 @@ impl Groups {
     fn committed(
         &mut self,
         c: &mut Clients,
-        who: Option<u64>,
-        sent: i64,
+        who: Option<(u64, When)>,
+        now: i64,
         refused: bool,
         list: Vec<(Place, u64)>,
         r: &OffsetCommitResponse,
@@ -777,8 +832,10 @@ impl Groups {
                 last = if gone { last } else { error };
             }
         }
-        if let Some(i) = who.and_then(|n| self.at(n)) {
-            self.told(i, last, sent);
+        if let Some((number, when)) = who
+            && let Some(i) = self.at(number)
+        {
+            self.told(i, last, when, now);
         }
     }
 
@@ -815,6 +872,13 @@ impl Groups {
             }
             let value = found.remove(&(id, part)).unwrap_or((-1, String::new()));
             let place = (group, id, part);
+            let name = c.topics[&id].name.clone();
+            if !allowed.contains(&value) && self.by_name.remove(&(group, name, part, value.0, value.1.clone())) {
+                let serial = self.next();
+                self.sent(w, c, place, Stored::new(serial, value.0, value.1));
+                self.certain(c, place, serial, self.lost.is_some());
+                continue;
+            }
             if self.offsets.contains_key(&place) {
                 trace!("the offset of {place:?} is {value:?}");
             }
@@ -828,18 +892,9 @@ impl Groups {
                 );
                 self.suspects.push((place, old.iter().map(|s| s.offset).min().unwrap()));
                 // A power cut can still bring it back.
-                let (serial, note, time) = (self.next(), String::new(), w.now.wall);
-                let gone = Stored { serial, offset: -1, note, time, fact: None };
-                self.offsets.get_mut(&place).unwrap().push(gone);
+                let serial = self.next();
+                self.sent(w, c, place, Stored::new(serial, -1, String::new()));
                 self.certain(c, place, serial, self.lost.is_some());
-                // Others may have asked before this was known.
-                for (_, asked) in self.asked.values_mut() {
-                    if let Asked::Offsets(g, values) = asked
-                        && *g == group
-                    {
-                        values.entry((id, part)).or_default().push((-1, String::new()));
-                    }
-                }
                 continue;
             }
             let all = self.offsets.entry(place).or_default();
@@ -989,10 +1044,11 @@ impl Groups {
             let mut all = BTreeSet::new();
             for m in self.members.iter().filter(|m| m.group == group) {
                 m.part.iter().for_each(|p| assert!(all.insert(p), "{p:?} has two readers in group {group}"));
-                let plan = &self.rounds.iter().find(|x| x.number == m.round).unwrap().plans[0];
-                let given: usize = plan.values().map(|a| decode(a).len()).sum();
+                // If the server ended in between there may be two plans, and nobody knows which one came true.
+                let mut plans = self.rounds.iter().find(|x| x.number == m.round).unwrap().plans.iter();
                 let have: usize = self.members.iter().filter(|m| m.group == group).map(|m| m.part.len()).sum();
-                assert_eq!(given, have, "not every partition of group {group} has a reader");
+                let all = plans.any(|p| p.values().map(|a| decode(a).len()).sum::<usize>() == have);
+                assert!(all, "not every partition of group {group} has a reader");
             }
         }
         true

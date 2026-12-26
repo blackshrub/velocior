@@ -1,6 +1,6 @@
 //! Records go in and come out: produce, fetch and list offsets.
 use super::{
-    Answer, Call, Core, Out, Reply, Timer, answer,
+    Answer, At, Call, Core, Out, Reply, Timer, answer,
     topics::{Part, Topic},
 };
 use crate::{
@@ -15,14 +15,19 @@ use crate::{
         wire::{Records, Uuid, Writer},
     },
 };
-use std::{io, ops::Range, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    sync::{Arc, atomic::Ordering::SeqCst},
+};
 
 /// A fetch that waits for more records.
 pub(super) struct Wait {
-    call: Call,
-    slots: Vec<u64>,
+    pub call: Call,
+    pub slots: Vec<u64>,
     pub need: usize,
     pub have: usize,
+    pub timer: At,
 }
 
 /// The answer to a fetch. It is written out by the thread that sends it, not by the core.
@@ -331,27 +336,36 @@ impl Core {
         let (found, bytes, slots, failed) = self.look(&call, r);
         let need = r.min_bytes.min(r.max_bytes).max(0) as usize;
         let wait = r.max_wait_ms;
-        if failed || bytes >= need || wait <= 0 || slots.is_empty() {
+        if failed || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.gone.load(SeqCst) {
             return fetched(call.from, found, out);
         }
-        self.timer(wait as i64, Timer::Fetch(self.counter + 1));
-        let id = self.counter;
+        let timer = self.timer(wait as i64, Timer::Fetch(self.counter + 1));
+        let id = timer.1;
         for slot in &slots {
             if let Some(p) = self.part(*slot) {
                 p.waiting.insert(id);
             }
         }
-        self.waits.insert(id, Wait { call, slots, need, have: bytes });
+        self.fetching.insert(call.from.connection, id);
+        self.waits.insert(id, Wait { call, slots, need, have: bytes, timer });
     }
 
-    /// Answers a fetch that has waited, with whatever there is by now.
-    pub(super) fn end_wait(&mut self, id: u64, out: &mut Out) {
-        let Some(w) = self.waits.remove(&id) else { return };
+    pub(super) fn stop_waiting(&mut self, id: u64) -> Option<Wait> {
+        let w = self.waits.remove(&id)?;
+        self.fetching.remove(&w.call.from.connection);
+        self.timers.remove(&w.timer);
         for slot in &w.slots {
             if let Some(p) = self.part(*slot) {
                 p.waiting.remove(&id);
             }
         }
+        Some(w)
+    }
+
+    /// Answers a fetch that has waited, with whatever there is by now.
+    pub(super) fn end_wait(&mut self, id: u64, out: &mut Out) {
+        let Some(w) = self.stop_waiting(id) else { return };
+        self.spent += w.slots.len() as u64;
         if let Body::Fetch(r) = w.call.request.body() {
             fetched(w.call.from, self.look(&w.call, r).0, out);
         }

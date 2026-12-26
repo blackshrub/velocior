@@ -14,10 +14,11 @@
 //! Only the outcome goes to the journal: a group that is stable, or empty again. After a start of the server its members go on as if nothing had
 //! happened. A round that was not over begins again.
 use super::{
-    Answer, Asked, Call, Core, Out, Timer, answer,
+    Answer, Asked, At, Call, Core, Out, Timer, answer,
     change::{self, Change},
     topics::Topics,
 };
+use crate::buf::Bytes;
 use crate::protocol::{
     error::Error,
     messages::*,
@@ -25,7 +26,7 @@ use crate::protocol::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::{Range, RangeInclusive},
+    ops::{Deref, Range, RangeInclusive},
     sync::Arc,
 };
 
@@ -40,6 +41,8 @@ const NOTE: usize = 4096;
 const OFFSETS: usize = 1000;
 /// An offset that nobody used for this many milliseconds may be forgotten: seven days, as in Kafka. See `check_groups`.
 const FORGET: i64 = 7 * 86_400_000;
+/// A member names the ways to share out partitions that it knows. Clients know a handful.
+const PROTOCOLS: usize = 100;
 /// The type of protocol that Kafka's consumers use. For those the server can tell which topics they read.
 const CONSUMER: &str = "consumer";
 
@@ -79,14 +82,15 @@ struct Member {
     /// How long it may be silent, and how long it may take to join again.
     session: i32,
     rebalance: i32,
-    protocols: Vec<(String, Vec<u8>)>,
+    protocols: Vec<(String, Bytes)>,
     assignment: Vec<u8>,
     /// Its request that waits, until everybody has joined or until the leader has decided.
     waits: Option<(Step, Asked)>,
     /// It asked what to read in this generation.
     synced: bool,
-    /// Without a sign of life until then it is out.
+    /// Without a sign of life until then it is out. The timer looks after it.
     deadline: i64,
+    timer: At,
 }
 
 impl Member {
@@ -94,11 +98,11 @@ impl Member {
         Member {
             instance: r.group_instance_id.map(String::from),
             client: call.request.client().into(),
-            host: call.peer.host.clone(),
+            host: call.peer.address.clone(),
             session: r.session_timeout_ms,
             // The first version of the request has no time of its own for this.
             rebalance: if r.rebalance_timeout_ms < 0 { r.session_timeout_ms } else { r.rebalance_timeout_ms },
-            protocols: r.protocols.iter().map(|p| (p.name.into(), p.metadata.into())).collect(),
+            protocols: protocols(r, call),
             waits: Some((Step::Join, call.asked())),
             ..Default::default()
         }
@@ -109,8 +113,96 @@ impl Member {
     }
 
     /// What it says about itself for this protocol, such as the topics it reads.
-    fn metadata(&self, protocol: &str) -> &[u8] {
-        self.protocols.iter().find(|p| p.0 == protocol).map_or(&[], |p| &p.1)
+    fn metadata(&self, protocol: &str) -> Option<&Bytes> {
+        self.protocols.iter().find(|p| p.0 == protocol).map(|p| &p.1)
+    }
+}
+
+/// What a member can do, each once.
+fn protocols(r: &JoinGroupRequest<'_>, call: &Call) -> Vec<(String, Bytes)> {
+    let mut all: Vec<(String, Bytes)> = Vec::with_capacity(r.protocols.len());
+    for p in &r.protocols {
+        if !all.iter().any(|x| x.0 == p.name) {
+            all.push((p.name.into(), call.request.keep(p.metadata)));
+        }
+    }
+    all
+}
+
+/// The members of a group by id. What is asked about all of them is counted, so that a large group is no slower than a small one.
+#[derive(Default)]
+struct Members {
+    all: BTreeMap<Arc<str>, Member>,
+    /// Ids by the names that members gave themselves.
+    named: BTreeMap<String, Arc<str>>,
+    /// How many members know each protocol, and how many have joined.
+    known: BTreeMap<String, usize>,
+    joined: usize,
+}
+
+impl Deref for Members {
+    type Target = BTreeMap<Arc<str>, Member>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.all
+    }
+}
+
+impl Members {
+    fn put(&mut self, id: Arc<str>, m: Member) {
+        if let Some(name) = &m.instance {
+            self.named.insert(name.clone(), id.clone());
+        }
+        for (name, _) in &m.protocols {
+            match self.known.get_mut(name) {
+                Some(n) => *n += 1,
+                None => drop(self.known.insert(name.clone(), 1)),
+            }
+        }
+        self.joined += m.is(Step::Join) as usize;
+        self.all.insert(id, m);
+    }
+
+    fn take(&mut self, id: &str) -> Option<(Arc<str>, Member)> {
+        let (id, m) = self.all.remove_entry(id)?;
+        if let Some(name) = &m.instance {
+            self.named.remove(name);
+        }
+        for (name, _) in &m.protocols {
+            let n = self.known.get_mut(name).unwrap();
+            *n -= 1;
+            if *n == 0 {
+                self.known.remove(name);
+            }
+        }
+        self.joined -= m.is(Step::Join) as usize;
+        Some((id, m))
+    }
+
+    /// For everything but what the counts are about.
+    fn get_mut(&mut self, id: &str) -> Option<&mut Member> {
+        self.all.get_mut(id)
+    }
+
+    /// Sets what a member waits for. Returns what it waited for until now.
+    fn wait(&mut self, id: &str, what: Option<(Step, Asked)>) -> Option<(Step, Asked)> {
+        let m = self.all.get_mut(id)?;
+        let old = std::mem::replace(&mut m.waits, what);
+        let joined = |w: &Option<(Step, Asked)>| w.is_some_and(|w| w.0 == Step::Join) as usize;
+        self.joined = self.joined + joined(&what) - joined(&old);
+        old
+    }
+
+    /// Everybody who waits for this, and does so no more.
+    fn end_waits(&mut self, step: Step) -> Vec<(Arc<str>, Asked)> {
+        let mut all = Vec::new();
+        for (id, m) in &mut self.all {
+            if let Some((_, asked)) = m.waits.take_if(|w| w.0 == step) {
+                all.push((id.clone(), asked));
+            }
+        }
+        self.joined -= if step == Step::Join { all.len() } else { 0 };
+        all
     }
 }
 
@@ -124,12 +216,11 @@ pub struct Group {
     skip: i32,
     protocol: Option<String>,
     leader: Arc<str>,
-    members: BTreeMap<Arc<str>, Member>,
-    /// Ids given to clients that have to join again with them.
-    invited: BTreeSet<Arc<str>>,
-    /// The number of the last wait for the whole group, so that the timer of an earlier one does nothing. A group can be deleted and come back
-    /// while such a timer still runs, so no number is used twice.
-    round: u64,
+    members: Members,
+    /// Ids given to clients that have to join again with them, and the timers that end this.
+    invited: BTreeMap<Arc<str>, At>,
+    /// How long the whole group waits.
+    timer: Option<At>,
     /// The group was empty until this time, and gathers its first members. Whether somebody came since the last look.
     gathers: Option<i64>,
     came: bool,
@@ -151,7 +242,7 @@ struct Offset {
 
 impl Group {
     fn with_instance(&self, instance: &str) -> Option<&Arc<str>> {
-        self.members.iter().find(|m| m.1.instance.as_deref() == Some(instance)).map(|m| m.0)
+        self.members.named.get(instance)
     }
 
     /// Whether this is a member of the group.
@@ -171,16 +262,18 @@ impl Group {
         if self.members.is_empty() {
             return !r.protocol_type.is_empty() && !r.protocols.is_empty();
         }
-        self.kind == r.protocol_type
-            && r.protocols.iter().any(|p| self.members.values().all(|m| m.protocols.iter().any(|x| x.0 == p.name)))
+        self.kind == r.protocol_type && r.protocols.iter().any(|p| self.all_know(p.name))
+    }
+
+    fn all_know(&self, protocol: &str) -> bool {
+        self.members.known.get(protocol) == Some(&self.members.len())
     }
 
     /// The protocol that everybody knows and most members like best.
     fn vote(&self) -> String {
         let mut votes: BTreeMap<&str, usize> = BTreeMap::new();
         for m in self.members.values() {
-            let known = |name: &str| self.members.values().all(|m| m.protocols.iter().any(|p| p.0 == name));
-            if let Some(p) = m.protocols.iter().find(|p| known(&p.0)) {
+            if let Some(p) = m.protocols.iter().find(|p| self.all_know(&p.0)) {
                 *votes.entry(&p.0).or_default() += 1;
             }
         }
@@ -193,7 +286,7 @@ impl Group {
     }
 
     fn complete(&self) -> bool {
-        self.gathers.is_none() && self.invited.is_empty() && self.members.values().all(|m| m.is(Step::Join))
+        self.gathers.is_none() && self.invited.is_empty() && self.members.joined == self.members.len()
     }
 
     fn next_generation(&mut self) {
@@ -209,40 +302,41 @@ impl Group {
         for m in self.members.values() {
             // They say the same in every protocol, so before one is chosen any will do.
             let about = self.protocol.as_deref().or(m.protocols.first().map(|p| &p.0[..])).unwrap_or("");
-            let mut r = Reader::new(m.metadata(about));
+            let mut r = Reader::new(m.metadata(about).map_or(&[], |b| b));
             r.i16().ok()?;
             all.extend(r.list(false, |r| r.str(false)).ok()?);
         }
         Some(all)
     }
 
-    /// Whether a member may still be reading this topic.
-    fn reads(&self, topic: &str) -> bool {
-        self.phase != Phase::Empty && self.topics().is_none_or(|t| t.contains(topic))
-    }
-
     /// The answer to a member that has joined. Only the leader learns who the others are.
-    fn joined(&self, id: &str, asked: Asked) -> Answer {
-        asked.answer(&JoinGroupResponse {
-            generation_id: self.generation,
-            protocol_type: Some(&self.kind),
-            protocol_name: Some(self.protocol.as_deref().unwrap_or("")),
-            leader: &self.leader,
-            member_id: id,
-            members: if *self.leader == *id { self.everybody() } else { Vec::new() },
-            ..Default::default()
-        })
+    fn joined(&self, id: &Arc<str>, asked: Asked) -> Answer {
+        self.tell(id, self.leader.clone(), self.leader == *id, false, asked)
     }
 
-    fn everybody(&self) -> Vec<join_group_response::JoinGroupResponseMember<'_>> {
-        self.members
-            .iter()
-            .map(|(id, m)| join_group_response::JoinGroupResponseMember {
+    /// What the others said about themselves can be long, so all of it is written down outside.
+    fn tell(&self, id: &Arc<str>, leader: Arc<str>, all: bool, skip_assignment: bool, asked: Asked) -> Answer {
+        let (generation_id, kind, id) = (self.generation, self.kind.clone(), id.clone());
+        let protocol = self.protocol.clone().unwrap_or_default();
+        let one = |(id, m): (&Arc<str>, &Member)| (id.clone(), m.instance.clone(), m.metadata(&protocol).cloned());
+        let others: Vec<_> = self.members.iter().filter(|_| all).map(one).collect();
+        Answer::Later(Box::new(move || {
+            let members = others.iter().map(|(id, instance, metadata)| join_group_response::JoinGroupResponseMember {
                 member_id: id,
-                group_instance_id: m.instance.as_deref(),
-                metadata: m.metadata(self.protocol.as_deref().unwrap_or("")),
+                group_instance_id: instance.as_deref(),
+                metadata: metadata.as_ref().map_or(&[], |b| b),
+            });
+            asked.bytes(&JoinGroupResponse {
+                generation_id,
+                protocol_type: Some(&kind),
+                protocol_name: Some(&protocol),
+                leader: &leader,
+                skip_assignment,
+                member_id: &id,
+                members: members.collect(),
+                ..Default::default()
             })
-            .collect()
+        }))
     }
 
     /// What a member has to read.
@@ -265,7 +359,7 @@ impl Group {
         (self.kind, self.protocol, self.leader) = ((*kind).into(), protocol.map(String::from), (*leader).into());
         let mut old = std::mem::take(&mut self.members);
         for m in members {
-            let (id, before) = old.remove_entry(m.id).unwrap_or_else(|| (m.id.into(), Member::default()));
+            let (id, before) = old.take(m.id).unwrap_or_else(|| (m.id.into(), Member::default()));
             let member = Member {
                 instance: m.instance.map(String::from),
                 client: m.client.into(),
@@ -276,7 +370,7 @@ impl Group {
                 assignment: m.assignment.into(),
                 ..before
             };
-            self.members.insert(id, member);
+            self.members.put(id, member);
         }
         self.phase = if self.members.is_empty() { Phase::Empty } else { Phase::Stable };
     }
@@ -328,6 +422,9 @@ impl Core {
         if !SESSION.contains(&r.session_timeout_ms) {
             return Err(no(Error::InvalidSessionTimeout));
         }
+        if r.protocols.len() > PROTOCOLS {
+            return Err(no(Error::InconsistentGroupProtocol));
+        }
         let id: Arc<str> = match self.groups.get_key_value(r.group_id) {
             Some(g) => g.0.clone(),
             None if given.is_empty() => r.group_id.into(),
@@ -344,13 +441,16 @@ impl Core {
                 self.replace(&id, &old, new, call, r, out);
             } else if r.group_instance_id.is_none() && call.request.version >= 4 {
                 // The client may never see this answer. Then its id is forgotten, and no member that does not exist holds up the group.
-                g.invited.insert(new.clone());
-                self.timer(r.session_timeout_ms as i64, Timer::Invited(id, new.clone()));
+                let at = self.timer(r.session_timeout_ms as i64, Timer::Invited(id.clone(), new.clone()));
+                self.group(&id).invited.insert(new.clone(), at);
                 return Err((Error::MemberIdRequired, new));
             } else {
                 self.enter(&id, new, call, r, out);
             }
-        } else if g.invited.remove(&given) {
+        } else if r.group_instance_id.is_none()
+            && let Some(at) = g.invited.remove(&given)
+        {
+            self.timers.remove(&at);
             self.enter(&id, given, call, r, out);
         } else {
             g.knows(&given, r.group_instance_id).map_err(no)?;
@@ -364,16 +464,18 @@ impl Core {
         if g.members.is_empty() {
             (g.kind, g.leader) = (r.protocol_type.into(), new.clone());
         }
-        g.members.insert(new.clone(), Member::new(r, call));
         g.came = true;
-        self.timer(r.session_timeout_ms as i64, Timer::Session(id.clone(), new));
+        let timer = self.timer(r.session_timeout_ms as i64, Timer::Session(id.clone(), new.clone()));
+        self.group(id).members.put(new, Member { timer, ..Member::new(r, call) });
         self.gather(id, out);
     }
 
     /// A member joins that belongs to the group already.
     fn rejoin(&mut self, id: &Arc<str>, member: &Arc<str>, call: &Call, r: &JoinGroupRequest<'_>, out: &mut Out) {
+        let now = self.now.steady;
         let g = self.groups.get_mut(id).unwrap();
         let m = g.members.get_mut(member).unwrap();
+        m.deadline = now + m.session as i64;
         let next = Member::new(r, call);
         let again = match g.phase {
             Phase::Joining => true,
@@ -382,14 +484,14 @@ impl Core {
             _ => m.protocols != next.protocols || g.leader == *member,
         };
         if !again {
-            // It did not get the last answer.
+            // It did not get the last answer, or it has started again.
             let answer = g.joined(member, call.asked());
             return self.reply(call.from, answer, out);
         }
-        let assignment = std::mem::take(&mut m.assignment);
-        let old = std::mem::replace(m, Member { assignment, ..next });
+        let (member, old) = g.members.take(member).unwrap();
+        g.members.put(member.clone(), Member { assignment: old.assignment, timer: old.timer, ..next });
         if let Some((step, asked)) = old.waits {
-            self.reply(asked.from, refused(step, asked, Error::RebalanceInProgress, member), out);
+            self.reply(asked.from, refused(step, asked, Error::RebalanceInProgress, &member), out);
         }
         self.gather(id, out);
     }
@@ -404,15 +506,17 @@ impl Core {
         r: &JoinGroupRequest<'_>,
         out: &mut Out,
     ) {
+        let timer = self.timer(r.session_timeout_ms as i64, Timer::Session(id.clone(), new.clone()));
         let g = self.groups.get_mut(id).unwrap();
-        let before = g.members.remove(old).unwrap();
+        let (_, before) = g.members.take(old).unwrap();
         let leads = g.leader == *old;
         if leads {
             g.leader = new.clone();
         }
-        g.members.insert(new.clone(), Member { assignment: before.assignment, synced: true, ..Member::new(r, call) });
+        let next = Member { assignment: before.assignment, synced: true, timer, ..Member::new(r, call) };
+        g.members.put(new.clone(), next);
         let same = g.phase == Phase::Stable && Some(g.vote()) == g.protocol;
-        self.timer(r.session_timeout_ms as i64, Timer::Session(id.clone(), new.clone()));
+        self.timers.remove(&before.timer);
         if let Some((step, asked)) = before.waits {
             self.reply(asked.from, refused(step, asked, Error::FencedInstanceId, old), out);
         }
@@ -422,30 +526,16 @@ impl Core {
         // Nothing changes for the others, so the group simply goes on.
         let (now, asked) = (self.now.steady, call.asked());
         let g = self.groups.get_mut(id).unwrap();
+        g.members.wait(&new, None);
         let m = g.members.get_mut(&new).unwrap();
-        (m.waits, m.deadline) = (None, now + m.session as i64);
+        m.deadline = now + m.session as i64;
         let answer = if asked.version >= 9 && leads {
-            asked.answer(&JoinGroupResponse {
-                generation_id: g.generation,
-                protocol_type: Some(&g.kind),
-                protocol_name: g.protocol.as_deref(),
-                leader: &new,
-                // It learns that it is the leader, but there is nothing to decide.
-                skip_assignment: true,
-                member_id: &new,
-                members: g.everybody(),
-                ..Default::default()
-            })
+            // It learns that it is the leader, but there is nothing to decide.
+            g.tell(&new, new.clone(), true, true, asked)
         } else {
-            asked.answer(&JoinGroupResponse {
-                generation_id: g.generation,
-                protocol_type: Some(&g.kind),
-                protocol_name: g.protocol.as_deref(),
-                // An older client would decide again if it was told that it is the leader.
-                leader: if leads { old } else { &g.leader },
-                member_id: &new,
-                ..Default::default()
-            })
+            // An older client would decide again if it was told that it is the leader.
+            let leader = if leads { old } else { &g.leader };
+            g.tell(&new, leader.clone(), false, false, asked)
         };
         let after = g.changed;
         self.reply_after(after, asked.from, answer, out);
@@ -458,13 +548,11 @@ impl Core {
         if g.phase != Phase::Joining {
             let first = g.phase == Phase::Empty;
             (g.phase, g.gathers, g.came) = (Phase::Joining, first.then_some(now), false);
-            self.counter += 1;
-            g.round = self.counter;
-            let (after, timer) = (if first { QUIET } else { g.patience() }, Timer::Joining(id.clone(), g.round));
-            let waiting: Vec<Asked> =
-                g.members.values_mut().filter_map(|m| m.waits.take_if(|w| w.0 == Step::Sync)).map(|w| w.1).collect();
-            self.timer(after, timer);
-            for asked in waiting {
+            let after = if first { QUIET } else { g.patience() };
+            let waiting = g.members.end_waits(Step::Sync);
+            self.spent += g.members.len() as u64 / 8;
+            self.wait_for_group(id, after, Timer::Joining);
+            for (_, asked) in waiting {
                 self.reply(asked.from, not_assigned(asked, Error::RebalanceInProgress), out);
             }
         }
@@ -473,14 +561,50 @@ impl Core {
         }
     }
 
+    /// Fails if parts of a group do not fit together. Returns how many timers all groups have.
+    pub(super) fn audit_groups(&self) -> usize {
+        let mut timers = 0;
+        for (id, g) in &self.groups {
+            let has = |at: &At, timer: Timer| assert_eq!(self.timers.get(at), Some(&timer), "a timer is missing");
+            let (mut named, mut joined, mut known) = (0, 0, BTreeMap::<&str, usize>::new());
+            for (member, m) in g.members.iter() {
+                has(&m.timer, Timer::Session(id.clone(), member.clone()));
+                if let Some(name) = &m.instance {
+                    assert_eq!(g.with_instance(name), Some(member), "a fixed name leads to somebody else");
+                    named += 1;
+                }
+                joined += m.is(Step::Join) as usize;
+                m.protocols.iter().for_each(|p| *known.entry(&p.0).or_default() += 1);
+            }
+            assert_eq!((named, joined), (g.members.named.len(), g.members.joined), "a count of {id} is wrong");
+            assert!(known.into_iter().eq(g.members.known.iter().map(|k| (&k.0[..], *k.1))), "protocols of {id}");
+            g.invited.iter().for_each(|(member, at)| has(at, Timer::Invited(id.clone(), member.clone())));
+            if let Some(at) = &g.timer {
+                has(at, if g.phase == Phase::Joining { Timer::Joining } else { Timer::Assigning }(id.clone()));
+            }
+            assert!(g.phase != Phase::Joining || g.timer.is_some(), "nobody ends the round of {id}");
+            timers += g.members.len() + g.invited.len() + g.timer.is_some() as usize;
+        }
+        timers
+    }
+
+    /// Sets the timer of a group. It has one, so an earlier one goes.
+    fn wait_for_group(&mut self, id: &Arc<str>, after: i64, timer: fn(Arc<str>) -> Timer) {
+        let at = self.timer(after, timer(id.clone()));
+        if let Some(old) = self.group(id).timer.replace(at) {
+            self.timers.remove(&old);
+        }
+    }
+
     /// The time for joining is over.
-    pub(super) fn joining_ends(&mut self, id: &Arc<str>, round: u64, out: &mut Out) {
+    pub(super) fn joining_ends(&mut self, id: &Arc<str>, out: &mut Out) {
         let now = self.now.steady;
-        let Some(g) = self.groups.get_mut(id).filter(|g| g.round == round && g.phase == Phase::Joining) else { return };
+        let Some(g) = self.groups.get_mut(id) else { return };
+        g.timer = None;
         if let Some(begin) = g.gathers {
             let passed = now - begin;
             if (std::mem::take(&mut g.came) || !g.invited.is_empty()) && passed < GATHER {
-                return self.timer(passed.max(QUIET).min(GATHER - passed), Timer::Joining(id.clone(), round));
+                return self.wait_for_group(id, passed.max(QUIET).min(GATHER - passed), Timer::Joining);
             }
             g.gathers = None;
         }
@@ -490,11 +614,13 @@ impl Core {
     /// A new generation, of all members that have joined.
     fn begin(&mut self, id: &Arc<str>, out: &mut Out) {
         let now = self.now;
-        let g = self.groups.get_mut(id).unwrap();
         // One with a name of its own may come back, so it keeps its place until its session is over.
-        g.members.retain(|_, m| m.is(Step::Join) || m.instance.is_some() && m.deadline > now.steady);
-        self.counter += 1;
-        g.round = self.counter;
+        self.put_out(id, |m| !m.is(Step::Join) && (m.instance.is_none() || m.deadline <= now.steady));
+        let g = self.groups.get_mut(id).unwrap();
+        if let Some(old) = g.timer.take() {
+            self.timers.remove(&old);
+        }
+        self.spent += g.members.len() as u64;
         let Some(first) = g.members.iter().find(|m| m.1.is(Step::Join)).map(|m| m.0.clone()) else {
             if g.members.is_empty() {
                 g.next_generation();
@@ -502,8 +628,8 @@ impl Core {
                 self.store(id);
             } else {
                 // Nobody is there who could decide.
-                let (after, timer) = (g.patience(), Timer::Joining(id.clone(), g.round));
-                self.timer(after, timer);
+                let after = g.patience();
+                self.wait_for_group(id, after, Timer::Joining);
             }
             return;
         };
@@ -512,21 +638,30 @@ impl Core {
         }
         g.next_generation();
         (g.phase, g.protocol) = (Phase::Assigning, Some(g.vote()));
-        let mut waiting = Vec::new();
-        for (id, m) in &mut g.members {
-            m.synced = false;
-            // Whoever is silent gets no more time because of the others.
-            if let Some((_, asked)) = m.waits.take() {
-                m.deadline = now.steady + m.session as i64;
-                waiting.push((id.clone(), asked));
-            }
+        g.members.all.values_mut().for_each(|m| m.synced = false);
+        let waiting = g.members.end_waits(Step::Join);
+        // Whoever is silent gets no more time because of the others.
+        for (id, _) in &waiting {
+            let m = g.members.get_mut(id).unwrap();
+            m.deadline = now.steady + m.session as i64;
         }
         let answers: Vec<_> = waiting.into_iter().map(|(id, asked)| (asked.from, g.joined(&id, asked))).collect();
-        let (after, timer) = (g.patience(), Timer::Assigning(id.clone(), g.round));
-        self.timer(after, timer);
+        let after = g.patience();
+        self.wait_for_group(id, after, Timer::Assigning);
         for (to, answer) in answers {
             self.reply(to, answer, out);
         }
+    }
+
+    /// Takes members out of a group, together with their timers.
+    fn put_out(&mut self, id: &str, which: impl Fn(&Member) -> bool) -> usize {
+        let g = self.groups.get_mut(id).unwrap();
+        let gone: Vec<Arc<str>> = g.members.iter().filter(|m| which(m.1)).map(|m| m.0.clone()).collect();
+        for member in &gone {
+            let (_, m) = g.members.take(member).unwrap();
+            self.timers.remove(&m.timer);
+        }
+        gone.len()
     }
 
     // ---- Assigning.
@@ -550,11 +685,13 @@ impl Core {
             return Err(Error::InconsistentGroupProtocol);
         }
         let m = g.members.get_mut(r.member_id).unwrap();
+        // Also whoever comes too late for this round is there.
+        m.deadline = now + m.session as i64;
         match g.phase {
             Phase::Empty => return Err(Error::UnknownMember),
             Phase::Joining => return Err(Error::RebalanceInProgress),
             Phase::Stable => {
-                (m.synced, m.deadline) = (true, now + m.session as i64);
+                m.synced = true;
                 let (after, answer) = (g.changed, g.assigned(&g.members[r.member_id], asked));
                 self.reply_after(after, asked.from, answer, out);
                 return Ok(());
@@ -562,7 +699,7 @@ impl Core {
             Phase::Assigning => {}
         }
         m.synced = true;
-        if let Some((_, asked)) = m.waits.replace((Step::Sync, asked)) {
+        if let Some((_, asked)) = g.members.wait(r.member_id, Some((Step::Sync, asked))) {
             self.reply(asked.from, not_assigned(asked, Error::RebalanceInProgress), out);
         }
         let g = self.groups.get_mut(r.group_id).unwrap();
@@ -570,7 +707,8 @@ impl Core {
             return Ok(());
         }
         // The leader has decided.
-        g.members.values_mut().for_each(|m| m.assignment.clear());
+        self.spent += g.members.len() as u64;
+        g.members.all.values_mut().for_each(|m| m.assignment.clear());
         for a in &r.assignments {
             if let Some(m) = g.members.get_mut(a.member_id) {
                 m.assignment = a.assignment.into();
@@ -579,12 +717,10 @@ impl Core {
         let id: Arc<str> = r.group_id.into();
         let stored = self.store(&id);
         let g = self.groups.get_mut(&id).unwrap();
-        let (after, mut waiting) = (g.changed, Vec::new());
-        for (id, m) in &mut g.members {
-            if let Some((_, asked)) = m.waits.take() {
-                m.deadline = now + m.session as i64;
-                waiting.push((id.clone(), asked));
-            }
+        let (after, waiting) = (g.changed, g.members.end_waits(Step::Sync));
+        for (id, _) in &waiting {
+            let m = g.members.get_mut(id).unwrap();
+            m.deadline = now + m.session as i64;
         }
         let answers: Vec<_> = waiting
             .into_iter()
@@ -604,11 +740,11 @@ impl Core {
     }
 
     /// Whoever has not asked by now what to read is out.
-    pub(super) fn assigning_ends(&mut self, id: &Arc<str>, round: u64, out: &mut Out) {
-        let Some(g) = self.groups.get_mut(id).filter(|g| g.round == round) else { return };
-        let all = g.members.len();
-        g.members.retain(|_, m| m.synced);
-        if g.members.len() < all {
+    pub(super) fn assigning_ends(&mut self, id: &Arc<str>, out: &mut Out) {
+        let Some(g) = self.groups.get_mut(id) else { return };
+        g.timer = None;
+        self.spent += g.members.len() as u64 / 8;
+        if self.put_out(id, |m| !m.synced) > 0 {
             self.gather(id, out);
         }
     }
@@ -643,7 +779,9 @@ impl Core {
         }
         if m.deadline > now {
             let left = m.deadline - now;
-            return self.timer(left, Timer::Session(id.clone(), member.clone()));
+            let timer = self.timer(left, Timer::Session(id.clone(), member.clone()));
+            self.group(id).members.get_mut(member).unwrap().timer = timer;
+            return;
         }
         self.leave(id, member, out);
     }
@@ -651,7 +789,7 @@ impl Core {
     /// Somebody who got an id never came back with it.
     pub(super) fn invitation_ends(&mut self, id: &Arc<str>, member: &Arc<str>, out: &mut Out) {
         if let Some(g) = self.groups.get_mut(id)
-            && g.invited.remove(member)
+            && g.invited.remove(member).is_some()
             && g.phase == Phase::Joining
         {
             self.gather(id, out);
@@ -659,7 +797,8 @@ impl Core {
     }
 
     fn leave(&mut self, id: &Arc<str>, member: &str, out: &mut Out) {
-        let Some(m) = self.groups.get_mut(id).and_then(|g| g.members.remove(member)) else { return };
+        let Some((_, m)) = self.groups.get_mut(id).and_then(|g| g.members.take(member)) else { return };
+        self.timers.remove(&m.timer);
         if let Some((step, asked)) = m.waits {
             self.reply(asked.from, refused(step, asked, Error::UnknownMember, member), out);
         }
@@ -695,8 +834,10 @@ impl Core {
 
     fn leaves(&mut self, id: &Arc<str>, member: &str, instance: Option<&str>, out: &mut Out) -> Result<(), Error> {
         let g = self.groups.get_mut(id).ok_or(Error::UnknownMember)?;
-        if g.invited.remove(member) {
-            if g.phase == Phase::Joining {
+        if let Some(at) = g.invited.remove(member) {
+            let joining = g.phase == Phase::Joining;
+            self.timers.remove(&at);
+            if joining {
                 self.gather(id, out);
             }
             return Ok(());
@@ -747,7 +888,7 @@ impl Core {
             }
             Change::NoGroup { id } => {
                 self.groups_gone = entry;
-                self.groups.remove(*id);
+                self.remove_group(id);
             }
             Change::Offsets { group, time, list } => {
                 let g = self.group(group);
@@ -766,6 +907,13 @@ impl Core {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn remove_group(&mut self, id: &str) {
+        let Some(g) = self.groups.remove(id) else { return };
+        for at in g.members.values().map(|m| m.timer).chain(g.invited.into_values()).chain(g.timer) {
+            self.timers.remove(&at);
         }
     }
 
@@ -811,15 +959,15 @@ impl Core {
     /// who missed the new round would look like a part of it, and go on with what now belongs to somebody else. So some numbers are left out.
     pub(super) fn wake_groups(&mut self) {
         let now = self.now.steady;
-        let mut all = Vec::new();
         for (id, g) in &mut self.groups {
             g.skip = if self.settings.durable { 0 } else { self.random.below(1 << 16) as i32 };
-            for (member, m) in &mut g.members {
+            for (member, m) in &mut g.members.all {
                 (m.synced, m.deadline) = (true, now + m.session as i64);
-                all.push((m.session as i64, Timer::Session(id.clone(), member.clone())));
+                self.counter += 1;
+                m.timer = (m.deadline, self.counter);
+                self.timers.insert(m.timer, Timer::Session(id.clone(), member.clone()));
             }
         }
-        all.into_iter().for_each(|(after, timer)| self.timer(after, timer));
     }
 
     // ---- Offsets.
@@ -894,84 +1042,67 @@ impl Core {
 
     pub(super) fn fetch_offsets(&mut self, call: &Call, r: &OffsetFetchRequest<'_>, out: &mut Out) {
         use offset_fetch_response::*;
-        let none = OffsetFetchResponsePartitions {
-            committed_offset: -1,
-            committed_leader_epoch: -1,
-            metadata: Some(""),
-            ..Default::default()
-        };
-        let all = |group: &str| -> Vec<OffsetFetchResponseTopics<'_>> {
-            let Some(g) = self.groups.get(group) else { return Vec::new() };
-            let all: Vec<_> = g.offsets.iter().collect();
-            all.chunk_by(|a, b| a.0.0 == b.0.0)
-                .map(|t| OffsetFetchResponseTopics {
-                    name: name(&self.topics, t[0].0.0),
-                    topic_id: t[0].0.0,
-                    partitions: t.iter().map(|(at, o)| one(at.1, o)).collect(),
-                })
-                .collect()
-        };
-        let some = |group: &str, topic: &str, id: Uuid, partitions: &[i32]| -> Vec<OffsetFetchResponsePartitions<'_>> {
-            let (g, topic) = (self.groups.get(group), self.topics.find(topic, id).map(|t| t.id));
-            let find = |p: &i32| match topic {
-                // Asking for an id that does not exist is an error, asking for a name is not.
-                Err(Error::UnknownTopicId) => OffsetFetchResponsePartitions {
-                    partition_index: *p,
-                    error_code: Error::UnknownTopicId.code(),
-                    ..none.clone()
-                },
-                _ => match topic.ok().and_then(|t| g?.offsets.get(&(t, *p))) {
-                    Some(o) => one(*p, o),
-                    None => OffsetFetchResponsePartitions { partition_index: *p, ..none.clone() },
-                },
-            };
-            partitions.iter().map(find).collect()
-        };
+        let topics = &self.topics;
+        let mut count = 0;
         let message = if call.request.version >= 8 {
-            let groups = r.groups.iter().map(|g| OffsetFetchResponseGroup {
-                group_id: g.group_id,
-                topics: match &g.topics {
-                    None => all(g.group_id),
-                    Some(t) => t
-                        .iter()
-                        .map(|t| OffsetFetchResponseTopics {
+            let groups = r.groups.iter().map(|asked| {
+                let g = self.groups.get(asked.group_id);
+                let topics = match &asked.topics {
+                    None => g.map_or(Vec::new(), |g| all_offsets(topics, g)),
+                    Some(list) => {
+                        let one = |t: &offset_fetch_request::OffsetFetchRequestTopics<'_>| {
+                            some_offsets(topics, g, t.name, t.topic_id, &t.partition_indexes)
+                        };
+                        let named = |t| (one(t), t);
+                        let all = list.iter().map(named).map(|(partitions, t)| OffsetFetchResponseTopics {
                             name: t.name,
                             topic_id: t.topic_id,
-                            partitions: some(g.group_id, t.name, t.topic_id, &t.partition_indexes),
-                        })
-                        .collect(),
-                },
-                ..Default::default()
+                            partitions,
+                        });
+                        all.collect()
+                    }
+                };
+                count += topics.iter().map(|t| t.partitions.len()).sum::<usize>();
+                OffsetFetchResponseGroup { group_id: asked.group_id, topics, ..Default::default() }
             });
             OffsetFetchResponse { groups: groups.collect(), ..Default::default() }
         } else {
-            let topics: Vec<(&str, Vec<_>)> = match &r.topics {
-                None => all(r.group_id).into_iter().map(|t| (t.name, t.partitions)).collect(),
+            let g = self.groups.get(r.group_id);
+            let list: Vec<(&str, Vec<_>)> = match &r.topics {
+                None => g
+                    .map_or(Vec::new(), |g| all_offsets(topics, g))
+                    .into_iter()
+                    .map(|t| (t.name, t.partitions))
+                    .collect(),
                 Some(t) => {
                     let one = |t: &offset_fetch_request::OffsetFetchRequestTopic<'_>| {
-                        some(r.group_id, t.name, Uuid::ZERO, &t.partition_indexes)
+                        some_offsets(topics, g, t.name, Uuid::ZERO, &t.partition_indexes)
                     };
                     t.iter().map(|t| (t.name, one(t))).collect()
                 }
             };
-            let topics = topics.into_iter().map(|(name, partitions)| OffsetFetchResponseTopic {
-                name,
-                partitions: partitions
-                    .into_iter()
-                    .map(|p| OffsetFetchResponsePartition {
-                        partition_index: p.partition_index,
-                        committed_offset: p.committed_offset,
-                        committed_leader_epoch: p.committed_leader_epoch,
-                        metadata: p.metadata,
-                        error_code: p.error_code,
-                    })
-                    .collect(),
+            let topics = list.into_iter().map(|(name, partitions)| {
+                count += partitions.len();
+                OffsetFetchResponseTopic {
+                    name,
+                    partitions: partitions
+                        .into_iter()
+                        .map(|p| OffsetFetchResponsePartition {
+                            partition_index: p.partition_index,
+                            committed_offset: p.committed_offset,
+                            committed_leader_epoch: p.committed_leader_epoch,
+                            metadata: p.metadata,
+                            error_code: p.error_code,
+                        })
+                        .collect(),
+                }
             });
             OffsetFetchResponse { topics: topics.collect(), ..Default::default() }
         };
         let asked = r.groups.iter().map(|g| g.group_id).chain([r.group_id]);
         let after = asked.map(|g| self.group_based_on(g)).max().unwrap_or(0).max(self.topics.deleted);
         let answer = answer(call, &message);
+        self.spent += count as u64;
         self.reply_after(after, call.from, answer, out);
     }
 
@@ -985,9 +1116,11 @@ impl Core {
             _ => Error::None,
         };
         let (mut topics, mut list) = (Vec::new(), Vec::new());
+        // The topics that members may still be reading.
+        let reads = group.filter(|g| g.phase != Phase::Empty).map(Group::topics);
         for t in r.topics.iter().filter(|_| error == Error::None) {
             let topic = self.topics.named(t.name);
-            let read = topic.is_some() && group.is_some_and(|g| g.reads(t.name));
+            let read = topic.is_some() && reads.as_ref().is_some_and(|r| r.as_ref().is_none_or(|r| r.contains(t.name)));
             let check = |p: &offset_delete_request::OffsetDeleteRequestPartition| {
                 let error = match topic {
                     Some(x) if (0..x.slots.len() as i32).contains(&p.partition_index) => {
@@ -1081,7 +1214,7 @@ impl Core {
                 group_instance_id: m.instance.as_deref(),
                 client_id: &m.client,
                 client_host: &m.host,
-                member_metadata: m.metadata(protocol),
+                member_metadata: m.metadata(protocol).map_or(&[], |b| b),
                 member_assignment: if g.phase == Phase::Stable { &m.assignment } else { &[] },
             });
             groups.push(DescribedGroup {
@@ -1160,7 +1293,7 @@ impl Core {
         }
         for (id, never_stored) in groups {
             if never_stored {
-                self.groups.remove(&id);
+                self.remove_group(&id);
             } else {
                 self.change(&Change::NoGroup { id: &id });
             }
@@ -1176,4 +1309,38 @@ fn one<'a>(partition: i32, o: &'a Offset) -> offset_fetch_response::OffsetFetchR
         metadata: Some(&o.note),
         ..Default::default()
     }
+}
+
+/// Every offset that a group has.
+fn all_offsets<'a>(topics: &'a Topics, g: &'a Group) -> Vec<offset_fetch_response::OffsetFetchResponseTopics<'a>> {
+    let all: Vec<_> = g.offsets.iter().collect();
+    let topic = |t: &[(&(Uuid, i32), &'a Offset)]| offset_fetch_response::OffsetFetchResponseTopics {
+        name: name(topics, t[0].0.0),
+        topic_id: t[0].0.0,
+        partitions: t.iter().map(|(at, o)| one(at.1, o)).collect(),
+    };
+    all.chunk_by(|a, b| a.0.0 == b.0.0).map(topic).collect()
+}
+
+fn some_offsets<'a>(
+    topics: &Topics,
+    g: Option<&'a Group>,
+    topic: &str,
+    id: Uuid,
+    partitions: &[i32],
+) -> Vec<offset_fetch_response::OffsetFetchResponsePartitions<'a>> {
+    let topic = topics.find(topic, id).map(|t| t.id);
+    // Asking for an id that does not exist is an error, asking for a name is not.
+    let error_code = if topic == Err(Error::UnknownTopicId) { Error::UnknownTopicId.code() } else { 0 };
+    let find = |p: &i32| match topic.ok().and_then(|t| g?.offsets.get(&(t, *p))) {
+        Some(o) => one(*p, o),
+        None => offset_fetch_response::OffsetFetchResponsePartitions {
+            partition_index: *p,
+            committed_offset: -1,
+            committed_leader_epoch: -1,
+            metadata: Some(""),
+            error_code,
+        },
+    };
+    partitions.iter().map(find).collect()
 }

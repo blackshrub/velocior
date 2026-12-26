@@ -210,6 +210,7 @@ impl Core {
         let version = call.request.version;
         let create = self.settings.auto_create && (version < 4 || r.allow_auto_topic_creation);
         let wanted = r.topics.as_deref().filter(|t| !(t.is_empty() && version == 0));
+        self.spent += if wanted.is_none() { self.parts.len() as u64 / 4 } else { 0 };
         for name in wanted.unwrap_or(&[]).iter().filter(|_| create).filter_map(|t| t.name) {
             if allowed(name)
                 && self.topics.named(name).is_none()

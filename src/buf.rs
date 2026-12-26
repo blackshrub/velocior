@@ -85,6 +85,12 @@ impl Buf {
         };
         Buf { start, len }
     }
+
+    pub fn copy(b: &[u8]) -> Buf {
+        let mut buf = Buf::new(b.len());
+        buf.copy_from_slice(b);
+        buf
+    }
 }
 
 impl Drop for Buf {
@@ -163,10 +169,14 @@ impl Deref for Bytes {
     }
 }
 
+impl PartialEq for Bytes {
+    fn eq(&self, other: &Bytes) -> bool {
+        **self == **other
+    }
+}
+
 impl From<&[u8]> for Bytes {
     fn from(b: &[u8]) -> Self {
-        let mut buf = Buf::new(b.len());
-        buf.copy_from_slice(b);
-        Bytes { buf: Arc::new(buf), at: 0, len: b.len() as u32 }
+        Bytes { buf: Arc::new(Buf::copy(b)), at: 0, len: b.len() as u32 }
     }
 }

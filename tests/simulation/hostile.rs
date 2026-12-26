@@ -5,7 +5,7 @@
 use crate::{
     any,
     clients::Clients,
-    world::{World, read},
+    world::{HOSTILE, World, read},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use stream_engine::{
@@ -150,8 +150,10 @@ fn honest(name: &str) -> bool {
 
 pub struct Hostile {
     things: Things,
-    /// Requests without an answer: their kind and version.
-    asked: BTreeMap<u64, (i16, i16)>,
+    /// Requests without an answer: their connection, kind and version.
+    asked: BTreeMap<u64, (u64, i16, i16)>,
+    /// Connections that stay open for more than one request.
+    lines: Vec<u64>,
     /// The bytes of the last requests.
     sent: Vec<Vec<u8>>,
     pub answers: u64,
@@ -206,7 +208,7 @@ impl Hostile {
             words,
             batches: Vec::new(),
         };
-        Hostile { things, asked: BTreeMap::new(), sent: Vec::new(), answers: 0 }
+        Hostile { things, asked: BTreeMap::new(), lines: Vec::new(), sent: Vec::new(), answers: 0 }
     }
 
     pub fn act(&mut self, w: &mut World, c: &Clients) {
@@ -221,19 +223,34 @@ impl Hostile {
             let all = APIS.len() as u64;
             let key = if r.below(2) == 0 { keys[r.below(15) as usize] } else { APIS[r.below(all) as usize].0 };
             let mad = [0, 5, 20, 90][r.below(4) as usize];
-            let long = [5, 5, 100, 20_000][r.below(4) as usize];
+            // So many that a request comes in some hundred pieces, but not in thousands.
+            let long = [5, 5, 100, 20_000][r.below(4) as usize].min(200 * w.piece as u64);
             let mut p = Pool { random: Random(r.draw()), things: &self.things, mad, long, room: 20_000 };
             any::request(&mut p, key).1[4..].to_vec()
         };
+        let Some(first) = read(&bytes).ok().filter(|r| fair(r, c)) else { return };
+        let (key, version) = (first.key, first.version);
+        // Pieces of one entry, and a hundred requests with ten thousand each, would take the whole day.
         let times = if r.below(20) == 0 { 1 + r.below(100) } else { 1 };
+        let times = times.min(10_000 / first.pieces(w.piece).len() as u64);
         let all: Vec<Request> = (0..times).filter_map(|_| read(&bytes).ok()).collect();
-        if all.first().is_none_or(|r| !fair(r, c)) {
+        if all.is_empty() {
             return;
         }
-        let about = (all[0].key, all[0].version);
-        let numbers = w.hand(all);
-        trace!("evil {about:?}, {} bytes, requests {numbers:?}", bytes.len());
-        self.asked.extend(numbers.map(|n| (n, about)));
+        if self.lines.is_empty() || r.below(4) == 0 {
+            self.lines.push(w.connect(HOSTILE));
+        }
+        let line = self.lines[r.below(self.lines.len() as u64) as usize];
+        let numbers = w.hand(line, all);
+        trace!("evil {key} in version {version}, {} bytes, requests {numbers:?} on {line}", bytes.len());
+        self.asked.extend(numbers.map(|n| (n, (line, key, version))));
+        if r.below(10) == 0 {
+            // Gone without waiting for anything.
+            let line = self.lines.swap_remove(r.below(self.lines.len() as u64) as usize);
+            trace!("evil hangs up {line}");
+            w.hang_up(line);
+            self.asked.retain(|_, a| a.0 != line);
+        }
         self.sent.push(bytes);
         if self.sent.len() > 20 {
             self.sent.remove(0);
@@ -242,14 +259,9 @@ impl Hostile {
 
     pub fn hear(&mut self, w: &mut World) {
         for (number, answer) in w.answers.extract_if(.., |a| self.asked.contains_key(&a.0)).collect::<Vec<_>>() {
-            let (key, version) = self.asked.remove(&number).unwrap();
+            let (_, key, version) = self.asked.remove(&number).unwrap();
             self.answers += 1;
-            let bytes = match answer {
-                Answer::Bytes(b) => b,
-                Answer::Fetched(f) => f.bytes(),
-                Answer::Listed(l) => l.encode(),
-                Answer::Nothing | Answer::Close => continue,
-            };
+            let Some(bytes) = answer.bytes() else { continue };
             any::answer(key, version, &bytes[4..]);
             self.learn(key, version, &bytes[4..]);
         }
@@ -288,10 +300,13 @@ impl Hostile {
     /// The server has ended.
     pub fn disconnect(&mut self) {
         self.asked.clear();
+        self.lines.clear();
     }
 
     /// Everything that it made goes, and that has to be possible.
     pub fn leave(&mut self, w: &mut World) {
+        self.lines.drain(..).for_each(|l| w.hang_up(l));
+        self.asked.clear();
         for _ in 0..200 {
             let r = MetadataRequest { topics: None, ..Default::default() };
             let bytes = self.wait(w, &r, 13);
