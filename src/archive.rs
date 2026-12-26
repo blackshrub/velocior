@@ -21,10 +21,8 @@ use crate::{
 };
 use std::{
     io,
-    ops::Deref,
+    ops::{Deref, Range},
     sync::{Arc, Mutex, RwLock},
-    thread,
-    time::Duration,
 };
 
 const MAGIC: u64 = 0x3154_4e45_4d47_4553;
@@ -50,6 +48,8 @@ pub trait Store: Send + Sync {
     fn create(&self, id: u64, index: bool, size: u64) -> io::Result<Box<dyn Sink + '_>>;
     /// From here on these segments exist, also after a power cut. Before this they do not exist at all. The journal needs their chunks no more.
     fn commit(&self, ids: &[u64]) -> io::Result<()>;
+    /// Lets others go on for a moment.
+    fn wait(&self);
     /// Up to which segment everything is on disk for certain.
     fn flushed(&self) -> u64;
     /// The segment is not complete. Its chunk is a part of the journal again.
@@ -455,9 +455,9 @@ impl Archive {
         Ok((low < segments.len()).then_some((low, segments)))
     }
 
-    /// Whole batches from the one that holds `offset` on: up to `limit` bytes, and at least one batch if there is any.
-    pub fn read(&self, slot: u32, mut offset: i64, limit: usize) -> io::Result<Vec<Bytes>> {
-        let (mut found, mut bytes) = (Vec::new(), 0);
+    /// Whole batches from the one that holds the first of these offsets on: up to `limit` bytes, and at least one batch if there is any.
+    pub fn read(&self, slot: u32, offsets: Range<i64>, limit: usize) -> io::Result<Vec<Bytes>> {
+        let (mut found, mut bytes, mut offset) = (Vec::new(), 0, offsets.start);
         let Some((i, segments)) = self.first(slot, |r| r.end > offset)? else { return Ok(found) };
         for &id in segments[i..].iter().take(SPAN) {
             let index = self.index(id)?;
@@ -478,7 +478,7 @@ impl Archive {
                         start += one.len();
                         continue;
                     }
-                    full = bytes + len + one.len() > limit && bytes + len > 0;
+                    full = bytes + len + one.len() > limit && bytes + len > 0 || b.base >= offsets.end;
                     if full {
                         break;
                     }
@@ -491,7 +491,7 @@ impl Archive {
                 } else if !full {
                     return Err(damaged(id, "a run does not hold what the index says"));
                 }
-                if full || bytes >= limit || offset < run.end {
+                if full || bytes >= limit || offset < run.end || offset >= offsets.end {
                     return Ok(found);
                 }
             }
@@ -569,7 +569,7 @@ impl Archive {
         };
         // Their files are used again, and nobody may be reading them then.
         while Arc::get_mut(&mut readers).is_none() {
-            thread::sleep(Duration::from_millis(1));
+            self.store.wait();
         }
         self.cache.lock().unwrap().retain(|c| !gone.contains(&c.0));
         gone.iter().try_for_each(|id| self.store.remove(*id))?;

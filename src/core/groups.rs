@@ -120,12 +120,15 @@ pub struct Group {
     /// The type of protocol. Empty for a group that only stores offsets.
     kind: String,
     generation: i32,
+    /// Numbers that the next generation leaves out. See `wake_groups`.
+    skip: i32,
     protocol: Option<String>,
     leader: Arc<str>,
     members: BTreeMap<Arc<str>, Member>,
     /// Ids given to clients that have to join again with them.
     invited: BTreeSet<Arc<str>>,
-    /// Counts the times somebody began to wait for the whole group, so that a timer of an earlier time does nothing.
+    /// The number of the last wait for the whole group, so that the timer of an earlier one does nothing. A group can be deleted and come back
+    /// while such a timer still runs, so no number is used twice.
     round: u64,
     /// The group was empty until this time, and gathers its first members. Whether somebody came since the last look.
     gathers: Option<i64>,
@@ -191,6 +194,10 @@ impl Group {
 
     fn complete(&self) -> bool {
         self.gathers.is_none() && self.invited.is_empty() && self.members.values().all(|m| m.is(Step::Join))
+    }
+
+    fn next_generation(&mut self) {
+        self.generation = self.generation.checked_add(1 + std::mem::take(&mut self.skip)).unwrap_or(1);
     }
 
     /// The topics its members read, if that can be found out.
@@ -451,7 +458,8 @@ impl Core {
         if g.phase != Phase::Joining {
             let first = g.phase == Phase::Empty;
             (g.phase, g.gathers, g.came) = (Phase::Joining, first.then_some(now), false);
-            g.round += 1;
+            self.counter += 1;
+            g.round = self.counter;
             let (after, timer) = (if first { QUIET } else { g.patience() }, Timer::Joining(id.clone(), g.round));
             let waiting: Vec<Asked> =
                 g.members.values_mut().filter_map(|m| m.waits.take_if(|w| w.0 == Step::Sync)).map(|w| w.1).collect();
@@ -484,11 +492,12 @@ impl Core {
         let now = self.now;
         let g = self.groups.get_mut(id).unwrap();
         // One with a name of its own may come back, so it keeps its place until its session is over.
-        g.members.retain(|_, m| m.is(Step::Join) || m.instance.is_some());
-        g.round += 1;
+        g.members.retain(|_, m| m.is(Step::Join) || m.instance.is_some() && m.deadline > now.steady);
+        self.counter += 1;
+        g.round = self.counter;
         let Some(first) = g.members.iter().find(|m| m.1.is(Step::Join)).map(|m| m.0.clone()) else {
             if g.members.is_empty() {
-                g.generation += 1;
+                g.next_generation();
                 (g.phase, g.protocol, g.leader, g.since) = (Phase::Empty, None, "".into(), now.wall);
                 self.store(id);
             } else {
@@ -501,12 +510,16 @@ impl Core {
         if !g.members.get(&g.leader).is_some_and(|m| m.is(Step::Join)) {
             g.leader = first;
         }
-        g.generation += 1;
+        g.next_generation();
         (g.phase, g.protocol) = (Phase::Assigning, Some(g.vote()));
         let mut waiting = Vec::new();
         for (id, m) in &mut g.members {
-            (m.synced, m.deadline) = (false, now.steady + m.session as i64);
-            waiting.extend(m.waits.take().map(|w| (id.clone(), w.1)));
+            m.synced = false;
+            // Whoever is silent gets no more time because of the others.
+            if let Some((_, asked)) = m.waits.take() {
+                m.deadline = now.steady + m.session as i64;
+                waiting.push((id.clone(), asked));
+            }
         }
         let answers: Vec<_> = waiting.into_iter().map(|(id, asked)| (asked.from, g.joined(&id, asked))).collect();
         let (after, timer) = (g.patience(), Timer::Assigning(id.clone(), g.round));
@@ -732,7 +745,10 @@ impl Core {
                 g.changed = entry;
                 g.restore(change);
             }
-            Change::NoGroup { id } => drop(self.groups.remove(*id)),
+            Change::NoGroup { id } => {
+                self.groups_gone = entry;
+                self.groups.remove(*id);
+            }
             Change::Offsets { group, time, list } => {
                 let g = self.group(group);
                 g.changed = entry;
@@ -760,6 +776,11 @@ impl Core {
         }
     }
 
+    /// The entry in the journal that an answer about this group is based on. If there is no such group, it may have been deleted just now.
+    fn group_based_on(&self, id: &str) -> u64 {
+        self.groups.get(id).map_or(self.groups_gone, |g| g.changed)
+    }
+
     fn group(&mut self, id: &str) -> &mut Group {
         if !self.groups.contains_key(id) {
             self.groups.insert(id.into(), Group::default());
@@ -783,10 +804,14 @@ impl Core {
     }
 
     /// After a start every member has a whole session to show that it is still there.
+    ///
+    /// A power cut may have taken back the last generations, although their members were told. If the same numbers were given out again, somebody
+    /// who missed the new round would look like a part of it, and go on with what now belongs to somebody else. So some numbers are left out.
     pub(super) fn wake_groups(&mut self) {
         let now = self.now.steady;
         let mut all = Vec::new();
         for (id, g) in &mut self.groups {
+            g.skip = if self.settings.durable { 0 } else { self.random.below(1 << 16) as i32 };
             for (member, m) in &mut g.members {
                 (m.synced, m.deadline) = (true, now + m.session as i64);
                 all.push((m.session as i64, Timer::Session(id.clone(), member.clone())));
@@ -839,7 +864,7 @@ impl Core {
         if !list.is_empty() {
             changes.push(list);
         }
-        let after = if changes.is_empty() { 0 } else { self.log.added + changes.len() as u64 };
+        let after = if changes.is_empty() { self.topics.deleted } else { self.log.added + changes.len() as u64 };
         for list in changes {
             self.change(&Change::Offsets { group: r.group_id, time: self.now.wall, list });
         }
@@ -943,7 +968,7 @@ impl Core {
             OffsetFetchResponse { topics: topics.collect(), ..Default::default() }
         };
         let asked = r.groups.iter().map(|g| g.group_id).chain([r.group_id]);
-        let after = asked.filter_map(|g| self.groups.get(g)).map(|g| g.changed).max().unwrap_or(0);
+        let after = asked.map(|g| self.group_based_on(g)).max().unwrap_or(0).max(self.topics.deleted);
         let answer = answer(call, &message);
         self.reply_after(after, call.from, answer, out);
     }
@@ -984,7 +1009,7 @@ impl Core {
             topics.push(OffsetDeleteResponseTopic { name: t.name, partitions });
         }
         let answer = answer(call, &OffsetDeleteResponse { error_code: error.code(), topics, ..Default::default() });
-        let mut after = 0;
+        let mut after = self.group_based_on(r.group_id).max(self.topics.deleted);
         if !list.is_empty() {
             self.change(&Change::NoOffsets { group: r.group_id, list });
             after = self.log.added;
@@ -1027,8 +1052,9 @@ impl Core {
             })
             .collect();
         groups.sort_unstable_by_key(|g| g.group_id);
+        let after = self.groups.values().map(|g| g.changed).fold(self.groups_gone, u64::max);
         let answer = answer(call, &ListGroupsResponse { groups, ..Default::default() });
-        self.reply(call.from, answer, out);
+        self.reply_after(after, call.from, answer, out);
     }
 
     pub(super) fn describe_groups(&mut self, call: &Call, r: &DescribeGroupsRequest<'_>, out: &mut Out) {
@@ -1065,8 +1091,9 @@ impl Core {
                 ..Default::default()
             });
         }
+        let after = r.groups.iter().map(|g| self.group_based_on(g)).max().unwrap_or(0);
         let answer = answer(call, &DescribeGroupsResponse { groups, ..Default::default() });
-        self.reply(call.from, answer, out);
+        self.reply_after(after, call.from, answer, out);
     }
 
     pub(super) fn delete_groups(&mut self, call: &Call, r: &DeleteGroupsRequest<'_>, out: &mut Out) {
@@ -1074,7 +1101,10 @@ impl Core {
         let (mut results, mut after) = (Vec::new(), 0);
         for id in &r.groups_names {
             let error = match self.groups.get(*id) {
-                None => Error::GroupIdNotFound,
+                None => {
+                    after = after.max(self.groups_gone);
+                    Error::GroupIdNotFound
+                }
                 Some(g) if g.phase != Phase::Empty => Error::NonEmptyGroup,
                 Some(_) => {
                     self.change(&Change::NoGroup { id });
@@ -1094,21 +1124,21 @@ impl Core {
 
     /// Forgets offsets that are of no use any more, and groups with nothing left in them.
     ///
-    /// Kafka forgets every offset of a group that was away for a week. Its consumers then skip records or read them again, although the records
-    /// are still there. Here an offset stays for as long as the records after it do.
+    /// Kafka forgets the offsets of a group that was away for a week, and those of a topic that nobody in the group reads for a week. When its
+    /// consumers come back they skip records or read them again, although the records are still there. Here an offset stays for as long as the
+    /// records after it do.
     pub(super) fn check_groups(&mut self) {
         let old = self.now.wall - FORGET;
         let (mut offsets, mut groups) = (Vec::new(), Vec::new());
         for (id, g) in &self.groups {
-            let (empty, read) = (g.phase == Phase::Empty, g.topics());
+            let empty = g.phase == Phase::Empty;
+            // While its members join, nobody knows what they will read.
+            let read = if g.phase == Phase::Stable { g.topics() } else { None };
             let useless = |&(topic, partition): &(Uuid, i32), o: &Offset| {
                 let Some(t) = self.topics.with_id(topic) else { return true };
-                if empty {
-                    let part = t.slots.get(partition as usize).and_then(|s| self.parts[*s as usize].as_deref());
-                    return g.since < old && part.is_none_or(|p| o.offset < p.start);
-                }
-                // Its members have turned to other topics.
-                read.as_ref().is_some_and(|r| !r.contains(&*t.name))
+                let part = t.slots.get(partition as usize).and_then(|s| self.parts[*s as usize].as_deref());
+                let away = if empty { g.since < old } else { read.as_ref().is_some_and(|r| !r.contains(&*t.name)) };
+                away && part.is_none_or(|p| o.offset < p.start)
             };
             let mut gone: Vec<(Uuid, Vec<i32>)> = Vec::new();
             for (at, _) in g.offsets.iter().filter(|(at, o)| o.time < old && useless(at, o)) {

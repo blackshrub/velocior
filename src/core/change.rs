@@ -116,13 +116,11 @@ changes! {
     4 Configs { id: Uuid, configs: Vec<(&'a str, &'a str)> }
     /// Records before this offset are gone.
     5 Start { slot: u32, offset: i64 }
-    /// Producer ids below this may be in use.
-    6 Producers { next: i64 }
     /// For each topic: partition, offset, leader epoch, and the text that came with it.
-    7 Offsets { group: &'a str, time: i64, list: Vec<(Uuid, Vec<(i32, i64, i32, &'a str)>)> }
-    8 NoOffsets { group: &'a str, list: Vec<(Uuid, Vec<i32>)> }
-    9 Group { id: &'a str, generation: i32, kind: &'a str, protocol: Option<&'a str>, leader: &'a str, time: i64, members: Vec<Member<'a>> }
-    10 NoGroup { id: &'a str }
+    6 Offsets { group: &'a str, time: i64, list: Vec<(Uuid, Vec<(i32, i64, i32, &'a str)>)> }
+    7 NoOffsets { group: &'a str, list: Vec<(Uuid, Vec<i32>)> }
+    8 Group { id: &'a str, generation: i32, kind: &'a str, protocol: Option<&'a str>, leader: &'a str, time: i64, members: Vec<Member<'a>> }
+    9 NoGroup { id: &'a str }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
     22 Slots { next: u32 }
     /// Only in a snapshot. The batches are first sequence, number of records and first offset.

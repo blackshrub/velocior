@@ -26,7 +26,6 @@ fn main() {
         data: PathBuf::from("data"),
         threads: cores.min(8),
         memory: 256 << 20,
-        durable: true,
         settings: Settings { seed: random(), ..Default::default() },
     };
     let mut args = std::env::args().skip(1);
@@ -50,8 +49,8 @@ fn main() {
             },
             "--data" => options.data = value.into(),
             "--confirm" => match value.as_str() {
-                "disk" => options.durable = true,
-                "system" => options.durable = false,
+                "disk" => options.settings.durable = true,
+                "system" => options.settings.durable = false,
                 _ => wrong(),
             },
             "--threads" => {

@@ -3,6 +3,7 @@
 //! No thread belongs to the core. Whoever has events for it runs it, and takes along what others have left in the meantime. At low load an
 //! event therefore never waits for another thread to wake up, and at high load the events of all threads are handled in one go.
 pub mod disk;
+pub mod files;
 mod net;
 
 use crate::{
@@ -11,10 +12,11 @@ use crate::{
     journal::{Cursor, Job},
 };
 use disk::{Disk, Queue};
+use files::Files;
 use std::{
     fs, io,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{
@@ -32,8 +34,6 @@ pub struct Options {
     pub threads: usize,
     /// Requests that are being worked on may use this much memory. Beyond it the server stops reading from sockets for a moment.
     pub memory: usize,
-    /// A record is on disk before it is confirmed, so it survives a power cut. Otherwise it is on its way there, as with Kafka.
-    pub durable: bool,
     pub settings: Settings,
 }
 
@@ -245,20 +245,11 @@ impl Shared {
 
     fn remove_old(&self) {
         loop {
-            match self.clean(&self.cleans.next()) {
+            match self.cleans.next().run(&self.archive) {
                 Ok(starts) => self.tell(Event::Expired(starts)),
                 Err(e) => eprintln!("Old segments cannot be removed: {e}"),
             }
         }
-    }
-
-    fn clean(&self, c: &Clean) -> io::Result<Vec<(u32, i64)>> {
-        self.archive.clean(|slot| c.start(slot))?;
-        let mut starts = Vec::new();
-        for &(slot, time, bytes) in &c.checks {
-            starts.push((slot, self.archive.expired(slot, time, bytes)?));
-        }
-        Ok(starts)
     }
 }
 
@@ -280,19 +271,9 @@ fn make_room_for_files(any: &fs::File) {
     }
 }
 
-/// Opens the data directory, reads the journal and starts all threads. Returns the address the server listens on.
-pub fn start(options: Options) -> io::Result<SocketAddr> {
-    let Options { listen, data, threads, memory, durable, mut settings } = options;
-    if !durable {
-        settings.lanes = LANES;
-    }
-    fs::create_dir_all(&data)?;
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
-    lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
-    #[cfg(unix)]
-    make_room_for_files(&lock);
-    let flights = settings.flights;
-    let disk = Arc::new(Disk::open(&data, settings.chunk, durable)?);
+/// Reads what an earlier run left: the state after the last segment, and the journal behind it.
+pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings) -> io::Result<(Arc<Disk>, Archive, Core, Out)> {
+    let disk = Arc::new(Disk::open(files, data, settings.chunk, settings.durable)?);
     let (archive, last) = Archive::open(disk.clone())?;
     let strange = |_| io::Error::other("the data comes from a newer version of this program, or is damaged");
     let (mut core, mut out) = (Core::new(settings), Out::default());
@@ -301,6 +282,22 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     }
     let (segment, cursor) = last.map_or((0, Cursor::default()), |l| (l.1, l.2));
     disk.recover(segment, cursor, |group, after| core.replay(group, after, &mut out).map_err(strange))?;
+    Ok((disk, archive, core, out))
+}
+
+/// Opens the data directory and starts all threads. Returns the address the server listens on.
+pub fn start(options: Options) -> io::Result<SocketAddr> {
+    let Options { listen, data, threads, memory, mut settings } = options;
+    if !settings.durable {
+        settings.lanes = LANES;
+    }
+    fs::create_dir_all(&data)?;
+    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
+    lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
+    #[cfg(unix)]
+    make_room_for_files(&lock);
+    let (flights, durable) = (settings.flights, settings.durable);
+    let (disk, archive, core, out) = open(Arc::new(files::System), &data, settings)?;
     let listener = mio::net::TcpListener::bind(listen)?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =

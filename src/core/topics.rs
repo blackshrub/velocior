@@ -36,7 +36,7 @@ pub struct Topics {
     by_id: Map<Uuid, u32>,
     /// The entries in the journal that last changed any topic, and that last deleted one.
     pub last: u64,
-    deleted: u64,
+    pub(super) deleted: u64,
 }
 
 impl Topics {
@@ -167,6 +167,16 @@ impl Part {
             waiting: Vec::new(),
             producers: BTreeMap::new(),
         }
+    }
+
+    /// The offset from which on the newest records in memory are at least this many bytes, or 0 if they are fewer.
+    pub fn newest(&self, bytes: i64) -> i64 {
+        let mut left = bytes;
+        let mut from = self.recent.iter().rev().skip_while(|s| {
+            left -= s.bytes.len() as i64;
+            left > 0
+        });
+        from.next().map_or(0, |s| s.base)
     }
 
     /// Whether a producer that numbers its batches may add this one. Returns the first offset if the batch is here already.

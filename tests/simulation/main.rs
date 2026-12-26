@@ -1,0 +1,138 @@
+//! The server under everything that can go wrong with a machine: power cuts, kills, a full disk, and threads that go on in any order.
+//!
+//! Each run follows from one number. `SEED=5 cargo test --test simulation` repeats run 5 alone, and `RUNS=100000` does that many.
+/// Tells the whole story of a run, for `TRACE=1 SEED=5`.
+macro_rules! trace {
+    ($($words:tt)*) => {
+        if *crate::TRACE {
+            let time = crate::CLOCK.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("{time:>10} {}", format_args!($($words)*))
+        }
+    };
+}
+
+mod clients;
+mod files;
+mod groups;
+mod turns;
+mod world;
+
+use clients::Clients;
+use groups::Groups;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
+};
+use world::World;
+
+static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
+/// The time in the run that is told.
+static CLOCK: AtomicI64 = AtomicI64::new(0);
+
+/// One life of a server, with everything that happens to it.
+fn run(seed: u64) -> (u64, u64, u64) {
+    let mut w = World::new(seed);
+    let (mut c, mut g) = (Clients::new(&mut w), Groups::new());
+    w.start(true);
+    let mut steps = 0;
+    // In some runs there are only producers, in others consumers do most of the work.
+    let social = [0, 10, 25][w.random.below(3) as usize];
+    let lively = 1 + w.random.below(20);
+    let mut full = false;
+    while steps < 3000 {
+        steps += 1;
+        match w.random.below(100) {
+            0..60 => drop(w.turn()),
+            n @ 60..90 if n < 60 + social => g.act(&mut w, &mut c),
+            60..90 if c.open() < 60 && w.random.below(20) < lively => c.act(&mut w),
+            90..98 => {
+                let time = w.random.below(if social > 0 { 400 } else { 4 }) as i64;
+                w.pass(time);
+            }
+            98 if w.random.below(3) == 0 => {
+                // Quiet for a while, or for days.
+                let time = [100, 20_000, 3_600_000, 100_000_000, 1_000_000_000][w.random.below(5) as usize];
+                let time = w.random.below(time) as i64;
+                w.pass(time);
+            }
+            99 => match w.random.below(6) {
+                0 => w.end_soon(),
+                1 => w.end(),
+                2 => {
+                    full = !full;
+                    w.model.set_full(full);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if full && steps % 100 == 0 {
+            full = false;
+            w.model.set_full(false);
+            w.retry();
+        }
+        if w.runs() {
+            g.hear(&mut w, &mut c);
+            c.hear(&mut w);
+            // Some answers come too late for those who asked.
+            w.answers.retain(|a| g.asks(a.0) || c.asks(a.0));
+        }
+        while !w.runs() {
+            full = false;
+            w.model.set_full(false);
+            c.disconnect(&w);
+            g.disconnect(&w);
+            let power = w.start(false);
+            let certain = c.lost(&w, power);
+            g.lost(c.sure, certain);
+            c.check(&mut w);
+            if w.runs() {
+                g.check(&mut w, &mut c);
+            }
+        }
+    }
+    w.model.go_on();
+    w.model.set_full(false);
+    w.retry();
+    c.settle(&mut w);
+    g.settle(&mut w, &mut c);
+    g.leave_all(&mut w);
+    c.leave(&mut w);
+    g.gone(&mut w, &mut c);
+    (w.starts, c.checked, g.commits)
+}
+
+#[test]
+fn nothing_that_was_promised_is_ever_lost() {
+    let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    if let Some(seed) = number("SEED") {
+        eprintln!("{:?}", run(seed));
+        return;
+    }
+    let (runs, first) = (number("RUNS").unwrap_or(200), number("FIRST").unwrap_or(1));
+    let threads = number("THREADS").unwrap_or(4);
+    let (next, sums) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 3]);
+    let failed = std::thread::scope(|s| {
+        let work = || {
+            loop {
+                let seed = next.fetch_add(1, Relaxed);
+                if seed >= first + runs {
+                    return None;
+                }
+                match std::panic::catch_unwind(|| run(seed)) {
+                    Ok((starts, batches, offsets)) => {
+                        sums[0].fetch_add(starts, Relaxed);
+                        sums[1].fetch_add(batches, Relaxed);
+                        sums[2].fetch_add(offsets, Relaxed);
+                    }
+                    Err(_) => return Some(seed),
+                }
+            }
+        };
+        let all: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+        all.into_iter().filter_map(|t| t.join().unwrap()).min()
+    });
+    let [starts, batches, offsets] = sums.map(|s| s.into_inner());
+    eprintln!("{runs} runs with {starts} starts, {batches} batches and {offsets} offsets");
+    assert_eq!(failed, None, "repeat it with SEED");
+}

@@ -1,0 +1,456 @@
+//! A disk in memory. It knows two things about every file: what programs see, and what is on the disk for certain.
+//!
+//! When the power goes, each sector that was written since the last flush is there or not, on its own. Names of files are there up to some point:
+//! file systems keep their order. When only the server is killed, everything stays that was written.
+use crate::turns::Turns;
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use stream_engine::{
+    buf::BLOCK,
+    hash::Random,
+    server::files::{File, Files},
+};
+
+const SECTOR: usize = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum End {
+    /// The power goes. What was not flushed may be lost.
+    Power,
+    /// The server is killed.
+    Kill,
+}
+
+#[derive(Default)]
+struct Node {
+    now: Vec<u8>,
+    sure: Vec<u8>,
+    /// Everything that was written to a sector since the last flush.
+    late: BTreeMap<usize, Vec<[u8; SECTOR]>>,
+    sizes: Vec<usize>,
+}
+
+#[derive(Clone)]
+enum Name {
+    New(PathBuf, u64),
+    Moved(PathBuf, PathBuf),
+    Gone(PathBuf),
+}
+
+impl Name {
+    fn folder(&self) -> &Path {
+        let (Name::New(p, _) | Name::Moved(p, _) | Name::Gone(p)) = self;
+        p.parent().unwrap()
+    }
+
+    fn apply(self, names: &mut BTreeMap<PathBuf, u64>) {
+        match self {
+            Name::New(p, node) => drop(names.insert(p, node)),
+            Name::Moved(from, to) => {
+                let node = names.remove(&from).expect("a file that is moved exists");
+                names.insert(to, node);
+            }
+            Name::Gone(p) => drop(names.remove(&p)),
+        }
+    }
+}
+
+struct State {
+    random: Random,
+    nodes: BTreeMap<u64, Node>,
+    names: BTreeMap<PathBuf, u64>,
+    sure: BTreeMap<PathBuf, u64>,
+    late: Vec<Name>,
+    /// How many calls still work, and what happens then.
+    left: Option<(u64, End)>,
+    ended: Option<End>,
+    full: bool,
+}
+
+pub struct Model {
+    state: Mutex<State>,
+    turns: Arc<Turns>,
+    direct: bool,
+    /// How many written bytes may wait for the disk, if nobody waits for them.
+    limit: u64,
+}
+
+/// What happens to a call.
+enum Fate {
+    Done,
+    /// It was on its way when the server ended. It may have an effect, but nobody hears of it.
+    Last(End),
+}
+
+thread_local! {
+    /// This thread already had its last call.
+    static LATE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn over() -> io::Error {
+    io::Error::other("the server has ended")
+}
+
+impl Model {
+    pub fn new(seed: u64, turns: Arc<Turns>, direct: bool, limit: u64) -> Arc<Model> {
+        let state = State {
+            random: Random(seed),
+            nodes: BTreeMap::new(),
+            names: BTreeMap::new(),
+            sure: BTreeMap::new(),
+            late: Vec::new(),
+            left: None,
+            ended: None,
+            full: false,
+        };
+        Arc::new(Model { state: Mutex::new(state), turns, direct, limit })
+    }
+
+    /// Lets the server end after this many more calls.
+    pub fn end_after(&self, calls: u64, end: End) {
+        self.state.lock().unwrap().left = Some((calls, end));
+    }
+
+    /// The end comes while nobody uses the disk.
+    pub fn end_now(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.ended = s.left.take().map(|l| l.1);
+    }
+
+    pub fn ended(&self) -> Option<End> {
+        self.state.lock().unwrap().ended
+    }
+
+    /// No end is near any more.
+    pub fn go_on(&self) {
+        self.state.lock().unwrap().left = None;
+    }
+
+    /// Whether anything new still has a place.
+    pub fn set_full(&self, full: bool) {
+        self.state.lock().unwrap().full = full;
+    }
+
+    pub fn names(&self) -> Vec<PathBuf> {
+        self.state.lock().unwrap().names.keys().cloned().collect()
+    }
+
+    /// What the next start of the server finds.
+    pub fn restart(&self) {
+        LATE.set(false);
+        let mut s = self.state.lock().unwrap();
+        let s = &mut *s;
+        s.left = None;
+        if s.ended.take() != Some(End::Power) {
+            return;
+        }
+        let mood = [0, 5, 50, 95, 100][s.random.below(5) as usize];
+        trace!("  of what was not flushed, {mood} percent is there");
+        // Names, folder by folder.
+        let mut folders: Vec<PathBuf> = s.late.iter().map(|n| n.folder().to_path_buf()).collect();
+        folders.sort();
+        folders.dedup();
+        for f in folders {
+            let all: Vec<Name> = s.late.iter().filter(|n| n.folder() == f).cloned().collect();
+            let kept = match mood {
+                0 => 0,
+                100 => all.len(),
+                _ => s.random.below(all.len() as u64 + 1) as usize,
+            };
+            all.into_iter().take(kept).for_each(|n| n.apply(&mut s.sure));
+        }
+        s.late.clear();
+        s.names = s.sure.clone();
+        let names = &s.names;
+        s.nodes.retain(|id, _| names.values().any(|n| n == id));
+        for n in s.nodes.values_mut() {
+            let sizes = std::mem::take(&mut n.sizes);
+            if !sizes.is_empty() && (mood == 100 || s.random.below(100) < mood) {
+                let size = if mood == 100 { sizes.len() - 1 } else { s.random.below(sizes.len() as u64) as usize };
+                n.sure.resize(sizes[size], 0);
+            }
+            for (sector, versions) in std::mem::take(&mut n.late) {
+                if s.random.below(100) >= mood {
+                    continue;
+                }
+                let version =
+                    if mood == 100 { versions.len() - 1 } else { s.random.below(versions.len() as u64) as usize };
+                let at = sector * SECTOR;
+                if at < n.sure.len() {
+                    let len = SECTOR.min(n.sure.len() - at);
+                    n.sure[at..at + len].copy_from_slice(&versions[version][..len]);
+                }
+            }
+            n.now = n.sure.clone();
+        }
+    }
+
+    /// Every call begins here: somebody else may go on first, and the server may end.
+    fn call(&self) -> io::Result<(MutexGuard<'_, State>, Fate)> {
+        self.turns.pass();
+        let mut s = self.state.lock().unwrap();
+        if let Some(end) = s.ended {
+            // A call of another thread may have been on its way at the same time.
+            if LATE.replace(true) || s.random.below(2) == 0 {
+                return Err(over());
+            }
+            return Ok((s, Fate::Last(end)));
+        }
+        if let Some((left, end)) = &mut s.left {
+            if *left == 0 {
+                let end = *end;
+                trace!("THE END: {end:?}");
+                s.ended = Some(end);
+                LATE.set(true);
+                return Ok((s, Fate::Last(end)));
+            }
+            *left -= 1;
+        }
+        Ok((s, Fate::Done))
+    }
+
+    /// The same for a call that either happens or not.
+    fn simple(&self, act: impl FnOnce(&mut State) -> io::Result<()>) -> io::Result<()> {
+        let (mut s, fate) = self.call()?;
+        match fate {
+            Fate::Done => act(&mut s),
+            Fate::Last(_) => {
+                if s.random.below(2) == 0 {
+                    let _ = act(&mut s);
+                }
+                Err(over())
+            }
+        }
+    }
+
+    fn ask<T>(&self, look: impl FnOnce(&State) -> io::Result<T>) -> io::Result<T> {
+        match self.call()? {
+            (s, Fate::Done) => look(&s),
+            _ => Err(over()),
+        }
+    }
+}
+
+struct Handle {
+    model: Arc<Model>,
+    node: u64,
+    direct: bool,
+}
+
+/// The same disk for the server, which wants to own it.
+pub struct Disk(pub Arc<Model>);
+
+impl Files for Disk {
+    fn open(&self, path: &Path, direct: bool) -> io::Result<Arc<dyn File>> {
+        let mut node = 0;
+        self.0.simple(|s| {
+            node = match s.names.get(path) {
+                Some(n) => *n,
+                None if s.full => return Err(io::ErrorKind::StorageFull.into()),
+                None => {
+                    trace!("    new file {path:?}");
+                    let id = s.nodes.last_key_value().map_or(1, |n| n.0 + 1);
+                    s.nodes.insert(id, Node::default());
+                    s.names.insert(path.into(), id);
+                    s.late.push(Name::New(path.into(), id));
+                    id
+                }
+            };
+            Ok(())
+        })?;
+        Ok(Arc::new(Handle { model: self.0.clone(), node, direct: direct && self.0.direct }))
+    }
+
+    fn look(&self, path: &Path) -> io::Result<Arc<dyn File>> {
+        let node = self.0.ask(|s| s.names.get(path).copied().ok_or_else(|| io::ErrorKind::NotFound.into()))?;
+        Ok(Arc::new(Handle { model: self.0.clone(), node, direct: false }))
+    }
+
+    fn size(&self, path: &Path) -> io::Result<Option<u64>> {
+        self.0.ask(|s| Ok(s.names.get(path).map(|n| s.nodes[n].now.len() as u64)))
+    }
+
+    fn list(&self, folder: &Path) -> io::Result<Vec<PathBuf>> {
+        self.0.ask(|s| Ok(s.names.keys().filter(|p| p.parent() == Some(folder)).cloned().collect()))
+    }
+
+    fn make_folder(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.simple(|s| {
+            if !s.names.contains_key(from) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            trace!("    {from:?} becomes {to:?}");
+            let name = Name::Moved(from.into(), to.into());
+            name.clone().apply(&mut s.names);
+            s.late.push(name);
+            Ok(())
+        })
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.0.simple(|s| {
+            trace!("    {path:?} is deleted");
+            s.names.remove(path).ok_or(io::ErrorKind::NotFound)?;
+            s.late.push(Name::Gone(path.into()));
+            Ok(())
+        })
+    }
+
+    fn sync_folder(&self, folder: &Path) -> io::Result<()> {
+        self.0.simple(|s| {
+            trace!("    flush of the names in {folder:?}");
+            for n in s.late.extract_if(.., |n| n.folder() == folder).collect::<Vec<_>>() {
+                n.apply(&mut s.sure);
+            }
+            Ok(())
+        })
+    }
+
+    fn sync(&self, files: &[&dyn File]) -> io::Result<()> {
+        // In no particular order.
+        let mut rest: Vec<_> = files.to_vec();
+        while !rest.is_empty() {
+            let next = self.0.state.lock().unwrap().random.below(rest.len() as u64) as usize;
+            rest.swap_remove(next).sync()?;
+        }
+        Ok(())
+    }
+
+    fn wait(&self, _: Duration) {
+        self.0.turns.pass();
+    }
+
+    fn limit(&self) -> Option<u64> {
+        Some(self.0.limit)
+    }
+}
+
+impl Node {
+    fn write(&mut self, at: usize, bytes: &[u8], sure: bool) {
+        let end = at + bytes.len();
+        if end > self.now.len() {
+            self.now.resize(end, 0);
+            self.sizes.push(end);
+        }
+        self.now[at..end].copy_from_slice(bytes);
+        for sector in at / SECTOR..end.div_ceil(SECTOR) {
+            let from = sector * SECTOR;
+            let len = SECTOR.min(self.now.len() - from);
+            let mut content = [0; SECTOR];
+            content[..len].copy_from_slice(&self.now[from..from + len]);
+            if sure {
+                self.sizes.clear();
+                self.late.remove(&sector);
+                self.sure.resize(self.now.len(), 0);
+                self.sure[from..from + len].copy_from_slice(&content[..len]);
+            } else {
+                self.late.entry(sector).or_default().push(content);
+            }
+        }
+    }
+}
+
+impl File for Handle {
+    fn direct(&self) -> bool {
+        self.direct
+    }
+
+    fn size(&self) -> io::Result<u64> {
+        self.model.ask(|s| Ok(s.nodes[&self.node].now.len() as u64))
+    }
+
+    fn resize(&self, size: u64) -> io::Result<()> {
+        self.model.simple(|s| {
+            let n = s.nodes.get_mut(&self.node).unwrap();
+            if s.full && size as usize > n.now.len() {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            n.now.resize(size as usize, 0);
+            n.sizes.push(size as usize);
+            Ok(())
+        })
+    }
+
+    fn reserve(&self, _: u64) {}
+
+    fn read(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+        self.model.ask(|s| {
+            let from = s.nodes[&self.node].now.get(at as usize..at as usize + out.len());
+            out.copy_from_slice(from.ok_or(io::ErrorKind::UnexpectedEof)?);
+            Ok(())
+        })
+    }
+
+    fn write(&self, at: u64, pieces: &[&[u8]], durable: bool) -> io::Result<()> {
+        if self.direct {
+            let whole = |p: &&[u8]| (p.as_ptr() as usize).is_multiple_of(BLOCK) && p.len().is_multiple_of(BLOCK);
+            assert!(
+                (at as usize).is_multiple_of(BLOCK) && pieces.iter().all(whole),
+                "a direct write takes whole blocks"
+            );
+        }
+        let mut bytes = pieces.concat();
+        let (mut s, fate) = self.model.call()?;
+        let s = &mut *s;
+        let full = s.full && at as usize + bytes.len() > s.nodes[&self.node].now.len();
+        if full {
+            // Some of it may still find a place.
+            let blocks = (bytes.len() / BLOCK) as u64;
+            bytes.truncate(s.random.below(blocks + 1) as usize * BLOCK);
+        }
+        if matches!(fate, Fate::Last(End::Kill)) {
+            // It stops somewhere, but never within a sector.
+            let sectors = (at as usize % SECTOR + bytes.len()).div_ceil(SECTOR) as u64;
+            let end = s.random.below(sectors + 1) as usize * SECTOR;
+            bytes.truncate(end.saturating_sub(at as usize % SECTOR));
+        }
+        let done = matches!(fate, Fate::Done);
+        trace!("    file {} gets {} bytes at {at}, durable {durable}, done {done}", self.node, bytes.len());
+        s.nodes.get_mut(&self.node).unwrap().write(at as usize, &bytes, false);
+        if !done {
+            return Err(over());
+        }
+        if full {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        if durable && self.direct {
+            // The promise covers this write only.
+            let n = s.nodes.get_mut(&self.node).unwrap();
+            n.write(at as usize, &bytes, true);
+        } else if durable {
+            return self.model_sync(s);
+        }
+        Ok(())
+    }
+
+    fn hand_over(&self, _: u64, _: u64, _: bool) {}
+
+    fn sync(&self) -> io::Result<()> {
+        let (mut s, fate) = self.model.call()?;
+        trace!("    flush of file {}", self.node);
+        match fate {
+            Fate::Done => self.model_sync(&mut s),
+            Fate::Last(_) => Err(over()),
+        }
+    }
+}
+
+impl Handle {
+    fn model_sync(&self, s: &mut State) -> io::Result<()> {
+        let n = s.nodes.get_mut(&self.node).unwrap();
+        n.sure = n.now.clone();
+        n.late.clear();
+        n.sizes.clear();
+        Ok(())
+    }
+}

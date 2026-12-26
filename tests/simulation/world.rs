@@ -1,0 +1,435 @@
+//! The server as it is, but its threads take turns, time passes when the test says so, and the disk is one in memory.
+use crate::{
+    files::{self, End, Model},
+    turns::Turns,
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use stream_engine::{
+    archive::{Archive, Settle},
+    buf::Buf,
+    core::{Address, Answer, Call, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
+    hash::Random,
+    journal::{Job, Kept},
+    protocol::{
+        request::{Request, ask},
+        wire::Message,
+    },
+    server::{
+        self,
+        disk::{Disk, Flusher},
+    },
+};
+
+/// What a thread of the server does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Role {
+    Writer,
+    Settler,
+    Cleaner,
+    Reader,
+    Maker,
+    Flusher,
+}
+
+enum Done {
+    Written(Job, io::Result<Kept>),
+    Settled(Vec<Settle>, io::Result<()>),
+    Cleaned(io::Result<Vec<(u32, i64)>>),
+    Read(Reply, io::Result<()>),
+    Made(io::Result<bool>),
+    /// The second part says whether everything was taken that had been written before.
+    Flushed(Flusher, bool, io::Result<()>),
+}
+
+struct Server {
+    core: Core,
+    disk: Arc<Disk>,
+    archive: Arc<Archive>,
+    flusher: Option<Flusher>,
+    jobs: VecDeque<Job>,
+    settles: Vec<Settle>,
+    cleans: VecDeque<Clean>,
+    cold: VecDeque<Reply>,
+    tasks: BTreeMap<u64, Role>,
+}
+
+pub struct World {
+    pub random: Random,
+    pub model: Arc<Model>,
+    pub now: Now,
+    pub durable: bool,
+    /// Answers that arrived at the clients: the number of the request, and the bytes.
+    pub answers: Vec<(u64, Answer)>,
+    /// How often everything that was written up to some point went to the disk: counts begun and ended flushes.
+    pub flushes: (u64, u64),
+    /// So much time has passed that the next flush is certain.
+    late: bool,
+    pub starts: u64,
+    turns: Arc<Turns>,
+    /// How often each role has its turn.
+    speeds: [u64; 6],
+    settings: Settings,
+    server: Option<Server>,
+    done: Arc<Mutex<Vec<(u64, Done)>>>,
+    number: u64,
+    peer: Arc<Peer>,
+}
+
+impl World {
+    pub fn new(seed: u64) -> World {
+        let mut random = Random(seed);
+        let turns = Turns::new();
+        let durable = random.below(2) == 0;
+        let limit = 1 << (12 + random.below(20));
+        let model = Model::new(random.draw(), turns.clone(), random.below(3) > 0, limit);
+        // In some runs one kind of thread is much slower than the others.
+        let mut speeds = [1; 6];
+        speeds.iter_mut().for_each(|s| *s = [1, 10, 100][random.below(3) as usize]);
+        let chunk = [64, 128, 256, 512][random.below(4) as usize] << 10;
+        let settings = Settings {
+            chunk,
+            chunks: 1 + random.below(4),
+            durable,
+            lanes: if durable { 1 } else { 1 + random.below(4) as usize },
+            flights: 1 + random.below(8) as usize,
+            write: 4096 << random.below(6),
+            cache: [0, 64 << 10, 1 << 20][random.below(3) as usize],
+            queue: 16384 << random.below(5),
+            auto_create: false,
+            check: [50, 500, 5000][random.below(3) as usize],
+            ..Default::default()
+        };
+        World {
+            random,
+            model,
+            now: Now { wall: 1_700_000_000_000, steady: 1 },
+            durable,
+            answers: Vec::new(),
+            flushes: (0, 0),
+            late: false,
+            starts: 0,
+            turns,
+            speeds,
+            settings,
+            server: None,
+            done: Arc::default(),
+            number: 0,
+            peer: Arc::default(),
+        }
+    }
+
+    /// The largest batch that has a place in the journal.
+    pub fn batch(&self) -> usize {
+        self.settings.batch()
+    }
+
+    pub fn chunk(&self) -> usize {
+        self.settings.chunk as usize
+    }
+
+    pub fn runs(&self) -> bool {
+        self.server.is_some()
+    }
+
+    pub fn segments(&self) -> usize {
+        self.server.as_ref().map_or(0, |s| s.archive.segments())
+    }
+
+    /// Starts the server, again after it ended. It may end on the way, and is then started once more. True if the power went at any time.
+    pub fn start(&mut self, calm: bool) -> bool {
+        let mut power = false;
+        loop {
+            if let Some(end) = self.model.ended() {
+                power |= end == End::Power;
+                self.model.restart();
+            }
+            if !calm && self.random.below(3) == 0 {
+                let end = self.any_end();
+                self.model.end_after(self.random.below(40), end);
+            }
+            self.starts += 1;
+            trace!("START {}, {:?}", self.starts, self.now);
+            self.settings.seed = self.random.draw();
+            let disk = Arc::new(files::Disk(self.model.clone()));
+            match server::open(disk, Path::new("/data"), self.settings.clone()) {
+                Ok((disk, archive, mut core, out)) => {
+                    self.now.steady = 1;
+                    core.ready(self.now);
+                    self.server = Some(Server {
+                        core,
+                        disk,
+                        archive: Arc::new(archive),
+                        flusher: Some(Flusher::default()),
+                        jobs: VecDeque::new(),
+                        settles: Vec::new(),
+                        cleans: VecDeque::new(),
+                        cold: VecDeque::new(),
+                        tasks: BTreeMap::new(),
+                    });
+                    self.deliver(out);
+                    return power;
+                }
+                Err(_) if self.model.ended().is_some() => {}
+                Err(e) => panic!("the server does not start: {e}"),
+            }
+        }
+    }
+
+    fn any_end(&mut self) -> End {
+        if self.random.below(3) == 0 { End::Kill } else { End::Power }
+    }
+
+    /// The server ends during one of the next calls to the disk.
+    pub fn end_soon(&mut self) {
+        let (calls, end) = (self.random.below(60), self.any_end());
+        self.model.end_after(calls, end);
+    }
+
+    /// Sends a request. The answer comes later, with the number that is returned.
+    pub fn send<'a, M: Message<'a>>(&mut self, message: &M, version: i16) -> u64 {
+        let bytes = ask(message, version, 7, "test");
+        let mut frame = Buf::new(bytes.len() - 4);
+        frame.copy_from_slice(&bytes[4..]);
+        let request = Request::read(Arc::new(frame)).expect("the server cannot read a request");
+        self.number += 1;
+        let from = Address { thread: 0, connection: 1, order: self.number };
+        self.round(vec![Event::Call(Call { from, peer: self.peer.clone(), request })]);
+        from.order
+    }
+
+    /// Hands events to the core, like a thread of the server.
+    fn round(&mut self, events: Vec<Event>) {
+        let Some(server) = &mut self.server else { return };
+        let mut out = Out::default();
+        for e in events {
+            server.core.handle(self.now, e, &mut out);
+        }
+        server.core.finish(self.now, &mut out);
+        self.deliver(out);
+    }
+
+    fn deliver(&mut self, out: Out) {
+        let server = self.server.as_mut().unwrap();
+        out.jobs.iter().for_each(|j| trace!("  group {} for {:?}, {} bytes", j.seq, j.place, j.len));
+        server.jobs.extend(out.jobs);
+        server.settles.extend(out.settle);
+        server.cleans.extend(out.clean);
+        server.cold.extend(out.cold);
+        self.answers.extend(out.replies.into_iter().map(|r| (r.to.order, r.answer)));
+        self.begin();
+    }
+
+    /// Gives work to every thread that has nothing to do.
+    fn begin(&mut self) {
+        loop {
+            let s = self.server.as_mut().unwrap();
+            let busy = |role| s.tasks.values().filter(|r| **r == role).count();
+            let writers = if self.durable { self.settings.flights } else { self.settings.lanes };
+            let next = s.jobs.iter().position(|j| s.disk.has_file(j.place.chunk));
+            let (disk, archive) = (s.disk.clone(), s.archive.clone());
+            let (role, work): (Role, Box<dyn FnOnce() -> Done + Send>) = if let Some(i) = next
+                && busy(Role::Writer) < writers
+            {
+                let job = s.jobs.remove(i).unwrap();
+                let run = move || {
+                    let result = disk.run(&job);
+                    Done::Written(job, result)
+                };
+                (Role::Writer, Box::new(run))
+            } else if !s.settles.is_empty() && busy(Role::Settler) == 0 {
+                let jobs = std::mem::take(&mut s.settles);
+                let run = move || {
+                    let result = archive.settle(&jobs);
+                    Done::Settled(jobs, result)
+                };
+                (Role::Settler, Box::new(run))
+            } else if !s.cleans.is_empty() && busy(Role::Cleaner) == 0 {
+                let clean = s.cleans.pop_front().unwrap();
+                (Role::Cleaner, Box::new(move || Done::Cleaned(clean.run(&archive))))
+            } else if !s.cold.is_empty() && busy(Role::Reader) < 4 {
+                let mut reply = s.cold.pop_front().unwrap();
+                let run = move || {
+                    let result = match &mut reply.answer {
+                        Answer::Fetched(f) => f.fill(&archive),
+                        Answer::Listed(l) => l.fill(&archive),
+                        _ => Ok(()),
+                    };
+                    Done::Read(reply, result)
+                };
+                (Role::Reader, Box::new(run))
+            } else if self.durable && busy(Role::Maker) == 0 && s.disk.wants_file() {
+                (Role::Maker, Box::new(move || Done::Made(disk.make_next())))
+            } else if !self.durable && s.flusher.is_some() && (self.late || self.random.below(20) == 0) {
+                let mut flusher = s.flusher.take().unwrap();
+                let times = if std::mem::take(&mut self.late) { u64::MAX } else { 1 + self.random.below(8) };
+                self.flushes.0 += 1;
+                let run = move || {
+                    let all = (0..times).any(|_| disk.take_written(&mut flusher) == 0);
+                    let result = disk.flush_now(&mut flusher);
+                    Done::Flushed(flusher, all, result)
+                };
+                (Role::Flusher, Box::new(run))
+            } else {
+                return;
+            };
+            self.number += 1;
+            trace!("  {role:?} begins");
+            s.tasks.insert(self.number, role);
+            let (done, number) = (self.done.clone(), self.number);
+            self.turns.start(number, move || {
+                let result = work();
+                done.lock().unwrap().push((number, result));
+            });
+        }
+    }
+
+    /// One of the threads goes on until its next call to the disk. False if all have nothing to do.
+    pub fn turn(&mut self) -> bool {
+        let waiting = self.turns.waiting();
+        if waiting.is_empty() {
+            return false;
+        }
+        let speed = |n: &u64| self.server.as_ref().map_or(1, |s| self.speeds[s.tasks[n] as usize]);
+        let mut left = self.random.below(waiting.iter().map(speed).sum());
+        let next = waiting.iter().find(|n| {
+            let s = speed(n);
+            let found = left < s;
+            left = left.saturating_sub(s);
+            found
+        });
+        self.turns.go(*next.unwrap());
+        if self.model.ended().is_some() {
+            self.fall();
+            return true;
+        }
+        let done = std::mem::take(&mut *self.done.lock().unwrap());
+        for (number, done) in done {
+            self.finished(number, done);
+        }
+        true
+    }
+
+    fn finished(&mut self, number: u64, done: Done) {
+        let s = self.server.as_mut().unwrap();
+        trace!("  {:?} is done", s.tasks[&number]);
+        s.tasks.remove(&number);
+        let full = |e: &io::Error| e.kind() == io::ErrorKind::StorageFull;
+        let event = match done {
+            Done::Written(_, Ok(group)) => Event::Written(group),
+            Done::Written(job, Err(e)) if full(&e) => return s.jobs.push_back(job),
+            Done::Written(_, Err(e)) => panic!("the journal cannot be written: {e}"),
+            Done::Settled(jobs, Ok(())) => {
+                let last = jobs.last().unwrap();
+                Event::Settled { seq: last.cursor.seq, segment: last.chunk }
+            }
+            Done::Settled(mut jobs, Err(e)) if full(&e) => {
+                jobs.append(&mut s.settles);
+                s.settles = jobs;
+                return;
+            }
+            Done::Settled(_, Err(e)) => panic!("a segment cannot be written: {e}"),
+            Done::Cleaned(Ok(starts)) => {
+                trace!("  too old, by slot: {:?}", starts.iter().filter(|s| s.1 > 0).collect::<Vec<_>>());
+                Event::Expired(starts)
+            }
+            Done::Cleaned(Err(e)) => panic!("old segments cannot be removed: {e}"),
+            Done::Read(reply, Ok(())) => return self.answers.push((reply.to.order, reply.answer)),
+            Done::Read(_, Err(e)) => panic!("old records cannot be read: {e}"),
+            Done::Made(Ok(_)) => return self.begin(),
+            Done::Made(Err(e)) if full(&e) => return,
+            Done::Made(Err(e)) => panic!("no new file for the journal: {e}"),
+            Done::Flushed(flusher, all, result) => {
+                s.flusher = Some(flusher);
+                match result {
+                    Ok(()) if all => self.flushes.1 = self.flushes.0,
+                    Ok(()) => {}
+                    Err(e) if full(&e) => {}
+                    Err(e) => panic!("the journal cannot be flushed: {e}"),
+                }
+                return;
+            }
+        };
+        self.round(vec![event]);
+    }
+
+    /// The server has ended. Whatever its threads were doing at that moment may still have an effect.
+    fn fall(&mut self) {
+        loop {
+            let waiting = self.turns.waiting();
+            if waiting.is_empty() {
+                break;
+            }
+            self.turns.go(waiting[self.random.below(waiting.len() as u64) as usize]);
+        }
+        self.done.lock().unwrap().clear();
+        self.answers.clear();
+        self.server = None;
+    }
+
+    /// The server ends now.
+    pub fn end(&mut self) {
+        let end = self.any_end();
+        self.model.end_after(0, end);
+        while self.runs() && self.turn() {}
+        if self.runs() {
+            // No thread was at work.
+            self.server = None;
+            self.answers.clear();
+            self.model.end_now();
+        }
+    }
+
+    /// Time passes, and what waited for it happens.
+    pub fn pass(&mut self, time: i64) {
+        (self.now.wall, self.now.steady) = (self.now.wall + time, self.now.steady + time);
+        self.late |= time > 10_000;
+        crate::CLOCK.store(self.now.steady, std::sync::atomic::Ordering::Relaxed);
+        if self.server.as_ref().and_then(|s| s.core.deadline()).is_some_and(|d| d <= self.now.steady) {
+            self.round(Vec::new());
+        }
+    }
+
+    /// What the server is doing, for the message of a failed check.
+    pub fn state(&self) -> String {
+        let Some(s) = &self.server else { return format!("the server does not run, durable {}", self.durable) };
+        let (jobs, settles, cleans, cold) = (s.jobs.len(), s.settles.len(), s.cleans.len(), s.cold.len());
+        let (time, next) = (self.now.steady, s.core.deadline());
+        let places: Vec<_> = s.jobs.iter().map(|j| (j.place.chunk, j.place.lane, j.place.pos, j.len)).collect();
+        let c = &self.settings;
+        format!(
+            "{:?}, {jobs} writes, {settles} settles, {cleans} cleans, {cold} reads, time {time}, next {next:?}, {places:?}, {} segments, \
+             durable {}, chunk {}, chunks {}, lanes {}, flights {}, write {}, cache {}, queue {}, check {}",
+            s.tasks,
+            s.archive.segments(),
+            self.durable,
+            c.chunk,
+            c.chunks,
+            c.lanes,
+            c.flights,
+            c.write,
+            c.cache,
+            c.queue,
+            c.check
+        )
+    }
+
+    /// Gives threads another try that stopped because the disk was full.
+    pub fn retry(&mut self) {
+        if self.runs() {
+            self.begin();
+        }
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.state());
+        }
+    }
+}

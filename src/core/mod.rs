@@ -9,7 +9,7 @@ mod groups;
 mod topics;
 
 use crate::{
-    archive::{Last, Row, Settle, Snapshot},
+    archive::{Archive, Last, Row, Settle, Snapshot},
     buf::Bytes,
     hash::{Map, Random, Seed},
     journal::{self, BATCH, CHANGE, Cursor, Entry, Group, Job, Kept, Place},
@@ -24,6 +24,7 @@ use change::Change;
 pub use data::{Fetched, Listed};
 use std::{
     collections::{BTreeMap, VecDeque},
+    io,
     sync::Arc,
 };
 use topics::{Part, Producer, Span, Topics};
@@ -39,6 +40,8 @@ pub struct Settings {
     pub advertised: Option<(String, i32)>,
     /// Random, and another one for each start.
     pub seed: u64,
+    /// A record is on disk before it is confirmed. Otherwise it is on its way there, as with Kafka, and a power cut takes back the last moments.
+    pub durable: bool,
     /// Bytes in one chunk of the journal, and how many chunks may wait to become segments. Then producers wait too.
     pub chunk: u64,
     pub chunks: u64,
@@ -65,6 +68,7 @@ impl Default for Settings {
             cluster: "local".into(),
             advertised: None,
             seed: 1,
+            durable: true,
             chunk: 64 << 20,
             chunks: 4,
             lanes: 1,
@@ -182,7 +186,7 @@ pub struct Out {
 /// Work for the archive: which partitions to check for old records, and where the records of every partition begin.
 pub struct Clean {
     /// Slot, the time and the number of bytes before which records may go.
-    pub checks: Vec<(u32, i64, i64)>,
+    checks: Vec<(u32, i64, i64)>,
     starts: Map<u32, i64>,
     /// Slots from here on did not exist when this was put together.
     known: u32,
@@ -190,8 +194,14 @@ pub struct Clean {
 
 impl Clean {
     /// Where the records of a partition begin. For one that was deleted, nothing is left to begin.
-    pub fn start(&self, slot: u32) -> i64 {
+    fn start(&self, slot: u32) -> i64 {
         if slot < self.known { self.starts.get(&slot).copied().unwrap_or(i64::MAX) } else { 0 }
+    }
+
+    /// Removes the segments nobody needs, and finds out which records are too old: for each slot, up to which offset.
+    pub fn run(&self, archive: &Archive) -> io::Result<Vec<(u32, i64)>> {
+        archive.clean(|slot| self.start(slot))?;
+        self.checks.iter().map(|&(slot, time, bytes)| Ok((slot, archive.expired(slot, time, bytes)?))).collect()
     }
 }
 
@@ -260,6 +270,8 @@ pub struct Core {
     /// By slot. A slot is one partition, for as long as the data directory exists.
     parts: Vec<Option<Box<Part>>>,
     groups: Map<Arc<str>, groups::Group>,
+    /// The entry in the journal that last removed a group.
+    groups_gone: u64,
     log: Log,
     /// Answers that wait until the journal has reached an entry. The second number keeps those for the same entry in order.
     held: BTreeMap<(u64, u64), Held>,
@@ -268,9 +280,8 @@ pub struct Core {
     waits: Map<u64, data::Wait>,
     timers: BTreeMap<(i64, u64), Timer>,
     counter: u64,
-    /// Producer ids: the next one, up to where they are reserved, and the entry in the journal that says so.
+    /// The next producer id, and the end of this run of numbers. See `producer_id`.
     producers: (i64, i64),
-    reserved: u64,
 }
 
 impl Core {
@@ -282,6 +293,7 @@ impl Core {
             topics: Topics::new(seed),
             parts: Vec::new(),
             groups: Map::with_hasher(seed),
+            groups_gone: 0,
             log: Log {
                 cursor: Cursor::default(),
                 chunk: 1,
@@ -308,7 +320,6 @@ impl Core {
             timers: BTreeMap::new(),
             counter: 0,
             producers: (0, 0),
-            reserved: 0,
             settings,
         }
     }
@@ -335,7 +346,6 @@ impl Core {
         let mut w = Writer::default();
         let old = self.now.wall - FORGET;
         Change::Slots { next: self.parts.len() as u32 }.write(&mut w);
-        Change::Producers { next: self.producers.1 }.write(&mut w);
         for t in self.topics.sorted() {
             let configs = t.configs.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
             let mut runs = t.slots.chunk_by(|a, b| a + 1 == *b);
@@ -411,8 +421,6 @@ impl Core {
     /// Everything is read back.
     pub fn ready(&mut self, now: Now) {
         self.now = now;
-        // Which ids of the last block were given out is not known, so the whole block is skipped.
-        self.producers.0 = self.producers.1;
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
     }
@@ -422,6 +430,13 @@ impl Core {
     pub fn handle(&mut self, now: Now, event: Event, out: &mut Out) {
         self.now = now;
         match event {
+            // Producers wait their turn while too much is on its way to the disk.
+            Event::Call(call)
+                if matches!(call.request.body(), Body::Produce(_))
+                    && (self.log.queued >= self.settings.queue || !self.stalled.is_empty()) =>
+            {
+                self.stalled.push_back(call)
+            }
             Event::Call(call) => self.call(call, out),
             Event::Written(group) => self.written(group, out),
             Event::Settled { seq, segment } => {
@@ -461,6 +476,8 @@ impl Core {
             self.call(call, out);
             self.launch(out);
         }
+        // Mostly this happens after a write. But the last chunk that has a place may end without one, and then no other write can begin.
+        self.pass_fences(out);
     }
 
     /// When `finish` has to run again even if nothing happens.
@@ -480,9 +497,6 @@ impl Core {
 
     fn call(&mut self, call: Call, out: &mut Out) {
         match call.request.body() {
-            Body::Produce(_) if self.log.queued >= self.settings.queue || !self.stalled.is_empty() => {
-                self.stalled.push_back(call)
-            }
             Body::Produce(r) => self.produce(&call, r, out),
             // What it changes has to fit into a chunk.
             _ if call.request.len() > self.settings.batch() / 2 => self.reply(call.from, Answer::Close, out),
@@ -547,11 +561,13 @@ impl Core {
                 let bytes = if t.limits.retention_bytes < 0 { -1 } else { p.bytes - t.limits.retention_bytes };
                 if p.recent.front().map_or(p.durable, |s| s.base) > p.start {
                     checks.push((*slot, time, bytes));
-                } else if let Some(end) =
-                    p.recent.iter().take_while(|s| s.max_time < time).last().map(|s| s.end).filter(|e| *e > p.start)
-                {
+                } else {
                     // Everything it has is still in memory.
-                    gone.push((*slot, end));
+                    let old = p.recent.iter().take_while(|s| s.max_time < time).last().map_or(0, |s| s.end);
+                    let many = if bytes > 0 { p.newest(t.limits.retention_bytes) } else { 0 };
+                    if old.max(many) > p.start {
+                        gone.push((*slot, old.max(many)));
+                    }
                 }
             }
         }
@@ -670,7 +686,6 @@ impl Core {
                     p.start = p.start.max(*offset);
                 }
             }
-            Change::Producers { next } => (self.producers.1, self.reserved) = (*next, entry),
             Change::Slots { next } => self.parts.resize_with(self.parts.len().max(*next as usize), || None),
             Change::Producer { slot, id, epoch, time, batches } => {
                 if let Some(p) = self.part(*slot) {

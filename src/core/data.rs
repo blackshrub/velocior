@@ -1,7 +1,6 @@
 //! Records go in and come out: produce, fetch and list offsets.
 use super::{
     Answer, Call, Core, Out, Reply, Timer, answer,
-    change::Change,
     topics::{Part, Topic},
 };
 use crate::{
@@ -17,9 +16,6 @@ use crate::{
     },
 };
 use std::{io, ops::Range, sync::Arc};
-
-/// How many producer ids one journal entry reserves.
-const RESERVE: i64 = 1000;
 
 /// A fetch that waits for more records.
 pub(super) struct Wait {
@@ -44,7 +40,8 @@ pub struct Fetched {
 struct Cold {
     part: usize,
     slot: u32,
-    offset: i64,
+    /// Up to what is confirmed now. More can be there by the time this is read, but the answer says already where the end is.
+    offsets: Range<i64>,
     limit: usize,
 }
 
@@ -93,7 +90,7 @@ impl Fetched {
             let from = self.slices.len();
             self.slices.extend_from_slice(&old[p.slices.clone()]);
             while let Some(c) = read.next_if(|c| c.part == i) {
-                self.slices.extend(unless_gone(archive.read(c.slot, c.offset, c.limit))?);
+                self.slices.extend(unless_gone(archive.read(c.slot, c.offsets, c.limit))?);
             }
             p.slices = from..self.slices.len();
         }
@@ -233,14 +230,25 @@ impl Core {
                 ..Default::default()
             }
         } else {
-            if self.producers.0 >= self.producers.1 {
-                self.change(&Change::Producers { next: self.producers.1 + RESERVE });
-            }
-            self.producers.0 += 1;
-            InitProducerIdResponse { producer_id: self.producers.0 - 1, producer_epoch: 0, ..Default::default() }
+            InitProducerIdResponse { producer_id: self.producer_id(), producer_epoch: 0, ..Default::default() }
         };
         let answer = answer(call, &message);
-        self.reply_after(self.reserved, call.from, answer, out);
+        self.reply(call.from, answer, out);
+    }
+
+    /// Every start takes a run of numbers at random, and another one when it is used up.
+    ///
+    /// Two producers with one id would be worse than a lost record: the batches of the second look like repeated ones of the first, and are
+    /// confirmed without being stored. Numbers that go on from the last one need a note in the journal, and that can be lost in a power cut.
+    /// They stay below 2^53, because some clients keep them in a floating point number.
+    fn producer_id(&mut self) -> i64 {
+        const RUN: u32 = 20;
+        if self.producers.0 == self.producers.1 {
+            let first = ((self.random.draw() >> (64 - 53 + RUN)) << RUN) as i64;
+            self.producers = (first, first + (1 << RUN));
+        }
+        self.producers.0 += 1;
+        self.producers.0 - 1
     }
 
     // ---- Fetch.
@@ -280,7 +288,7 @@ impl Core {
                                     found.cold.push(Cold {
                                         part: found.parts.len(),
                                         slot,
-                                        offset: p.fetch_offset,
+                                        offsets: p.fetch_offset..part.durable,
                                         limit,
                                     });
                                     bytes += limit.max(1);
