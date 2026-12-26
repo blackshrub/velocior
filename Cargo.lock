@@ -29,6 +29,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "decisions"
+version = "0.0.0"
+dependencies = [
+ "mimalloc",
+ "stream-engine",
+]
+
+[[package]]
 name = "disk-trial"
 version = "0.0.0"
 dependencies = [
