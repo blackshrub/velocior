@@ -17,9 +17,9 @@ For everyone who runs one Kafka server today, or would like to.
 
 | What you get | In Kafka | Here |
 | --- | --- | --- |
-| A confirmed record is on disk | Confirmed once the system has it in memory. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) recommends to leave flushing to the system | Works for a killed server: `bench/lab.sh kill`. The test that cuts the power is missing |
-| Ready 30 to 50 ms after the start, without a format step. After a crash under load, 0.05 to 0.2 s | 6.5 to 7.1 s with formatting, 4.4 s after that, 14.5 s after a crash. [KIP-1262](https://cwiki.apache.org/confluence/x/joE8G) removes the format step, planned for 4.5 | Works: `bench/lab.sh start`, `kill` |
-| 21 MB of memory without load | 395 to 414 MB | Works: `bench/lab.sh start` |
+| A confirmed record is on disk | Confirmed once the system has it in memory. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) recommends to leave flushing to the system | Works: `bench/lab.sh kill` for a killed server, `tests/simulation` for power cuts |
+| Ready 40 to 60 ms after the start, without a format step. After a crash under load, 0.08 to 0.15 s | 7.1 to 7.7 s with formatting, 4.4 to 4.9 s after that, 14.4 to 15.1 s after a crash. [KIP-1262](https://cwiki.apache.org/confluence/x/joE8G) removes the format step, planned for 4.5 | Works: `bench/lab.sh start`, `kill` |
+| 5 MB of memory without load | 404 to 416 MB | Works: `bench/lab.sh start` |
 | A full disk stops nobody. Producers wait, consumers go on, and everything continues once there is space | With one data folder the server shuts down. [KIP-1201](https://cwiki.apache.org/confluence/x/Nw9JFg) is under discussion | Works: `bench/lab.sh full` |
 | A new group reads after 0.65 s, and most of that is the start of the client | 3.6 to 4.9 s. It waits [3 s](https://github.com/apache/kafka/blob/4.4/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java) for more members by default | Works: `bench/lab.sh groups` |
 | No record is skipped when a topic gets more partitions | A group that reads new records only missed 25 of 41 in the same test. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) warns that consumers can miss records. [KIP-1327](https://cwiki.apache.org/confluence/x/KY4mGQ) was withdrawn, [KIP-1282](https://cwiki.apache.org/confluence/x/mIY8G) is under discussion | Works: `bench/lab.sh grow` |

@@ -33,7 +33,7 @@ Say the number, then how it was measured. Short sentences and words people use a
 
 ## Files
 
-`python3 build.py FOLDER ../site/src/art` draws everything again: banners for the README (day, night, phone), the picture for link previews, avatars,
+`python3 brand/build.py brand/files site/src/art` draws everything again: banners for the README (day, night, phone), the picture for link previews, avatars,
 the word, the mark, the icon, and the scenes of the website. It needs numpy and shapely. The banners move once, for two seconds, and stand still for
 people who asked their system for less motion.
 
