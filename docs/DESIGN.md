@@ -1,41 +1,71 @@
 # Design
 
-One program that speaks the Kafka protocol. Existing Kafka clients and tools work with it unchanged.
+One program that takes records from many senders, keeps them safe, and hands them out to many readers. It speaks the Kafka protocol, so existing
+Kafka clients and tools work with it unchanged. Other protocols on the same data come later.
 
-This document says how it is built and why. Numbers come from `bench/` and name the machine they were taken on.
+This document says how it is built and why. Parts that do not exist yet are marked *planned*. Numbers come from `bench/` and name the machine
+they were taken on.
+
+*Being built right now:* cells, the directory, independent lanes and readers. Until they are here, one lock holds all decisions.
 
 ## What has to be true
 
-1. An acknowledged record is on disk. Not in the page cache, on disk. That is the default. Who prefers Kafka's weaker promise can ask for it.
+1. A confirmed record is on disk. Not in the page cache, on disk. That is the default. Who prefers Kafka's weaker promise can ask for it.
 2. One binary, no JVM, nothing to tune before the first message.
-3. The cost of a partition is a few hundred bytes of memory. No file handles, no threads.
-4. Starting takes the same time after a clean stop or a crash, and does not grow with the stored data.
-5. Every rule above has a test that tries to break it.
+3. More cores give more speed, from one to all that the machine has.
+4. The cost of a partition is a few hundred bytes of memory. No file handles, no threads.
+5. Starting takes the same time after a clean stop or a crash, and does not grow with the stored data.
+6. The only limits are those of the machine: memory, disk, files. Whoever uses little goes before whoever uses much.
+7. Every rule above has a test that tries to break it.
 
 ## The shape
 
 ```
- clients ──► network threads ──► core ──► writers ──► journal: a chain of chunks
-              sockets, framing,   all                    │
-              checksums, replies  decisions              ▼ a chunk that is full
-                  ▲                                   segment: sorted, or just an index next to the chunk
-                  └── reads: memory, or a reader thread for older data
+ clients ──► network threads ──────────► cells ──────────► journal: a chain of chunks
+              sockets, protocols,         decisions           │
+              checksums, readers,         one lock each       ▼ a chunk that is full
+              names of topics            ┌──┬──┬──┬──┐      segments: sorted, or just an index next to the chunk
+                  ▲                      └──┴──┴──┴──┘        │
+                  └── new records from memory, old ones from segments ◄──┘
 ```
 
-### One owner for every decision
+### Cells
 
-All state that changes belongs to the core: topics, offsets, producers, groups, waiting fetches. It takes messages in, gives messages out,
-and never touches a socket, a file or a clock. The time is part of each message.
+A decision is what cannot be undone or done twice: which offset a record gets, whether it was sent before, who belongs to a group, where a group
+has read up to. All of that lives in *cells*. A cell takes messages in and gives messages out. It never touches a socket, a file or a clock. The
+time is part of each message.
 
-One thread at a time runs the core, and no thread belongs to it. Whoever has work for it takes it, and also handles what other threads left
-in the meantime. With few messages, none of them waits for another thread to wake up. With many, the work of all threads is done in one go.
+Every partition belongs to one cell, and so does every group. One cell, the *home*, also holds the topics and their settings. A cell has a lock and
+no thread. Whoever has a message for it takes the lock, and also handles what other threads left there in the meantime. With few messages, none
+of them waits for another thread to wake up. With many for the same cell, the work of all threads is done in one go.
 
-That gives two things at once. It is fast, because a decision costs a few hundred nanoseconds and nothing in it waits. And it can be
-tested like a calculation: the same messages in the same order always give the same result, so a test can run years of crashes in minutes
-and replay any failure from its number.
+This gives two things at once. It is fast, because a decision is short and nothing in it waits. And it can be tested like a calculation: the same
+messages in the same order always give the same result, so a test can run years of crashes in minutes and replay any failure from its number.
 
-Work that costs time happens around it. Network threads split the bytes into requests, check every checksum and send the replies. Others
-carry the journal to the disk, and one thread turns full chunks into segments.
+The first version had one lock for everything. Measured with 100-byte records from 256 clients, on two Xeon 6138 at 2.0 GHz:
+
+| Cores for the server | 4 | 8 | 16 | 32 |
+| --- | --- | --- | --- | --- |
+| Requests a second with one lock | 382,000 | 552,000 | 464,000 | 397,000 |
+| Time in which the lock is held | 53% | 90% | 95% | 96% |
+
+A decision takes 0.65 µs if one core makes all of them, and 1.4 to 3.2 µs if the lock moves from core to core. Sixteen cores are slower than eight.
+In a trial with 32 threads, one lock allowed 247,000 decisions a second and 256 locks 1,877,000.
+
+Two rules keep cells independent of each other:
+
+- Nobody holds the locks of two cells at the same time.
+- A cell tells another one about a change only after that change is safe. So cells need no common order, and after a crash none of them knows of
+  something that never happened.
+
+### Topics, for everybody to read
+
+Every request names topics, and topics change rarely. So the home decides about them, and once a change is safe it appears in the *directory*, a
+table that all network threads read without asking a cell. A question for metadata is answered right there.
+
+A topic holds its partitions as runs of numbers, called *slots*: "partitions 0 to 999 are the slots from 5,000 on". A number is never used twice.
+The cell of a partition follows from its slot. A partition takes memory in its cell once it gets its first record, so a million partitions that
+nobody has used yet cost as much as one.
 
 ### One journal for all partitions
 
@@ -45,9 +75,9 @@ flush per partition, so the promise becomes expensive exactly when there are man
 Here every partition writes to the same journal. Whatever arrived while the last write was on its way goes out in the next one, for all
 partitions together. The batch grows with the load by itself, so there is nothing to tune.
 
-The journal is a chain of *chunks*, files of 64 MB, and all their blocks were written before the first use. This matters more than it looks. A
-write into fresh space makes the file system record that the space is now in use, which costs extra writes and a second flush. A write into
-used space is one single write. Measured on ext4 on a virtual SSD (`bench/disk`), each write durable:
+The journal is a chain of *chunks*, files of 64 MB in total, and all their blocks were written before the first use. This matters more than it
+looks. A write into fresh space makes the file system record that the space is now in use, which costs extra writes and a second flush. A write
+into used space is one single write. Measured on ext4 on a virtual SSD (`bench/disk`), each write durable:
 
 | 64 KB writes | Writes/s | p50 | p99 |
 | --- | --- | --- | --- |
@@ -57,50 +87,106 @@ used space is one single write. Measured on ext4 on a virtual SSD (`bench/disk`)
 
 A thread makes the next chunks ready ahead of time, and files that are not needed any more are used again.
 
-Several writes travel at the same time. A record is acknowledged when its own write and all writes before it are complete, so what survives a
-crash is always an unbroken beginning.
+A chunk lies in several files, its *lanes*. A lane takes one write at a time, and different lanes take theirs at the same time. What goes into one
+write is a *group*. Inside of it lie sections, one for each cell that has something to say, and every change in a section has the next number of
+its cell.
 
-Each group of records carries the checksum of the group before it. After a crash, reading stops at the first group that does not continue the
-chain. An old group from an earlier use of the same file can never be mistaken for a new one.
+These numbers are what makes the lanes independent. Each group carries the checksum of the group before it in its lane, so a lane that is read
+after a crash ends at the first group that was not finished. Then the sections of all lanes are put together, cell by cell, by number. What counts
+is an unbroken beginning of every cell. For the same reason a record is confirmed once its own write and those with earlier changes of the same
+cell are done. It never waits for the write of a stranger.
+
+An old group from an earlier use of a file can never be mistaken for a new one: a group names its chunk and the run of the server, a random number
+that no client ever sees.
 
 ### The weaker promise
 
 With `--confirm system`, a record counts once the operating system has it, as in Kafka's default. It survives a crash of the program, but the
-last moments before a power cut may be lost. What is left then is still an unbroken beginning, for all partitions together. A file named
-`flushed` says up to which segment everything is certainly on disk, and a start checks every checksum after it.
+last moments before a power cut may be lost. What is left then is still an unbroken beginning of every cell. A file named `flushed` says up to
+which segment everything is certainly on disk, and a start checks every checksum after it.
 
-Two things decide the speed here:
+Such a write only copies, so the network thread does it itself, into a lane of its own. In the usual case a request then stays on one core from the
+socket to the answer. A disk that cannot keep up makes the system stop every writer, for seconds at a time. The server slows down before that
+happens. The more data waits for the disk, the slower the next write goes, and a write that has to wait does so on a thread that no client
+depends on.
 
-- A system lets only one thread at a time write to a file. So a chunk lies in several files, its *lanes*, and each write on its way has one
-  for itself. The chain of checksums leads from lane to lane, so there is still one order for everything.
-- A disk that cannot keep up makes the system stop every writer, for seconds at a time. The server slows down before that happens. The more
-  data waits for the disk, the slower the next write goes, and a write that has to wait does so on a thread that no client depends on.
+*Planned:* the promise as a setting of a topic. A topic with the weaker promise lives in cells of its own that write to a journal of their own, so
+neither kind slows down the other. A third kind stays in memory only.
 
 ### A chunk becomes a segment
 
 A full chunk turns into a segment, and there are two ways:
 
 - **Long pieces stay.** If most records of the chunk already lie together in pieces of 32 KB or more, its files stay where they are. One small
-  file is added: a sorted copy of the short pieces, an index and a snapshot of the state. These records are written once.
+  file is added: a sorted copy of the short pieces and an index. These records are written once.
 - **Short pieces are sorted.** With many partitions and small batches, the records are written again, each partition in one piece. The records
   are still in memory at that point, so nothing is read back. The files of the chunk are used again for the journal.
 
 Finding a piece costs a disk about as much time as reading 32 KB, so reading stays fast both ways, and large streams do not pay for a second
 write.
 
+*Planned:* with a hundred thousand partitions even a sorted segment has only short pieces. Such segments are merged into longer ones, several at a
+time, until the pieces are long enough. This is also the moment to keep only the newest record of each key, for topics that ask for it.
+
 - A segment never changes. It can be copied to object storage as it is.
 - A segment goes once all its records are expired, and its files are used again for the journal. As long as one partition still needs it, the
   whole segment stays. Giving back a part of a segment is planned.
-- Starting means reading the snapshot of the last segment and the journal after it. Nothing about older segments is read or kept in memory.
+- With each segment goes the state after it: topics, groups, offsets, producers. The state is a table of keys and values. *Planned:* the thread that
+  makes the segment writes only what the chunk has changed in that table, and merges old changes from time to time. No cell stops for it.
+- Starting means reading that table and the journal after it. Nothing about older segments is read or kept in memory.
 
 Work in the background goes in small steps, so that it does not get in the way of the journal.
 
 ### Reading
 
-New records are still in memory, and consumers that keep up are served from there without copying. Older records come from segments, and only
-reader threads touch those. One consumer that reads from last week does not slow down anybody else.
+A consumer is a *reader* on the network thread that has its socket. The reader knows which partitions it follows and up to where. It takes new
+records from the cell, still in memory and without copying them. At the end of a partition it leaves its number there, and the cell calls once when
+more records are safe. So a question for news about ten thousand partitions costs as much as the few that have some.
 
-A fetch that finds nothing waits in the core and is answered the moment its records are durable.
+Older records come from segments, and only threads for old records touch those. One consumer that reads from last week does not slow down
+anybody else.
+
+### Requests for more than one cell
+
+The network thread cuts such a request into parts, one for each cell, and puts the answers together. A part is small, so a request with ten thousand
+partitions never keeps a cell from others for long.
+
+*Planned:* a transaction is decided in one cell, the one that its name belongs to. Once that decision is safe the client has its answer, and the
+partitions hear about it. A partition repeats nothing that it has heard before, so the message may come twice.
+
+## Clients that misbehave
+
+- **Turns.** Every thread serves the clients in a fair order: first by address, then by connection. Whoever has used less comes first, and the work
+  that one request can cause at a time is limited. A thousand connections from one address get as much as one from another.
+- **Pieces.** A request with long lists goes through the cells in pieces. Others come in between.
+- **Memory** (*planned*): one number for the whole server. An address may hold as much as is still free, so a server that is alone with one client
+  gives it a lot, and a crowd shares.
+- **Dead clients** take their waiting requests with them.
+
+## More kinds of work on the same records (planned)
+
+The parts above are made so that these need no second system next to them.
+
+**Queues.** Several workers share a topic, and each record is confirmed by itself. A queue is a state in the cell of the partition: which records are
+confirmed, which are out with whom and until when, and an order by time and priority for those that wait. The record itself is stored once, no
+matter how many queues it is in. Share groups of Kafka, consumers of NATS and queues of RabbitMQ are the same thing from here.
+
+**Names with wildcards.** A sorted index of keys in each segment finds the last record of a key, all records of `orders.eu.*`, or that a key is still
+at the version somebody has seen.
+
+**Messages that nobody has to keep.** From one network thread to another, without cell and journal, on the same connection as all others.
+
+**Protocols.** NATS, AMQP 0-9-1 and MQTT next to Kafka. Each one is a front of the network threads. What it stores can be read through all others.
+
+## Clusters (planned)
+
+A cell is what is copied. Its numbered changes go to the same cell on other servers, and a change counts once most of them have it. All cells of a
+server share its journal, so the write that makes a change safe here is the same one that a copy needs, and what goes from one server to another
+at the same moment travels together. Moving load means that another server becomes the first for a cell. When there are more servers than the
+cells can serve, every cell splits in two.
+
+**Object storage.** Segments are copied there as they are. For topics that ask for it the journal goes there too: a group becomes an object, any server
+in the reach of the client takes the records, and the cell only gets to know where they lie. Then losing a server or adding one moves no data.
 
 ## Protocol
 
@@ -110,21 +196,18 @@ right. Reading a request copies nothing: names and records point into the bytes 
 Record batches are stored exactly as the producer sent them, compressed or not. The broker fills in the offset, checks the checksum and leaves
 the rest alone.
 
-## Clusters (planned)
+## Memory
 
-Partitions are grouped into a few hundred placement groups, and each group is replicated by consensus. Heartbeats, elections and journals are
-shared by the group, so a million partitions cost as much as a few hundred. The journal write is the same write that replication needs, no
-second log. The first cluster version comes only after the single broker passes its crash tests.
-
-## More protocols on the same data (planned)
-
-A compacted topic is a table. With the journal as the only source of truth, the same record can be read by a Kafka consumer, looked up through
-the Redis protocol and found by a search, in the order it was written and without a pipeline in between.
+The server takes memory in the normal pages of the system. Huge pages looked faster in short tests, but the first touch of one makes the system
+tidy up its memory first, and a request of 76 bytes then took 150 ms.
 
 ## How it is tested
 
-- **Simulation (in work).** The core runs against a simulated disk that loses, tears and reorders what was not durable. Random clients
-  produce, consume, retry and crash. After every crash: each acknowledged record is there once, in order, and nothing was made up.
-- **Real programs.** Kafka's own command line tools and the common client libraries run against the real binary.
+- **Simulation** (`tests/simulation`). The real cells, the real code for files and segments and the real order of requests on a connection run on
+  a disk in memory that loses, tears and reorders what was not durable. Random clients produce, consume, retry, join groups, and one of them does
+  whatever it can to do harm. The server crashes at any moment. After every crash each confirmed record is there once, in order, and nothing
+  was made up. One number replays one story.
+- **Threads** (`tests/connections.rs`). The real server with sockets, hundreds of clients, and rules that make everything happen in small steps.
+- **Real programs.** Kafka's own command line tools run against the real binary. The common client libraries follow.
 - **Real crashes.** The process is killed under load, started again, and every confirmed record is compared (`bench/lab.sh kill`).
 - **Speed.** One load tool (`bench/load`), the same settings and the same promise for every broker, with the script in the repository.
