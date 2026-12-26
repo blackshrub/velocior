@@ -1,5 +1,5 @@
 //! Moments that chance hardly ever finds. Each is told from beginning to end here, in worlds that differ in everything else.
-use crate::world::World;
+use crate::world::{HONEST, World};
 use velocior::protocol::{
     batch,
     messages::{
@@ -70,6 +70,11 @@ struct Group {
 
 impl Group {
     fn join(&mut self, m: &Member) -> u64 {
+        let line = self.w.connect(HONEST);
+        self.join_on(line, m)
+    }
+
+    fn join_on(&mut self, line: u64, m: &Member) -> u64 {
         let request = JoinGroupRequest {
             group_id: "g",
             session_timeout_ms: m.times[0],
@@ -80,7 +85,7 @@ impl Group {
             protocols: vec![JoinGroupRequestProtocol { name: "range", metadata: b"" }],
             ..Default::default()
         };
-        self.w.send(&request, if m.instance.is_some() { 5 } else { 3 })
+        self.w.send_on(line, &request, if m.instance.is_some() { 5 } else { 3 })
     }
 
     /// The answer to a request to join. Returns whether this member decides for the others.
@@ -214,5 +219,24 @@ fn a_member_that_does_not_come_back_is_out_after_a_session() {
             g.pass(3000);
             assert_eq!((g.heartbeat(&second), g.count()), (AGAIN, left));
         }
+    }
+}
+
+/// Whoever was gone when its answer came has not heard it, and has all of the time to ask for its part once it hears the next one.
+#[test]
+fn a_member_that_missed_its_answer_has_its_full_time_again() {
+    for seed in 1..=20 {
+        let (mut g, [mut first, mut second]) = Group::new(seed, [None, None], [20_000, 1000]);
+        let (line, number) = (g.w.connect(HONEST), g.join(&first));
+        g.pass(10);
+        let other = g.join_on(line, &second);
+        assert_eq!((g.joined(&mut first, number), g.joined(&mut second, other)), (Ok(true), Ok(false)));
+        g.w.hang_up(line);
+        assert!(g.sync(&first, &[&first, &second]).is_ok());
+        g.pass(900);
+        let number = g.join(&second);
+        assert_eq!((g.joined(&mut second, number), g.generation), (Ok(false), 2));
+        g.pass(900);
+        assert_eq!((g.count(), g.sync(&second, &[]).as_ref()), (2, Ok(&second.id)));
     }
 }

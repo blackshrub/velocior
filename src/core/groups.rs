@@ -518,9 +518,12 @@ impl Core {
             // It did not get the last answer, or it has started again.
             let answer = g.joined(member, call.asked());
             let after = g.patience();
-            let first = g.members[member].asks == Asks::Unheard;
+            let m = g.members.get_mut(member).unwrap();
+            // An answer to a connection that is gone was not heard either.
+            let unheard = |m: &Member| m.asks_until().is_some() && m.peer.as_ref().is_some_and(|p| p.is_gone());
+            let first = m.asks == Asks::Unheard || unheard(m);
             if first {
-                g.members.get_mut(member).unwrap().asks = Asks::Until(now + after);
+                (m.asks, m.peer) = (Asks::Until(now + after), Some(call.peer.clone()));
             }
             if first && g.timer.is_none() {
                 self.wait_for_group(id, after, Timer::Assigning);
