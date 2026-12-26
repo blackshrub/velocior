@@ -1,11 +1,11 @@
 """The run: the fox comes along the line, lays the tape behind it, and stays in the air over the dog."""
 from scene import *
 def angle(line, d): a, b = line.at(max(0, d-3)), line.at(min(line.len, d+3)); return np.degrees(np.arctan2(b[1]-a[1], b[0]-a[0]))
-def scene(p, line, w, fk, fr, at, D, extra='', T=1.7, wait=.35, brush=96, root=34, strides=5, msg=MSG, steps=26, name='', calm=.5):
-    """p: colours. line: way of the tail, its end is the root. at: place of the drawing of the fox. D: the dog, drawn."""
+def scene(p, line, w, fk, fr, at, D, extra='', T=1.7, wait=.35, brush=96, root=34, strides=5, msg=MSG, steps=26, name='', calm=.5, first=60):
+    """p: colours. line: way of the tail, its end is the root. at: place of the drawing of the fox. D: the dog, drawn. first: where on the line the run begins."""
     F = lambda P: svg_parts(move(P, *at, fk, fr), p)
     parts, H = tail(line, w, msg, brush=brush, root=root); fur = parts[1:]; L = line.len; end = L-brush+6; R = line.at(L)
-    f = lambda u: 1-(1-u)**2.1; K = []; first = 60  # the run begins outside of the picture
+    f = lambda u: 1-(1-u)**2.1; K = []
     A = [angle(line, first+(L-first)*f(i/steps)) for i in range(steps+1)]; A = np.degrees(np.unwrap(np.radians(A)))
     for i in range(steps+1):
         s = first+(L-first)*f(i/steps); q = line.at(s)-R; K.append((100*i/steps, q[0], q[1], A[i]-A[-1], end-max(0, s-brush+6)))

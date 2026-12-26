@@ -31,13 +31,15 @@ def site(out):
     def part(name, w, h, body, css='', y=0, extra=''): save(name, f'<svg viewBox="0 {num(y)} {num(w)} {num(h)}" aria-hidden="true"{extra}>{"<style>"+css+"</style>" if css else ""}{body}</svg>')
     at, k, a = (892, 254), .56, -6
     line = Line([(78, 1300), (78, 1060), (78, 880), (84, 770), (128, 690), (230, 652), (360, 648), (510, 644), (668, 604), (796, 506), (894, 418), (984, 374), root(*at, k, a)])
-    css, body = scene(p, line, 76, k, a, at, dog_svg(p, 688, 566, .9, 'w'), name='w', brush=104, root=36, wait=.25, T=1.9); part('scene-wide.svg', 1440, 800, body, css, extra=' data-tape="76"')
+    css, body = scene(p, line, 76, k, a, at, dog_svg(p, 688, 566, .9, 'w'), name='w', brush=104, root=36, wait=0, T=1.9, first=300); part('scene-wide.svg', 1440, 800, body, css, extra=' data-tape="76"')
     at, k, a = (92, 34), .3, -6
     line = Line([(26, 900), (26, 700), (26, 440), (27, 330), (38, 238), (72, 160), (122, 112), (164, 104), root(*at, k, a)])
-    css, body = scene(p, line, 30, k, a, at, dog_svg(p, 90, 317, .39, 't'), name='t', brush=48, root=18, wait=.25, T=1.6); part('scene-tall.svg', 390, 420, body, css, extra=' data-tape="30"')
+    css, body = scene(p, line, 30, k, a, at, dog_svg(p, 90, 317, .39, 't'), name='t', brush=48, root=18, wait=0, T=1.5, first=330); part('scene-tall.svg', 390, 420, body, css, extra=' data-tape="30"')
     part('dog.svg', 880, 262, svg_parts(move(dog(), 124, 0), p)); part('dog-awake.svg', 880, 400, svg_parts(move(dog(awake=True), 124, 0), p), y=-138)
     B, H = fox.sit(); L = Line([(620, -26), (430, -20), (300, -24), (180, -20), (70, -22), (-30, -24), (-100, -34), (-124, -60)]); T_, h = tail(L, 52, 'READY ', brush=190, root=30, depth=22)
     part('fox-sit.svg', 780, 372, f'<g transform="translate(150 366)">{svg_parts(B, p)}{svg_parts(T_[:1], p)}{holes(h, p["ground"])}<path fill="{p["ground"]}" d="M624-56V6L602-26z"/>{svg_parts(T_[1:], p)}{svg_parts(H, p)}</g>')
+    B, H = fox.sleep(); L = Line([(-570, -26), (-430, -20), (-300, -24), (-160, -20), (-40, -20), (80, -22), (160, -30), (176, -74)]); T_, h = tail(L, 52, 'READY ', brush=150, root=34, depth=22)
+    part('fox-rest.svg', 780, 372, f'<g transform="translate(200 366) scale(-1 1)">{svg_parts(B, p)}{svg_parts(T_[:1], p)}{holes(h, p["ground"])}<path fill="{p["ground"]}" d="M-574-56V6L-552-26z"/>{svg_parts(T_[1:], p)}{svg_parts(H, p)}</g>')
     # The end of the page: the tape comes down the edge, turns, and is the tail of the sleeping fox.
     def foot(name, W, H, x, w, corner, X, floor):
         k = w/44; q = lambda X_, Y_: (X+X_*k, floor+Y_*k); y = floor-20*k; c = corner
