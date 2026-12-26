@@ -11,10 +11,10 @@ mod topics;
 mod turns;
 
 use crate::{
-    archive::{Archive, Last, Row, Settle, Snapshot},
+    archive::{Archive, Row, Snapshot},
     buf::Bytes,
     hash::{Map, Random, Seed},
-    journal::{self, BATCH, CHANGE, Cursor, Entry, Group, Job, Kept, Place},
+    journal::{self, BATCH, CHANGE, End, Entry, Hand, Journal, Kept, Shape},
     protocol::{
         batch::Batch,
         messages::*,
@@ -28,6 +28,7 @@ use producers::{Producer, Producers};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -47,20 +48,19 @@ pub struct Settings {
     pub cluster: String,
     /// The address clients are told to use. Without it they get the one they already reached the server at.
     pub advertised: Option<(String, i32)>,
-    /// Random, and another one for each start.
+    /// Random, and another one for each start. Whoever sees many ids may find out the first one. Nobody may ever learn the second.
     pub seed: u64,
+    pub run: u64,
     /// A record is on disk before it is confirmed. Otherwise it is on its way there, as with Kafka, and a power cut takes back the last moments.
     pub durable: bool,
     /// Bytes in one chunk of the journal, and how many chunks may wait to become segments. Then producers wait too.
     pub chunk: u64,
     pub chunks: u64,
-    /// Files that a chunk may lie in. With one, all writes go there. With more, no two writes on their way go to the same.
+    /// See `journal::Shape`.
     pub lanes: usize,
-    /// Journal writes on their way at the same time. Small ones use only half of them.
     pub flights: usize,
-    /// Most bytes in one journal write, unless a single batch is larger.
     pub write: usize,
-    /// Settled groups stay in memory up to this many bytes, for consumers that are a little behind.
+    pub span: u64,
     pub cache: u64,
     /// Producers wait while more than this is queued for the journal.
     pub queue: usize,
@@ -83,12 +83,14 @@ impl Default for Settings {
             cluster: "local".into(),
             advertised: None,
             seed: 1,
+            run: 1,
             durable: true,
             chunk: 64 << 20,
             chunks: 4,
-            lanes: 1,
+            lanes: 4,
             flights: 8,
             write: 1 << 20,
+            span: 8 << 20,
             cache: 64 << 20,
             queue: 32 << 20,
             auto_create: true,
@@ -105,6 +107,20 @@ impl Settings {
     /// The largest batch: it has to fit into a chunk.
     pub fn batch(&self) -> usize {
         self.chunk as usize - journal::length(1, 0)
+    }
+
+    pub fn shape(&self) -> Shape {
+        Shape {
+            durable: self.durable,
+            chunk: self.chunk,
+            chunks: self.chunks,
+            lanes: self.lanes,
+            flights: self.flights,
+            write: self.write,
+            span: self.span,
+            cache: self.cache,
+            cells: 1,
+        }
     }
 }
 
@@ -201,17 +217,16 @@ impl Call {
     }
 }
 
+/// Nearly all events are calls, so to put these somewhere else would only cost time.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     Call(Call),
     /// A connection has ended.
     Gone(u64),
     /// A journal write is done.
-    Written(Kept),
-    /// Everything up to this group is in segments. The last one has this number.
-    Settled {
-        seq: u64,
-        segment: u64,
-    },
+    Written(Arc<Kept>),
+    /// The settler wants to know the state after this chunk. No change can get into it any more.
+    End(u64),
     /// Records before these offsets are too old.
     Expired(Vec<(u64, i64)>),
 }
@@ -252,11 +267,9 @@ pub struct Out {
     pub replies: Vec<Reply>,
     /// Answers that need records from a segment first.
     pub cold: Vec<Reply>,
-    pub jobs: Vec<Job>,
-    pub settle: Vec<Settle>,
     pub clean: Option<Clean>,
     /// Memory that is not needed any more. To give it back takes time, so that happens outside too.
-    pub freed: Vec<Arc<Kept>>,
+    pub freed: Vec<Bytes>,
 }
 
 /// Work for the archive: which partitions to check for old records, and where the records of every partition begin.
@@ -287,15 +300,6 @@ enum Held {
     Clean(Clean),
 }
 
-/// The end of a chunk. The state at that point is stored once the last entry before it is on disk.
-struct Fence {
-    chunk: u64,
-    last: u64,
-    snapshot: Snapshot,
-    /// Known once the group that ends with this entry is closed.
-    cursor: Option<Cursor>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Timer {
     Fetch(u64),
@@ -311,38 +315,24 @@ enum Timer {
 /// When a timer goes off, and a number of its own. Whoever does not need it any more takes it back, so that none is left behind.
 type At = (i64, u64);
 
-/// The journal, as the core sees it.
+/// The changes of the core in the journal.
+#[derive(Default)]
 struct Log {
-    /// After the last group that was closed.
-    cursor: Cursor,
-    /// The chunk that is being filled, and how many bytes all groups in it have.
-    chunk: u64,
-    used: u64,
-    /// The chunk that was last written to, and for each of its lanes the end and whether a write is on its way there.
-    open: u64,
-    lanes: Vec<(u64, bool)>,
-    /// Groups that wait for their write. Only the last one still grows.
-    queue: VecDeque<Group>,
-    queued: usize,
-    /// Counts entries: ever added, in a closed group, and on disk with everything before them.
+    /// Counts changes: ever made, and on disk with everything before them.
     added: u64,
-    closed: u64,
     durable: u64,
-    /// Writes on their way: number, the count of entries up to its end, and the content once it is on disk.
-    flights: VecDeque<(u64, u64, Option<Arc<Kept>>)>,
-    /// Groups on disk whose content is still in memory. Their numbers have no gaps.
-    memory: VecDeque<Arc<Kept>>,
-    first: u64,
-    cached: u64,
-    fences: VecDeque<Fence>,
-    /// The last group that is on its way to a segment, and the last one that is in a segment, with the number of that segment.
-    handed: u64,
-    settled: u64,
-    segment: u64,
+    /// What is on disk although something before it is not: the first number, the group, and which changes of the group are left.
+    early: BTreeMap<u64, (Arc<Kept>, Range<u32>)>,
+    /// The chunk of the last change.
+    chunk: u64,
+    /// The batches in memory, by the group that they came with, and their partitions.
+    recent: VecDeque<(u64, u64)>,
 }
 
 pub struct Core {
     settings: Settings,
+    /// Where changes go. It belongs to whoever runs the core at the moment.
+    hand: Hand,
     now: Now,
     random: Random,
     topics: Topics,
@@ -374,7 +364,7 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(settings: Settings) -> Core {
+    pub fn new(settings: Settings, journal: Arc<Journal>) -> Core {
         let seed = Seed(settings.seed);
         Core {
             now: Now::default(),
@@ -385,26 +375,8 @@ impl Core {
             producers: Producers::new(seed, settings.most_producers),
             groups: Map::with_hasher(seed),
             groups_gone: 0,
-            log: Log {
-                cursor: Cursor::default(),
-                chunk: 1,
-                used: 0,
-                open: 1,
-                lanes: vec![(0, false); settings.lanes],
-                queue: VecDeque::new(),
-                queued: 0,
-                added: 0,
-                closed: 0,
-                durable: 0,
-                flights: VecDeque::new(),
-                memory: VecDeque::new(),
-                first: 1,
-                cached: 0,
-                fences: VecDeque::new(),
-                handed: 0,
-                settled: 0,
-                segment: 0,
-            },
+            log: Log::default(),
+            hand: Hand::new(journal),
             held: BTreeMap::new(),
             records: Turns::new(0),
             others: Turns::new(1),
@@ -422,7 +394,7 @@ impl Core {
 
     // ---- Starting: the state after the last segment, then the journal, group by group.
 
-    pub fn restore(&mut self, (snapshot, segment, cursor): &Last) -> Result<(), Malformed> {
+    pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Malformed> {
         let mut r = Reader::new(&snapshot.changes);
         while r.left() > 0 {
             self.apply(&Change::read(&mut r)?);
@@ -431,14 +403,11 @@ impl Core {
             let p = self.part(row.slot).ok_or(Malformed)?;
             (p.start, p.end, p.durable, p.bytes, p.max_time) = (row.start, row.end, row.end, row.bytes, row.max_time);
         }
-        let log = &mut self.log;
-        (log.segment, log.chunk, log.open, log.cursor) = (*segment, segment + 1, segment + 1, *cursor);
-        (log.settled, log.handed, log.first) = (cursor.seq, cursor.seq, cursor.seq + 1);
         Ok(())
     }
 
     /// The whole state, written as the changes that lead to it.
-    fn snapshot(&mut self) -> Snapshot {
+    pub fn snapshot(&mut self) -> Snapshot {
         let mut w = Writer::default();
         let old = self.now.wall - FORGET;
         Change::Slots { next: self.slots }.write(&mut w);
@@ -471,61 +440,50 @@ impl Core {
         Snapshot { table, changes: w.buf }
     }
 
-    pub fn cursor(&self) -> Cursor {
-        self.log.cursor
-    }
-
-    /// The chunk that is being filled, or the next one if nothing is in it yet.
-    pub fn chunk(&self) -> u64 {
-        self.log.chunk
-    }
-
-    /// Takes over a group that an earlier run of the server wrote, from the same chunk as the last one or from the one after it.
-    pub fn replay(&mut self, group: Kept, after: Cursor, out: &mut Out) -> Result<(), Malformed> {
-        if group.place.chunk != self.log.chunk {
-            self.next_chunk();
-            self.pass_fences(out);
+    /// Takes over one of the changes in a group that an earlier run of the server wrote.
+    pub fn replay(&mut self, group: &Kept, i: u32) -> Result<(), Malformed> {
+        let (e, _, payload) = group.change(i);
+        if e.kind != BATCH {
+            self.apply(&Change::read(&mut Reader::new(payload))?);
+            return Ok(());
         }
-        for (e, _, payload) in &group.parts {
-            match e.kind {
-                BATCH => {
-                    let batch = Batch::read(payload).ok_or(Malformed)?;
-                    if let Some(p) = self.part(e.slot) {
-                        p.took(&batch);
-                        self.producers.took(e.slot, &batch, group.time, &mut self.random);
-                    }
-                }
-                _ => self.apply(&Change::read(&mut Reader::new(payload))?),
-            }
-            self.log.added += 1;
+        let batch = Batch::read(payload).ok_or(Malformed)?;
+        if let Some(p) = self.part(e.slot) {
+            p.took(&batch);
+            self.producers.took(e.slot, &batch, group.time, &mut self.random);
+            self.show(group.seq, e.slot, payload, &mut Vec::new());
         }
-        let log = &mut self.log;
-        (log.closed, log.durable, log.cursor) = (log.added, log.added, after);
-        log.used += group.len as u64;
-        log.open(group.place.chunk);
-        // An earlier run may have used more lanes.
-        if let Some(l) = log.lanes.get_mut(group.place.lane as usize) {
-            l.0 = group.place.pos + group.len as u64;
-        }
-        self.index(Arc::new(group));
         Ok(())
     }
 
     /// Everything is read back.
     pub fn ready(&mut self, now: Now) {
         self.now = now;
+        self.log.chunk = self.hand.journal.chunk();
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
     }
 
     // ---- Running.
 
+    /// Runs the core with somebody's group in hand.
+    pub fn with(&mut self, hand: &mut Hand, run: impl FnOnce(&mut Core)) {
+        std::mem::swap(&mut self.hand, hand);
+        run(self);
+        std::mem::swap(&mut self.hand, hand);
+    }
+
+    /// Too much waits for the disk.
+    fn stuck(&self) -> bool {
+        self.hand.journal.queued() >= self.settings.queue
+    }
+
     pub fn handle(&mut self, now: Now, event: Event, out: &mut Out) {
         self.now = now;
         match event {
             Event::Call(call) => {
                 let records = matches!(call.request.body(), Body::Produce(_));
-                let full = self.spent >= self.settings.slice || records && self.log.queued >= self.settings.queue;
+                let full = self.spent >= self.settings.slice || records && self.stuck();
                 let turns = if records { &mut self.records } else { &mut self.others };
                 if full || !turns.is_empty() { turns.push(call) } else { self.call(call, out) }
             }
@@ -536,7 +494,11 @@ impl Core {
                 }
             }
             Event::Written(group) => self.written(group, out),
-            Event::Settled { seq, segment } => (self.log.settled, self.log.segment) = (seq, segment),
+            Event::End(chunk) => {
+                if chunk >= self.log.chunk {
+                    self.end_chunks(chunk + 1);
+                }
+            }
             Event::Expired(starts) => self.old.extend(starts),
         }
     }
@@ -568,16 +530,13 @@ impl Core {
                 self.change(&Change::Start { slot, offset });
             }
         }
-        self.launch(out);
         self.take_turns(out);
         self.evict(out);
-        // Mostly this happens after a write. But the last chunk that has a place may end without one, and then no other write can begin.
-        self.pass_fences(out);
         self.busy = due(&self.timers)
             || !self.old.is_empty()
             || !self.others.is_empty()
-            || !self.records.is_empty() && self.log.queued < self.settings.queue
-            || self.log.full(&self.settings);
+            || !self.records.is_empty() && !self.stuck()
+            || self.log.recent.front().is_some_and(|r| r.0 <= self.hand.journal.forget());
         self.spent = 0;
     }
 
@@ -585,7 +544,7 @@ impl Core {
     fn take_turns(&mut self, out: &mut Out) {
         let mut done = [0; 2];
         loop {
-            let ready = [!self.records.is_empty() && self.log.queued < self.settings.queue, !self.others.is_empty()];
+            let ready = [!self.records.is_empty() && !self.stuck(), !self.others.is_empty()];
             if ready == [false; 2] || self.spent >= self.settings.slice && done != [0; 2] {
                 return;
             }
@@ -598,7 +557,6 @@ impl Core {
             done[!records as usize] += cost;
             if records {
                 self.records.charge(cost);
-                self.launch(out);
             } else {
                 self.others.charge(cost);
             }
@@ -624,19 +582,15 @@ impl Core {
         assert!(waiting.into_iter().all(|id| self.waits.contains_key(id)), "a partition is waited for by nobody");
         let timers = 1 + self.waits.len() + self.audit_groups();
         assert_eq!(self.timers.len(), timers, "timers that belong to nobody: {:?}", self.timers);
-        let log = &self.log;
-        assert_eq!(log.queued, log.queue.iter().map(|g| g.payload).sum::<usize>(), "the bytes that wait");
-        assert_eq!(log.cached, log.memory.iter().map(|g| g.len as u64).sum::<u64>(), "the bytes in memory");
+        let spans = self.parts.values().map(|p| p.recent.len()).sum::<usize>();
+        let gone = |r: &&(u64, u64)| !self.parts.contains_key(&r.1);
+        assert_eq!(spans + self.log.recent.iter().filter(gone).count(), self.log.recent.len(), "the batches in memory");
+        assert!(self.log.early.keys().all(|n| *n > self.log.durable + 1), "a change waits for nothing");
     }
 
     /// When `finish` has to run again even if nothing happens.
     pub fn deadline(&self) -> Option<i64> {
         self.timers.first_key_value().map(|t| t.0.0)
-    }
-
-    /// Chunks wait to become segments.
-    pub fn filling(&self) -> bool {
-        self.log.chunk - self.log.segment > self.settings.chunks / 2
     }
 
     fn timer(&mut self, after: i64, timer: Timer) -> At {
@@ -739,46 +693,27 @@ impl Core {
 
     // ---- Changing the state.
 
-    /// Whether the last group in the queue may take a payload of this length.
-    fn grows(&self, len: usize) -> bool {
-        self.log.queue.back().is_some_and(|g| {
-            let size = g.size_with(len);
-            let used = self.log.used + (size - g.size()) as u64;
-            g.chunk == self.log.chunk && size <= self.settings.write && used <= self.settings.chunk
-        })
-    }
-
-    /// Makes sure that a payload of this length has a place in the journal. This comes before the change takes effect, because the end of a
-    /// chunk is also a point at which the state is stored.
+    /// Makes sure that a payload of this length has a place in the journal. This comes before the change takes effect, because the first change
+    /// in another chunk is also a point at which the state is stored.
     fn make_room(&mut self, len: usize) {
-        if !self.grows(len) && self.log.used + journal::length(1, len) as u64 > self.settings.chunk {
-            self.next_chunk();
+        let chunk = self.hand.group(len, self.log.chunk).chunk;
+        if chunk > self.log.chunk {
+            self.end_chunks(chunk);
         }
     }
 
-    fn next_chunk(&mut self) {
-        let snapshot = self.snapshot();
-        let log = &mut self.log;
-        // With nothing in the queue the last closed group is the end already.
-        let cursor = (log.closed == log.added).then_some(log.cursor);
-        log.fences.push_back(Fence { chunk: log.chunk, last: log.added, snapshot, cursor });
-        (log.chunk, log.used) = (log.chunk + 1, 0);
+    /// The state is the one after all chunks before `next`.
+    fn end_chunks(&mut self, next: u64) {
+        let state = Arc::new(self.snapshot());
+        let chunks = std::mem::replace(&mut self.log.chunk, next)..next;
+        self.hand.journal.end(End { cell: 0, chunks, count: self.log.added, state });
     }
 
-    fn push(&mut self, entry: Entry, payload: Bytes) {
-        let len = entry.len as usize;
-        let grows = self.grows(len);
-        let log = &mut self.log;
-        if !grows {
-            log.queue.push_back(Group::new(log.chunk));
-        }
-        let group = log.queue.back_mut().unwrap();
-        let before = if grows { group.size() } else { 0 };
-        group.add(entry, payload);
-        log.used += (group.size() - before) as u64;
-        debug_assert!(log.used <= self.settings.chunk, "a change was added without a place for it");
-        log.queued += len;
-        log.added += 1;
+    /// Needs a place, see `make_room`.
+    fn push(&mut self, kind: u8, slot: u64, base: i64, crc: u32, payload: Bytes) {
+        self.log.added += 1;
+        let entry = Entry { kind, slot, number: self.log.added, base, len: payload.len() as u32, crc };
+        self.hand.group(payload.len(), self.log.chunk).add(entry, payload);
     }
 
     /// Writes a change to the journal and applies it.
@@ -795,8 +730,7 @@ impl Core {
             return false;
         }
         self.make_room(bytes.len());
-        let len = bytes.len() as u32;
-        self.push(Entry { kind: CHANGE, slot: 0, base: 0, len, crc: crc32c::crc32c(bytes) }, bytes.into());
+        self.push(CHANGE, 0, 0, crc32c::crc32c(bytes), bytes.into());
         // What takes effect is what a start of the server would read.
         self.apply(&Change::read(&mut Reader::new(bytes)).expect("a change was written that cannot be read"));
         true
@@ -864,136 +798,62 @@ impl Core {
         }
     }
 
-    // ---- Group commit.
+    // ---- What is on disk.
 
-    /// Starts writes while there is something to write, a free place among the flights, and room in the journal.
-    ///
-    /// There is no waiting time to set: whatever arrives while all flights are on their way goes out together in the next one.
-    fn launch(&mut self, out: &mut Out) {
-        while let Some(g) = self.log.queue.front() {
-            let chunk = g.chunk;
-            // Small writes gain more from being gathered, large ones from travelling together.
-            let small = g.payload < self.settings.write / 4;
-            let most = if small { self.settings.flights.div_ceil(2) } else { self.settings.flights };
-            if self.log.flights.len() >= most || chunk > self.log.segment + self.settings.chunks {
-                return;
-            }
-            self.log.open(chunk);
-            let Some(lane) = self.log.lanes.iter().position(|l| !l.1) else { return };
-            let group = self.log.queue.pop_front().unwrap();
-            self.log.queued -= group.payload;
-            self.log.closed += group.changes.len() as u64;
-            let place = Place { chunk: group.chunk, lane: lane as u32, pos: self.log.lanes[lane].0 };
-            let (job, cursor) = journal::close(self.log.cursor, self.settings.seed as u32, self.now.wall, place, group);
-            self.log.lanes[lane] = (place.pos + job.len as u64, self.log.lanes.len() > 1);
-            self.log.cursor = cursor;
-            if let Some(f) = self.log.fences.iter_mut().find(|f| f.last == self.log.closed) {
-                f.cursor = Some(cursor);
-            }
-            self.log.flights.push_back((job.seq, self.log.closed, None));
-            out.jobs.push(job);
+    /// A change counts once every change before it is on disk too, so what survives a crash never has a hole.
+    fn written(&mut self, group: Arc<Kept>, out: &mut Out) {
+        let mut ready = Vec::new();
+        for (_, range) in group.cells() {
+            self.log.early.insert(group.change(range.start).0.number, (group.clone(), range.clone()));
         }
-    }
-
-    /// A write counts once every write before it is on disk too, so what survives a crash never has a hole.
-    fn written(&mut self, group: Kept, out: &mut Out) {
-        if group.place.chunk == self.log.open {
-            self.log.lanes[group.place.lane as usize].1 = false;
-        }
-        if let Some(f) = self.log.flights.iter_mut().find(|f| f.0 == group.seq) {
-            f.2 = Some(Arc::new(group));
-        }
-        while let Some((last, Some(group))) = self.log.flights.front_mut().map(|f| (f.1, f.2.take())) {
-            self.log.flights.pop_front();
-            self.log.durable = last;
-            for id in self.index(group) {
-                self.end_wait(id, out);
+        while let Some(e) = self.log.early.first_entry().filter(|e| *e.key() == self.log.durable + 1) {
+            let (group, mut range) = e.remove();
+            while let Some(i) = range.next() {
+                let (e, _, bytes) = group.change(i);
+                if e.number != self.log.durable + 1 {
+                    self.log.early.insert(e.number, (group.clone(), i..range.end));
+                    break;
+                }
+                self.log.durable = e.number;
+                if e.kind == BATCH {
+                    self.show(group.seq, e.slot, bytes, &mut ready);
+                }
             }
         }
+        ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some(e) = self.held.first_entry().filter(|e| e.key().0 <= self.log.durable) {
             match e.remove() {
                 Held::Reply(r) => out.replies.push(r),
                 Held::Clean(c) => out.clean = Some(c),
             }
         }
-        self.pass_fences(out);
     }
 
-    /// A chunk with everything in it on disk can become a segment.
-    fn pass_fences(&mut self, out: &mut Out) {
-        let log = &mut self.log;
-        while let Some(f) = log.fences.pop_front_if(|f| f.last <= log.durable && f.cursor.is_some()) {
-            let cursor = f.cursor.unwrap();
-            let groups = (log.handed + 1 - log.first) as usize..(cursor.seq + 1 - log.first) as usize;
-            let groups = log.memory.range(groups).cloned().collect();
-            out.settle.push(Settle { chunk: f.chunk, groups, snapshot: f.snapshot, cursor });
-            log.handed = cursor.seq;
+    /// Makes a batch visible that is on disk now. The fetches that have enough with it go to `ready`.
+    fn show(&mut self, group: u64, slot: u64, bytes: &Bytes, ready: &mut Vec<u64>) {
+        let (Some(p), Some(batch)) = (self.parts.get_mut(&slot), Batch::read(bytes)) else { return };
+        let (base, end, max_time) = (batch.base, batch.end(), batch.max_time);
+        p.recent.push_back(Span { base, end, max_time, bytes: bytes.clone() });
+        self.log.recent.push_back((group, slot));
+        p.durable = end;
+        for id in &p.waiting {
+            if let Some(w) = self.waits.get_mut(id) {
+                let before = w.have;
+                w.have += bytes.len();
+                if before < w.need && w.have >= w.need {
+                    ready.push(*id);
+                }
+            }
         }
     }
 
-    /// Lets go of the oldest groups in memory once they are in a segment.
+    /// Lets go of the oldest batches in memory once they are in a segment.
     fn evict(&mut self, out: &mut Out) {
-        let mut parts = 0;
-        while self.log.full(&self.settings) && parts < 4 * self.settings.slice {
-            let Some(group) = self.log.memory.pop_front() else { return };
-            parts += 1 + group.parts.len() as u64;
-            for (e, ..) in group.parts.iter().filter(|p| p.0.kind == BATCH) {
-                if let Some(p) = self.parts.get_mut(&e.slot)
-                    && p.recent.front().is_some_and(|s| s.group == self.log.first)
-                {
-                    p.recent.pop_front();
-                }
-            }
-            self.log.cached -= group.len as u64;
-            self.log.first += 1;
-            out.freed.push(group);
-        }
-    }
-
-    /// Makes the records of a group on disk visible. Returns the fetches that now have enough.
-    fn index(&mut self, group: Arc<Kept>) -> Vec<u64> {
-        let mut ready = Vec::new();
-        for (e, _, bytes) in group.parts.iter().filter(|p| p.0.kind == BATCH) {
-            let Some(p) = self.parts.get_mut(&e.slot) else { continue };
-            let Some(batch) = Batch::read(bytes) else { continue };
-            p.recent.push_back(Span {
-                base: batch.base,
-                end: batch.end(),
-                max_time: batch.max_time,
-                group: group.seq,
-                bytes: bytes.clone(),
-            });
-            p.durable = batch.end();
-            for id in &p.waiting {
-                if let Some(w) = self.waits.get_mut(id) {
-                    let before = w.have;
-                    w.have += bytes.len();
-                    if before < w.need && w.have >= w.need {
-                        ready.push(*id);
-                    }
-                }
-            }
-        }
-        if self.log.memory.is_empty() {
-            self.log.first = group.seq;
-        }
-        self.log.cached += group.len as u64;
-        self.log.memory.push_back(group);
-        ready
-    }
-}
-
-impl Log {
-    /// More groups stay in memory than should, and some of them may go.
-    fn full(&self, settings: &Settings) -> bool {
-        self.cached > settings.cache && self.first <= self.settled && !self.memory.is_empty()
-    }
-
-    /// Turns to a chunk, if it is not the one that was written to last. All lanes of a new one are empty.
-    fn open(&mut self, chunk: u64) {
-        if self.open != chunk {
-            self.open = chunk;
-            self.lanes.fill((0, false));
+        let last = self.hand.journal.forget();
+        for _ in 0..4 * self.settings.slice {
+            let Some((_, slot)) = self.log.recent.pop_front_if(|r| r.0 <= last) else { return };
+            // They leave in the order in which they came, so this one is the first of its partition.
+            out.freed.extend(self.part(slot).and_then(|p| p.recent.pop_front()).map(|s| s.bytes));
         }
     }
 }

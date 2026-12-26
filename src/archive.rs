@@ -3,7 +3,7 @@
 //! Every chunk of the journal becomes one segment, and a segment never changes. Its layout:
 //!
 //! ```text
-//! records | runs | marks | table | changes | foot
+//! records | runs | marks | table | counts | changes | foot
 //! ```
 //!
 //! If the records of each partition already lie together in long pieces, they stay in the files of the chunk, and only what is missing is
@@ -13,10 +13,11 @@
 //! A *run* says where records of one partition lie next to each other, *marks* point into long runs. The *table* has a row for every partition
 //! that existed, with its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds
 //! any offset, any time and any amount of bytes. Nothing about old segments has to be read at the start or kept in memory. The *changes* rebuild
-//! the rest of the state: topics, groups, producers. The last segment together with the journal after it is all that a start needs.
+//! the rest of the state: topics, groups, producers. The *counts* say how far each cell has come in the journal. The last segment together with
+//! the journal after it is all that a start needs.
 use crate::{
     buf::{Buf, Bytes},
-    journal::{BATCH, Cursor, Kept, Place},
+    journal::{BATCH, Kept, Mark as Position, Place},
     protocol::batch::{self, Batch},
 };
 use std::{
@@ -25,7 +26,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-const MAGIC: u64 = 0x3254_4e45_4d47_4553;
+const MAGIC: u64 = 0x3354_4e45_4d47_4553;
 const FOOT: usize = 72;
 /// One mark for at least this many bytes of a run.
 const STEP: u64 = 64 << 10;
@@ -54,6 +55,8 @@ pub trait Store: Send + Sync {
     fn flushed(&self) -> u64;
     /// The segment is not complete. Its chunk is a part of the journal again.
     fn revert(&self, id: u64) -> io::Result<()>;
+    /// What the files of a chunk take on the disk, however little is in them.
+    fn chunk(&self) -> u64;
     /// The size of the segment's own file.
     fn size(&self, id: u64) -> io::Result<u64>;
     fn read(&self, id: u64, pos: u64, out: &mut [u8]) -> io::Result<()>;
@@ -86,12 +89,12 @@ pub struct Snapshot {
     pub changes: Vec<u8>,
 }
 
-/// A chunk of the journal that is complete: all its groups, and the state after the last of them.
+/// A chunk of the journal that is complete: all its groups, the state after it, and how far each cell has come.
 pub struct Settle {
     pub chunk: u64,
     pub groups: Vec<Arc<Kept>>,
     pub snapshot: Snapshot,
-    pub cursor: Cursor,
+    pub mark: Position,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -122,6 +125,7 @@ trait Plain: Copy + Default {}
 impl Plain for Run {}
 impl Plain for Mark {}
 impl Plain for Row {}
+impl Plain for u64 {}
 const _: () = assert!(cfg!(target_endian = "little"));
 
 fn raw<T: Plain>(x: &[T]) -> &[u8] {
@@ -163,9 +167,10 @@ impl Index {
 }
 
 struct Foot {
-    cursor: Cursor,
+    run: u64,
     index: u64,
-    counts: [u32; 3],
+    /// Runs, marks, rows and cells.
+    counts: [u32; 4],
     index_crc: u32,
     changes: u64,
     len: u64,
@@ -175,11 +180,11 @@ struct Foot {
 impl Foot {
     fn write(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(FOOT);
-        [MAGIC, self.cursor.seq, self.index, self.changes, self.len]
+        [MAGIC, self.run, self.index, self.changes, self.len]
             .iter()
             .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
-        let [runs, marks, rows] = self.counts;
-        [self.cursor.crc, runs, marks, rows, self.index_crc, self.changes_crc, 0]
+        let [runs, marks, rows, cells] = self.counts;
+        [runs, marks, rows, cells, self.index_crc, self.changes_crc, 0]
             .iter()
             .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         b.extend_from_slice(&crc32c::crc32c(&b).to_le_bytes());
@@ -192,9 +197,9 @@ impl Foot {
             |i: usize| u32::from_le_bytes(b[40 + i * 4..][..4].try_into().unwrap()),
         );
         (b.len() == FOOT && long(0) == MAGIC && int(7) == crc32c::crc32c(&b[..FOOT - 4])).then(|| Foot {
-            cursor: Cursor { seq: long(1), crc: int(0) },
+            run: long(1),
             index: long(2),
-            counts: [int(1), int(2), int(3)],
+            counts: [int(0), int(1), int(2), int(3)],
             index_crc: int(4),
             changes: long(3),
             len: long(4),
@@ -210,6 +215,8 @@ fn damaged(id: u64, what: &str) -> io::Error {
 /// A batch in a chunk: which part of which group it is, and whether it lies in a long piece.
 struct Spot {
     slot: u64,
+    base: i64,
+    end: i64,
     group: u32,
     part: u32,
     long: bool,
@@ -221,7 +228,7 @@ fn position(p: &Place, at: u32) -> u64 {
 }
 
 /// The state after the last segment, the number of that segment, and where the journal goes on.
-pub type Last = (Snapshot, u64, Cursor);
+pub type Last = (Snapshot, u64, Position);
 
 /// The segments there are, in order. Whoever reads from one keeps such a list for as long as it takes.
 #[derive(Clone, Default)]
@@ -270,8 +277,8 @@ impl Archive {
         if crc32c::crc32c(&changes) != foot.changes_crc {
             return Err(damaged(id, "the state does not match its checksum"));
         }
-        let table = archive.index(id)?.table.clone();
-        Ok((archive, Some((Snapshot { table, changes }, id, foot.cursor))))
+        let (index, counts) = archive.load(id, &foot)?;
+        Ok((archive, Some((Snapshot { table: index.table, changes }, id, Position { run: foot.run, counts }))))
     }
 
     /// Reads a whole segment and compares it with its checksums.
@@ -334,16 +341,7 @@ impl Archive {
                 return Ok(cache[0].1.clone());
             }
         }
-        let foot = self.foot(id)?;
-        let [runs, marks, rows] = foot.counts.map(|n| n as usize);
-        let (a, b) = (runs * size_of::<Run>(), marks * size_of::<Mark>());
-        let mut all = vec![0; a + b + rows * size_of::<Row>()];
-        self.store.read(id, foot.index, &mut all)?;
-        if crc32c::crc32c(&all) != foot.index_crc {
-            return Err(damaged(id, "the index does not match its checksum"));
-        }
-        let index =
-            Arc::new(Index { runs: cooked(&all[..a]), marks: cooked(&all[a..a + b]), table: cooked(&all[a + b..]) });
+        let index = Arc::new(self.load(id, &self.foot(id)?)?.0);
         let mut cache = self.cache.lock().unwrap();
         cache.insert(0, (id, index.clone()));
         let mut bytes = 0;
@@ -352,6 +350,21 @@ impl Archive {
             bytes <= CACHE || c.0 == id
         });
         Ok(index)
+    }
+
+    /// Reads the index of a segment, and how far each cell had come.
+    fn load(&self, id: u64, foot: &Foot) -> io::Result<(Index, Vec<u64>)> {
+        let [runs, marks, rows, cells] = foot.counts.map(|n| n as usize);
+        let sizes = [runs * size_of::<Run>(), marks * size_of::<Mark>(), rows * size_of::<Row>(), cells * 8];
+        let mut all = vec![0; sizes.iter().sum()];
+        self.store.read(id, foot.index, &mut all)?;
+        if crc32c::crc32c(&all) != foot.index_crc {
+            return Err(damaged(id, "the index does not match its checksum"));
+        }
+        let (runs, all) = all.split_at(sizes[0]);
+        let (marks, all) = all.split_at(sizes[1]);
+        let (table, counts) = all.split_at(sizes[2]);
+        Ok((Index { runs: cooked(runs), marks: cooked(marks), table: cooked(table) }, cooked(counts)))
     }
 
     // ---- Writing.
@@ -377,12 +390,17 @@ impl Archive {
         for (g, group) in job.groups.iter().enumerate() {
             let first = spots.len();
             for (i, (e, _, bytes)) in group.parts.iter().enumerate().filter(|p| p.1.0.kind == BATCH) {
-                // Records of a deleted topic, or deleted ones, are left out.
-                if row(e.slot).is_some_and(|r| batch(bytes).is_ok_and(|b| b.end() > r.start)) {
-                    spots.push(Spot { slot: e.slot, group: g as u32, part: i as u32, long: false });
+                // Records of a deleted topic, or deleted ones, are left out. So are those behind the end: an earlier run wrote them, but
+                // something before them got lost.
+                let Some(r) = row(e.slot) else { continue };
+                let b = batch(bytes)?;
+                if b.end() > r.start && b.base < r.end {
+                    let (group, part) = (g as u32, i as u32);
+                    spots.push(Spot { slot: e.slot, base: b.base, end: b.end(), group, part, long: false });
                 }
             }
-            for piece in spots[first..].chunk_by_mut(|a, b| a.slot == b.slot && a.part + 1 == b.part) {
+            let next = |a: &Spot, b: &Spot| (a.slot, a.part + 1, a.end) == (b.slot, b.part, b.base);
+            for piece in spots[first..].chunk_by_mut(next) {
                 let long = piece.iter().map(|s| part(s).2.len()).sum::<usize>() >= PIECE;
                 piece.iter_mut().for_each(|s| s.long = long);
             }
@@ -390,11 +408,10 @@ impl Archive {
         }
         let sum = |long: bool| spots.iter().filter(|s| s.long == long).map(|s| part(s).2.len()).sum::<usize>();
         let (long, short) = (sum(true), sum(false));
-        let keep = long >= used / 4 * 3;
+        let keep = long >= used / 4 * 3 && used as u64 >= self.store.chunk() / 2;
         let size = short + if keep { 0 } else { long } + job.snapshot.changes.len();
         let (mut sink, mut pos) = (self.store.create(id, keep, size as u64)?, 0);
-        // Within a partition they are in order already, and this sort leaves equal slots as they are.
-        spots.sort_by_key(|s| s.slot);
+        spots.sort_unstable_by_key(|s| (s.slot, s.base));
         let mut index = Index { table: job.snapshot.table.clone(), ..Default::default() };
         for s in &spots {
             let (_, from, bytes) = part(s);
@@ -428,13 +445,14 @@ impl Archive {
             mark.max_time = mark.max_time.max(b.max_time);
             (run.end, run.len, run.max_time) = (b.end(), run.len + bytes.len() as u64, run.max_time.max(b.max_time));
         }
-        let parts = [raw(&index.runs), raw(&index.marks), raw(&index.table)];
+        let counts = &job.mark.counts;
+        let parts = [raw(&index.runs), raw(&index.marks), raw(&index.table), raw(counts)];
         let foot = Foot {
-            cursor: job.cursor,
+            run: job.mark.run,
             index: pos,
-            counts: [index.runs.len() as u32, index.marks.len() as u32, index.table.len() as u32],
+            counts: [index.runs.len(), index.marks.len(), index.table.len(), counts.len()].map(|n| n as u32),
             index_crc: parts.iter().fold(0, |c, p| crc32c::crc32c_append(c, p)),
-            changes: pos + index.bytes() as u64,
+            changes: pos + parts.iter().map(|p| p.len() as u64).sum::<u64>(),
             len: job.snapshot.changes.len() as u64,
             changes_crc: crc32c::crc32c(&job.snapshot.changes),
         };

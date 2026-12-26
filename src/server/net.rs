@@ -4,6 +4,7 @@ use super::{Shared, talk::Talk};
 use crate::{
     buf::{Buf, Bytes},
     core::{Address, Answer, Event, Peer, REQUEST, Reply, api_versions},
+    journal::Hand,
     protocol::{
         error::Error,
         pieces::PIECE,
@@ -145,6 +146,7 @@ struct Net {
     /// Connections with something to do in this round.
     todo: Vec<usize>,
     events: Vec<Event>,
+    hand: Hand,
     scratch: Vec<u8>,
 }
 
@@ -153,6 +155,7 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
         poll.registry().register(l, LISTEN, Interest::READABLE).expect("the listening socket cannot be watched");
     }
     let mut net = Net {
+        hand: Hand::new(shared.journal.clone()),
         shared,
         me,
         poll,
@@ -221,7 +224,7 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
             shared.alarm.store(i64::MAX, SeqCst);
         }
         if time || again || !net.events.is_empty() || shared.has_work() {
-            again = shared.run(&mut net.events, Some(me), &mut replies, None);
+            again = shared.run(&mut net.events, &mut net.hand, Some(me), &mut replies);
             replies.drain(..).for_each(|r| net.place(r));
         }
         // Whoever is on the list again has its turn with those that came on it since.
@@ -239,7 +242,7 @@ pub fn run(shared: Arc<Shared>, me: u32, poll: Poll, mut listener: Option<TcpLis
 impl Shared {
     /// Whether there is something to do that does not belong to a certain thread.
     fn has_work(&self) -> bool {
-        self.busy.load(SeqCst) || !self.inbox.lock().unwrap().is_empty() || !self.disk.durable && !self.jobs.is_empty()
+        self.busy.load(SeqCst) || !self.inbox.lock().unwrap().is_empty() || !self.disk.durable && self.journal.has_job()
     }
 }
 

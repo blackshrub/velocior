@@ -1,16 +1,17 @@
 //! The running server: threads for sockets, threads for the disk, and the core between them.
 //!
 //! No thread belongs to the core. Whoever has events for it runs it, and takes along what others have left in the meantime. At low load an
-//! event therefore never waits for another thread to wake up, and at high load the events of all threads are handled in one go.
+//! event therefore never waits for another thread to wake up, and at high load the events of all threads are handled in one go. What the core
+//! changes goes into the hand of that thread, and from there to the journal once the core is free again.
 pub mod disk;
 pub mod files;
 mod net;
 pub mod talk;
 
 use crate::{
-    archive::{Archive, Settle},
+    archive::Archive,
     core::{Answer, Clean, Core, Event, Host, Now, Out, Reply, Settings},
-    journal::{Cursor, Job},
+    journal::{self, Hand, Job, Journal, Next, Place, assemble},
 };
 use disk::{Disk, Queue};
 use files::Files;
@@ -21,10 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{
-            AtomicBool, AtomicI64, AtomicU64, AtomicUsize,
-            Ordering::{Relaxed, SeqCst},
-        },
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst},
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -43,10 +41,9 @@ pub struct Shared {
     core: Mutex<Core>,
     inbox: Mutex<Vec<Event>>,
     mail: Vec<net::Mail>,
-    jobs: Queue<Job>,
+    journal: Arc<Journal>,
     /// Writes that have to wait.
     later: Queue<Job>,
-    settles: Queue<Settle>,
     cleans: Queue<Clean>,
     cold: Queue<Reply>,
     archive: Archive,
@@ -67,9 +64,6 @@ pub struct Shared {
 /// Threads that get old records from segments.
 const READERS: usize = 4;
 
-/// Files in a chunk, if writes only copy. As many threads can then write at the same time.
-const LANES: usize = 4;
-
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
 const ROUND_TIME: Duration = Duration::from_millis(2);
@@ -81,6 +75,11 @@ struct Hosts {
     count: u64,
     /// Those without a connection go when there are twice as many as after the last time.
     sweep: usize,
+}
+
+fn now(clock: Instant) -> Now {
+    let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    Now { wall, steady: clock.elapsed().as_millis() as i64 }
 }
 
 impl Shared {
@@ -106,20 +105,13 @@ impl Shared {
     }
 
     fn now(&self) -> Now {
-        let wall = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-        Now { wall, steady: self.clock.elapsed().as_millis() as i64 }
+        now(self.clock)
     }
 
     /// Hands events to the core. Replies for the calling thread go to `mine`, everything else to where it belongs.
     ///
     /// Returns true if events may be left that nobody works on. The caller then has to come back soon.
-    fn run(
-        &self,
-        events: &mut Vec<Event>,
-        me: Option<u32>,
-        mine: &mut Vec<Reply>,
-        mut job: Option<&mut Option<Job>>,
-    ) -> bool {
+    fn run(&self, events: &mut Vec<Event>, hand: &mut Hand, me: Option<u32>, mine: &mut Vec<Reply>) -> bool {
         if !events.is_empty() {
             self.inbox.lock().unwrap().append(events);
         }
@@ -135,25 +127,27 @@ impl Shared {
             if let Ok(mut core) = core {
                 let todo = std::mem::take(&mut *self.inbox.lock().unwrap());
                 let mut out = Out::default();
-                for event in todo {
-                    core.handle(self.now(), event, &mut out);
-                }
-                core.finish(self.now(), &mut out);
+                core.with(hand, |core| {
+                    for event in todo {
+                        core.handle(self.now(), event, &mut out);
+                    }
+                    core.finish(self.now(), &mut out);
+                });
                 let deadline = core.deadline().unwrap_or(i64::MAX);
                 busy = core.busy();
                 self.busy.store(busy, SeqCst);
-                self.disk.hurry.store(core.filling(), Relaxed);
                 drop(core);
-                self.deliver(out, me, mine, job.as_deref_mut());
+                hand.submit();
+                self.deliver(out, me, mine);
                 if deadline < self.alarm.fetch_min(deadline, SeqCst) && me != Some(0) {
                     self.mail[0].wake();
                 }
             }
             if !self.disk.durable
-                && let Some(job) = self.jobs.take()
+                && let Some(job) = self.journal.take(self.now().wall)
             {
                 // Such a write only copies, so it would take longer to wake up a thread for it. If there are more, somebody else can help.
-                if !self.jobs.is_empty() {
+                if self.journal.has_job() {
                     self.mail.iter().any(|m| m.is_asleep() && m.wake());
                 }
                 if self.disk.has_room() {
@@ -168,16 +162,9 @@ impl Shared {
         true
     }
 
-    fn deliver(&self, out: Out, me: Option<u32>, mine: &mut Vec<Reply>, job: Option<&mut Option<Job>>) {
-        let mut jobs = out.jobs.into_iter();
-        // A disk thread keeps one job for itself instead of waking another thread for it.
-        if let Some(own) = job.filter(|j| j.is_none()) {
-            *own = jobs.next();
-        }
-        jobs.for_each(|j| self.jobs.push(j));
+    fn deliver(&self, out: Out, me: Option<u32>, mine: &mut Vec<Reply>) {
         out.cold.into_iter().for_each(|r| self.cold.push(r));
         out.clean.into_iter().for_each(|c| self.cleans.push(c));
-        out.settle.into_iter().for_each(|s| self.settles.push(s));
         let mut others: Vec<Vec<Reply>> = Vec::new();
         for r in out.replies {
             if Some(r.to.thread) == me {
@@ -195,7 +182,7 @@ impl Shared {
     /// Carries out a write. Returns nothing if the disk is full: then another thread tries again until it works.
     fn write(&self, job: Job) -> Option<Event> {
         match self.disk.run(&job) {
-            Ok(group) => Some(Event::Written(group)),
+            Ok(group) => Some(Event::Written(self.journal.done(group))),
             Err(e) if e.kind() == io::ErrorKind::StorageFull => {
                 self.later.push(job);
                 None
@@ -211,11 +198,11 @@ impl Shared {
     }
 
     fn write_jobs(&self) {
-        let mut own = None;
+        let mut hand = Hand::of_writer(self.journal.clone());
         loop {
-            let job = own.take().unwrap_or_else(|| self.jobs.next());
+            let job = self.journal.next(|| self.now().wall);
             let mut written: Vec<Event> = self.write(job).into_iter().collect();
-            if self.run(&mut written, None, &mut Vec::new(), Some(&mut own)) {
+            if self.run(&mut written, &mut hand, None, &mut Vec::new()) {
                 self.mail[0].wake();
             }
         }
@@ -229,7 +216,7 @@ impl Shared {
             self.disk.wait_turn(job.len);
             loop {
                 match self.disk.run(&job) {
-                    Ok(group) => break self.tell(Event::Written(group)),
+                    Ok(group) => break self.tell(Some(Event::Written(self.journal.done(group)))),
                     Err(e) if e.kind() == io::ErrorKind::StorageFull => {
                         if !std::mem::replace(&mut full, true) {
                             eprintln!("The disk is full. Producers wait until there is space again.");
@@ -265,15 +252,22 @@ impl Shared {
     }
 
     /// For threads that own no connection.
-    fn tell(&self, event: Event) {
-        if self.run(&mut vec![event], None, &mut Vec::new(), None) {
+    fn tell(&self, event: Option<Event>) {
+        if self.run(&mut event.into_iter().collect(), &mut Hand::new(self.journal.clone()), None, &mut Vec::new()) {
             self.mail[0].wake();
         }
     }
 
     fn settle(&self) {
         loop {
-            let jobs = self.settles.all();
+            let jobs = match self.journal.next_settle() {
+                Next::Settle(jobs) => jobs,
+                Next::Ask(chunk, _) => {
+                    self.tell(Some(Event::End(chunk)));
+                    continue;
+                }
+                Next::Nothing => continue,
+            };
             while let Err(e) = self.archive.settle(&jobs) {
                 eprintln!("A segment cannot be written: {e}.");
                 if e.kind() != io::ErrorKind::StorageFull {
@@ -283,15 +277,17 @@ impl Shared {
                 }
                 thread::sleep(Duration::from_secs(1));
             }
-            let last = jobs.last().unwrap();
-            self.tell(Event::Settled { seq: last.cursor.seq, segment: last.chunk });
+            self.journal.settled(jobs.last().unwrap().chunk);
+            drop(jobs);
+            // Records can leave the memory now, and a write may have waited for this.
+            self.tell(None);
         }
     }
 
     fn remove_old(&self) {
         loop {
             match self.cleans.next().run(&self.archive) {
-                Ok(starts) => self.tell(Event::Expired(starts)),
+                Ok(starts) => self.tell(Some(Event::Expired(starts))),
                 Err(e) => eprintln!("Old segments cannot be removed: {e}"),
             }
         }
@@ -316,33 +312,47 @@ fn make_room_for_files(any: &fs::File) {
     }
 }
 
-/// Reads what an earlier run left: the state after the last segment, and the journal behind it.
-pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings) -> io::Result<(Arc<Disk>, Archive, Core, Out)> {
-    let disk = Arc::new(Disk::open(files, data, settings.chunk, settings.durable)?);
-    let (archive, last) = Archive::open(disk.clone())?;
+/// The parts of a server that is about to run.
+pub struct Opened {
+    pub disk: Arc<Disk>,
+    pub archive: Archive,
+    pub journal: Arc<Journal>,
+    pub core: Core,
+}
+
+/// Reads what earlier runs left: the state after the last segment, and the journal behind it. Then begins a new run.
+pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) -> io::Result<Opened> {
     let strange = |_| io::Error::other("the data comes from a newer version of this program, or is damaged");
-    let (mut core, mut out) = (Core::new(settings), Out::default());
-    if let Some(last) = &last {
-        core.restore(last).map_err(strange)?;
+    let (shape, run) = (settings.shape(), settings.run);
+    let disk = Arc::new(Disk::open(files, data, &shape)?);
+    let (archive, last) = Archive::open(disk.clone())?;
+    let (snapshot, segment, mut mark) = last.unwrap_or_default();
+    let journal = Arc::new(Journal::new(shape, run, segment, disk.hurry.clone()));
+    let mut core = Core::new(settings, journal.clone());
+    core.restore(&snapshot).map_err(strange)?;
+    for old in assemble(mark.clone(), disk.recover(segment)?).map_err(strange)? {
+        let groups = journal.adopt(old.chunk, old.groups);
+        old.order.iter().try_for_each(|(g, i)| core.replay(&groups[*g as usize], *i)).map_err(strange)?;
+        mark = old.mark;
+        journal.adopted(old.chunk, mark.clone(), core.snapshot());
     }
-    let (segment, cursor) = last.map_or((0, Cursor::default()), |l| (l.1, l.2));
-    disk.recover(segment, cursor, |group, after| core.replay(group, after, &mut out).map_err(strange))?;
-    Ok((disk, archive, core, out))
+    let place = Place { chunk: journal.chunk() + 1, ..Default::default() };
+    journal.start(disk.run(&journal::begin(place, now.wall, run, shape.cells, &mark))?);
+    core.ready(now);
+    Ok(Opened { disk, archive, journal, core })
 }
 
 /// Opens the data directory and starts all threads. Returns the address the server listens on.
 pub fn start(options: Options) -> io::Result<SocketAddr> {
-    let Options { listen, data, threads, memory, mut settings } = options;
-    if !settings.durable {
-        settings.lanes = LANES;
-    }
+    let Options { listen, data, threads, memory, settings } = options;
     fs::create_dir_all(&data)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
     lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
     #[cfg(unix)]
     make_room_for_files(&lock);
     let (flights, durable) = (settings.flights, settings.durable);
-    let (disk, archive, core, out) = open(Arc::new(files::System), &data, settings)?;
+    let clock = Instant::now() - Duration::from_millis(1);
+    let Opened { disk, archive, journal, core } = open(Arc::new(files::System), &data, settings, now(clock))?;
     let listener = mio::net::TcpListener::bind(listen)?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =
@@ -351,14 +361,13 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         core: Mutex::new(core),
         inbox: Mutex::default(),
         mail,
-        jobs: Queue::default(),
+        journal,
         later: Queue::default(),
-        settles: Queue::default(),
         cleans: Queue::default(),
         cold: Queue::default(),
         archive,
         disk,
-        clock: Instant::now() - Duration::from_millis(1),
+        clock,
         alarm: AtomicI64::new(i64::MAX),
         busy: AtomicBool::new(false),
         hosts: Mutex::default(),
@@ -366,8 +375,6 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         load: AtomicUsize::new(0),
         memory,
     });
-    shared.core.lock().unwrap().ready(shared.now());
-    shared.deliver(out, None, &mut Vec::new(), None);
     let spawn = |name: String, work: fn(&Shared)| {
         let shared = shared.clone();
         thread::Builder::new().name(name).spawn(move || work(&shared)).map(drop)
@@ -376,7 +383,9 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         for i in 0..flights {
             spawn(format!("journal-{i}"), Shared::write_jobs)?;
         }
-        spawn("maker".into(), |s| s.disk.make_ready())?;
+        spawn("maker".into(), |s| {
+            s.disk.make_ready(|| s.disk.stale().into_iter().for_each(|chunk| s.journal.leave(chunk)))
+        })?;
     } else {
         spawn("flusher".into(), |s| {
             if let Err(e) = s.disk.flush() {

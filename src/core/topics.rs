@@ -132,8 +132,6 @@ pub struct Span {
     pub base: i64,
     pub end: i64,
     pub max_time: i64,
-    /// The journal group it came with. It leaves the memory together with that.
-    pub group: u64,
     pub bytes: Bytes,
 }
 

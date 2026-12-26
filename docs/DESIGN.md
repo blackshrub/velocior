@@ -6,7 +6,7 @@ Kafka clients and tools work with it unchanged. Other protocols on the same data
 This document says how it is built and why. Parts that do not exist yet are marked *planned*. Numbers come from `bench/` and name the machine
 they were taken on.
 
-*Being built right now:* cells, the directory, independent lanes and readers. Until they are here, one lock holds all decisions.
+*Being built right now:* many cells, the directory and readers. Until they are here, one lock holds all decisions.
 
 ## What has to be true
 
@@ -87,17 +87,16 @@ into used space is one single write. Measured on ext4 on a virtual SSD (`bench/d
 
 A thread makes the next chunks ready ahead of time, and files that are not needed any more are used again.
 
-A chunk lies in several files, its *lanes*. A lane takes one write at a time, and different lanes take theirs at the same time. What goes into one
-write is a *group*. Inside of it lie sections, one for each cell that has something to say, and every change in a section has the next number of
-its cell.
+What goes into one write is a *group*: the changes that one thread has made in its round, together with others that had to wait. Several writes are on
+their way at the same time, and no group waits for another one. Every change has the next number of its cell.
 
-These numbers are what makes the lanes independent. Each group carries the checksum of the group before it in its lane, so a lane that is read
-after a crash ends at the first group that was not finished. Then the sections of all lanes are put together, cell by cell, by number. What counts
-is an unbroken beginning of every cell. For the same reason a record is confirmed once its own write and those with earlier changes of the same
-cell are done. It never waits for the write of a stranger.
+These numbers make one order out of all groups. After a crash any of the last writes can be missing while others behind them are there. A start
+collects every complete group and puts the changes together, cell by cell, by number. What counts is an unbroken beginning of every cell. For the
+same reason a record is confirmed once its own write and those with earlier changes of the same cell are done. It never waits for the write of a
+stranger. One rule tells a start where to stop looking: no write begins more than 8 MB behind the oldest one that is still on its way.
 
-An old group from an earlier use of a file can never be mistaken for a new one: a group names its chunk and the run of the server, a random number
-that no client ever sees.
+Each start of the server begins a *run* with a random number that no client ever sees. A group names its run and its place. So an old group from
+an earlier use of a file is never taken for a new one, and neither is a record that somebody made to look like a group.
 
 ### The weaker promise
 
@@ -105,8 +104,8 @@ With `--confirm system`, a record counts once the operating system has it, as in
 last moments before a power cut may be lost. What is left then is still an unbroken beginning of every cell. A file named `flushed` says up to
 which segment everything is certainly on disk, and a start checks every checksum after it.
 
-Such a write only copies, so the network thread does it itself, into a lane of its own. In the usual case a request then stays on one core from the
-socket to the answer. A disk that cannot keep up makes the system stop every writer, for seconds at a time. The server slows down before that
+Such a write only copies, so the network thread does it itself. A chunk then lies in several files, because the system lets only one thread at a time
+write to the same one. In the usual case a request stays on one core from the socket to the answer. A disk that cannot keep up makes the system stop every writer, for seconds at a time. The server slows down before that
 happens. The more data waits for the disk, the slower the next write goes, and a write that has to wait does so on a thread that no client
 depends on.
 

@@ -6,7 +6,7 @@ use super::{
 use crate::{
     archive::Archive,
     buf::Bytes,
-    journal::{BATCH, Entry},
+    journal::BATCH,
     protocol::{
         batch::{self, Batch},
         error::Error,
@@ -223,7 +223,7 @@ impl Core {
         part.took(&b);
         let start = part.start;
         self.producers.took(slot, &b, wall, &mut self.random);
-        self.push(Entry { kind: BATCH, slot, base: b.base, len: b.len, crc: b.crc }, payload);
+        self.push(BATCH, slot, b.base, b.crc, payload);
         Ok((b.base, stamp, start))
     }
 

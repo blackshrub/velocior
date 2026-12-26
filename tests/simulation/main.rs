@@ -102,8 +102,8 @@ fn run(seed: u64) -> [u64; 4] {
             c.disconnect(&w);
             g.disconnect(&w);
             h.disconnect();
-            let power = w.start(false);
-            let certain = c.lost(&w, power);
+            let unsure = w.start(false);
+            let certain = c.lost(unsure);
             g.lost(c.sure, certain);
             c.check(&mut w);
             if w.runs() {

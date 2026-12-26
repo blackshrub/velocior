@@ -489,7 +489,7 @@ impl Clients {
             let bytes = answer.bytes().expect("the server closed a connection");
             self.answer(w, number, version, asked, &bytes);
         }
-        if w.durable {
+        if w.durable() {
             self.sure = self.facts;
         }
     }
@@ -727,8 +727,8 @@ impl Clients {
     }
 
     /// The server runs again. Did a power cut take something with it? Returns whether everything that was heard has to be there.
-    pub fn lost(&mut self, w: &World, power: bool) -> bool {
-        self.unsure |= power && !w.durable;
+    pub fn lost(&mut self, unsure: bool) -> bool {
+        self.unsure |= unsure;
         self.lost |= self.unsure;
         if !self.unsure {
             self.sure = self.facts;

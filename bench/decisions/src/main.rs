@@ -8,6 +8,7 @@ use std::{
 use stream_engine::{
     buf::Buf,
     core::{Address, Call, Core, Event, Host, Now, Out, Peer, Settings},
+    journal::{self, Hand, Journal, Mark, Next, Place},
     protocol::{batch, messages::*, request, request::Request, wire::Message, wire::Records},
 };
 
@@ -18,6 +19,8 @@ const CLIENTS: usize = 256;
 
 struct Bench {
     core: Core,
+    journal: Arc<Journal>,
+    hand: Hand,
     out: Out,
     peers: Vec<Arc<Peer>>,
     asked: u64,
@@ -31,8 +34,13 @@ impl Bench {
         let host = Arc::new(Host::new(1));
         let peer = |_| Arc::new(Peer::new(host.clone(), "/client".into(), ("server".into(), 9092)));
         let settings = Settings { most_partitions: 2_000_000, ..Default::default() };
+        let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::default()));
+        let first = journal::begin(Place { chunk: 1, ..Default::default() }, 0, 1, 1, &Mark::default());
+        journal.start(first.gather(4096).1);
         let mut b = Bench {
-            core: Core::new(settings),
+            core: Core::new(settings, journal.clone()),
+            hand: Hand::new(journal.clone()),
+            journal,
             out: Out::default(),
             peers: (0..CLIENTS).map(peer).collect(),
             asked: 0,
@@ -74,18 +82,25 @@ impl Bench {
     fn round(&mut self) -> bool {
         let events = std::mem::take(&mut self.events);
         let begin = Instant::now();
-        for e in events {
-            self.core.handle(self.now(), e, &mut self.out);
-        }
-        self.core.finish(self.now(), &mut self.out);
+        let now = self.now();
+        self.core.with(&mut self.hand, |core| {
+            for e in events {
+                core.handle(now, e, &mut self.out);
+            }
+            core.finish(now, &mut self.out);
+        });
         self.spent += begin.elapsed();
+        self.hand.submit();
         let out = std::mem::take(&mut self.out);
-        let any = !out.replies.is_empty() || !out.jobs.is_empty() || self.core.busy();
-        self.events.extend(out.jobs.iter().map(|j| Event::Written(j.gather(4096).1)));
-        if let Some(s) = out.settle.last() {
-            self.events.push(Event::Settled { seq: s.cursor.seq, segment: s.chunk });
+        while let Some(job) = self.journal.take(now.wall) {
+            self.events.push(Event::Written(self.journal.done(job.gather(4096).1)));
         }
-        any
+        match self.journal.settle() {
+            Next::Nothing => {}
+            Next::Ask(chunk, _) => self.events.push(Event::End(chunk)),
+            Next::Settle(jobs) => self.journal.settled(jobs.last().unwrap().chunk),
+        }
+        !out.replies.is_empty() || !self.events.is_empty() || self.core.busy()
     }
 }
 

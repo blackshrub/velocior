@@ -26,7 +26,7 @@ fn main() {
         data: PathBuf::from("data"),
         threads: cores.min(8),
         memory: 256 << 20,
-        settings: Settings { seed: random(), ..Default::default() },
+        settings: Settings { seed: random(), run: random(), ..Default::default() },
     };
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
@@ -76,6 +76,6 @@ fn stop<T>(why: &str) -> T {
 
 fn random() -> u64 {
     use std::hash::{BuildHasher, Hasher};
-    // The standard library seeds this from the system.
+    // The standard library seeds this from the system, and each one is different.
     std::collections::hash_map::RandomState::new().build_hasher().finish()
 }
