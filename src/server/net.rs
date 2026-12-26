@@ -2,7 +2,7 @@
 //! requests came in.
 use super::Shared;
 use crate::{
-    core::{Address, Answer, Call, Event, Peer, Reply, Slice, api_versions},
+    core::{Address, Answer, Call, Event, Peer, REQUEST, Reply, Slice, api_versions},
     protocol::{
         error::Error,
         request::{Refused, Request, respond},
@@ -431,7 +431,7 @@ impl Connection {
             let len = i32::from_be_bytes(self.length[..].try_into().unwrap());
             self.length.clear();
             // Something else than a Kafka client, or a request beyond the limit.
-            if len < 8 || len as usize > shared.request {
+            if len < 8 || len as usize > REQUEST {
                 self.ending = true;
                 return false;
             }

@@ -1,6 +1,7 @@
-//! The journal: a ring on disk that every change goes to first.
+//! The journal: where every change goes first.
 //!
-//! Changes that arrive together form a group, and a group is one write. It starts at a disk block:
+//! It is a chain of files of equal size, the *chunks*. A chunk that is full turns into a segment, see `archive`. Changes that arrive together
+//! form a group, and a group is one write. It starts at a disk block:
 //!
 //! ```text
 //! head (48 bytes) | one entry of 24 bytes for each change | the payloads, one after the other | zeros up to the next block
@@ -8,12 +9,12 @@
 //!
 //! The checksum of a group covers its head and entries. Each entry holds the checksum of its payload, which for a record batch is the one the
 //! producer calculated. So the payload is never summed a second time. The head also names the checksum of the group before it. Reading the
-//! journal follows that chain and stops where it breaks: at a write that never finished, or at a group from the previous round of the ring.
+//! journal follows that chain and stops where it breaks: at a write that never finished, or at a group from an earlier use of the same file.
 use crate::{
     buf::{BLOCK, Buf, blocks},
     protocol::{batch::COVERED, request::Bytes},
 };
-use std::{collections::VecDeque, io, sync::Arc};
+use std::{io, sync::Arc};
 
 const MAGIC: u32 = 0x4c4e_524a;
 const HEAD: usize = 48;
@@ -33,16 +34,45 @@ pub struct Entry {
     pub crc: u32,
 }
 
-/// Where the journal continues: after which group, at which position, and the checksum the next group has to name.
+/// Where the journal continues: after which group, and the checksum that the next group has to name.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Cursor {
     pub seq: u64,
-    pub pos: u64,
     pub crc: u32,
+}
+
+/// Changes that will go to the disk together, and the place that is kept for them.
+#[derive(Debug, Default)]
+pub struct Group {
+    pub chunk: u64,
+    pub pos: u64,
+    pub payload: usize,
+    pub changes: Vec<(Entry, Bytes)>,
+}
+
+impl Group {
+    pub fn new(chunk: u64, pos: u64) -> Group {
+        Group { chunk, pos, ..Default::default() }
+    }
+
+    /// Where the group ends on disk, once a payload of `more` bytes is added.
+    pub fn end_with(&self, more: usize) -> u64 {
+        self.pos + length(self.changes.len() + 1, self.payload + more) as u64
+    }
+
+    pub fn end(&self) -> u64 {
+        self.pos + length(self.changes.len(), self.payload) as u64
+    }
+
+    pub fn add(&mut self, entry: Entry, payload: Bytes) {
+        self.payload += entry.len as usize;
+        self.changes.push((entry, payload));
+    }
 }
 
 /// One write, ready for a writer thread.
 pub struct Job {
+    pub chunk: u64,
     pub pos: u64,
     pub seq: u64,
     /// Always whole blocks.
@@ -56,9 +86,13 @@ pub fn length(entries: usize, payload: usize) -> usize {
     blocks(HEAD + ENTRY * entries + payload)
 }
 
-/// Puts changes together to one write. Returns the job and the cursor after it.
-pub fn close(after: Cursor, pos: u64, run: u32, time: i64, group: Vec<(Entry, Bytes)>) -> (Job, Cursor) {
-    let len = length(group.len(), group.iter().map(|g| g.0.len as usize).sum());
+/// Puts a group together to one write. Returns the job and the cursor after it.
+pub fn close(after: Cursor, run: u32, time: i64, group: Group) -> (Job, Cursor) {
+    let Group { chunk, pos, payload, changes: mut group } = group;
+    // The batches of a partition lie next to each other, so that they can later be read in one go. Other changes keep their place, because a
+    // batch may need what a change before it did.
+    group.chunk_by_mut(|a, b| (a.0.kind, b.0.kind) == (BATCH, BATCH)).for_each(|b| b.sort_by_key(|x| x.0.slot));
+    let len = length(group.len(), payload);
     let mut h = Vec::with_capacity(HEAD + ENTRY * group.len());
     let seq = after.seq + 1;
     h.extend_from_slice(&MAGIC.to_le_bytes());
@@ -79,8 +113,8 @@ pub fn close(after: Cursor, pos: u64, run: u32, time: i64, group: Vec<(Entry, By
     }
     let crc = crc32c::crc32c(&h[8..]);
     h[4..8].copy_from_slice(&crc.to_le_bytes());
-    let job = Job { pos, seq, len, head: h, payloads: group.into_iter().map(|g| g.1).collect() };
-    (job, Cursor { seq, pos: pos + len as u64, crc })
+    let job = Job { chunk, pos, seq, len, head: h, payloads: group.into_iter().map(|g| g.1).collect() };
+    (job, Cursor { seq, crc })
 }
 
 impl Job {
@@ -160,74 +194,29 @@ fn sound(group: &[u8], after: Cursor) -> bool {
     })
 }
 
-/// Reads the group after `after`, if there is a complete one. `read` fills a buffer from a position on disk.
+/// Reads the group at `pos` of a chunk with `size` bytes, if it is complete and comes after `after`. `read` fills a buffer from a position.
 pub fn next(
     size: u64,
+    pos: u64,
     after: Cursor,
     mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
 ) -> io::Result<Option<(Arc<Buf>, Cursor)>> {
-    // A group that did not fit before the end of the ring went to its start.
-    for pos in [after.pos, 0] {
-        if pos + BLOCK as u64 > size {
-            continue;
-        }
-        let mut first = Buf::new(BLOCK);
-        read(pos, &mut first)?;
-        let len = u64_at(&first, 32);
-        let follows =
-            u32_at(&first, 0) == MAGIC && u32_at(&first, 8) == after.crc && u64_at(&first, 16) == after.seq + 1;
-        if !follows || len == 0 || !len.is_multiple_of(BLOCK as u64) || len > size - pos {
-            continue;
-        }
-        let mut group = if len as usize == BLOCK { first } else { Buf::new(len as usize) };
-        if len as usize > BLOCK {
-            read(pos, &mut group)?;
-        }
-        if sound(&group, after) {
-            let cursor = Cursor { seq: after.seq + 1, pos: pos + len, crc: u32_at(&group, 4) };
-            return Ok(Some((Arc::new(group), cursor)));
-        }
+    if pos + BLOCK as u64 > size {
+        return Ok(None);
     }
-    Ok(None)
-}
-
-/// Which part of the ring is still needed.
-#[derive(Debug, Default)]
-pub struct Ring {
-    pub size: u64,
-    /// Groups that are not in a segment yet: number, position, length. The oldest is in front.
-    live: VecDeque<(u64, u64, u64)>,
-    pub used: u64,
-}
-
-impl Ring {
-    pub fn new(size: u64) -> Ring {
-        Ring { size, live: VecDeque::new(), used: 0 }
+    let mut first = Buf::new(BLOCK);
+    read(pos, &mut first)?;
+    let len = u64_at(&first, 32);
+    let follows = u32_at(&first, 0) == MAGIC && u32_at(&first, 8) == after.crc && u64_at(&first, 16) == after.seq + 1;
+    if !follows || len == 0 || !len.is_multiple_of(BLOCK as u64) || len > size - pos {
+        return Ok(None);
     }
-
-    /// Finds room for `len` bytes, best at `head`, where the last group ended. Nothing while the ring is full.
-    pub fn room(&self, head: u64, len: u64) -> Option<u64> {
-        let Some(&(_, tail, _)) = self.live.front() else {
-            return if head + len <= self.size { Some(head) } else { (len <= self.size).then_some(0) };
-        };
-        if head > tail {
-            if head + len <= self.size { Some(head) } else { (len <= tail).then_some(0) }
-        } else {
-            (head + len <= tail).then_some(head)
-        }
+    let mut group = if len as usize == BLOCK { first } else { Buf::new(len as usize) };
+    if len as usize > BLOCK {
+        read(pos, &mut group)?;
     }
-
-    pub fn take(&mut self, seq: u64, pos: u64, len: u64) {
-        self.live.push_back((seq, pos, len));
-        self.used += len;
-    }
-
-    /// Gives back every group up to and with `seq`.
-    pub fn release(&mut self, seq: u64) {
-        while let Some(l) = self.live.pop_front_if(|l| l.0 <= seq) {
-            self.used -= l.2;
-        }
-    }
+    let cursor = Cursor { seq: after.seq + 1, crc: u32_at(&group, 4) };
+    Ok(sound(&group, after).then(|| (Arc::new(group), cursor)))
 }
 
 #[cfg(test)]
@@ -239,6 +228,12 @@ mod tests {
         (Entry { kind: CHANGE, slot: 0, base: 0, len: b.len() as u32, crc: crc32c::crc32c(&b) }, b.into())
     }
 
+    fn group(pos: u64, changes: Vec<(Entry, Bytes)>) -> Group {
+        let mut g = Group::new(1, pos);
+        changes.into_iter().for_each(|c| g.add(c.0, c.1));
+        g
+    }
+
     fn put(disk: &mut [u8], job: &Job) {
         let mut b = Buf::new(job.len);
         job.fill(&mut b);
@@ -246,8 +241,8 @@ mod tests {
     }
 
     fn read_all(disk: &[u8], mut at: Cursor) -> (Vec<Vec<u8>>, Cursor) {
-        let mut seen = Vec::new();
-        while let Some((group, next)) = super::next(disk.len() as u64, at, |p, b| {
+        let (mut seen, mut pos) = (Vec::new(), 0);
+        while let Some((group, next)) = super::next(disk.len() as u64, pos, at, |p, b| {
             b.copy_from_slice(&disk[p as usize..][..b.len()]);
             Ok(())
         })
@@ -256,51 +251,45 @@ mod tests {
             for (e, start) in entries(&group) {
                 seen.push(group[start as usize..][..e.len as usize].to_vec());
             }
-            at = next;
+            (at, pos) = (next, pos + group.len() as u64);
         }
         (seen, at)
     }
 
     #[test]
-    fn the_ring_goes_round_and_reads_back_what_is_still_needed() {
+    fn a_file_that_is_used_again_never_shows_what_was_in_it_before() {
         let mut disk = vec![0; 20 * BLOCK];
-        let (mut ring, mut at) = (Ring::new(disk.len() as u64), Cursor::default());
-        let (mut kept, mut old) = (VecDeque::new(), Cursor::default());
-        for n in 0..500u32 {
-            let payload = n.to_le_bytes().repeat(1 + (n as usize * 37) % 5000);
-            let entry = change(payload.clone());
-            let len = blocks(HEAD + ENTRY + payload.len()) as u64;
-            // The oldest groups move out until there is room, as the settler does.
-            while ring.room(at.pos, len).is_none() {
-                let (first, _): (Cursor, Vec<u8>) = kept.pop_front().unwrap();
-                ring.release(first.seq);
-                old = first;
+        let mut at = Cursor::default();
+        for round in 0..50u32 {
+            let (start, mut pos, mut kept) = (at, 0, Vec::new());
+            for n in 0.. {
+                let payload = (round * 100 + n).to_le_bytes().repeat(1 + ((round * 7 + n) as usize * 37) % 5000);
+                let g = group(pos, vec![change(payload.clone())]);
+                if g.end() > disk.len() as u64 {
+                    break;
+                }
+                let (job, after) = close(at, 1, 0, g);
+                put(&mut disk, &job);
+                (at, pos) = (after, pos + job.len as u64);
+                kept.push(payload);
+                assert_eq!(read_all(&disk, start), (kept.clone(), at));
             }
-            let (job, after) = close(at, ring.room(at.pos, len).unwrap(), 1, 0, vec![entry]);
-            ring.take(job.seq, job.pos, job.len as u64);
-            put(&mut disk, &job);
-            at = after;
-            kept.push_back((after, payload));
-            let (seen, end) = read_all(&disk, old);
-            assert_eq!(end, at);
-            assert_eq!(seen, kept.iter().map(|k| k.1.clone()).collect::<Vec<_>>());
         }
-        assert!(ring.used <= ring.size);
     }
 
     #[test]
     fn reading_stops_before_the_first_damaged_group() {
         let mut disk = vec![0; 64 * BLOCK];
-        let mut at = Cursor::default();
+        let (mut at, mut pos) = (Cursor::default(), 0);
         let mut starts = Vec::new();
         for n in 0..8u8 {
             let batch = batch::build(&[(1, b"key", &vec![n; 5000])], -1, -1, -1);
             let crc = batch::Batch::check(&batch).unwrap().crc;
             let e = Entry { kind: BATCH, slot: 3, base: 40 + n as i64, len: batch.len() as u32, crc };
-            let (job, after) = close(at, at.pos, 1, 0, vec![(e, batch.into()), change(vec![n; 9])]);
+            let (job, after) = close(at, 1, 0, group(pos, vec![(e, batch.into()), change(vec![n; 9])]));
             starts.push(job.pos as usize);
             put(&mut disk, &job);
-            at = after;
+            (at, pos) = (after, pos + job.len as u64);
         }
         let (seen, _) = read_all(&disk, Cursor::default());
         assert_eq!(seen.len(), 16);
@@ -315,5 +304,23 @@ mod tests {
         }
         disk[starts[0]..starts[0] + BLOCK].fill(0);
         assert_eq!(read_all(&disk, Cursor::default()).0.len(), 0);
+    }
+
+    #[test]
+    fn batches_of_a_partition_lie_together_and_never_before_a_change() {
+        let batch = |slot, base| {
+            let b = batch::build(&[(1, b"", b"x")], -1, -1, -1);
+            (
+                Entry { kind: BATCH, slot, base, len: b.len() as u32, crc: batch::Batch::check(&b).unwrap().crc },
+                b.into(),
+            )
+        };
+        let all = vec![batch(2, 0), batch(1, 0), batch(2, 1), change(vec![7]), batch(2, 2), batch(1, 1)];
+        let (job, _) = close(Cursor::default(), 1, 0, group(0, all));
+        let mut b = Buf::new(job.len);
+        job.fill(&mut b);
+        let seen: Vec<_> = entries(&b).map(|(e, _)| (e.kind, e.slot, e.base)).collect();
+        let want = [(1, 1, 0), (1, 2, 0), (1, 2, 1), (2, 0, 0), (1, 1, 1), (1, 2, 2)];
+        assert_eq!(seen, want);
     }
 }

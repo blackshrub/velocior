@@ -3,7 +3,7 @@
 #
 #   sudo KAFKA=/path/to/kafka SERVER=target/release/stream-engine DATA=/path/to/scratch unshare -n bench/lab.sh speed|kill
 #
-# BROKER_CORES and CLIENT_CORES keep the server and the load apart. DATA/run is deleted at the start.
+# BROKER_CORES and CLIENT_CORES keep the server and the load apart. OPTIONS go to the server. DATA/run is deleted at the start.
 set -u
 here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092; D=$DATA/run
 ip link set lo up; rm -rf "$D"; mkdir -p "$D/logs"; export LOG_DIR=$D/logs
@@ -13,7 +13,7 @@ tool() { local t=$1; shift; timeout "${T:-25}" taskset -c "${CLIENT_CORES:-4-7}"
 now() { date +%s%N; }
 start() {
   local t0; (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null && { echo "a server is running already"; exit 1; }
-  t0=$(now); broker "$SERVER" --data "$D/data" --listen $S > "$D/server.log" 2>&1 & P=$!
+  t0=$(now); broker "$SERVER" --data "$D/data" --listen $S ${OPTIONS:-} > "$D/server.log" 2>&1 & P=$!
   until (exec 3<>/dev/tcp/127.0.0.1/9092) 2>/dev/null; do sleep 0.002; [ $(($(now) - t0)) -gt 10000000000 ] && { cat "$D/server.log"; exit 1; }; done
   echo "start: $((($(now) - t0) / 1000000)) ms, process $P"
 }

@@ -1,15 +1,19 @@
-//! Segments: where records go after the journal.
+//! Segments: where records are kept.
 //!
-//! A segment holds everything that gathered in the journal for a while, sorted by partition. It never changes. Its layout:
+//! Every chunk of the journal becomes one segment, and a segment never changes. Its layout:
 //!
 //! ```text
-//! records, partition by partition | runs | marks | table | changes | foot
+//! records | runs | marks | table | changes | foot
 //! ```
 //!
-//! A *run* says where the records of one partition lie, *marks* point into long runs. The *table* has a row for every partition that existed, with
-//! its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds any offset, any
-//! time and any amount of bytes. Nothing about old segments has to be read at the start or kept in memory. The *changes* rebuild the rest of the
-//! state: topics, groups, producers. The last segment together with the journal after it is all that a start needs.
+//! If the records of each partition already lie together in long pieces, the chunk itself becomes the segment, and only what is missing is
+//! written behind it: a sorted copy of the short pieces, and the index. Such records are written once. A chunk of many short pieces is written
+//! again as a new file, sorted by partition, and the chunk is free for new groups.
+//!
+//! A *run* says where records of one partition lie next to each other, *marks* point into long runs. The *table* has a row for every partition
+//! that existed, with its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds
+//! any offset, any time and any amount of bytes. Nothing about old segments has to be read at the start or kept in memory. The *changes* rebuild
+//! the rest of the state: topics, groups, producers. The last segment together with the journal after it is all that a start needs.
 use crate::{
     buf::Buf,
     core::Slice,
@@ -22,9 +26,14 @@ use std::{
 };
 
 const MAGIC: u64 = 0x3154_4e45_4d47_4553;
-const FOOT: usize = 80;
+const FOOT: usize = 72;
 /// One mark for at least this many bytes of a run.
 const STEP: u64 = 64 << 10;
+/// Batches of a partition that lie next to each other are a long piece from this many bytes on. Finding a piece costs a disk about as much time
+/// as reading this many bytes.
+const PIECE: usize = 32 << 10;
+/// One read of old records gives up after this many segments, once it has something.
+const SPAN: usize = 8;
 /// Memory for the runs, marks and tables of segments that are read from.
 const CACHE: usize = 64 << 20;
 
@@ -32,7 +41,16 @@ const CACHE: usize = 64 << 20;
 pub trait Store: Send + Sync {
     /// The numbers of all complete segments, in order.
     fn list(&self) -> io::Result<Vec<u64>>;
-    fn create(&self, id: u64, size: u64) -> io::Result<Box<dyn Sink>>;
+    /// A new file for the segment.
+    fn create(&self, id: u64, size: u64) -> io::Result<Box<dyn Sink + '_>>;
+    /// Turns the chunk with the same number into the segment. Returns also the position where new bytes go, behind everything in the chunk.
+    fn keep(&self, id: u64) -> io::Result<(Box<dyn Sink + '_>, u64)>;
+    /// From here on these segments exist, also after a power cut. Before this they do not exist at all. The journal needs their chunks no more.
+    fn commit(&self, ids: &[u64]) -> io::Result<()>;
+    /// Up to which segment everything is on disk for certain.
+    fn flushed(&self) -> u64;
+    /// The segment is not complete. What it was made of goes back to the journal.
+    fn revert(&self, id: u64) -> io::Result<()>;
     fn size(&self, id: u64) -> io::Result<u64>;
     fn read(&self, id: u64, pos: u64, out: &mut [u8]) -> io::Result<()>;
     fn remove(&self, id: u64) -> io::Result<()>;
@@ -40,8 +58,8 @@ pub trait Store: Send + Sync {
 
 pub trait Sink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
-    /// From here on the segment exists, also after a power cut. Before this it does not exist at all.
-    fn finish(self: Box<Self>) -> io::Result<()>;
+    /// The segment is complete.
+    fn close(self: Box<Self>) -> io::Result<()>;
 }
 
 /// The state of one partition at some point in the journal.
@@ -70,8 +88,9 @@ pub struct Snapshot {
     pub changes: Vec<u8>,
 }
 
-/// Groups that leave the journal, and the state after the last of them.
+/// A chunk of the journal that is complete: all its groups, and the state after the last of them.
 pub struct Settle {
+    pub chunk: u64,
     pub groups: Vec<Arc<Buf>>,
     pub snapshot: Snapshot,
     pub cursor: Cursor,
@@ -126,10 +145,13 @@ struct Index {
 }
 
 impl Index {
-    fn run(&self, slot: u32) -> Option<(&Run, &[Mark])> {
-        let i = self.runs.binary_search_by_key(&slot, |r| r.slot).ok()?;
-        let end = self.runs.get(i + 1).map_or(self.marks.len(), |r| r.mark as usize);
-        Some((&self.runs[i], &self.marks[self.runs[i].mark as usize..end]))
+    /// The runs of one partition in the order of their offsets, each with its marks.
+    fn runs(&self, slot: u32) -> impl Iterator<Item = (&Run, &[Mark])> {
+        let from = self.runs.partition_point(|r| r.slot < slot);
+        (from..self.runs.len()).take_while(move |i| self.runs[*i].slot == slot).map(|i| {
+            let end = self.runs.get(i + 1).map_or(self.marks.len(), |r| r.mark as usize);
+            (&self.runs[i], &self.marks[self.runs[i].mark as usize..end])
+        })
     }
 
     fn row(&self, slot: u32) -> Option<&Row> {
@@ -154,7 +176,7 @@ struct Foot {
 impl Foot {
     fn write(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(FOOT);
-        [MAGIC, self.cursor.seq, self.cursor.pos, self.index, self.changes, self.len]
+        [MAGIC, self.cursor.seq, self.index, self.changes, self.len]
             .iter()
             .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         let [runs, marks, rows] = self.counts;
@@ -168,15 +190,15 @@ impl Foot {
     fn read(b: &[u8]) -> Option<Foot> {
         let (long, int) = (
             |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap()),
-            |i: usize| u32::from_le_bytes(b[48 + i * 4..][..4].try_into().unwrap()),
+            |i: usize| u32::from_le_bytes(b[40 + i * 4..][..4].try_into().unwrap()),
         );
         (b.len() == FOOT && long(0) == MAGIC && int(7) == crc32c::crc32c(&b[..FOOT - 4])).then(|| Foot {
-            cursor: Cursor { seq: long(1), pos: long(2), crc: int(0) },
-            index: long(3),
+            cursor: Cursor { seq: long(1), crc: int(0) },
+            index: long(2),
             counts: [int(1), int(2), int(3)],
             index_crc: int(4),
-            changes: long(4),
-            len: long(5),
+            changes: long(3),
+            len: long(4),
             changes_crc: int(5),
         })
     }
@@ -186,17 +208,36 @@ fn damaged(id: u64, what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("segment {id} is damaged: {what}"))
 }
 
+/// A batch in a chunk: which group holds it and where, and whether it is part of a long piece.
+struct Place {
+    slot: u32,
+    group: u32,
+    at: u32,
+    len: u32,
+    long: bool,
+}
+
+/// The state after the last segment, the number of that segment, and where the journal goes on.
+pub type Last = (Snapshot, u64, Cursor);
+
 pub struct Archive {
-    store: Box<dyn Store>,
+    store: Arc<dyn Store>,
     segments: RwLock<Arc<Vec<u64>>>,
     /// Recently used first.
     cache: Mutex<Vec<(u64, Arc<Index>)>>,
 }
 
 impl Archive {
-    /// Returns also the state after the last segment, if there is one.
-    pub fn open(store: Box<dyn Store>) -> io::Result<(Archive, Option<(Snapshot, Cursor)>)> {
-        let segments = store.list()?;
+    pub fn open(store: Arc<dyn Store>) -> io::Result<(Archive, Option<Last>)> {
+        let mut segments = store.list()?;
+        // After a power cut the last ones may be incomplete, if nobody waited for the disk. The first of those ends what can be trusted.
+        let sure = segments.partition_point(|id| *id <= store.flushed());
+        if sure < segments.len() {
+            let checked = Archive { store: store.clone(), segments: RwLock::default(), cache: Mutex::default() };
+            let sound = segments[sure..].iter().take_while(|id| checked.sound(**id)).count();
+            segments[sure + sound..].iter().try_for_each(|id| store.revert(*id))?;
+            segments.truncate(sure + sound);
+        }
         let last = segments.last().copied();
         let archive = Archive { store, segments: RwLock::new(Arc::new(segments)), cache: Mutex::default() };
         let Some(id) = last else { return Ok((archive, None)) };
@@ -207,7 +248,51 @@ impl Archive {
             return Err(damaged(id, "the state does not match its checksum"));
         }
         let table = archive.index(id)?.table.clone();
-        Ok((archive, Some((Snapshot { table, changes }, foot.cursor))))
+        Ok((archive, Some((Snapshot { table, changes }, id, foot.cursor))))
+    }
+
+    /// Reads a whole segment and compares it with its checksums.
+    fn sound(&self, id: u64) -> bool {
+        let batches = |run: &Run| -> io::Result<bool> {
+            let (mut pos, end, mut offset) = (run.pos, run.pos + run.len, run.first);
+            while pos < end {
+                let mut buf = Buf::new((end - pos).min(4 << 20) as usize);
+                self.store.read(id, pos, &mut buf)?;
+                let mut read = 0;
+                for (b, bytes) in batch::split(&buf) {
+                    if b.base != offset || Batch::check(bytes).is_err() {
+                        return Ok(false);
+                    }
+                    (offset, read) = (b.end(), read + bytes.len() as u64);
+                }
+                if read == 0 {
+                    // One batch that is larger than the buffer.
+                    let mut buf = Buf::new((end - pos) as usize);
+                    self.store.read(id, pos, &mut buf)?;
+                    let Some((b, bytes)) = batch::split(&buf).next().filter(|b| Batch::check(b.1).is_ok()) else {
+                        return Ok(false);
+                    };
+                    (offset, read) = (b.end(), bytes.len() as u64);
+                }
+                pos += read;
+            }
+            Ok(offset == run.end)
+        };
+        let all = || -> io::Result<bool> {
+            let (foot, index) = (self.foot(id)?, self.index(id)?);
+            let mut changes = vec![0; foot.len as usize];
+            self.store.read(id, foot.changes, &mut changes)?;
+            if crc32c::crc32c(&changes) != foot.changes_crc {
+                return Ok(false);
+            }
+            for run in &index.runs {
+                if !batches(run)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        all().unwrap_or(false)
     }
 
     fn foot(&self, id: u64) -> io::Result<Foot> {
@@ -248,42 +333,71 @@ impl Archive {
 
     // ---- Writing.
 
-    /// Writes one segment. When it returns, the journal can forget the groups.
-    pub fn settle(&self, job: &Settle) -> io::Result<()> {
-        let id = self.segments.read().unwrap().last().map_or(1, |x| x + 1);
-        let row =
-            |slot: u32| job.snapshot.table.binary_search_by_key(&slot, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
-        let mut batches: Vec<(u32, u32, u32, u32)> = Vec::new();
+    /// Turns chunks into segments. When it returns, the journal can forget their groups.
+    pub fn settle(&self, jobs: &[Settle]) -> io::Result<()> {
+        let done = jobs.iter().map(|j| Ok((j.chunk, Arc::new(self.segment(j)?)))).collect::<io::Result<Vec<_>>>()?;
+        let ids: Vec<u64> = done.iter().map(|d| d.0).collect();
+        self.store.commit(&ids)?;
+        self.cache.lock().unwrap().splice(0..0, done);
+        let mut segments = self.segments.write().unwrap();
+        *segments = Arc::new(segments.iter().copied().chain(ids).collect());
+        Ok(())
+    }
+
+    /// Writes the segment for one chunk.
+    fn segment(&self, job: &Settle) -> io::Result<Index> {
+        let id = job.chunk;
+        let batch = |p: &Place| {
+            let bytes = &job.groups[p.group as usize][p.at as usize..(p.at + p.len) as usize];
+            Batch::read(bytes).map(|b| (b, bytes)).ok_or_else(|| damaged(id, "a batch cannot be read"))
+        };
+        let row = |s: u32| job.snapshot.table.binary_search_by_key(&s, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
+        let (mut places, mut starts, mut used): (Vec<Place>, _, u64) = (Vec::new(), Vec::new(), 0);
         for (g, group) in job.groups.iter().enumerate() {
-            batches.extend(
-                journal::entries(group).filter(|(e, _)| e.kind == BATCH).map(|(e, at)| (e.slot, g as u32, at, e.len)),
-            );
-        }
-        // Within a partition they are in order already, and this sort leaves equal slots as they are.
-        batches.sort_by_key(|b| b.0);
-        let size: u64 = batches.iter().map(|b| b.3 as u64).sum::<u64>() + job.snapshot.changes.len() as u64;
-        let mut sink = self.store.create(id, size)?;
-        let (mut index, mut pos) = (Index { table: job.snapshot.table.clone(), ..Default::default() }, 0u64);
-        for (slot, g, at, len) in batches {
-            let bytes = &job.groups[g as usize][at as usize..(at + len) as usize];
-            let b = Batch::read(bytes).ok_or_else(|| damaged(id, "a batch cannot be read"))?;
-            // Records of a deleted topic, or deleted ones, are left out.
-            if row(slot).is_none_or(|r| b.end() <= r.start) {
-                continue;
+            let first = places.len();
+            for (e, at) in journal::entries(group).filter(|(e, _)| e.kind == BATCH) {
+                let p = Place { slot: e.slot, group: g as u32, at, len: e.len, long: false };
+                // Records of a deleted topic, or deleted ones, are left out.
+                if row(e.slot).is_some_and(|r| batch(&p).is_ok_and(|(b, _)| b.end() > r.start)) {
+                    places.push(p);
+                }
             }
-            if index.runs.last().is_none_or(|r| r.slot != slot) {
+            for piece in places[first..].chunk_by_mut(|a, b| a.slot == b.slot && a.at + a.len == b.at) {
+                let long = piece.iter().map(|p| p.len as usize).sum::<usize>() >= PIECE;
+                piece.iter_mut().for_each(|p| p.long = long);
+            }
+            starts.push(used);
+            used += group.len() as u64;
+        }
+        let sum = |long: bool| places.iter().filter(|p| p.long == long).map(|p| p.len as u64).sum::<u64>();
+        let (long, short) = (sum(true), sum(false));
+        let keep = long >= used / 4 * 3;
+        let extra = short + if keep { 0 } else { long } + job.snapshot.changes.len() as u64;
+        let (mut sink, mut pos) = if keep { self.store.keep(id)? } else { (self.store.create(id, extra)?, 0) };
+        // Within a partition they are in order already, and this sort leaves equal slots as they are.
+        places.sort_by_key(|p| p.slot);
+        let mut index = Index { table: job.snapshot.table.clone(), ..Default::default() };
+        for p in &places {
+            let (b, bytes) = batch(p)?;
+            let at = if keep && p.long {
+                starts[p.group as usize] + p.at as u64
+            } else {
+                sink.write(bytes)?;
+                pos += p.len as u64;
+                pos - p.len as u64
+            };
+            if index.runs.last().is_none_or(|r| r.slot != p.slot || r.pos + r.len != at) {
                 let mark = index.marks.len() as u32;
-                index.runs.push(Run { slot, mark, first: b.base, end: b.base, pos, len: 0, max_time: i64::MIN });
+                let run = Run { slot: p.slot, mark, first: b.base, end: b.base, pos: at, len: 0, max_time: i64::MIN };
+                index.runs.push(run);
             }
             let run = index.runs.last_mut().unwrap();
-            if run.len == 0 || pos - index.marks.last().unwrap().pos >= STEP {
-                index.marks.push(Mark { first: b.base, pos, max_time: i64::MIN });
+            if run.len == 0 || at - index.marks.last().unwrap().pos >= STEP {
+                index.marks.push(Mark { first: b.base, pos: at, max_time: i64::MIN });
             }
             let mark = index.marks.last_mut().unwrap();
             mark.max_time = mark.max_time.max(b.max_time);
-            (run.end, run.len, run.max_time) = (b.end(), run.len + len as u64, run.max_time.max(b.max_time));
-            sink.write(bytes)?;
-            pos += len as u64;
+            (run.end, run.len, run.max_time) = (b.end(), run.len + p.len as u64, run.max_time.max(b.max_time));
         }
         let parts = [raw(&index.runs), raw(&index.marks), raw(&index.table)];
         let foot = Foot {
@@ -298,11 +412,8 @@ impl Archive {
         for p in parts.into_iter().chain([&job.snapshot.changes[..], &foot.write()]) {
             sink.write(p)?;
         }
-        sink.finish()?;
-        self.cache.lock().unwrap().insert(0, (id, Arc::new(index)));
-        let mut segments = self.segments.write().unwrap();
-        *segments = Arc::new(segments.iter().copied().chain([id]).collect());
-        Ok(())
+        sink.close()?;
+        Ok(index)
     }
 
     // ---- Reading.
@@ -318,39 +429,48 @@ impl Archive {
         Ok((low < segments.len()).then_some((low, segments)))
     }
 
-    /// Whole batches from the one that holds `offset` on. At least one, and otherwise not more than `limit` bytes.
-    pub fn read(&self, slot: u32, offset: i64, limit: usize) -> io::Result<Option<Slice>> {
-        let Some((i, segments)) = self.first(slot, |r| r.end > offset)? else { return Ok(None) };
-        for &id in &segments[i..] {
+    /// Whole batches from the one that holds `offset` on: up to `limit` bytes, and at least one batch if there is any.
+    pub fn read(&self, slot: u32, mut offset: i64, limit: usize) -> io::Result<Vec<Slice>> {
+        let (mut found, mut bytes) = (Vec::new(), 0);
+        let Some((i, segments)) = self.first(slot, |r| r.end > offset)? else { return Ok(found) };
+        for &id in segments[i..].iter().take(SPAN) {
             let index = self.index(id)?;
-            let Some((run, marks)) = index.run(slot).filter(|r| r.0.end > offset) else { continue };
-            let from = marks[marks.partition_point(|m| m.first <= offset).max(1) - 1].pos;
-            let left = run.pos + run.len - from;
-            // Enough for the way from the mark to the offset, and for the limit after it.
-            let mut want = left.min(limit as u64 + STEP + (1 << 20)) as usize;
-            loop {
-                let mut buf = Buf::new(want);
+            for (run, marks) in index.runs(slot) {
+                if run.end <= offset {
+                    continue;
+                }
+                let first = marks.partition_point(|m| m.first <= offset).max(1) - 1;
+                let from = marks[first].pos;
+                // Batches begin at marks, so the last byte that is worth reading is known.
+                let last = first + 1 + marks[first + 1..].partition_point(|m| m.pos < from + (limit - bytes) as u64);
+                let to = marks.get(last).map_or(run.pos + run.len, |m| m.pos);
+                let mut buf = Buf::new((to - from) as usize);
                 self.store.read(id, from, &mut buf)?;
-                let (mut start, mut len) = (0, 0);
-                for (b, bytes) in batch::split(&buf) {
+                let (mut start, mut len, mut full) = (0, 0, false);
+                for (b, one) in batch::split(&buf) {
                     if b.end() <= offset {
-                        start += bytes.len();
-                    } else if len == 0 || len + bytes.len() <= limit {
-                        len += bytes.len();
-                    } else {
+                        start += one.len();
+                        continue;
+                    }
+                    full = bytes + len + one.len() > limit && bytes + len > 0;
+                    if full {
                         break;
                     }
+                    len += one.len();
+                    offset = b.end();
                 }
                 if len > 0 {
-                    return Ok(Some(Slice { buf: Arc::new(buf), at: start as u32, len: len as u32 }));
-                }
-                if want as u64 == left {
+                    found.push(Slice { buf: Arc::new(buf), at: start as u32, len: len as u32 });
+                    bytes += len;
+                } else if !full {
                     return Err(damaged(id, "a run does not hold what the index says"));
                 }
-                want = left.min(want as u64 * 4) as usize;
+                if full || bytes >= limit || offset < run.end {
+                    return Ok(found);
+                }
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     /// The first record from `start` on that is at least as new as `time`: its offset and time.
@@ -358,16 +478,15 @@ impl Archive {
         let Some((i, segments)) = self.first(slot, |r| r.max_time >= time && r.end > start)? else { return Ok(None) };
         for &id in &segments[i..] {
             let index = self.index(id)?;
-            let Some((run, marks)) = index.run(slot).filter(|r| r.0.max_time >= time && r.0.end > start) else {
-                continue;
-            };
-            for (n, m) in marks.iter().enumerate().filter(|m| m.1.max_time >= time) {
-                let end = marks.get(n + 1).map_or(run.pos + run.len, |m| m.pos);
-                let mut buf = Buf::new((end - m.pos) as usize);
-                self.store.read(id, m.pos, &mut buf)?;
-                if let Some((b, bytes)) = batch::split(&buf).find(|(b, _)| b.max_time >= time && b.end() > start) {
-                    let exact = (!b.compressed()).then(|| batch::find_time(bytes, time)).flatten();
-                    return Ok(Some(exact.unwrap_or((b.base, b.max_time))));
+            for (run, marks) in index.runs(slot).filter(|r| r.0.max_time >= time && r.0.end > start) {
+                for (n, m) in marks.iter().enumerate().filter(|m| m.1.max_time >= time) {
+                    let end = marks.get(n + 1).map_or(run.pos + run.len, |m| m.pos);
+                    let mut buf = Buf::new((end - m.pos) as usize);
+                    self.store.read(id, m.pos, &mut buf)?;
+                    if let Some((b, bytes)) = batch::split(&buf).find(|(b, _)| b.max_time >= time && b.end() > start) {
+                        let exact = (!b.compressed()).then(|| batch::find_time(bytes, time)).flatten();
+                        return Ok(Some(exact.unwrap_or((b.base, b.max_time))));
+                    }
                 }
             }
         }
@@ -379,7 +498,8 @@ impl Archive {
         let Some((i, segments)) = self.first(slot, |r| r.end > start)? else { return Ok(None) };
         let mut latest = None;
         for &id in &segments[i..] {
-            latest = latest.max(self.index(id)?.run(slot).filter(|r| r.0.end > start).map(|r| r.0.max_time));
+            let index = self.index(id)?;
+            latest = latest.max(index.runs(slot).filter(|r| r.0.end > start).map(|r| r.0.max_time).max());
         }
         Ok(latest)
     }

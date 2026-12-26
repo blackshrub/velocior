@@ -11,6 +11,9 @@ Usage: stream-engine [options]
   --listen ADDRESS      where to listen (0.0.0.0:9092)
   --advertise ADDRESS   the address clients are told to use (the one they connected to)
   --data FOLDER         where the data goes (./data)
+  --confirm WHEN        when a record counts as stored (disk)
+                        disk: once it is on disk, so that it survives a power cut
+                        system: once the system has it, as in Kafka. It is on disk a moment later
   --threads NUMBER      threads for connections (half the processors, at most 8)
   --version, --help";
 
@@ -22,6 +25,7 @@ fn main() {
         data: PathBuf::from("data"),
         threads: (cores / 2).clamp(1, 8),
         memory: 256 << 20,
+        durable: true,
         settings: Settings { seed: random(), ..Default::default() },
     };
     let mut args = std::env::args().skip(1);
@@ -44,6 +48,11 @@ fn main() {
                 None => wrong(),
             },
             "--data" => options.data = value.into(),
+            "--confirm" => match value.as_str() {
+                "disk" => options.durable = true,
+                "system" => options.durable = false,
+                _ => wrong(),
+            },
             "--threads" => {
                 options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number")))
             }

@@ -8,9 +8,9 @@ mod net;
 use crate::{
     archive::{Archive, Settle},
     core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings},
-    journal::{self, Job},
+    journal::{Cursor, Job},
 };
-use disk::{Folder, Journal, Queue};
+use disk::{Disk, Queue};
 use std::{
     fs, io,
     net::SocketAddr,
@@ -18,7 +18,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{
-            AtomicBool, AtomicI64, AtomicUsize,
+            AtomicI64, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
         },
     },
@@ -32,6 +32,8 @@ pub struct Options {
     pub threads: usize,
     /// Requests that are being worked on may use this much memory. Beyond it the server stops reading from sockets for a moment.
     pub memory: usize,
+    /// A record is on disk before it is confirmed, so it survives a power cut. Otherwise it is on its way there, as with Kafka.
+    pub durable: bool,
     pub settings: Settings,
 }
 
@@ -40,23 +42,17 @@ pub struct Shared {
     inbox: Mutex<Vec<Event>>,
     mail: Vec<net::Mail>,
     jobs: Queue<Job>,
-    chores: Queue<Chore>,
+    settles: Queue<Settle>,
+    cleans: Queue<Clean>,
     cold: Queue<Reply>,
     archive: Archive,
-    hurry: Arc<AtomicBool>,
+    disk: Arc<Disk>,
     clock: Instant,
     /// When the first network thread wakes up to let time pass in the core.
     alarm: AtomicI64,
     /// Bytes of requests that are not answered yet.
     load: AtomicUsize,
     memory: usize,
-    request: usize,
-}
-
-/// Work on segments that nobody waits for.
-enum Chore {
-    Settle(Settle),
-    Clean(Clean),
 }
 
 /// Threads that get old records from segments.
@@ -94,8 +90,13 @@ impl Shared {
             }
             core.finish(self.now(), &mut out);
             let deadline = core.deadline().unwrap_or(i64::MAX);
-            self.hurry.store(core.filling(), Relaxed);
+            self.disk.hurry.store(core.filling(), Relaxed);
             drop(core);
+            if !self.disk.durable && !out.jobs.is_empty() {
+                // This is no more than a copy, so nobody has to wake up for it.
+                let mut written: Vec<Event> = out.jobs.drain(..).map(|j| self.write(j)).collect();
+                self.inbox.lock().unwrap().append(&mut written);
+            }
             self.deliver(out, me, mine, job.as_deref_mut());
             if deadline < self.alarm.fetch_min(deadline, SeqCst) && me != Some(0) {
                 self.mail[0].wake();
@@ -115,8 +116,8 @@ impl Shared {
         }
         jobs.for_each(|j| self.jobs.push(j));
         out.cold.into_iter().for_each(|r| self.cold.push(r));
-        out.clean.into_iter().for_each(|c| self.chores.push(Chore::Clean(c)));
-        out.settle.into_iter().for_each(|s| self.chores.push(Chore::Settle(s)));
+        out.clean.into_iter().for_each(|c| self.cleans.push(c));
+        out.settle.into_iter().for_each(|s| self.settles.push(s));
         let mut others: Vec<Vec<Reply>> = Vec::new();
         for r in out.replies {
             if Some(r.to.thread) == me {
@@ -131,18 +132,22 @@ impl Shared {
         }
     }
 
-    fn write_jobs(&self, journal: &Journal) {
+    fn write(&self, job: Job) -> Event {
+        let group = self.disk.run(&job).unwrap_or_else(|e| {
+            // After a failed write nobody knows what is on disk. Going on would mean to promise what cannot be kept.
+            eprintln!(
+                "The journal cannot be written: {e}. The server stops, so that nothing is confirmed that is not there."
+            );
+            std::process::exit(1);
+        });
+        Event::Written { seq: job.seq, group: Arc::new(group) }
+    }
+
+    fn write_jobs(&self) {
         let mut own = None;
         loop {
             let job = own.take().unwrap_or_else(|| self.jobs.next());
-            let group = journal.run(&job).unwrap_or_else(|e| {
-                // After a failed write nobody knows what is on disk. Going on would mean to promise what cannot be kept.
-                eprintln!("The journal cannot be written: {e}. The server stops, so that nothing is confirmed that is not on disk.");
-                std::process::exit(1);
-            });
-            let seq = job.seq;
-            drop(job);
-            let written = Event::Written { seq, group: Arc::new(group) };
+            let written = self.write(job);
             if self.run(&mut vec![written], None, &mut Vec::new(), Some(&mut own)) {
                 self.mail[0].wake();
             }
@@ -167,28 +172,35 @@ impl Shared {
         }
     }
 
-    fn do_chores(&self) {
+    /// For threads that own no connection.
+    fn tell(&self, event: Event) {
+        if self.run(&mut vec![event], None, &mut Vec::new(), None) {
+            self.mail[0].wake();
+        }
+    }
+
+    fn settle(&self) {
         loop {
-            let event = match self.chores.next() {
-                Chore::Settle(s) => {
-                    if let Err(e) = self.archive.settle(&s) {
-                        eprintln!(
-                            "A segment cannot be written: {e}. The server stops, because the journal has no more room soon."
-                        );
-                        std::process::exit(1);
-                    }
-                    Event::Settled { seq: s.cursor.seq }
+            let jobs = self.settles.all();
+            while let Err(e) = self.archive.settle(&jobs) {
+                eprintln!("A segment cannot be written: {e}.");
+                if e.kind() != io::ErrorKind::StorageFull {
+                    // What is on disk is not known after a failed write.
+                    eprintln!("The server stops. Nothing that was confirmed is lost, a start continues here.");
+                    std::process::exit(1);
                 }
-                Chore::Clean(c) => match self.clean(&c) {
-                    Ok(starts) => Event::Expired(starts),
-                    Err(e) => {
-                        eprintln!("Old segments cannot be removed: {e}");
-                        continue;
-                    }
-                },
-            };
-            if self.run(&mut vec![event], None, &mut Vec::new(), None) {
-                self.mail[0].wake();
+                thread::sleep(Duration::from_secs(1));
+            }
+            let last = jobs.last().unwrap();
+            self.tell(Event::Settled { seq: last.cursor.seq, segment: last.chunk });
+        }
+    }
+
+    fn remove_old(&self) {
+        loop {
+            match self.clean(&self.cleans.next()) {
+                Ok(starts) => self.tell(Event::Expired(starts)),
+                Err(e) => eprintln!("Old segments cannot be removed: {e}"),
             }
         }
     }
@@ -205,26 +217,20 @@ impl Shared {
 
 /// Opens the data directory, reads the journal and starts all threads. Returns the address the server listens on.
 pub fn start(options: Options) -> io::Result<SocketAddr> {
-    let Options { listen, data, threads, memory, mut settings } = options;
+    let Options { listen, data, threads, memory, durable, settings } = options;
     fs::create_dir_all(&data)?;
     let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
     lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
-    let journal = Arc::new(Journal::open(&data.join("journal"), settings.ring)?);
-    settings.ring = journal.size;
     let flights = settings.flights;
-    let request = settings.request();
-    let hurry = Arc::new(AtomicBool::new(false));
-    let (archive, last) = Archive::open(Box::new(Folder::new(data.join("segments"), hurry.clone())?))?;
+    let disk = Arc::new(Disk::open(&data, settings.chunk, durable)?);
+    let (archive, last) = Archive::open(disk.clone())?;
     let strange = |_| io::Error::other("the data comes from a newer version of this program, or is damaged");
-    let mut core = Core::new(settings);
-    if let Some((snapshot, cursor)) = last {
-        core.restore(&snapshot, cursor).map_err(strange)?;
+    let (mut core, mut out) = (Core::new(settings), Out::default());
+    if let Some(last) = &last {
+        core.restore(last).map_err(strange)?;
     }
-    let mut read = journal.reader();
-    while let Some((group, after)) = journal::next(journal.size, core.cursor(), &mut read)? {
-        core.replay(group, after).map_err(strange)?;
-    }
-    drop(read);
+    let (segment, cursor) = last.map_or((0, Cursor::default()), |l| (l.1, l.2));
+    disk.recover(segment, cursor, |chunk, group, after| core.replay(chunk, group, after, &mut out).map_err(strange))?;
     let listener = mio::net::TcpListener::bind(listen)?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =
@@ -234,27 +240,40 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         inbox: Mutex::default(),
         mail,
         jobs: Queue::default(),
-        chores: Queue::default(),
+        settles: Queue::default(),
+        cleans: Queue::default(),
         cold: Queue::default(),
         archive,
-        hurry,
+        disk,
         clock: Instant::now() - Duration::from_millis(1),
         alarm: AtomicI64::new(i64::MAX),
         load: AtomicUsize::new(0),
         memory,
-        request,
     });
     shared.core.lock().unwrap().ready(shared.now());
-    for i in 0..flights {
-        let (shared, journal) = (shared.clone(), journal.clone());
-        thread::Builder::new().name(format!("journal-{i}")).spawn(move || shared.write_jobs(&journal))?;
+    shared.deliver(out, None, &mut Vec::new(), None);
+    let spawn = |name: String, work: fn(&Shared)| {
+        let shared = shared.clone();
+        thread::Builder::new().name(name).spawn(move || work(&shared)).map(drop)
+    };
+    if durable {
+        for i in 0..flights {
+            spawn(format!("journal-{i}"), Shared::write_jobs)?;
+        }
+    } else {
+        spawn("flusher".into(), |s| {
+            if let Err(e) = s.disk.flush() {
+                eprintln!("The journal cannot be flushed: {e}. The server stops.");
+                std::process::exit(1);
+            }
+        })?;
     }
     for i in 0..READERS {
-        let shared = shared.clone();
-        thread::Builder::new().name(format!("reader-{i}")).spawn(move || shared.read_cold())?;
+        spawn(format!("reader-{i}"), Shared::read_cold)?;
     }
-    let settler = shared.clone();
-    thread::Builder::new().name("settler".into()).spawn(move || settler.do_chores())?;
+    spawn("settler".into(), Shared::settle)?;
+    spawn("cleaner".into(), Shared::remove_old)?;
+    spawn("maker".into(), |s| s.disk.make_ready())?;
     let mut listener = Some(listener);
     for (i, poll) in polls.into_iter().enumerate() {
         let (shared, listener) = (shared.clone(), listener.take());

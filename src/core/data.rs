@@ -109,7 +109,7 @@ impl Fetched {
             let from = self.slices.len();
             self.slices.extend_from_slice(&old[p.slices.clone()]);
             while let Some(c) = read.next_if(|c| c.part == i) {
-                self.slices.extend(archive.read(c.slot, c.offset, c.limit)?);
+                self.slices.extend(unless_gone(archive.read(c.slot, c.offset, c.limit))?);
             }
             p.slices = from..self.slices.len();
         }
@@ -206,7 +206,7 @@ impl Core {
     ) -> Result<(i64, i64, i64), Error> {
         let (topic, slot, part) = self.locate(name, id, number)?;
         let limits = &topic.limits;
-        if b.len > limits.message || b.len as usize > self.settings.request() {
+        if b.len > limits.message || b.len as usize > self.settings.batch() {
             return Err(Error::MessageTooLarge);
         }
         if !limits.stamp
@@ -228,6 +228,7 @@ impl Core {
             call.request.keep(bytes)
         };
         let wall = self.now.wall;
+        self.make_room(b.len as usize);
         let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
         part.took(&b, wall);
@@ -420,6 +421,11 @@ fn fetched(to: super::Address, found: Fetched, out: &mut Out) {
     list.push(Reply { to, answer: Answer::Fetched(Box::new(found)) });
 }
 
+/// A segment can be deleted while somebody is on the way to it. Then there is nothing to find, and the client asks again.
+fn unless_gone<T: Default>(found: io::Result<T>) -> io::Result<T> {
+    found.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(T::default()) } else { Err(e) })
+}
+
 /// The answer to list offsets.
 pub struct Listed {
     version: i16,
@@ -441,14 +447,16 @@ impl Listed {
         for p in self.topics.iter_mut().flat_map(|t| &mut t.1) {
             let Some((slot, start, time)) = p.search.take() else { continue };
             let time = if time == -3 {
-                let Some(latest) = archive.latest(slot, start)?.filter(|t| p.found.is_none_or(|f| f.1 <= *t)) else {
+                let Some(latest) =
+                    unless_gone(archive.latest(slot, start))?.filter(|t| p.found.is_none_or(|f| f.1 <= *t))
+                else {
                     continue;
                 };
                 latest
             } else {
                 time
             };
-            p.found = archive.find_time(slot, start, time)?.or(p.found);
+            p.found = unless_gone(archive.find_time(slot, start, time))?.or(p.found);
         }
         Ok(())
     }
