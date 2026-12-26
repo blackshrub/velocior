@@ -6,6 +6,7 @@ mod change;
 pub mod configs;
 mod data;
 mod groups;
+mod producers;
 mod topics;
 
 use crate::{
@@ -22,12 +23,13 @@ use crate::{
 };
 use change::Change;
 pub use data::{Fetched, Listed};
+use producers::{Producer, Producers};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
     sync::Arc,
 };
-use topics::{Part, Producer, Span, Topics};
+use topics::{Part, Span, Topics};
 
 /// A producer that was silent for this many milliseconds is forgotten.
 const FORGET: i64 = 86_400_000;
@@ -57,6 +59,10 @@ pub struct Settings {
     pub queue: usize,
     pub auto_create: bool,
     pub partitions: u32,
+    /// The server holds at most this many partitions.
+    pub most_partitions: u32,
+    /// The server remembers so many producers that number their batches. One counts for each partition it writes to.
+    pub most_producers: usize,
     /// How often old records are looked for, in milliseconds.
     pub check: i64,
 }
@@ -78,6 +84,8 @@ impl Default for Settings {
             queue: 32 << 20,
             auto_create: true,
             partitions: 1,
+            most_partitions: 200_000,
+            most_producers: 200_000,
             check: 300_000,
         }
     }
@@ -152,7 +160,7 @@ pub enum Event {
         segment: u64,
     },
     /// Records before these offsets are too old.
-    Expired(Vec<(u32, i64)>),
+    Expired(Vec<(u64, i64)>),
 }
 
 pub enum Answer {
@@ -186,20 +194,20 @@ pub struct Out {
 /// Work for the archive: which partitions to check for old records, and where the records of every partition begin.
 pub struct Clean {
     /// Slot, the time and the number of bytes before which records may go.
-    checks: Vec<(u32, i64, i64)>,
-    starts: Map<u32, i64>,
+    checks: Vec<(u64, i64, i64)>,
+    starts: Map<u64, i64>,
     /// Slots from here on did not exist when this was put together.
-    known: u32,
+    known: u64,
 }
 
 impl Clean {
     /// Where the records of a partition begin. For one that was deleted, nothing is left to begin.
-    fn start(&self, slot: u32) -> i64 {
+    fn start(&self, slot: u64) -> i64 {
         if slot < self.known { self.starts.get(&slot).copied().unwrap_or(i64::MAX) } else { 0 }
     }
 
     /// Removes the segments nobody needs, and finds out which records are too old: for each slot, up to which offset.
-    pub fn run(&self, archive: &Archive) -> io::Result<Vec<(u32, i64)>> {
+    pub fn run(&self, archive: &Archive) -> io::Result<Vec<(u64, i64)>> {
         archive.clean(|slot| self.start(slot))?;
         self.checks.iter().map(|&(slot, time, bytes)| Ok((slot, archive.expired(slot, time, bytes)?))).collect()
     }
@@ -267,8 +275,10 @@ pub struct Core {
     now: Now,
     random: Random,
     topics: Topics,
-    /// By slot. A slot is one partition, for as long as the data directory exists.
-    parts: Vec<Option<Box<Part>>>,
+    /// By slot. A slot is one partition, for as long as the data directory exists, and the next one gets this number.
+    parts: Map<u64, Box<Part>>,
+    slots: u64,
+    producers: Producers,
     groups: Map<Arc<str>, groups::Group>,
     /// The entry in the journal that last removed a group.
     groups_gone: u64,
@@ -281,7 +291,7 @@ pub struct Core {
     timers: BTreeMap<(i64, u64), Timer>,
     counter: u64,
     /// The next producer id, and the end of this run of numbers. See `producer_id`.
-    producers: (i64, i64),
+    ids: (i64, i64),
 }
 
 impl Core {
@@ -291,7 +301,9 @@ impl Core {
             now: Now::default(),
             random: Random(settings.seed),
             topics: Topics::new(seed),
-            parts: Vec::new(),
+            parts: Map::with_hasher(seed),
+            slots: 0,
+            producers: Producers::new(seed, settings.most_producers),
             groups: Map::with_hasher(seed),
             groups_gone: 0,
             log: Log {
@@ -319,7 +331,7 @@ impl Core {
             waits: Map::with_hasher(seed),
             timers: BTreeMap::new(),
             counter: 0,
-            producers: (0, 0),
+            ids: (0, 0),
             settings,
         }
     }
@@ -345,7 +357,7 @@ impl Core {
     fn snapshot(&mut self) -> Snapshot {
         let mut w = Writer::default();
         let old = self.now.wall - FORGET;
-        Change::Slots { next: self.parts.len() as u32 }.write(&mut w);
+        Change::Slots { next: self.slots }.write(&mut w);
         for t in self.topics.sorted() {
             let configs = t.configs.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
             let mut runs = t.slots.chunk_by(|a, b| a + 1 == *b);
@@ -361,19 +373,15 @@ impl Core {
             runs.for_each(|r| Change::MorePartitions { id: t.id, first: r[0], count: r.len() as u32 }.write(&mut w));
         }
         let mut table = Vec::new();
-        for (slot, p) in self.parts.iter_mut().enumerate().filter_map(|(i, p)| Some((i as u32, p.as_deref_mut()?))) {
-            table.push(Row::new(slot, p.start, p.end, p.bytes, p.max_time));
-            p.producers.retain(|_, x| x.time > old);
-            for (id, x) in &p.producers {
-                Change::Producer {
-                    slot,
-                    id: *id,
-                    epoch: x.epoch,
-                    time: x.time,
-                    batches: x.batches.iter().copied().collect(),
-                }
+        let mut parts: Vec<_> = self.parts.iter_mut().map(|(slot, p)| (*slot, p)).collect();
+        parts.sort_unstable_by_key(|p| p.0);
+        for (slot, p) in parts {
+            table.push(Row { slot, start: p.start, end: p.end, bytes: p.bytes, max_time: p.max_time });
+        }
+        self.producers.keep(|p| p.time > old && self.parts.contains_key(&p.slot));
+        for p in self.producers.all() {
+            Change::Producer { slot: p.slot, id: p.id, epoch: p.epoch, time: p.time, batches: p.batches().to_vec() }
                 .write(&mut w);
-            }
         }
         self.write_groups(&mut w);
         Snapshot { table, changes: w.buf }
@@ -399,7 +407,8 @@ impl Core {
                 BATCH => {
                     let batch = Batch::read(payload).ok_or(Malformed)?;
                     if let Some(p) = self.part(e.slot) {
-                        p.took(&batch, group.time);
+                        p.took(&batch);
+                        self.producers.took(e.slot, &batch, group.time, &mut self.random);
                     }
                 }
                 _ => self.apply(&Change::read(&mut Reader::new(payload))?),
@@ -557,7 +566,7 @@ impl Core {
         for t in self.topics.sorted().into_iter().filter(|t| t.limits.delete) {
             let time = if t.limits.retention_ms < 0 { i64::MIN } else { self.now.wall - t.limits.retention_ms };
             for slot in &t.slots {
-                let Some(p) = self.parts[*slot as usize].as_deref() else { continue };
+                let Some(p) = self.parts.get(slot) else { continue };
                 let bytes = if t.limits.retention_bytes < 0 { -1 } else { p.bytes - t.limits.retention_bytes };
                 if p.recent.front().map_or(p.durable, |s| s.base) > p.start {
                     checks.push((*slot, time, bytes));
@@ -574,9 +583,9 @@ impl Core {
         for (slot, offset) in gone {
             self.change(&Change::Start { slot, offset });
         }
-        starts.extend(self.parts.iter().enumerate().filter_map(|(i, p)| Some((i as u32, p.as_deref()?.start))));
+        starts.extend(self.parts.iter().map(|(slot, p)| (*slot, p.start)));
         // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
-        let clean = Clean { checks, starts, known: self.parts.len() as u32 };
+        let clean = Clean { checks, starts, known: self.slots };
         if self.log.durable == self.log.added {
             out.clean = Some(clean)
         } else {
@@ -673,7 +682,7 @@ impl Core {
             }
             Change::NoTopic { id } => {
                 for slot in self.topics.remove(*id, entry) {
-                    self.parts[slot as usize] = None;
+                    self.parts.remove(&slot);
                 }
                 self.forget_topic(*id);
             }
@@ -686,14 +695,11 @@ impl Core {
                     p.start = p.start.max(*offset);
                 }
             }
-            Change::Slots { next } => self.parts.resize_with(self.parts.len().max(*next as usize), || None),
+            Change::Slots { next } => self.slots = self.slots.max(*next),
             Change::Producer { slot, id, epoch, time, batches } => {
-                if let Some(p) = self.part(*slot) {
-                    p.producers.insert(
-                        *id,
-                        Producer { epoch: *epoch, time: *time, batches: batches.iter().copied().collect() },
-                    );
-                }
+                let mut p = Producer::new(*slot, *id, *epoch, *time);
+                batches.iter().for_each(|b| p.add(*b));
+                self.producers.put(p, &mut self.random);
             }
             Change::Group { .. } | Change::NoGroup { .. } | Change::Offsets { .. } | Change::NoOffsets { .. } => {
                 self.apply_group(change, entry)
@@ -701,18 +707,16 @@ impl Core {
         }
     }
 
-    fn part(&mut self, slot: u32) -> Option<&mut Part> {
-        self.parts.get_mut(slot as usize)?.as_deref_mut()
+    fn part(&mut self, slot: u64) -> Option<&mut Part> {
+        self.parts.get_mut(&slot).map(|p| &mut **p)
     }
 
-    fn add_parts(&mut self, id: Uuid, first: u32, count: u32) {
-        let end = (first + count) as usize;
-        if self.parts.len() < end {
-            self.parts.resize_with(end, || None);
-        }
-        for slot in first..first + count {
+    fn add_parts(&mut self, id: Uuid, first: u64, count: u32) {
+        let end = first + count as u64;
+        self.slots = self.slots.max(end);
+        for slot in first..end {
             if self.topics.grow(id, slot) {
-                self.parts[slot as usize] = Some(Box::new(Part::new()));
+                self.parts.insert(slot, Box::new(Part::new()));
             }
         }
     }
@@ -790,7 +794,7 @@ impl Core {
         while self.log.cached > self.settings.cache && self.log.first <= self.log.settled {
             let Some(group) = self.log.memory.pop_front() else { return };
             for (e, ..) in group.parts.iter().filter(|p| p.0.kind == BATCH) {
-                if let Some(p) = self.parts.get_mut(e.slot as usize).and_then(|p| p.as_deref_mut())
+                if let Some(p) = self.parts.get_mut(&e.slot)
                     && p.recent.front().is_some_and(|s| s.group == self.log.first)
                 {
                     p.recent.pop_front();
@@ -806,7 +810,7 @@ impl Core {
     fn index(&mut self, group: Arc<Kept>) -> Vec<u64> {
         let mut ready = Vec::new();
         for (e, _, bytes) in group.parts.iter().filter(|p| p.0.kind == BATCH) {
-            let Some(p) = self.parts.get_mut(e.slot as usize).and_then(|p| p.as_deref_mut()) else { continue };
+            let Some(p) = self.parts.get_mut(&e.slot) else { continue };
             let Some(batch) = Batch::read(bytes) else { continue };
             p.recent.push_back(Span {
                 base: batch.base,

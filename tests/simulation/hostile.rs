@@ -1,0 +1,414 @@
+//! Somebody who wants to do harm, or whose program is broken: requests with absurd contents, damaged ones, and far too many at once.
+//!
+//! The others must not notice anything of it, and every request gets an answer, or the connection ends. What it may do to its own topics and
+//! groups it does. Whoever may delete the topics of others has the right to do so, and such requests are left out.
+use crate::{
+    any,
+    clients::Clients,
+    world::{World, read},
+};
+use std::collections::{BTreeMap, BTreeSet};
+use stream_engine::{
+    core::Answer,
+    hash::Random,
+    protocol::{
+        batch,
+        messages::*,
+        request::{Body, Request, ask, hear},
+        wire::{Message, Records, Uuid},
+    },
+};
+
+/// What can be made up.
+pub trait Any<'a> {
+    fn any(p: &mut Pool<'a>) -> Self;
+}
+
+/// What a request can be about.
+struct Things {
+    topics: Vec<String>,
+    groups: Vec<String>,
+    members: Vec<String>,
+    ids: Vec<Uuid>,
+    producers: Vec<i64>,
+    words: Vec<String>,
+    batches: Vec<Vec<u8>>,
+}
+
+pub struct Pool<'a> {
+    random: Random,
+    things: &'a Things,
+    /// So many of a hundred values make no sense.
+    mad: u64,
+    /// How long lists get, and how many entries are left for all of them.
+    long: u64,
+    room: u64,
+}
+
+impl<'a> Pool<'a> {
+    fn mad(&mut self) -> bool {
+        self.random.below(100) < self.mad
+    }
+
+    fn one<T>(&mut self, from: &'a [T]) -> Option<&'a T> {
+        from.get(self.random.below(from.len() as u64) as usize)
+    }
+
+    pub fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        let most = [1, 1, 1, 3, 3, self.long][self.random.below(6) as usize];
+        let n = self.random.below(most + 1).max((self.random.below(10) > 0) as u64).min(self.room);
+        self.room -= n;
+        (0..n).map(|_| item(self)).collect()
+    }
+
+    pub fn maybe<T>(&mut self, item: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        (self.random.below(5) > 0).then(|| item(self))
+    }
+
+    pub fn bool(&mut self) -> bool {
+        self.random.below(5) == 0
+    }
+
+    pub fn number(&mut self, field: &str) -> i64 {
+        if self.mad() {
+            let far = [0, 1, -1, -2, -3, -5, i64::MIN, i64::MAX, i32::MIN as i64, i32::MAX as i64, i16::MAX as i64];
+            let far = far[self.random.below(far.len() as u64) as usize];
+            return if self.random.below(4) == 0 { self.random.draw() as i64 } else { far };
+        }
+        let r = &mut self.random;
+        match field {
+            "acks" => [-1, -1, 1, 0][r.below(4) as usize],
+            "timeout_ms" | "max_wait_ms" => r.below(3000) as i64,
+            "session_timeout_ms" | "rebalance_timeout_ms" => 6000 + r.below(20_000) as i64,
+            "min_bytes" => r.below(3) as i64,
+            "max_bytes" | "partition_max_bytes" => 1 << r.below(24),
+            "num_partitions" | "count" => 1 + r.below(12) as i64,
+            "replication_factor" => 1,
+            "broker_ids" => 1,
+            "partition" | "partitions" | "partition_index" | "partition_indexes" | "index" => r.below(3) as i64,
+            "generation_id" | "generation_id_or_member_epoch" => r.below(6) as i64 - 1,
+            "resource_type" => [2, 2, 4][r.below(3) as usize],
+            "config_operation" => r.below(4) as i64,
+            "producer_id" => *self.things.producers.last().unwrap_or(&-1),
+            "offset" | "fetch_offset" | "committed_offset" => r.below(20) as i64,
+            "timestamp" => [-1, -2, -3, -4, 0, 1_700_000_000_000][r.below(6) as usize],
+            _ => -1,
+        }
+    }
+
+    pub fn str(&mut self, of: &str, field: &str) -> &'a str {
+        let t = self.things;
+        let list = match (of, field) {
+            _ if self.mad() => &t.words,
+            ("JoinGroupRequestProtocol", _) | (_, "protocol_name") => &t.words[..1],
+            (_, "protocol_type") => &t.words[1..2],
+            ("AlterableConfig" | "CreatableTopicConfig", "name") => &t.words[2..8],
+            (_, "value") => &t.words[4..16],
+            (_, "name" | "topic" | "topic_names" | "resource_name") => &t.topics,
+            (_, "group_id" | "groups" | "groups_names" | "coordinator_keys" | "key") => &t.groups,
+            (_, "member_id") => &t.members,
+            _ => &t.words[..20],
+        };
+        self.one(list).map_or("", |s| s)
+    }
+
+    pub fn uuid(&mut self) -> Uuid {
+        let all = if self.random.below(3) == 0 { &[] } else { &self.things.ids[..] };
+        self.one(all).copied().unwrap_or(Uuid::ZERO)
+    }
+
+    pub fn bytes(&mut self) -> &'a [u8] {
+        let things = self.things;
+        if self.random.below(3) == 0 {
+            self.str("", "").as_bytes()
+        } else {
+            self.one(&things.batches).map_or(&[], |b| b)
+        }
+    }
+
+    pub fn records(&mut self) -> Records<'a> {
+        if self.random.below(20) == 0 { Records::Null } else { Records::Here(self.bytes()) }
+    }
+
+    pub fn ask<M: Message<'a> + Any<'a>>(&mut self) -> (i16, Vec<u8>) {
+        let (first, last) = M::VERSIONS;
+        let version = first + self.random.below((last - first) as u64 + 1) as i16;
+        let client = if self.mad() { self.str("", "") } else { "evil" };
+        (version, ask(&M::any(self), version, 7, client))
+    }
+}
+
+pub fn check<'a, M: Message<'a> + std::fmt::Debug>(bytes: &'a [u8], version: i16) {
+    let kind = std::any::type_name::<M>();
+    hear::<M>(bytes, version).unwrap_or_else(|_| panic!("a {kind} in version {version} cannot be read"));
+}
+
+/// Names that belong to the others.
+fn honest(name: &str) -> bool {
+    ["topic-", "group-", "name-"].iter().any(|n| name.starts_with(n))
+}
+
+pub struct Hostile {
+    things: Things,
+    /// Requests without an answer: their kind and version.
+    asked: BTreeMap<u64, (i16, i16)>,
+    /// The bytes of the last requests.
+    sent: Vec<Vec<u8>>,
+    pub answers: u64,
+}
+
+impl Hostile {
+    pub fn new() -> Hostile {
+        let word = |s: &str| s.to_string();
+        let mut words: Vec<String> = [
+            "range",
+            "consumer",
+            "cleanup.policy",
+            "retention.ms",
+            "retention.bytes",
+            "max.message.bytes",
+            "label.team",
+            "message.timestamp.type",
+            "0",
+            "1",
+            "-1",
+            "1000",
+            "compact",
+            "delete",
+            "CreateTime",
+            "LogAppendTime",
+            "true",
+            "9223372036854775807",
+            "-9223372036854775808",
+            "99999999999999999999",
+            "",
+            "a",
+            ".",
+            "..",
+            "a/b",
+            "\0",
+            "\n",
+            "漢字🙂",
+            "topic-1",
+            "group-1",
+            "name-1",
+        ]
+        .map(word)
+        .into();
+        words.extend([249, 250, 5000, 32767].map(|n| "x".repeat(n)));
+        let own = |n: std::ops::Range<u32>| n.map(|i| format!("evil-{i}")).collect::<Vec<_>>();
+        let things = Things {
+            topics: own(0..6),
+            groups: own(0..4),
+            members: vec![String::new()],
+            ids: Vec::new(),
+            producers: Vec::new(),
+            words,
+            batches: Vec::new(),
+        };
+        Hostile { things, asked: BTreeMap::new(), sent: Vec::new(), answers: 0 }
+    }
+
+    pub fn act(&mut self, w: &mut World, c: &Clients) {
+        let mut random = Random(w.random.draw());
+        let r = &mut random;
+        self.things.batches = (0..4).map(|_| batch(r, w.now.wall, &self.things.producers)).collect();
+        let bytes = if r.below(8) == 0 && !self.sent.is_empty() {
+            let i = r.below(self.sent.len() as u64) as usize;
+            damaged(r, self.sent[i].clone())
+        } else {
+            let keys = [0, 0, 1, 1, 8, 8, 9, 11, 11, 11, 14, 14, 12, 3, 19];
+            let all = APIS.len() as u64;
+            let key = if r.below(2) == 0 { keys[r.below(15) as usize] } else { APIS[r.below(all) as usize].0 };
+            let mad = [0, 5, 20, 90][r.below(4) as usize];
+            let long = [5, 5, 100, 20_000][r.below(4) as usize];
+            let mut p = Pool { random: Random(r.draw()), things: &self.things, mad, long, room: 20_000 };
+            any::request(&mut p, key).1[4..].to_vec()
+        };
+        let times = if r.below(20) == 0 { 1 + r.below(100) } else { 1 };
+        let all: Vec<Request> = (0..times).filter_map(|_| read(&bytes).ok()).collect();
+        if all.first().is_none_or(|r| !fair(r, c)) {
+            return;
+        }
+        let about = (all[0].key, all[0].version);
+        let numbers = w.hand(all);
+        trace!("evil {about:?}, {} bytes, requests {numbers:?}", bytes.len());
+        self.asked.extend(numbers.map(|n| (n, about)));
+        self.sent.push(bytes);
+        if self.sent.len() > 20 {
+            self.sent.remove(0);
+        }
+    }
+
+    pub fn hear(&mut self, w: &mut World) {
+        for (number, answer) in w.answers.extract_if(.., |a| self.asked.contains_key(&a.0)).collect::<Vec<_>>() {
+            let (key, version) = self.asked.remove(&number).unwrap();
+            self.answers += 1;
+            let bytes = match answer {
+                Answer::Bytes(b) => b,
+                Answer::Fetched(f) => f.bytes(),
+                Answer::Listed(l) => l.encode(),
+                Answer::Nothing | Answer::Close => continue,
+            };
+            any::answer(key, version, &bytes[4..]);
+            self.learn(key, version, &bytes[4..]);
+        }
+    }
+
+    /// Some answers hold what is needed to get further with the next request.
+    fn learn(&mut self, key: i16, version: i16, bytes: &[u8]) {
+        fn read<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> M {
+            hear(bytes, version).ok().unwrap().1
+        }
+        fn keep<T: PartialEq>(list: &mut Vec<T>, x: T) {
+            if !list.contains(&x) {
+                list.push(x);
+            }
+            if list.len() > 12 {
+                list.remove(1);
+            }
+        }
+        match key {
+            JoinGroupRequest::KEY => {
+                let r: JoinGroupResponse = read(bytes, version);
+                keep(&mut self.things.members, r.member_id.into());
+            }
+            InitProducerIdRequest::KEY => {
+                let r: InitProducerIdResponse = read(bytes, version);
+                self.things.producers.push(r.producer_id);
+            }
+            CreateTopicsRequest::KEY => {
+                let r: CreateTopicsResponse = read(bytes, version);
+                r.topics.iter().for_each(|t| keep(&mut self.things.ids, t.topic_id));
+            }
+            _ => {}
+        }
+    }
+
+    /// The server has ended.
+    pub fn disconnect(&mut self) {
+        self.asked.clear();
+    }
+
+    /// Everything that it made goes, and that has to be possible.
+    pub fn leave(&mut self, w: &mut World) {
+        for _ in 0..200 {
+            let r = MetadataRequest { topics: None, ..Default::default() };
+            let bytes = self.wait(w, &r, 13);
+            let r: MetadataResponse = hear(&bytes, 13).unwrap().1;
+            let old = r.topics.iter().filter(|t| !honest(t.name.unwrap()));
+            let topics: Vec<_> =
+                old.map(|t| delete_topics_request::DeleteTopicState { name: None, topic_id: t.topic_id }).collect();
+            let bytes = self.wait(w, &ListGroupsRequest::default(), 5);
+            let r: ListGroupsResponse = hear(&bytes, 5).unwrap().1;
+            let groups: BTreeSet<&str> = r.groups.iter().map(|g| g.group_id).filter(|g| !honest(g)).collect();
+            if topics.is_empty() && groups.is_empty() {
+                return;
+            }
+            self.wait(w, &DeleteTopicsRequest { topics, timeout_ms: 1000, ..Default::default() }, 6);
+            self.wait(w, &DeleteGroupsRequest { groups_names: groups.into_iter().collect() }, 2);
+            // Members that say nothing any more are out after half an hour at the latest, and a group waits a month for nobody.
+            w.pass(1_900_000);
+        }
+        panic!("what somebody made cannot be deleted");
+    }
+
+    fn wait<'a, M: Message<'a>>(&mut self, w: &mut World, message: &M, version: i16) -> Vec<u8> {
+        let number = w.send(message, version);
+        for _ in 0..200_000 {
+            if let Some((_, answer)) = w.answers.extract_if(.., |a| a.0 == number).next() {
+                let Answer::Bytes(b) = answer else { panic!() };
+                return b[4..].to_vec();
+            }
+            if !w.turn() {
+                w.pass(1);
+            }
+        }
+        panic!("no answer to a request of kind {}", M::KEY);
+    }
+}
+
+/// Whether a request only does what its sender may do.
+fn fair(r: &Request, c: &Clients) -> bool {
+    let topic = |name: &str, id: Uuid| !honest(name) && !c.topics.contains_key(&id);
+    let named = |name: &str| !honest(name);
+    match r.body() {
+        Body::Produce(r) => r.topic_data.iter().all(|t| topic(t.name, t.topic_id)),
+        Body::Metadata(r) => r.topics.iter().flatten().all(|t| t.name.is_none_or(named)),
+        Body::CreateTopics(r) => r.topics.iter().all(|t| named(t.name)),
+        Body::DeleteTopics(r) => {
+            r.topic_names.iter().all(|n| named(n)) && r.topics.iter().all(|t| topic(t.name.unwrap_or(""), t.topic_id))
+        }
+        Body::DeleteRecords(r) => r.topics.iter().all(|t| named(t.name)),
+        Body::CreatePartitions(r) => r.topics.iter().all(|t| named(t.name)),
+        Body::AlterConfigs(r) => r.resources.iter().all(|t| named(t.resource_name)),
+        Body::IncrementalAlterConfigs(r) => r.resources.iter().all(|t| named(t.resource_name)),
+        Body::OffsetCommit(r) => named(r.group_id),
+        Body::OffsetDelete(r) => named(r.group_id),
+        Body::JoinGroup(r) => named(r.group_id),
+        Body::DeleteGroups(r) => r.groups_names.iter().all(|n| named(n)),
+        // Whoever knows the fixed name of a member may say that it leaves.
+        Body::LeaveGroup(r) => r.members.iter().all(|m| m.group_instance_id.is_none_or(named)),
+        _ => true,
+    }
+}
+
+/// A batch of records, in most cases with something wrong in it.
+fn batch(r: &mut Random, now: i64, producers: &[i64]) -> Vec<u8> {
+    let records = vec![(now, &b"key"[..], &b"value"[..]); 1 + r.below(5) as usize];
+    let producer = if r.below(2) == 0 { -1 } else { producers.last().copied().unwrap_or(5) };
+    let mut b = batch::build(&records, producer, 0, r.below(4) as i32);
+    // Each number in the head, by its place and length.
+    let fields = [
+        (0, 8),
+        (8, 4),
+        (12, 4),
+        (16, 1),
+        (17, 4),
+        (21, 2),
+        (23, 4),
+        (27, 8),
+        (35, 8),
+        (43, 8),
+        (51, 2),
+        (53, 4),
+        (57, 4),
+        (61, 1),
+    ];
+    for _ in 0..r.below(3) {
+        let (at, len) = fields[r.below(fields.len() as u64) as usize];
+        let far =
+            [0, 1, -1, i64::MIN, i64::MAX, i32::MAX as i64, i32::MIN as i64, r.draw() as i64][r.below(8) as usize];
+        b[at..at + len].copy_from_slice(&far.to_be_bytes()[8 - len..]);
+    }
+    if r.below(5) > 0 {
+        let crc = crc32c::crc32c(&b[21..]);
+        b[17..21].copy_from_slice(&crc.to_be_bytes());
+    }
+    if r.below(20) == 0 {
+        b.truncate(r.below(b.len() as u64) as usize);
+    }
+    b
+}
+
+fn damaged(r: &mut Random, mut b: Vec<u8>) -> Vec<u8> {
+    for _ in 0..1 + r.below(4) {
+        if b.is_empty() {
+            break;
+        }
+        // The head mostly stays, or the server would look no further.
+        let at = if r.below(10) == 0 { 0 } else { r.below(b.len() as u64) as usize };
+        match r.below(6) {
+            0 => b[at] ^= 1 << r.below(8),
+            1 => b[at] = [0, 1, 127, 128, 255][r.below(5) as usize],
+            2 => b[at..].iter_mut().take(4).for_each(|x| *x = 255),
+            3 => b[at..].iter_mut().take(8).zip(i64::MAX.to_be_bytes()).for_each(|(x, y)| *x = y),
+            4 => b.truncate(at),
+            _ => {
+                let some = b[at..].iter().copied().take(40).collect::<Vec<_>>();
+                b.splice(at..at, some);
+            }
+        }
+    }
+    b
+}

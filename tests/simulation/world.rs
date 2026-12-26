@@ -6,8 +6,10 @@ use crate::{
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
+    ops::Range,
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use stream_engine::{
     archive::{Archive, Settle},
@@ -16,7 +18,7 @@ use stream_engine::{
     hash::Random,
     journal::{Job, Kept},
     protocol::{
-        request::{Request, ask},
+        request::{Refused, Request, ask},
         wire::Message,
     },
     server::{
@@ -39,7 +41,7 @@ enum Role {
 enum Done {
     Written(Job, io::Result<Kept>),
     Settled(Vec<Settle>, io::Result<()>),
-    Cleaned(io::Result<Vec<(u32, i64)>>),
+    Cleaned(io::Result<Vec<(u64, i64)>>),
     Read(Reply, io::Result<()>),
     Made(io::Result<bool>),
     /// The second part says whether everything was taken that had been written before.
@@ -100,7 +102,9 @@ impl World {
             write: 4096 << random.below(6),
             cache: [0, 64 << 10, 1 << 20][random.below(3) as usize],
             queue: 16384 << random.below(5),
-            auto_create: false,
+            auto_create: random.below(2) == 0,
+            partitions: 1 + random.below(3) as u32,
+            most_partitions: 1000,
             check: [50, 500, 5000][random.below(3) as usize],
             ..Default::default()
         };
@@ -193,13 +197,18 @@ impl World {
     /// Sends a request. The answer comes later, with the number that is returned.
     pub fn send<'a, M: Message<'a>>(&mut self, message: &M, version: i16) -> u64 {
         let bytes = ask(message, version, 7, "test");
-        let mut frame = Buf::new(bytes.len() - 4);
-        frame.copy_from_slice(&bytes[4..]);
-        let request = Request::read(Arc::new(frame)).expect("the server cannot read a request");
-        self.number += 1;
-        let from = Address { thread: 0, connection: 1, order: self.number };
-        self.round(vec![Event::Call(Call { from, peer: self.peer.clone(), request })]);
-        from.order
+        self.hand(vec![read(&bytes[4..]).expect("the server cannot read a request")]).start
+    }
+
+    /// Sends requests that arrive at the same moment. Returns their numbers.
+    pub fn hand(&mut self, requests: Vec<Request>) -> Range<u64> {
+        let first = self.number + 1;
+        self.number += requests.len() as u64;
+        let from = |order| Address { thread: 0, connection: 1, order };
+        let call = |(n, request)| Event::Call(Call { from: from(n), peer: self.peer.clone(), request });
+        let events = (first..).zip(requests).map(call).collect();
+        self.round(events);
+        first..self.number + 1
     }
 
     /// Hands events to the core, like a thread of the server.
@@ -207,9 +216,16 @@ impl World {
         let Some(server) = &mut self.server else { return };
         let mut out = Out::default();
         for e in events {
+            let what = if let Event::Call(c) = &e { (c.request.key, c.request.len()) } else { (-1, 0) };
+            let begin = worked();
             server.core.handle(self.now, e, &mut out);
+            let time = worked() - begin;
+            // Everybody else waits for as long as this takes.
+            assert!(time < Duration::from_millis(200), "a request {what:?} (kind and size) took {time:?}");
         }
+        let begin = worked();
         server.core.finish(self.now, &mut out);
+        assert!(worked() - begin < Duration::from_millis(200), "the end of a round took {:?}", worked() - begin);
         self.deliver(out);
     }
 
@@ -424,6 +440,21 @@ impl World {
             self.begin();
         }
     }
+}
+
+/// What the server makes of these bytes.
+pub fn read(bytes: &[u8]) -> Result<Request, Refused> {
+    let mut frame = Buf::new(bytes.len());
+    frame.copy_from_slice(bytes);
+    Request::read(Arc::new(frame))
+}
+
+/// How long this thread has been at work. What else goes on in the machine does not count.
+fn worked() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the call only writes into `t`.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
 impl Drop for World {

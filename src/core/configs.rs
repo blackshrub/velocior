@@ -1,5 +1,9 @@
 //! Topic settings: the names Kafka knows, their defaults, which values are allowed, and the requests that show and change them.
-use super::{Call, Core, Out, answer, change::Change, topics::Topic};
+use super::{
+    Call, Core, Out, answer,
+    change::Change,
+    topics::{Topic, twice},
+};
 use crate::protocol::{error::Error, messages::*, wire::Uuid};
 use Kind::*;
 
@@ -326,16 +330,16 @@ impl Core {
     pub(super) fn change_configs(&mut self, call: &Call, r: &IncrementalAlterConfigsRequest<'_>, out: &mut Out) {
         use incremental_alter_configs_response::*;
         let mut results = Vec::new();
+        let twice_there = twice(r.resources.iter().map(|x| (x.resource_type, x.resource_name)));
         for x in &r.resources {
-            let same =
-                r.resources.iter().filter(|y| (y.resource_type, y.resource_name) == (x.resource_type, x.resource_name));
-            let result = if same.count() > 1 {
+            let result = if twice_there.contains(&(x.resource_type, x.resource_name)) {
                 Err((Error::InvalidRequest, "The request names this resource twice.".to_string()))
             } else {
                 self.configure(x.resource_type, x.resource_name, r.validate_only, |old| {
                     let mut new = old.to_vec();
+                    let twice = twice(x.configs.iter().map(|c| c.name));
                     for c in &x.configs {
-                        if x.configs.iter().filter(|y| y.name == c.name).count() > 1 {
+                        if twice.contains(c.name) {
                             return Err((Error::InvalidRequest, format!("The request names {} twice.", c.name)));
                         }
                         let k = find(c.name)

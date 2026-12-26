@@ -11,14 +11,17 @@ macro_rules! trace {
     };
 }
 
+mod any;
 mod clients;
 mod files;
 mod groups;
+mod hostile;
 mod turns;
 mod world;
 
 use clients::Clients;
 use groups::Groups;
+use hostile::Hostile;
 use std::sync::{
     LazyLock,
     atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
@@ -30,9 +33,9 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 static CLOCK: AtomicI64 = AtomicI64::new(0);
 
 /// One life of a server, with everything that happens to it.
-fn run(seed: u64) -> (u64, u64, u64) {
+fn run(seed: u64) -> [u64; 4] {
     let mut w = World::new(seed);
-    let (mut c, mut g) = (Clients::new(&mut w), Groups::new());
+    let (mut c, mut g, mut h) = (Clients::new(&mut w), Groups::new(), Hostile::new());
     w.start(true);
     let mut steps = 0;
     // In some runs there are only producers, in others consumers do most of the work.
@@ -40,9 +43,14 @@ fn run(seed: u64) -> (u64, u64, u64) {
     let lively = 1 + w.random.below(20);
     // In some the server likes to end just when somebody has heard something new, which is when it hurts most.
     let cruel = [0, 0, 100, 30][w.random.below(4) as usize];
+    // And in some there is somebody who sends whatever hurts.
+    let evil = [0, 0, 5, 30][w.random.below(4) as usize];
     let mut full = false;
     while steps < 3000 {
         steps += 1;
+        if w.random.below(100) < evil {
+            h.act(&mut w, &c);
+        }
         match w.random.below(100) {
             0..60 => drop(w.turn()),
             n @ 60..90 if n < 60 + social => g.act(&mut w, &mut c),
@@ -77,6 +85,7 @@ fn run(seed: u64) -> (u64, u64, u64) {
             let before = c.facts();
             g.hear(&mut w, &mut c);
             c.hear(&mut w);
+            h.hear(&mut w);
             // Some answers come too late for those who asked.
             w.answers.retain(|a| g.asks(a.0) || c.asks(a.0));
             if cruel > 0 && c.facts() > before && w.random.below(cruel) == 0 {
@@ -88,6 +97,7 @@ fn run(seed: u64) -> (u64, u64, u64) {
             w.model.set_full(false);
             c.disconnect(&w);
             g.disconnect(&w);
+            h.disconnect();
             let power = w.start(false);
             let certain = c.lost(&w, power);
             g.lost(c.sure, certain);
@@ -102,10 +112,11 @@ fn run(seed: u64) -> (u64, u64, u64) {
     w.retry();
     c.settle(&mut w);
     g.settle(&mut w, &mut c);
+    h.leave(&mut w);
     g.leave_all(&mut w);
     c.leave(&mut w);
     g.gone(&mut w, &mut c);
-    (w.starts, c.checked, g.commits)
+    [w.starts, c.checked, g.commits, h.answers]
 }
 
 #[test]
@@ -117,7 +128,7 @@ fn nothing_that_was_promised_is_ever_lost() {
     }
     let (runs, first) = (number("RUNS").unwrap_or(200), number("FIRST").unwrap_or(1));
     let threads = number("THREADS").unwrap_or(4);
-    let (next, sums) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 3]);
+    let (next, sums) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 4]);
     let failed = std::thread::scope(|s| {
         let work = || {
             loop {
@@ -126,10 +137,10 @@ fn nothing_that_was_promised_is_ever_lost() {
                     return None;
                 }
                 match std::panic::catch_unwind(|| run(seed)) {
-                    Ok((starts, batches, offsets)) => {
-                        sums[0].fetch_add(starts, Relaxed);
-                        sums[1].fetch_add(batches, Relaxed);
-                        sums[2].fetch_add(offsets, Relaxed);
+                    Ok(counts) => {
+                        for (sum, n) in sums.iter().zip(counts) {
+                            sum.fetch_add(n, Relaxed);
+                        }
                     }
                     Err(_) => return Some(seed),
                 }
@@ -138,7 +149,7 @@ fn nothing_that_was_promised_is_ever_lost() {
         let all: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
         all.into_iter().filter_map(|t| t.join().unwrap()).min()
     });
-    let [starts, batches, offsets] = sums.map(|s| s.into_inner());
-    eprintln!("{runs} runs with {starts} starts, {batches} batches and {offsets} offsets");
+    let [starts, batches, offsets, evil] = sums.map(|s| s.into_inner());
+    eprintln!("{runs} runs with {starts} starts, {batches} batches, {offsets} offsets and {evil} hostile requests");
     assert_eq!(failed, None, "repeat it with SEED");
 }

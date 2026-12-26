@@ -10,19 +10,19 @@ use crate::{
     protocol::{batch::Batch, error::Error, messages::*, wire::Uuid},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeSet, VecDeque},
     sync::Arc,
 };
 
 /// Most partitions one request may ask for.
 const MOST: i32 = 100_000;
-/// How many batches of a producer the server remembers, to recognize one that is sent again. Kafka's clients rely on five.
-const REMEMBERED: usize = 5;
+/// The longest name of a topic.
+const NAME: usize = 249;
 
 pub struct Topic {
     pub id: Uuid,
     pub name: Arc<str>,
-    pub slots: Vec<u32>,
+    pub slots: Vec<u64>,
     pub configs: Vec<(String, String)>,
     pub limits: Limits,
     /// The entry in the journal that last changed it.
@@ -52,6 +52,9 @@ impl Topics {
     }
 
     pub fn named(&self, name: &str) -> Option<&Topic> {
+        if name.len() > NAME {
+            return None;
+        }
         self.by_name.get(name).and_then(|i| self.list[*i as usize].as_ref())
     }
 
@@ -101,7 +104,7 @@ impl Topics {
     }
 
     /// Returns the slots of its partitions.
-    pub fn remove(&mut self, id: Uuid, entry: u64) -> Vec<u32> {
+    pub fn remove(&mut self, id: Uuid, entry: u64) -> Vec<u64> {
         (self.last, self.deleted) = (entry, entry);
         let Some(i) = self.by_id.remove(&id) else { return Vec::new() };
         self.free.push(i);
@@ -118,7 +121,7 @@ impl Topics {
     }
 
     /// Adds a partition. False if there is no such topic.
-    pub fn grow(&mut self, id: Uuid, slot: u32) -> bool {
+    pub fn grow(&mut self, id: Uuid, slot: u64) -> bool {
         let topic = self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_mut());
         topic.map(|t| t.slots.push(slot)).is_some()
     }
@@ -134,13 +137,6 @@ pub struct Span {
     pub bytes: Bytes,
 }
 
-pub struct Producer {
-    pub epoch: i16,
-    pub time: i64,
-    /// First sequence number, number of records and first offset of its last batches.
-    pub batches: VecDeque<(i32, i32, i64)>,
-}
-
 pub struct Part {
     /// The first offset that can be read, the next one to give out, and how far records are on disk. Consumers see nothing beyond the last.
     pub start: i64,
@@ -151,22 +147,12 @@ pub struct Part {
     pub max_time: i64,
     pub recent: VecDeque<Span>,
     /// Fetches that wait for records in this partition.
-    pub waiting: Vec<u64>,
-    pub producers: BTreeMap<i64, Producer>,
+    pub waiting: BTreeSet<u64>,
 }
 
 impl Part {
     pub fn new() -> Part {
-        Part {
-            start: 0,
-            end: 0,
-            durable: 0,
-            bytes: 0,
-            max_time: -1,
-            recent: VecDeque::new(),
-            waiting: Vec::new(),
-            producers: BTreeMap::new(),
-        }
+        Part { start: 0, end: 0, durable: 0, bytes: 0, max_time: -1, recent: VecDeque::new(), waiting: BTreeSet::new() }
     }
 
     /// The offset from which on the newest records in memory are at least this many bytes, or 0 if they are fewer.
@@ -179,55 +165,26 @@ impl Part {
         from.next().map_or(0, |s| s.base)
     }
 
-    /// Whether a producer that numbers its batches may add this one. Returns the first offset if the batch is here already.
-    pub fn check(&self, b: &Batch) -> Result<Option<i64>, Error> {
-        let Some(p) = (b.producer >= 0).then(|| self.producers.get(&b.producer)).flatten() else { return Ok(None) };
-        if b.epoch != p.epoch {
-            return if b.epoch < p.epoch {
-                Err(Error::InvalidProducerEpoch)
-            } else if b.sequence != 0 {
-                Err(Error::OutOfOrderSequence)
-            } else {
-                Ok(None)
-            };
-        }
-        if let Some(same) = p.batches.iter().find(|x| (x.0, x.1) == (b.sequence, b.count)) {
-            return Ok(Some(same.2));
-        }
-        let last = p.batches.back().map(|x| ((x.0 as i64 + x.1 as i64) & i32::MAX as i64) as i32);
-        if last.is_none_or(|next| next == b.sequence) { Ok(None) } else { Err(Error::OutOfOrderSequence) }
-    }
-
     /// Counts a batch in. Its first offset has to be set.
-    pub fn took(&mut self, b: &Batch, time: i64) {
+    pub fn took(&mut self, b: &Batch) {
         self.end = b.end();
         self.bytes += b.len as i64;
         self.max_time = self.max_time.max(b.max_time);
-        if b.producer >= 0 {
-            let p = self.producers.entry(b.producer).or_insert_with(|| Producer {
-                epoch: b.epoch,
-                time,
-                batches: VecDeque::new(),
-            });
-            if p.epoch != b.epoch {
-                p.epoch = b.epoch;
-                p.batches.clear();
-            }
-            p.time = time;
-            if p.batches.len() == REMEMBERED {
-                p.batches.pop_front();
-            }
-            p.batches.push_back((b.sequence, b.count, b.base));
-        }
     }
 }
 
 fn allowed(name: &str) -> bool {
     let letters = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-');
-    (1..=249).contains(&name.len()) && name != "." && name != ".." && name.bytes().all(letters)
+    (1..=NAME).contains(&name.len()) && name != "." && name != ".." && name.bytes().all(letters)
 }
 
 type Refusal = (Error, String);
+
+/// What a list holds more than once.
+pub(super) fn twice<T: Ord + Copy>(all: impl Iterator<Item = T>) -> BTreeSet<T> {
+    let mut seen = BTreeSet::new();
+    all.filter(|x| !seen.insert(*x)).collect()
+}
 
 impl Core {
     /// The address this client should use for the server.
@@ -244,7 +201,7 @@ impl Core {
                 break id;
             }
         };
-        self.change(&Change::NewTopic { id, name, first: self.parts.len() as u32, count, configs });
+        self.change(&Change::NewTopic { id, name, first: self.slots, count, configs });
         id
     }
 
@@ -254,7 +211,10 @@ impl Core {
         let create = self.settings.auto_create && (version < 4 || r.allow_auto_topic_creation);
         let wanted = r.topics.as_deref().filter(|t| !(t.is_empty() && version == 0));
         for name in wanted.unwrap_or(&[]).iter().filter(|_| create).filter_map(|t| t.name) {
-            if allowed(name) && self.topics.named(name).is_none() {
+            if allowed(name)
+                && self.topics.named(name).is_none()
+                && self.room_for(self.settings.partitions as i64).is_ok()
+            {
                 self.new_topic(name, self.settings.partitions, Vec::new());
             }
         }
@@ -318,6 +278,19 @@ impl Core {
         self.reply(call.from, answer, out);
     }
 
+    /// Whether the server may hold so many more partitions. Every one takes memory, and a client that makes them without end must not stop
+    /// the server for the others.
+    fn room_for(&self, more: i64) -> Result<(), Refusal> {
+        let (count, most) = (self.parts.len(), self.settings.most_partitions);
+        if count as i64 + more <= most as i64 {
+            return Ok(());
+        }
+        Err((
+            Error::PolicyViolation,
+            format!("This server holds {most} partitions at most, and it has {count} already."),
+        ))
+    }
+
     fn plan(&self, t: &create_topics_request::CreatableTopic<'_>) -> Result<u32, Refusal> {
         let node = self.settings.node;
         let bad = |e: Error, text: &str| Err((e, text.to_string()));
@@ -353,7 +326,7 @@ impl Core {
             {
                 return bad(Error::InvalidReplicaAssignment, Error::InvalidReplicaAssignment.text());
             }
-            return Ok(numbers.len() as u32);
+            return self.room_for(numbers.len() as i64).map(|_| numbers.len() as u32);
         }
         match t.replication_factor {
             -1 | 1 => {}
@@ -366,8 +339,8 @@ impl Core {
             n => return Err((Error::InvalidReplicationFactor, too_many_copies(n))),
         }
         match t.num_partitions {
-            -1 => Ok(self.settings.partitions),
-            n @ 1..=MOST => Ok(n as u32),
+            -1 => self.room_for(self.settings.partitions as i64).map(|_| self.settings.partitions),
+            n @ 1..=MOST => self.room_for(n as i64).map(|_| n as u32),
             n if n > MOST => {
                 Err((Error::InvalidPartitions, format!("One request can create up to {MOST} partitions.")))
             }
@@ -377,11 +350,12 @@ impl Core {
 
     pub(super) fn create_topics(&mut self, call: &Call, r: &CreateTopicsRequest<'_>, out: &mut Out) {
         use create_topics_response::*;
+        let twice = twice(r.topics.iter().map(|t| t.name));
         let results: Vec<(Uuid, Result<u32, Refusal>)> = r
             .topics
             .iter()
             .map(|t| {
-                if r.topics.iter().filter(|x| x.name == t.name).count() > 1 {
+                if twice.contains(t.name) {
                     return (
                         Uuid::ZERO,
                         Err((Error::InvalidRequest, "The request names this topic twice.".to_string())),
@@ -435,15 +409,15 @@ impl Core {
     pub(super) fn create_partitions(&mut self, call: &Call, r: &CreatePartitionsRequest<'_>, out: &mut Out) {
         use create_partitions_response::*;
         let mut results = Vec::new();
+        let twice = twice(r.topics.iter().map(|t| t.name));
         for t in &r.topics {
-            let twice = r.topics.iter().filter(|x| x.name == t.name).count() > 1;
-            let plan = if twice {
+            let plan = if twice.contains(t.name) {
                 Err((Error::InvalidRequest, "The request names this topic twice.".to_string()))
             } else {
                 self.plan_more(t)
             };
             if let (Ok((id, old)), false) = (&plan, r.validate_only) {
-                let (id, old, first) = (*id, *old, self.parts.len() as u32);
+                let (id, old, first) = (*id, *old, self.slots);
                 self.change(&Change::MorePartitions { id, first, count: (t.count - old) as u32 });
                 self.welcome(id, t.name, old..t.count);
             }
@@ -462,7 +436,7 @@ impl Core {
     fn plan_more(&self, t: &create_partitions_request::CreatePartitionsTopic<'_>) -> Result<(Uuid, i32), Refusal> {
         let topic = self.topics.find(t.name, Uuid::ZERO).map_err(|e| (e, e.text().to_string()))?;
         let old = topic.slots.len() as i32;
-        let more = t.count - old;
+        let more = t.count.saturating_sub(old);
         if more <= 0 {
             let text = format!("The topic has {old} partitions already, and a topic cannot get fewer.");
             return Err((Error::InvalidPartitions, text));
@@ -475,6 +449,7 @@ impl Core {
         {
             return Err((Error::InvalidReplicaAssignment, Error::InvalidReplicaAssignment.text().into()));
         }
+        self.room_for(more as i64)?;
         Ok((topic.id, old))
     }
 
@@ -507,7 +482,7 @@ impl Core {
             return Err(Error::PolicyViolation);
         }
         let slot = usize::try_from(number).ok().and_then(|n| topic.slots.get(n)).copied();
-        let part = slot.and_then(|s| self.parts[s as usize].as_deref()).ok_or(Error::UnknownTopicOrPartition)?;
+        let part = slot.and_then(|s| self.parts.get(&s)).ok_or(Error::UnknownTopicOrPartition)?;
         let offset = if offset == -1 { part.durable } else { offset };
         if offset < 0 || offset > part.durable {
             return Err(Error::OffsetOutOfRange);
@@ -529,10 +504,7 @@ impl Core {
             let found = self.topics.find(name.unwrap_or(""), id).map(|t| (t.id, t.name.clone(), t.slots.clone()));
             responses.push(match found {
                 Ok((id, text, slots)) => {
-                    slots
-                        .iter()
-                        .filter_map(|s| self.parts[*s as usize].as_ref())
-                        .for_each(|p| waiting.extend_from_slice(&p.waiting));
+                    slots.iter().filter_map(|s| self.parts.get(s)).for_each(|p| waiting.extend(&p.waiting));
                     self.change(&Change::NoTopic { id });
                     (Some(text), id, Error::None)
                 }

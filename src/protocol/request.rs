@@ -68,7 +68,11 @@ pub struct Request {
     /// For a produce request, what the network thread found out about each batch, in the order of the request.
     pub batches: Vec<Result<Batch, Error>>,
     frame: Frame,
+    size: usize,
 }
+
+/// The largest request that brings no records. Naming 200,000 partitions takes a third of that.
+pub const SMALL: usize = 16 << 20;
 
 /// Why a request cannot be read.
 #[derive(Debug, PartialEq)]
@@ -89,8 +93,11 @@ impl Request {
     pub fn read(frame: Frame) -> Result<Request, Refused> {
         // SAFETY: see the field `body`.
         let bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(frame.as_ptr(), frame.len()) };
-        let mut r = Reader::new(bytes);
+        let mut r = Reader::limited(bytes);
         let (key, version, correlation) = (r.i16()?, r.i16()?, r.i32()?);
+        if key != ProduceRequest::KEY && bytes.len() > SMALL {
+            return Err(Refused::Malformed);
+        }
         let client = r.maybe_str(false)?;
         let api = APIS.iter().find(|a| a.0 == key).ok_or(Refused::Malformed)?;
         if version < api.2 || version > api.3 {
@@ -110,17 +117,23 @@ impl Request {
             }
             _ => Vec::new(),
         };
-        Ok(Request { key, version, correlation, client, body, batches, frame })
+        let size = frame.len() + r.taken + size_of_val(&batches[..]);
+        Ok(Request { key, version, correlation, client, body, batches, frame, size })
     }
 
     pub fn body(&self) -> &Body<'_> {
         &self.body
     }
 
-    /// Its size in bytes.
+    /// Its length in bytes.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.frame.len()
+    }
+
+    /// The memory it takes, with everything that was made of its bytes.
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     pub fn client(&self) -> &str {

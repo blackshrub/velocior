@@ -32,3 +32,9 @@ lto = false
 codegen-units = 16
 strip = false
 panic = "unwind"
+
+# For the simulation: a number that grows beyond its type, or a wrong assumption, ends the test instead of going unnoticed.
+[profile.strict]
+inherits = "quick"
+overflow-checks = true
+debug-assertions = true

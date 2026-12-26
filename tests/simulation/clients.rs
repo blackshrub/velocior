@@ -749,6 +749,9 @@ impl Clients {
         let mut there = BTreeSet::new();
         for t in &r.topics {
             let (id, name) = (t.topic_id, t.name.unwrap());
+            if !name.starts_with("topic-") {
+                continue;
+            }
             there.insert(id);
             assert_eq!(t.error_code, 0);
             if !self.topics.contains_key(&id) {

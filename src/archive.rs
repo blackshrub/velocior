@@ -25,7 +25,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-const MAGIC: u64 = 0x3154_4e45_4d47_4553;
+const MAGIC: u64 = 0x3254_4e45_4d47_4553;
 const FOOT: usize = 72;
 /// One mark for at least this many bytes of a run.
 const STEP: u64 = 64 << 10;
@@ -71,19 +71,12 @@ pub trait Sink {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct Row {
-    pub slot: u32,
-    spare: u32,
+    pub slot: u64,
     pub start: i64,
     pub end: i64,
     /// Bytes ever stored and the latest time of any record so far: both never go down.
     pub bytes: i64,
     pub max_time: i64,
-}
-
-impl Row {
-    pub fn new(slot: u32, start: i64, end: i64, bytes: i64, max_time: i64) -> Row {
-        Row { slot, spare: 0, start, end, bytes, max_time }
-    }
 }
 
 /// The whole state at one point in the journal.
@@ -104,9 +97,10 @@ pub struct Settle {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 struct Run {
-    slot: u32,
+    slot: u64,
     /// The first of its marks.
     mark: u32,
+    spare: u32,
     first: i64,
     end: i64,
     pos: u64,
@@ -151,7 +145,7 @@ struct Index {
 
 impl Index {
     /// The runs of one partition in the order of their offsets, each with its marks.
-    fn runs(&self, slot: u32) -> impl Iterator<Item = (&Run, &[Mark])> {
+    fn runs(&self, slot: u64) -> impl Iterator<Item = (&Run, &[Mark])> {
         let from = self.runs.partition_point(|r| r.slot < slot);
         (from..self.runs.len()).take_while(move |i| self.runs[*i].slot == slot).map(|i| {
             let end = self.runs.get(i + 1).map_or(self.marks.len(), |r| r.mark as usize);
@@ -159,7 +153,7 @@ impl Index {
         })
     }
 
-    fn row(&self, slot: u32) -> Option<&Row> {
+    fn row(&self, slot: u64) -> Option<&Row> {
         self.table.binary_search_by_key(&slot, |r| r.slot).ok().map(|i| &self.table[i])
     }
 
@@ -215,7 +209,7 @@ fn damaged(id: u64, what: &str) -> io::Error {
 
 /// A batch in a chunk: which part of which group it is, and whether it lies in a long piece.
 struct Spot {
-    slot: u32,
+    slot: u64,
     group: u32,
     part: u32,
     long: bool,
@@ -378,7 +372,7 @@ impl Archive {
         let id = job.chunk;
         let part = |s: &Spot| &job.groups[s.group as usize].parts[s.part as usize];
         let batch = |b: &Bytes| Batch::read(b).ok_or_else(|| damaged(id, "a batch cannot be read"));
-        let row = |s: u32| job.snapshot.table.binary_search_by_key(&s, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
+        let row = |s: u64| job.snapshot.table.binary_search_by_key(&s, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
         let (mut spots, mut used): (Vec<Spot>, usize) = (Vec::new(), 0);
         for (g, group) in job.groups.iter().enumerate() {
             let first = spots.len();
@@ -414,7 +408,16 @@ impl Archive {
             };
             if index.runs.last().is_none_or(|r| r.slot != s.slot || r.pos + r.len != at) {
                 let mark = index.marks.len() as u32;
-                let run = Run { slot: s.slot, mark, first: b.base, end: b.base, pos: at, len: 0, max_time: i64::MIN };
+                let run = Run {
+                    slot: s.slot,
+                    mark,
+                    spare: 0,
+                    first: b.base,
+                    end: b.base,
+                    pos: at,
+                    len: 0,
+                    max_time: i64::MIN,
+                };
                 index.runs.push(run);
             }
             let run = index.runs.last_mut().unwrap();
@@ -445,7 +448,7 @@ impl Archive {
     // ---- Reading.
 
     /// The first segment after which the partition satisfies `far`. That works because rows only ever grow.
-    fn first(&self, slot: u32, far: impl Fn(&Row) -> bool) -> io::Result<Option<(usize, List)>> {
+    fn first(&self, slot: u64, far: impl Fn(&Row) -> bool) -> io::Result<Option<(usize, List)>> {
         let segments = self.segments.read().unwrap().clone();
         let (mut low, mut high) = (0, segments.len());
         while low < high {
@@ -459,7 +462,7 @@ impl Archive {
     ///
     /// They follow each other without a gap. Records can become too old while somebody is on the way to them. Then this ends before the gap, and
     /// the client hears with its next request that they are gone.
-    pub fn read(&self, slot: u32, offsets: Range<i64>, limit: usize) -> io::Result<Vec<Bytes>> {
+    pub fn read(&self, slot: u64, offsets: Range<i64>, limit: usize) -> io::Result<Vec<Bytes>> {
         let (mut found, mut bytes, mut offset) = (Vec::new(), 0, offsets.start);
         let Some((i, segments)) = self.first(slot, |r| r.end > offset)? else { return Ok(found) };
         for &id in segments[i..].iter().take(SPAN) {
@@ -506,7 +509,7 @@ impl Archive {
     }
 
     /// The first record from `start` on that is at least as new as `time`: its offset and time.
-    pub fn find_time(&self, slot: u32, start: i64, time: i64) -> io::Result<Option<(i64, i64)>> {
+    pub fn find_time(&self, slot: u64, start: i64, time: i64) -> io::Result<Option<(i64, i64)>> {
         let Some((i, segments)) = self.first(slot, |r| r.max_time >= time && r.end > start)? else { return Ok(None) };
         for &id in &segments[i..] {
             let index = self.index(id)?;
@@ -526,7 +529,7 @@ impl Archive {
     }
 
     /// The latest time of any record from `start` on.
-    pub fn latest(&self, slot: u32, start: i64) -> io::Result<Option<i64>> {
+    pub fn latest(&self, slot: u64, start: i64) -> io::Result<Option<i64>> {
         let Some((i, segments)) = self.first(slot, |r| r.end > start)? else { return Ok(None) };
         let mut latest = None;
         for &id in &segments[i..] {
@@ -539,7 +542,7 @@ impl Archive {
     // ---- Cleaning.
 
     /// The offset up to which a partition's settled records may go: those older than `time`, and those before the byte `bytes`.
-    pub fn expired(&self, slot: u32, time: i64, bytes: i64) -> io::Result<i64> {
+    pub fn expired(&self, slot: u64, time: i64, bytes: i64) -> io::Result<i64> {
         let segments = self.segments.read().unwrap().clone();
         let mut end = 0;
         for far in [&(|r: &Row| r.max_time >= time) as &dyn Fn(&Row) -> bool, &|r: &Row| r.bytes > bytes] {
@@ -557,7 +560,7 @@ impl Archive {
     ///
     /// The last one always stays, because it holds the state. So does the last one that is on disk for certain, and everything after it: a start
     /// after a power cut may have to go back to it, and takes a missing number behind it for a loss.
-    pub fn clean(&self, start: impl Fn(u32) -> i64) -> io::Result<usize> {
+    pub fn clean(&self, start: impl Fn(u64) -> i64) -> io::Result<usize> {
         let segments = self.segments.read().unwrap().ids.clone();
         let (mut gone, flushed) = (Vec::new(), self.store.flushed());
         for &id in segments.iter().rev().skip(1).rev().filter(|id| **id < flushed) {

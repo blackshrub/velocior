@@ -20,7 +20,7 @@ use std::{io, ops::Range, sync::Arc};
 /// A fetch that waits for more records.
 pub(super) struct Wait {
     call: Call,
-    slots: Vec<u32>,
+    slots: Vec<u64>,
     pub need: usize,
     pub have: usize,
 }
@@ -39,7 +39,7 @@ pub struct Fetched {
 /// Records that have to come from a segment, and for which part of the answer.
 struct Cold {
     part: usize,
-    slot: u32,
+    slot: u64,
     /// Up to what is confirmed now. More can be there by the time this is read, but the answer says already where the end is.
     offsets: Range<i64>,
     limit: usize,
@@ -120,11 +120,10 @@ impl Fetched {
 }
 
 impl Core {
-    fn locate<'a>(&'a self, name: &str, id: Uuid, number: i32) -> Result<(&'a Topic, u32, &'a Part), Error> {
-        let topic = self.topics.find(name, id)?;
-        let slot =
-            *usize::try_from(number).ok().and_then(|n| topic.slots.get(n)).ok_or(Error::UnknownTopicOrPartition)?;
-        Ok((topic, slot, self.parts[slot as usize].as_deref().ok_or(Error::UnknownTopicOrPartition)?))
+    /// A partition of a topic, and its slot.
+    fn place(&self, topic: &Topic, number: i32) -> Result<(u64, &Part), Error> {
+        let slot = usize::try_from(number).ok().and_then(|n| topic.slots.get(n));
+        slot.and_then(|s| Some((*s, &**self.parts.get(s)?))).ok_or(Error::UnknownTopicOrPartition)
     }
 
     // ---- Produce.
@@ -188,7 +187,8 @@ impl Core {
         mut b: Batch,
         bytes: &[u8],
     ) -> Result<(i64, i64, i64), Error> {
-        let (topic, slot, part) = self.locate(name, id, number)?;
+        let topic = self.topics.find(name, id)?;
+        let (slot, part) = self.place(topic, number)?;
         let limits = &topic.limits;
         if b.len > limits.message || b.len as usize > self.settings.batch() {
             return Err(Error::MessageTooLarge);
@@ -200,7 +200,7 @@ impl Core {
             return Err(Error::InvalidTimestamp);
         }
         let stamp = if limits.stamp { self.now.wall } else { -1 };
-        if let Some(base) = part.check(&b)? {
+        if let Some(base) = self.producers.check(slot, &b)? {
             return Ok((base, stamp, part.start));
         }
         let payload: Bytes = if limits.stamp {
@@ -215,8 +215,9 @@ impl Core {
         self.make_room(b.len as usize);
         let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
-        part.took(&b, wall);
+        part.took(&b);
         let start = part.start;
+        self.producers.took(slot, &b, wall, &mut self.random);
         self.push(Entry { kind: BATCH, slot, base: b.base, len: b.len, crc: b.crc }, payload);
         Ok((b.base, stamp, start))
     }
@@ -243,18 +244,18 @@ impl Core {
     /// They stay below 2^53, because some clients keep them in a floating point number.
     fn producer_id(&mut self) -> i64 {
         const RUN: u32 = 20;
-        if self.producers.0 == self.producers.1 {
+        if self.ids.0 == self.ids.1 {
             let first = ((self.random.draw() >> (64 - 53 + RUN)) << RUN) as i64;
-            self.producers = (first, first + (1 << RUN));
+            self.ids = (first, first + (1 << RUN));
         }
-        self.producers.0 += 1;
-        self.producers.0 - 1
+        self.ids.0 += 1;
+        self.ids.0 - 1
     }
 
     // ---- Fetch.
 
     /// Collects what there is right now. Returns also how many bytes that is, the slots to wait on, and whether an error makes waiting useless.
-    fn look(&self, call: &Call, r: &FetchRequest<'_>) -> (Fetched, usize, Vec<u32>, bool) {
+    fn look(&self, call: &Call, r: &FetchRequest<'_>) -> (Fetched, usize, Vec<u64>, bool) {
         let count = r.topics.iter().map(|t| t.partitions.len()).sum();
         let mut found = Fetched {
             version: call.request.version,
@@ -268,11 +269,12 @@ impl Core {
         let (mut slots, mut bytes, mut failed) = (Vec::with_capacity(count), 0, false);
         for t in &r.topics {
             let first = found.parts.len();
+            let topic = self.topics.find(t.topic, t.topic_id);
             for p in &t.partitions {
                 let from = found.slices.len();
                 let mut one = Found { index: p.partition, error: Error::None, high: -1, start: -1, slices: from..from };
-                match self.locate(t.topic, t.topic_id, p.partition) {
-                    Ok((_, slot, part)) => {
+                match topic.and_then(|t| self.place(t, p.partition)) {
+                    Ok((slot, part)) => {
                         (one.high, one.start) = (part.durable, part.start);
                         slots.push(slot);
                         if p.current_leader_epoch > 0 {
@@ -304,8 +306,7 @@ impl Core {
                 failed |= one.error != Error::None;
                 found.parts.push(one);
             }
-            let name = (found.version < 13)
-                .then(|| self.topics.named(t.topic).map_or_else(|| t.topic.into(), |x| x.name.clone()));
+            let name = (found.version < 13).then(|| topic.map_or_else(|_| t.topic.into(), |x| x.name.clone()));
             found.topics.push((name, t.topic_id, first..found.parts.len()));
         }
         (found, bytes, slots, failed)
@@ -337,7 +338,7 @@ impl Core {
         let id = self.counter;
         for slot in &slots {
             if let Some(p) = self.part(*slot) {
-                p.waiting.push(id);
+                p.waiting.insert(id);
             }
         }
         self.waits.insert(id, Wait { call, slots, need, have: bytes });
@@ -348,7 +349,7 @@ impl Core {
         let Some(w) = self.waits.remove(&id) else { return };
         for slot in &w.slots {
             if let Some(p) = self.part(*slot) {
-                p.waiting.retain(|x| *x != id);
+                p.waiting.remove(&id);
             }
         }
         if let Body::Fetch(r) = w.call.request.body() {
@@ -359,13 +360,12 @@ impl Core {
     // ---- List offsets.
 
     pub(super) fn list_offsets(&mut self, call: &Call, r: &ListOffsetsRequest<'_>, out: &mut Out) {
-        let one = |name: &str, p: &list_offsets_request::ListOffsetsPartition| match self.locate(
-            name,
-            Uuid::ZERO,
-            p.partition_index,
-        ) {
+        type Topic<'a> = Result<&'a super::topics::Topic, Error>;
+        let one = |t: Topic, p: &list_offsets_request::ListOffsetsPartition| match t
+            .and_then(|t| self.place(t, p.partition_index))
+        {
             Err(error) => Listing { index: p.partition_index, error, found: None, search: None },
-            Ok((_, slot, part)) => Listing {
+            Ok((slot, part)) => Listing {
                 index: p.partition_index,
                 error: Error::None,
                 found: self.find_offset(part, p.timestamp),
@@ -377,7 +377,10 @@ impl Core {
         let topics: Vec<_> = r
             .topics
             .iter()
-            .map(|t| (t.name.into(), t.partitions.iter().map(|p| one(t.name, p)).collect::<Vec<_>>()))
+            .map(|t| {
+                let topic = self.topics.find(t.name, Uuid::ZERO);
+                (t.name.into(), t.partitions.iter().map(|p| one(topic, p)).collect::<Vec<_>>())
+            })
             .collect();
         let cold = topics.iter().any(|t: &(String, _)| t.1.iter().any(|p| p.search.is_some()));
         let listed = Listed { version: call.request.version, correlation: call.request.correlation, topics };
@@ -430,7 +433,7 @@ struct Listing {
     /// Offset and time, as far as the records in memory tell.
     found: Option<(i64, i64)>,
     /// Older records may hold a better answer: slot, first offset and time to look for.
-    search: Option<(u32, i64, i64)>,
+    search: Option<(u64, i64, i64)>,
 }
 
 impl Listed {

@@ -19,7 +19,7 @@ use crate::{
 };
 use std::{io, sync::Arc};
 
-const MAGIC: u32 = 0x4c4e_524a;
+const MAGIC: u32 = 0x4c4e_524b;
 const HEAD: usize = 48;
 const ENTRY: usize = 24;
 
@@ -30,8 +30,8 @@ pub const CHANGE: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Entry {
     pub kind: u8,
-    /// For a batch: which partition, and the offset of its first record.
-    pub slot: u32,
+    /// For a batch: which partition, as a number of up to 56 bits, and the offset of its first record.
+    pub slot: u64,
     pub base: i64,
     pub len: u32,
     pub crc: u32,
@@ -126,8 +126,7 @@ pub fn close(after: Cursor, run: u32, time: i64, place: Place, group: Group) -> 
     h.extend_from_slice(&(len as u64).to_le_bytes());
     h.extend_from_slice(&(group.len() as u64).to_le_bytes());
     for (e, _) in &group {
-        h.extend_from_slice(&(e.kind as u32).to_le_bytes());
-        h.extend_from_slice(&e.slot.to_le_bytes());
+        h.extend_from_slice(&(e.kind as u64 | e.slot << 8).to_le_bytes());
         h.extend_from_slice(&e.len.to_le_bytes());
         h.extend_from_slice(&e.crc.to_le_bytes());
         h.extend_from_slice(&e.base.to_le_bytes());
@@ -200,7 +199,7 @@ fn entry(group: &[u8], i: usize) -> Entry {
     let at = HEAD + ENTRY * i;
     Entry {
         kind: group[at],
-        slot: u32_at(group, at + 4),
+        slot: u64_at(group, at) >> 8,
         len: u32_at(group, at + 8),
         crc: u32_at(group, at + 12),
         base: u64_at(group, at + 16) as i64,

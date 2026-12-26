@@ -14,7 +14,7 @@ macro_rules! plain {
         fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> { r.$t() }
     })* };
 }
-plain!(bool i16 i32 u32 i64);
+plain!(bool i16 i32 u32 i64 u64);
 
 impl Code<'_> for Uuid {
     fn put(&self, w: &mut Writer) {
@@ -110,21 +110,21 @@ macro_rules! changes {
 // The numbers are on disk: never change or reuse one. A change that needs another field gets a new number.
 changes! {
     /// `first` is the slot of partition 0, the others follow it.
-    1 NewTopic { id: Uuid, name: &'a str, first: u32, count: u32, configs: Vec<(&'a str, &'a str)> }
-    2 MorePartitions { id: Uuid, first: u32, count: u32 }
+    1 NewTopic { id: Uuid, name: &'a str, first: u64, count: u32, configs: Vec<(&'a str, &'a str)> }
+    2 MorePartitions { id: Uuid, first: u64, count: u32 }
     3 NoTopic { id: Uuid }
     4 Configs { id: Uuid, configs: Vec<(&'a str, &'a str)> }
     /// Records before this offset are gone.
-    5 Start { slot: u32, offset: i64 }
+    5 Start { slot: u64, offset: i64 }
     /// For each topic: partition, offset, leader epoch, and the text that came with it.
     6 Offsets { group: &'a str, time: i64, list: Vec<(Uuid, Vec<(i32, i64, i32, &'a str)>)> }
     7 NoOffsets { group: &'a str, list: Vec<(Uuid, Vec<i32>)> }
     8 Group { id: &'a str, generation: i32, kind: &'a str, protocol: Option<&'a str>, leader: &'a str, time: i64, members: Vec<Member<'a>> }
     9 NoGroup { id: &'a str }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
-    22 Slots { next: u32 }
+    22 Slots { next: u64 }
     /// Only in a snapshot. The batches are first sequence, number of records and first offset.
-    21 Producer { slot: u32, id: i64, epoch: i16, time: i64, batches: Vec<(i32, i32, i64)> }
+    21 Producer { slot: u64, id: i64, epoch: i16, time: i64, batches: Vec<(i32, i32, i64)> }
 }
 
 records! {

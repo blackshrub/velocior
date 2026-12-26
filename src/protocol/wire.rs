@@ -1,5 +1,10 @@
 //! Reading and writing the primitive types of the Kafka protocol. Reading copies nothing.
 
+/// The longest text, as in Kafka. Older messages have no room for the length of a longer one.
+const TEXT: usize = i16::MAX as usize;
+/// The lists of one request may have this many entries together. That is enough to name every partition of the largest server.
+const ENTRIES: usize = 1 << 19;
+
 /// The bytes do not follow the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
@@ -54,6 +59,9 @@ type Read<T> = Result<T, Malformed>;
 #[derive(Clone)]
 pub struct Reader<'a> {
     left: &'a [u8],
+    /// How many entries lists may still have, and the memory that those until now have taken.
+    entries: usize,
+    pub taken: usize,
 }
 
 macro_rules! numbers {
@@ -62,7 +70,12 @@ macro_rules! numbers {
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Reader { left: bytes }
+        Reader { left: bytes, entries: usize::MAX, taken: 0 }
+    }
+
+    /// For bytes from outside. Few of them must not turn into a lot of memory and work.
+    pub fn limited(bytes: &'a [u8]) -> Self {
+        Reader { entries: ENTRIES, ..Reader::new(bytes) }
     }
 
     pub fn left(&self) -> usize {
@@ -81,7 +94,7 @@ impl<'a> Reader<'a> {
         Ok(*a)
     }
 
-    numbers!(i8 1, i16 2, u16 2, i32 4, u32 4, i64 8, f64 8);
+    numbers!(i8 1, i16 2, u16 2, i32 4, u32 4, i64 8, u64 8, f64 8);
 
     pub fn bool(&mut self) -> Read<bool> {
         Ok(self.i8()? != 0)
@@ -121,6 +134,7 @@ impl<'a> Reader<'a> {
     pub fn maybe_str(&mut self, compact: bool) -> Read<Option<&'a str>> {
         match self.length(compact, true)? {
             None => Ok(None),
+            Some(n) if n > TEXT => Err(Malformed),
             Some(n) => std::str::from_utf8(self.take(n)?).map(Some).map_err(|_| Malformed),
         }
     }
@@ -147,7 +161,15 @@ impl<'a> Reader<'a> {
     pub fn maybe_list<T>(&mut self, compact: bool, mut item: impl FnMut(&mut Self) -> Read<T>) -> Read<Option<Vec<T>>> {
         match self.length(compact, false)? {
             None => Ok(None),
-            Some(n) => (0..n).map(|_| item(self)).collect::<Read<Vec<T>>>().map(Some),
+            Some(n) => {
+                self.entries = self.entries.checked_sub(n).ok_or(Malformed)?;
+                self.taken += n * size_of::<T>();
+                let mut all = Vec::with_capacity(n);
+                for _ in 0..n {
+                    all.push(item(self)?);
+                }
+                Ok(Some(all))
+            }
         }
     }
 
@@ -158,7 +180,9 @@ impl<'a> Reader<'a> {
     pub fn tags(&mut self, mut each: impl FnMut(u32, &mut Self) -> Read<()>) -> Read<()> {
         for _ in 0..self.uvarint()? {
             let (tag, len) = (self.uvarint()?, self.uvarint()? as usize);
-            each(tag, &mut Reader::new(self.take(len)?))?;
+            let mut one = Reader { left: self.take(len)?, ..*self };
+            each(tag, &mut one)?;
+            (self.entries, self.taken) = (one.entries, one.taken);
         }
         Ok(())
     }
@@ -180,7 +204,7 @@ macro_rules! put_numbers {
 }
 
 impl Writer {
-    put_numbers!(i8, i16, u16, i32, u32, i64, f64);
+    put_numbers!(i8, i16, u16, i32, u32, i64, u64, f64);
 
     pub fn bool(&mut self, x: bool) {
         self.buf.push(x as u8);
@@ -206,7 +230,9 @@ impl Writer {
         }
     }
 
+    /// A text that is too long is cut, because its length would not fit in front of it.
     pub fn maybe_str(&mut self, x: Option<&str>, compact: bool) {
+        let x = x.map(|x| &x[..x.floor_char_boundary(TEXT)]);
         self.length(x.map(str::len), compact, true);
         self.buf.extend_from_slice(x.unwrap_or("").as_bytes());
     }
