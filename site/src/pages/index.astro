@@ -1,0 +1,97 @@
+---
+import Base from '../layouts/Base.astro';
+import word from '../art/word.svg?raw';
+import wide from '../art/scene-wide.svg?raw';
+import tall from '../art/scene-tall.svg?raw';
+import fox from '../art/fox-sit.svg?raw';
+import dog from '../art/dog.svg?raw';
+import awake from '../art/dog-awake.svg?raw';
+import footWide from '../art/foot-wide.svg?raw';
+import footTall from '../art/foot-tall.svg?raw';
+import { start, memory, table, when } from '../data/measured';
+
+const pieces = (n: number) => Array.from({ length: Math.ceil(n / 10) }, (_, i) => ({ at: i * 10, n: Math.min(10, n - i * 10) }));
+---
+<Base title="velocior: faster than Kafka" description="A streaming server that speaks Kafka's protocol. Your clients stay, the wait goes. In the making, open source under the Apache License 2.0.">
+  <header class="first">
+    <div class="top">
+      <div class="word" set:html={word} />
+      <div class="say">
+        <h1>Faster than Kafka.<br />It’s in the name.</h1>
+        <p><i lang="la">Velocior</i> is Latin for faster. It takes the place of Apache Kafka and speaks its protocol, so your clients stay as they are. A record counts as confirmed once it is on disk, and not a moment before. The first release is in the making.</p>
+      </div>
+    </div>
+    <div class="wide" set:html={wide} />
+    <div class="tall" set:html={tall} />
+  </header>
+
+  <main class="long">
+    <div class="rail" aria-hidden="true"></div>
+
+    <section class="block night">
+      <h2>Ready in {start.ours} seconds. Kafka takes {start.kafka}.</h2>
+      <p class="lead">Both begin with an empty folder on the same machine. Press start and wait with the dog.</p>
+      <button type="button" id="start">Start both</button>
+      <div class="race" id="race" data-ours={start.ours} data-kafka={start.kafka}>
+        <div class="lane">
+          <h3>velocior</h3>
+          <p class="clock" id="ours">{start.ours}<small>s</small></p>
+          <div class="stage fox-stage" set:html={fox} />
+        </div>
+        <div class="lane">
+          <h3>Apache Kafka {when.kafka}</h3>
+          <p class="clock" id="kafka">{start.kafka}<small>s</small></p>
+          <div class="stage dog-stage"><div class="asleep" set:html={dog} /><div class="awake" set:html={awake} /></div>
+        </div>
+      </div>
+      <p class="sr" role="status" id="told"></p>
+    </section>
+
+    <section class="block">
+      <h2>{memory.ours} MB while it waits. Kafka takes {memory.kafka}.</h2>
+      <p class="lead">One row of holes is one megabyte of memory.</p>
+      <div class="weights">
+        {[['velocior', memory.ours], ['Apache Kafka', memory.kafka]].map(([name, n]) => (
+          <div>
+            <h3>{name}, {n} MB</h3>
+            <div class="strip" aria-hidden="true">{pieces(Number(n)).map((p) => <i style={`--at:${p.at};--n:${p.n}`} />)}</div>
+          </div>
+        ))}
+      </div>
+      <table role="table">
+        <caption><strong>Same machine, same promise</strong>Measured on {when.day} against Apache Kafka {when.kafka}, one after the other, with 1 KB records and {when.cores} cores for each server. In the first row Kafka was set to write before it confirms, as velocior does by itself. velocior is a development build. The scripts come with the source.</caption>
+        <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader"><span class="sr">What was measured</span></th><th scope="col" role="columnheader">velocior</th><th scope="col" role="columnheader">Kafka</th></tr></thead>
+        <tbody role="rowgroup">{table.map((r) => <tr role="row"><th scope="row" role="rowheader">{r.what}</th><td role="cell" class={r.behind ? undefined : 'best'}>{r.ours}</td><td role="cell" class={r.behind ? 'best' : undefined}>{r.kafka}</td></tr>)}</tbody>
+      </table>
+    </section>
+
+    <section class="block rust">
+      <h2>Swap the server. Keep the rest.</h2>
+      <div class="facts">
+        <div><h3>Your clients stay</h3><p>The messages are made from Kafka’s own definitions. Change the address in the configuration, and that is the move.</p></div>
+        <div><h3>Confirmed means on disk</h3><p>Kafka confirms a record while it is still in the memory of the operating system, and counts on copies on other servers. Here it is on the drive first. Kafka’s way is one switch.</p></div>
+        <div><h3>One program</h3><p>No Java to install and tune. Nothing to set before the first message.</p></div>
+        <div><h3>4,500 disasters before every change</h3><p>Power cuts in the middle of a write, kills, a full disk. One number plays any of them again, step by step.</p></div>
+        <div><h3>All of it is open</h3><p>Apache License 2.0. No limit on cores, no feature behind a key.</p></div>
+        <div><h3>In the making</h3><p>Today it is one server, tested with Kafka’s own tools. Clusters, transactions and access rights come next. The source opens with the first release.</p></div>
+      </div>
+    </section>
+
+    <footer class="block night">
+      <h2>What is on the tape?</h2>
+      <p class="lead">THE QUICK BROWN FOX JUMPED OVER THE LAZY DOG’S BACK 1234567890. Washington sent it to Moscow on 30 August 1963, as the <a href="https://en.wikipedia.org/wiki/Moscow%E2%80%93Washington_hotline#Usage">first message over the hotline</a>. The holes along this page spell it in the code of that time.</p>
+      <div class="punch">
+        <div class="slot" aria-hidden="true"><div id="fed"><i></i></div></div>
+        <form id="send" autocomplete="off">
+          <label for="type">Punch your own</label>
+          <div class="line"><span aria-hidden="true">:&gt;</span><input id="type" type="text" maxlength="120" placeholder="type a message" enterkeyhint="send" autocapitalize="characters" spellcheck="false" aria-describedby="how" /></div>
+        </form>
+        <p id="how">Take a letter back, and the tape gets a row with all five holes. Nothing on it is ever removed, only added. A log works the same way.</p>
+        <p class="sr" role="status" id="punched"></p>
+      </div>
+      <p class="legal">Kafka and Apache Kafka are trademarks of the Apache Software Foundation. velocior is a project of its own and has no tie to it.</p>
+    </footer>
+    <div class="end night" aria-hidden="true"><div class="wide" set:html={footWide} /><div class="tall" set:html={footTall} /></div>
+  </main>
+  <script>import "../scripts/race"; import "../scripts/tape";</script>
+</Base>

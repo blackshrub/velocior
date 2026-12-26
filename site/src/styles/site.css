@@ -1,0 +1,143 @@
+@font-face { font-family: Gabarito; src: url(/fonts/gabarito.woff2) format('woff2'); font-weight: 400 900; font-display: swap; }
+@font-face { font-family: 'Gabarito Fallback'; src: local('Arial'); size-adjust: 97%; ascent-override: 98%; descent-override: 25%; line-gap-override: 0%; }
+
+/* One palette for the day, one for the night. A block changes its ground by changing the roles. */
+:root {
+  --pink: #fbc1cc; --rust: #b8390a; --cream: #fffaf4; --night: #1c1936; --deep: #120f24;
+  --ground: var(--pink); --text: #2a1210; --soft: #6d3a3c; --fur: #c6410f; --dark: #8f2c0b; --ink: #2a1210; --paper: var(--cream);
+  --dog: #ee95a9; --dog2: #d76f88; --word: #2a1210; --lash: #2a1210; --snout: #2a1210; --line: #2a121026;
+  --edge: calc(40 / 14.40 * 1cqw); --tape: calc(76 / 14.40 * 1cqw); --side: calc(150 / 14.40 * 1cqw); --right: calc(70 / 14.40 * 1cqw);
+  color-scheme: light dark;
+}
+.night {
+  --ground: var(--night); --text: #fffaf4; --soft: #b9b3de; --fur: #ea6a2c; --dark: #ab471b; --ink: #120f24; --paper: #fffaf4;
+  --dog: #35305f; --dog2: #4c4683; --word: #fffaf4; --lash: #b9b3f0; --snout: #110e22; --line: #fffaf433;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --rust: #9d3109; --ground: var(--night); --text: #fffaf4; --soft: #b9b3de; --fur: #ea6a2c; --dark: #ab471b; --ink: #120f24; --paper: #fffaf4;
+    --dog: #35305f; --dog2: #4c4683; --word: #fffaf4; --lash: #b9b3f0; --snout: #110e22; --line: #fffaf433;
+  }
+  .night { --ground: var(--deep); }
+}
+
+* { box-sizing: border-box; }
+html { background: var(--ground); -webkit-text-size-adjust: 100%; }
+body { margin: 0; container-type: inline-size; font: 500 clamp(17px, 1.05rem + .15vw, 21px)/1.5 Gabarito, 'Gabarito Fallback', system-ui, sans-serif; color: var(--text); overflow-x: clip; }
+svg { display: block; width: 100%; height: auto; }
+h1, h2, h3, p, table, dl, dd { margin: 0; }
+p { text-wrap: pretty; }
+h1, h2 { font-weight: 900; letter-spacing: -.028em; line-height: .94; text-wrap: balance; }
+a { color: inherit; text-decoration-thickness: .08em; text-underline-offset: .18em; }
+:focus-visible { outline: 3px solid currentColor; outline-offset: 3px; border-radius: 4px; }
+.quiet { color: var(--soft); }
+
+/* The first screen: words above, the jump below, all of it in the measure of the drawing. */
+.first { position: relative; background: var(--ground); }
+.first .word { position: absolute; z-index: 2; left: var(--side); top: calc(44 / 14.40 * 1cqw); width: calc(236 / 14.40 * 1cqw); }
+.first .say { position: absolute; z-index: 2; left: var(--side); top: calc(150 / 14.40 * 1cqw); }
+.first h1 { font-size: calc(110 / 14.40 * 1cqw); }
+.first .say p { max-width: 26em; margin-top: calc(26 / 14.40 * 1cqw); font-size: max(15px, calc(20 / 14.40 * 1cqw)); line-height: 1.45; }
+.first .tall { display: none; }
+.first .wide > svg { aspect-ratio: 1440 / 800; }
+
+.long { position: relative; }
+.rail { position: absolute; z-index: 1; inset: -1px auto 0 var(--edge); width: var(--tape); pointer-events: none; background: url(/tape-down.svg) 50% 0 / 100% auto repeat-y; }
+.block { position: relative; padding: clamp(72px, 9cqw, 150px) var(--right) clamp(72px, 9cqw, 150px) var(--side); background: var(--ground); color: var(--text); }
+.block h2 { font-size: clamp(40px, 6.1cqw, 100px); }
+.lead { max-width: 31em; margin-top: 1.1em; font-size: 1.08em; }
+
+/* Both servers start. The clock is real. */
+.race { display: grid; grid-template-columns: 1fr 1.12fr; gap: 0 5cqw; margin-top: clamp(28px, 4cqw, 64px); }
+.lane { display: grid; grid-template-rows: auto auto 1fr; }
+.clock { font-weight: 900; font-size: clamp(52px, 8.4cqw, 140px); line-height: 1; letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+.clock small { font-size: .42em; letter-spacing: -.01em; margin-left: .12em; }
+.stage { position: relative; align-self: end; display: grid; align-items: end; border-bottom: 3px solid var(--line); overflow: clip; overflow-clip-margin: 40px; }
+.stage > * { grid-area: 1 / 1; }
+.fox-stage svg { width: 88%; margin-left: 0; }
+.dog-stage svg { width: 100%; }
+.dog-stage .asleep { visibility: hidden; }
+.race:is([data-run='wait'], [data-run='go']) .dog-stage .asleep { visibility: visible; }
+.race:is([data-run='wait'], [data-run='go']) .dog-stage .awake { visibility: hidden; }
+.race[data-run='wait'] .fox-stage { opacity: .25; }
+button { font: 800 1.08em/1 Gabarito, 'Gabarito Fallback', system-ui, sans-serif; color: var(--ground); background: var(--text); border: 0; border-radius: 999px; padding: 1em 1.6em; margin-top: 1.5em; min-height: 52px; cursor: pointer; touch-action: manipulation; transition: scale .16s cubic-bezier(.2, .8, .2, 1), opacity .16s; }
+button:active { scale: .96; }
+button[aria-disabled='true'] { opacity: .55; cursor: default; }
+
+/* Memory as tape: one row of holes is one megabyte. */
+.weights { display: grid; gap: clamp(22px, 2.6cqw, 40px); margin-top: clamp(32px, 4cqw, 60px); }
+.weights h3, .facts h3 { font-size: 1.2em; font-weight: 800; line-height: 1.2; }
+.strip { display: flex; flex-wrap: wrap; row-gap: 5px; margin-top: 10px; --p: clamp(6px, .82cqw, 13px); }
+.strip i { width: calc(var(--n) * var(--p)); height: calc(var(--p) * 6.3333); background: url(/tape-across.svg) calc(var(--at) * var(--p) * -1) 0 / calc(66 * var(--p)) 100%; }
+
+table { width: 100%; border-collapse: collapse; margin-top: clamp(64px, 8cqw, 120px); font-variant-numeric: tabular-nums; }
+caption { text-align: left; padding-bottom: 1em; max-width: 42em; }
+caption strong { display: block; font-size: clamp(28px, 3.4cqw, 52px); font-weight: 900; letter-spacing: -.02em; line-height: 1; margin-bottom: .45em; }
+th, td { text-align: left; vertical-align: baseline; padding: .8em 1.2em .8em 0; border-top: 2px solid var(--line); font-weight: 500; }
+thead th { border: 0; padding-bottom: .4em; font-weight: 700; }
+td { width: 21%; white-space: nowrap; }
+td:last-child, th:last-child { padding-right: 0; }
+td.best { font-weight: 900; font-size: 1.3em; line-height: 1.1; }
+
+.rust { --ground: var(--rust); --text: var(--cream); --line: #fffaf455; }
+.facts { display: grid; grid-template-columns: 1fr 1fr; gap: clamp(28px, 4cqw, 60px) 5cqw; margin-top: clamp(32px, 4.4cqw, 68px); }
+.facts p { margin-top: .4em; max-width: 27em; }
+
+footer.block { padding-bottom: 0; }
+footer .lead, footer .legal { max-width: 34em; }
+footer .legal { margin-top: 1.4em; font-size: max(14px, .82em); color: var(--soft); }
+/* The tape that takes every key. Its first piece is the message of 1963, one tile again and again. */
+.punch { --p: clamp(7px, .82cqw, 13px); margin-top: clamp(36px, 4.4cqw, 64px); }
+.slot { position: relative; height: calc(var(--p) * 6.3333); overflow: clip; }
+.slot::after { content: ''; position: absolute; inset: 0 0 0 auto; width: 10px; background: var(--fur); border-radius: 5px; }
+#fed { position: absolute; right: 9px; display: flex; height: 100%; }
+#fed i { flex: none; margin-right: -1px; width: calc(var(--p) * 330); background: url(/tape-across.svg) 0 0 / calc(66 * var(--p)) 100%; }
+#fed svg { flex: none; background: var(--paper); box-shadow: 1px 0 var(--paper); width: var(--p); height: 100%; fill: none; stroke: var(--ground); stroke-width: 8.7; stroke-linecap: round; }
+#fed .feed { stroke-width: 4.1; }
+#send { margin-top: 1.4em; }
+label { display: block; font-weight: 800; font-size: 1.2em; line-height: 1.2; }
+.line { display: flex; align-items: center; gap: .45em; border-bottom: 3px solid var(--text); font-weight: 800; font-size: clamp(26px, 3.4cqw, 52px); line-height: 1.2; }
+.line span { color: var(--fur); font-weight: 900; }
+.line input { flex: 1; min-width: 0; min-height: 56px; padding: .1em 0; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; caret-color: var(--fur); outline: none; }
+.line input::placeholder { color: var(--soft); opacity: 1; }
+.line:focus-within { border-color: var(--fur); }
+#how { margin-top: 1em; max-width: 34em; }
+.end { position: relative; z-index: 2; background: var(--ground); }
+.end .tall { display: none; }
+
+.none { min-height: 100svh; display: grid; align-content: space-between; background: var(--ground); }
+.none .say { padding: 12cqw var(--side) 6cqw; }
+.none h1 { font-size: clamp(44px, 8cqw, 120px); }
+.none .dog { width: min(86cqw, 820px); margin-left: auto; margin-right: var(--right); }
+
+@container (max-width: 860px) {
+  .first .wide, .end .wide { display: none; }
+  .first .tall, .end .tall { display: block; }
+  .first, .long, .none { --edge: calc(11 / 3.90 * 1cqw); --tape: calc(30 / 3.90 * 1cqw); --side: calc(58 / 3.90 * 1cqw); --right: calc(20 / 3.90 * 1cqw); }
+  .first .word, .first .say { position: static; }
+  .first .top { padding: calc(24 / 3.90 * 1cqw) calc(20 / 3.90 * 1cqw) 0; }
+  .first .word { width: calc(150 / 3.90 * 1cqw); }
+  .first .say { margin-top: calc(30 / 3.90 * 1cqw); }
+  .first h1 { font-size: calc(56 / 3.90 * 1cqw); }
+  .first .say p { margin-top: 1em; font-size: 17px; max-width: 34em; }
+  .race { grid-template-columns: 1fr; gap: 36px; }
+  .fox-stage svg { width: 72%; }
+  .facts { grid-template-columns: 1fr; }
+}
+@container (max-width: 620px) {
+  thead tr, tbody tr { display: grid; grid-template-columns: 1fr 1fr; border-top: 2px solid var(--line); padding: .8em 0; }
+  thead tr { border: 0; padding: 0; }
+  thead th:first-child { position: absolute; }
+  th, td { padding: 0; border: 0; }
+  td { width: auto; margin-top: .25em; }
+  tbody th { grid-column: 1 / -1; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .race[data-run='go'] .fox-stage svg { animation: hop .5s cubic-bezier(.2, .9, .3, 1); }
+  .race[data-run='done'] .dog-stage .awake { animation: wake .45s cubic-bezier(.2, 1.4, .4, 1); transform-origin: 50% 100%; }
+  @keyframes hop { 0% { transform: translateY(18%) scale(1.04, .9); } 45% { transform: translateY(-9%) scale(.98, 1.03); } 100% { transform: none; } }
+  @keyframes wake { from { transform: scaleY(.82); } }
+  @supports (animation-timeline: scroll()) { .rail { animation: pull linear both; animation-timeline: scroll(root); } }
+  @keyframes pull { to { background-position-y: -420px; } }
+}
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
