@@ -135,7 +135,7 @@ impl Core {
     pub(super) fn produce(&mut self, call: &Call, r: &ProduceRequest<'_>, out: &mut Out) {
         use produce_response::*;
         let mut batches = call.request.batches.iter();
-        let mut failed = false;
+        let (mut stored, mut failed) = (false, false);
         let mut responses = Vec::with_capacity(r.topic_data.len());
         for t in &r.topic_data {
             let mut partition_responses = Vec::with_capacity(t.partition_data.len());
@@ -148,6 +148,7 @@ impl Core {
                     (Some(Err(e)), _) => Err(*e),
                     _ => Err(Error::InvalidRecord),
                 };
+                stored |= result.is_ok();
                 failed |= result.is_err();
                 partition_responses.push(match result {
                     Ok((base_offset, log_append_time_ms, log_start_offset)) => PartitionProduceResponse {
@@ -168,14 +169,16 @@ impl Core {
             }
             responses.push(TopicProduceResponse { name: t.name, topic_id: t.topic_id, partition_responses });
         }
+        // A batch may be one that came before and is still on its way to the disk, so this waits for everything.
+        let after = if stored { self.log.added } else { 0 };
         if r.acks == 0 {
             // Closing is the only way to tell a producer that listens to nothing.
             // Until its records are on disk the request counts as unanswered, which keeps such a producer from filling the memory.
             let answer = if failed { Answer::Close } else { Answer::Nothing };
-            return self.send(call.from, answer, out);
+            return self.reply_after(after, call.from, answer, out);
         }
         let answer = answer(call, &ProduceResponse { responses, ..Default::default() });
-        self.send(call.from, answer, out);
+        self.reply_after(after, call.from, answer, out);
     }
 
     /// Returns the first offset, the time if the server set it, and the first offset the partition still has.
@@ -237,7 +240,7 @@ impl Core {
             InitProducerIdResponse { producer_id: self.producers.0 - 1, producer_epoch: 0, ..Default::default() }
         };
         let answer = answer(call, &message);
-        self.send(call.from, answer, out);
+        self.reply_after(self.reserved, call.from, answer, out);
     }
 
     // ---- Fetch.
@@ -373,7 +376,7 @@ impl Core {
         if cold {
             out.cold.push(Reply { to: call.from, answer: Answer::Listed(Box::new(listed)) });
         } else {
-            self.send(call.from, Answer::Bytes(listed.encode()), out);
+            self.reply(call.from, Answer::Bytes(listed.encode()), out);
         }
     }
 

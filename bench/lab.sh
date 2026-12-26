@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs a test of the server with Apache Kafka's own tools, in a namespace of its own so that nothing else on the machine is touched.
 #
-#   sudo KAFKA=/path/to/kafka SERVER=target/release/stream-engine DATA=/path/to/scratch unshare -n -m bench/lab.sh start|speed|kill|full
+#   sudo KAFKA=/path/to/kafka SERVER=target/release/stream-engine DATA=/path/to/scratch unshare -n -m bench/lab.sh start|speed|kill|full|groups|grow|labels
 #
 # SERVER=kafka runs the same test with Kafka itself and the settings it comes with.
 # BROKER_CORES and CLIENT_CORES keep the server and the load apart. OPTIONS go to the server. DATA/run is deleted at the start.
@@ -56,11 +56,34 @@ kill)
 full)
   # The disk runs full while records arrive, and gets space again five seconds later.
   mount --make-rprivate /; mount -t tmpfs -o size=400m none "$D/data"; start; topic t 1
-  T=40 load t 600000 60000 5 131072 > "$D/load" & W=$!
+  T=60 load t 600000 60000 5 131072 > "$D/load" & W=$!
   sleep 11; echo "disk: $(df -m "$D/data" | awk 'END{print $3 " of " $2}') MB used"
   kill -0 $P 2>/dev/null && echo "the server runs" || echo "the server has stopped"
-  echo "records read while the disk is full: $(T=5 tool kafka-console-consumer --bootstrap-server $S --topic t --partition 0 --offset 0 --max-messages 1000 2>/dev/null | wc -l) of 1000"
+  echo "records read while the disk is full: $(T=10 tool kafka-console-consumer --bootstrap-server $S --topic t --partition 0 --offset 0 --max-messages 1000 2>/dev/null | wc -l) of 1000"
   mount -o remount,size=4g "$D/data"; wait $W; echo "the producer after there is space again: $(cat "$D/load")"
   echo "records stored of 600000: $(tool kafka-get-offsets --bootstrap-server $S --topic t 2>/dev/null | cut -d: -f3)"; grep -m 3 -iE 'space|shutdown' "$D/server.log" ;;
+groups)
+  # How long a new group takes until its consumer may read. Then two members read while records arrive, and the server is killed in between.
+  start; topic g 4; load g 100000 -1 5 131072 > /dev/null
+  for i in 1 2 3; do echo "a new group waits $(tool kafka-consumer-perf-test --bootstrap-server $S --topic g --group new$i --num-records 1000 2>/dev/null | awk -F', ' 'END{print $7}') ms until it reads"; done
+  (T=60 load g 600000 30000 5 131072 > "$D/load") & W=$!
+  for i in 1 2; do (exec timeout 33 taskset -c "${CLIENT_CORES:-4-7}" "$KAFKA/bin/kafka-verifiable-consumer.sh" --bootstrap-server $S --topic g --group-id two > "$D/member$i" 2>/dev/null) & done
+  sleep 11; kill -9 $P || exit 1; sleep 0.5; start; wait $W; sleep 5
+  tool kafka-consumer-groups --bootstrap-server $S --describe --group two 2>/dev/null | awk '$2 == "g" {n++; lag += $6} END {print "partitions with an offset: " n ", records the group is behind: " lag}'
+  # The producer sends what was on its way at the kill again, so the topic can hold more than it was asked to write.
+  stored=$(tool kafka-get-offsets --bootstrap-server $S --topic g 2>/dev/null | awk -F: '{n += $3} END {print n}')
+  python3 -I "$here/members.py" "$stored" "$D/member1" "$D/member2"; result=$? ;;
+grow)
+  # A group that wants new records only, and a topic that gets more partitions. What arrives there before the consumer looks again must not be skipped.
+  start; topic m 1
+  T=30 tool kafka-console-consumer --bootstrap-server $S --topic m --group late --max-messages 41 --command-property metadata.max.age.ms=10000 > "$D/read" 2>/dev/null & W=$!
+  sleep 8; echo first | tool kafka-console-producer --bootstrap-server $S --topic m 2>/dev/null
+  tool kafka-topics --bootstrap-server $S --alter --topic m --partitions 4 2>/dev/null
+  for i in $(seq 40); do echo "key$i:value$i"; done | tool kafka-console-producer --bootstrap-server $S --topic m --reader-property parse.key=true --reader-property key.separator=: 2>/dev/null
+  wait $W; n=$(grep -c -E '^(first|value)' "$D/read"); echo "records read: $n of 41"; [ "$n" = 41 ]; result=$? ;;
+labels)
+  # A label of your own on a topic. It is still there after the server was killed.
+  start; topic l 1; tool kafka-configs --bootstrap-server $S --topic l --alter --add-config label.owner=billing 2>&1 | grep -E '^(Completed|Caused)'
+  kill -9 $P; sleep 0.3; start; tool kafka-configs --bootstrap-server $S --topic l --describe 2>/dev/null | grep -o 'label.owner=billing sensitive'; result=$? ;;
 esac
 kill $P; wait 2>/dev/null; exit ${result:-0}

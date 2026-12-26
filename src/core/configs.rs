@@ -1,4 +1,6 @@
-//! Topic settings: the names Kafka knows, their defaults, and which values are allowed.
+//! Topic settings: the names Kafka knows, their defaults, which values are allowed, and the requests that show and change them.
+use super::{Call, Core, Out, answer, change::Change, topics::Topic};
+use crate::protocol::{error::Error, messages::*, wire::Uuid};
 use Kind::*;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -10,6 +12,7 @@ pub enum Kind {
     OneOf(&'static [&'static str]),
     Some(&'static [&'static str]),
     Any,
+    Text,
 }
 
 impl Kind {
@@ -17,7 +20,7 @@ impl Kind {
     pub fn code(self) -> i8 {
         match self {
             Bool => 1,
-            OneOf(_) => 2,
+            OneOf(_) | Text => 2,
             Int(_) => 3,
             Long(_) => 5,
             Ratio => 6,
@@ -34,6 +37,7 @@ impl Kind {
             OneOf(all) => all.contains(&v),
             Some(all) => !v.is_empty() && v.split(',').all(|x| all.contains(&x.trim())),
             Any => true,
+            Text => v.len() <= 1024,
         }
     }
 }
@@ -98,8 +102,18 @@ impl Known {
     }
 }
 
+/// Settings that begin like this belong to the people who run the server, such as `label.owner`. Kafka allows none of these.
+const LABEL: &str = "label.";
+static OWN: Known = Known {
+    name: LABEL,
+    kind: Text,
+    default: "",
+    about: "A label that says something about the topic. The server only keeps it.",
+};
+
 pub fn find(name: &str) -> Option<&'static Known> {
-    TOPIC.iter().find(|k| k.name == name)
+    let own = name.strip_prefix(LABEL).is_some_and(|n| (1..=100).contains(&n.len()));
+    TOPIC.iter().find(|k| k.name == name).or(own.then_some(&OWN))
 }
 
 /// Nothing when the value is fine, otherwise what is wrong with it.
@@ -110,6 +124,245 @@ pub fn check(name: &str, value: &str) -> Option<String> {
             Option::Some(format!("Invalid value {value} for configuration {name}"))
         }
         _ => None,
+    }
+}
+
+/// The kinds of things that have settings, as the protocol numbers them.
+const OF_TOPIC: i8 = 2;
+const OF_SERVER: i8 = 4;
+/// Where a value comes from.
+const SET: i8 = 1;
+const GIVEN_AT_START: i8 = 4;
+const DEFAULT: i8 = 5;
+
+type Refusal = (Error, String);
+
+/// One value and everything a client may want to know about it.
+struct Shown<'a> {
+    name: &'a str,
+    value: &'a str,
+    source: i8,
+    kind: Kind,
+    about: &'a str,
+    /// What it would be if nobody had set it.
+    default: Option<&'a str>,
+}
+
+/// All settings of a topic: those Kafka knows, then its labels.
+fn of_topic(t: &Topic) -> Vec<Shown<'_>> {
+    let own = |name: &str| t.configs.iter().find(|c| c.0 == name).map(|c| c.1.as_str());
+    let known = TOPIC.iter().map(|k| Shown {
+        name: k.name,
+        value: own(k.name).unwrap_or(k.default),
+        source: if own(k.name).is_some() { SET } else { DEFAULT },
+        kind: k.kind,
+        about: k.text(),
+        default: Option::Some(k.default),
+    });
+    let labels = t.configs.iter().filter(|c| c.0.starts_with(LABEL)).map(|c| Shown {
+        name: &c.0,
+        value: &c.1,
+        source: SET,
+        kind: Text,
+        about: OWN.about,
+        default: None,
+    });
+    known.chain(labels).collect()
+}
+
+/// What an incremental change does with a value.
+fn combine(k: &Known, old: &str, operation: i8, value: Option<&str>) -> Result<Option<String>, Refusal> {
+    let list = || old.split(',').map(str::trim).filter(|x| !x.is_empty());
+    let one = || value.ok_or_else(|| (Error::InvalidRequest, format!("There is no value for {}.", k.name)));
+    let is_list = matches!(k.kind, Some(_) | Any);
+    match operation {
+        0 => Ok(Option::Some(one()?.to_string())),
+        1 => Ok(None),
+        2 | 3 if !is_list => {
+            Err((Error::InvalidConfig, format!("{} is not a list, so nothing can be added to it or removed.", k.name)))
+        }
+        2 => {
+            let new: Vec<&str> = one()?.split(',').map(str::trim).collect();
+            let all: Vec<&str> = list().chain(new.iter().copied().filter(|x| !list().any(|y| y == *x))).collect();
+            Ok(Option::Some(all.join(",")))
+        }
+        3 => {
+            let less: Vec<&str> = one()?.split(',').map(str::trim).collect();
+            Ok(Option::Some(list().filter(|x| !less.contains(x)).collect::<Vec<_>>().join(",")))
+        }
+        n => Err((Error::InvalidRequest, format!("There is no operation {n} for a setting."))),
+    }
+}
+
+impl Core {
+    pub(super) fn describe_configs(&mut self, call: &Call, r: &DescribeConfigsRequest<'_>, out: &mut Out) {
+        use describe_configs_response::*;
+        let node = self.settings.node.to_string();
+        let partitions = self.settings.partitions.to_string();
+        let server =
+            |name, value, kind, about| Shown { name, value, source: GIVEN_AT_START, kind, about, default: None };
+        let own = [
+            server("node.id", &node, Int(0), "The number of this server."),
+            server("num.partitions", &partitions, Int(1), "How many partitions a topic gets if nobody says."),
+            server(
+                "auto.create.topics.enable",
+                if self.settings.auto_create { "true" } else { "false" },
+                Bool,
+                "Whether a topic is created when somebody asks for it.",
+            ),
+            server("delete.topic.enable", "true", Bool, "Topics can be deleted."),
+            server("default.replication.factor", "1", Int(1), "One server keeps one copy."),
+            server("min.insync.replicas", "1", Int(1), "One server keeps one copy."),
+        ];
+        let mut after = 0;
+        let results = r.resources.iter().map(|x| {
+            let found = match x.resource_type {
+                OF_TOPIC => {
+                    after = after.max(self.topics.based_on(x.resource_name, Uuid::ZERO));
+                    self.topics.find(x.resource_name, Uuid::ZERO).map(of_topic).map_err(|e| (e, e.text().to_string()))
+                }
+                OF_SERVER if x.resource_name.is_empty() || x.resource_name == node => {
+                    Ok(own.iter().map(|s| Shown { ..*s }).collect())
+                }
+                OF_SERVER => Err((Error::InvalidRequest, format!("There is no server {}.", x.resource_name))),
+                n => Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),
+            };
+            let base = DescribeConfigsResult {
+                resource_type: x.resource_type,
+                resource_name: x.resource_name,
+                ..Default::default()
+            };
+            (base, found)
+        });
+        let results: Vec<_> = results.collect();
+        let wanted =
+            |i: usize, name: &str| r.resources[i].configuration_keys.as_ref().is_none_or(|k| k.contains(&name));
+        let results = results.iter().enumerate().map(|(i, (base, found))| match found {
+            Err((e, text)) => {
+                DescribeConfigsResult { error_code: e.code(), error_message: Option::Some(text), ..base.clone() }
+            }
+            Ok(all) => DescribeConfigsResult {
+                configs: all
+                    .iter()
+                    .filter(|s| wanted(i, s.name))
+                    .map(|s| DescribeConfigsResourceResult {
+                        name: s.name,
+                        value: Option::Some(s.value),
+                        read_only: s.source == GIVEN_AT_START,
+                        config_source: s.source,
+                        config_type: s.kind.code(),
+                        documentation: r.include_documentation.then_some(s.about),
+                        synonyms: if r.include_synonyms {
+                            let own = (s.source != DEFAULT).then_some((s.value, s.source));
+                            let all = own.into_iter().chain(s.default.map(|d| (d, DEFAULT)));
+                            all.map(|(v, source)| DescribeConfigsSynonym {
+                                name: s.name,
+                                value: Option::Some(v),
+                                source,
+                            })
+                            .collect()
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..base.clone()
+            },
+        });
+        let answer = answer(call, &DescribeConfigsResponse { results: results.collect(), ..Default::default() });
+        self.reply_after(after, call.from, answer, out);
+    }
+
+    /// Gives a topic new settings. `plan` gets the old ones, and says which there will be or what is wrong.
+    fn configure(
+        &mut self,
+        kind: i8,
+        name: &str,
+        check_only: bool,
+        plan: impl FnOnce(&[(String, String)]) -> Result<Vec<(String, String)>, Refusal>,
+    ) -> Result<(), Refusal> {
+        match kind {
+            OF_TOPIC => {}
+            OF_SERVER => {
+                let text = "The settings of the server are given when it starts and cannot change while it runs.";
+                return Err((Error::InvalidRequest, text.into()));
+            }
+            n => return Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),
+        }
+        let topic = self.topics.find(name, Uuid::ZERO).map_err(|e| (e, e.text().to_string()))?;
+        let (id, new) = (topic.id, plan(&topic.configs)?);
+        if let Option::Some(problem) = new.iter().find_map(|(name, value)| check(name, value)) {
+            return Err((Error::InvalidConfig, problem));
+        }
+        if !check_only {
+            let configs = new.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
+            self.change(&Change::Configs { id, configs });
+        }
+        Ok(())
+    }
+
+    /// Replaces all settings at once, as older clients do.
+    pub(super) fn alter_configs(&mut self, call: &Call, r: &AlterConfigsRequest<'_>, out: &mut Out) {
+        use alter_configs_response::*;
+        let mut results = Vec::new();
+        for x in &r.resources {
+            let new = |c: &alter_configs_request::AlterableConfig<'_>| Option::Some((c.name.into(), c.value?.into()));
+            let result = self.configure(x.resource_type, x.resource_name, r.validate_only, |_| {
+                Ok(x.configs.iter().filter_map(new).collect())
+            });
+            results.push((x.resource_type, x.resource_name, result));
+        }
+        let responses = results.iter().map(|(resource_type, resource_name, result)| AlterConfigsResourceResponse {
+            error_code: result.as_ref().err().map_or(0, |e| e.0.code()),
+            error_message: result.as_ref().err().map(|e| &e.1[..]),
+            resource_type: *resource_type,
+            resource_name,
+        });
+        let answer = answer(call, &AlterConfigsResponse { responses: responses.collect(), ..Default::default() });
+        self.reply_after(self.topics.last, call.from, answer, out);
+    }
+
+    pub(super) fn change_configs(&mut self, call: &Call, r: &IncrementalAlterConfigsRequest<'_>, out: &mut Out) {
+        use incremental_alter_configs_response::*;
+        let mut results = Vec::new();
+        for x in &r.resources {
+            let same =
+                r.resources.iter().filter(|y| (y.resource_type, y.resource_name) == (x.resource_type, x.resource_name));
+            let result = if same.count() > 1 {
+                Err((Error::InvalidRequest, "The request names this resource twice.".to_string()))
+            } else {
+                self.configure(x.resource_type, x.resource_name, r.validate_only, |old| {
+                    let mut new = old.to_vec();
+                    for c in &x.configs {
+                        if x.configs.iter().filter(|y| y.name == c.name).count() > 1 {
+                            return Err((Error::InvalidRequest, format!("The request names {} twice.", c.name)));
+                        }
+                        let k = find(c.name)
+                            .ok_or_else(|| (Error::InvalidConfig, format!("Unknown topic config name: {}", c.name)))?;
+                        let at = new.iter().position(|n| n.0 == c.name);
+                        let value = combine(k, at.map_or(k.default, |i| &new[i].1), c.config_operation, c.value)?;
+                        match (at, value) {
+                            (Option::Some(i), Option::Some(v)) => new[i].1 = v,
+                            (Option::Some(i), None) => drop(new.remove(i)),
+                            (None, Option::Some(v)) => new.push((c.name.into(), v)),
+                            (None, None) => {}
+                        }
+                    }
+                    Ok(new)
+                })
+            };
+            results.push((x.resource_type, x.resource_name, result));
+        }
+        let responses = results.iter().map(|(resource_type, resource_name, result)| AlterConfigsResourceResponse {
+            error_code: result.as_ref().err().map_or(0, |e| e.0.code()),
+            error_message: result.as_ref().err().map(|e| &e.1[..]),
+            resource_type: *resource_type,
+            resource_name,
+        });
+        let answer =
+            answer(call, &IncrementalAlterConfigsResponse { responses: responses.collect(), ..Default::default() });
+        self.reply_after(self.topics.last, call.from, answer, out);
     }
 }
 

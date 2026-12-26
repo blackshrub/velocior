@@ -72,7 +72,7 @@ macro_rules! tuples {
         fn get(r: &mut Reader<'a>) -> Result<Self, Malformed> { Ok(($($t::get(r)?,)*)) }
     })* };
 }
-tuples!((A 0, B 1) (A 0, B 1, C 2));
+tuples!((A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3));
 
 macro_rules! records {
     ($($(#[$doc:meta])* $name:ident { $($field:ident: $t:ty),* $(,)? })*) => { $(
@@ -118,8 +118,9 @@ changes! {
     5 Start { slot: u32, offset: i64 }
     /// Producer ids below this may be in use.
     6 Producers { next: i64 }
-    7 Offset { group: &'a str, topic: Uuid, partition: i32, offset: i64, epoch: i32, metadata: &'a str, time: i64 }
-    8 NoOffset { group: &'a str, topic: Uuid, partition: i32 }
+    /// For each topic: partition, offset, leader epoch, and the text that came with it.
+    7 Offsets { group: &'a str, time: i64, list: Vec<(Uuid, Vec<(i32, i64, i32, &'a str)>)> }
+    8 NoOffsets { group: &'a str, list: Vec<(Uuid, Vec<i32>)> }
     9 Group { id: &'a str, generation: i32, kind: &'a str, protocol: Option<&'a str>, leader: &'a str, time: i64, members: Vec<Member<'a>> }
     10 NoGroup { id: &'a str }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
@@ -174,15 +175,12 @@ mod tests {
                 count: 3,
                 configs: vec![("retention.ms", "5")],
             },
-            Change::Offset {
+            Change::Offsets {
                 group: "g",
-                topic: Uuid([1; 16]),
-                partition: 2,
-                offset: 1 << 40,
-                epoch: -1,
-                metadata: "é",
                 time: 5,
+                list: vec![(Uuid([1; 16]), vec![(2, 1 << 40, -1, "é"), (3, 0, 0, "")])],
             },
+            Change::NoOffsets { group: "g", list: vec![(Uuid([1; 16]), vec![2, 3]), (Uuid([2; 16]), vec![])] },
             Change::Group {
                 id: "g",
                 generation: 4,

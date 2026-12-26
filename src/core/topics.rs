@@ -25,6 +25,8 @@ pub struct Topic {
     pub slots: Vec<u32>,
     pub configs: Vec<(String, String)>,
     pub limits: Limits,
+    /// The entry in the journal that last changed it.
+    changed: u64,
 }
 
 pub struct Topics {
@@ -32,11 +34,21 @@ pub struct Topics {
     free: Vec<u32>,
     by_name: Map<Arc<str>, u32>,
     by_id: Map<Uuid, u32>,
+    /// The entries in the journal that last changed any topic, and that last deleted one.
+    pub last: u64,
+    deleted: u64,
 }
 
 impl Topics {
     pub fn new(seed: Seed) -> Topics {
-        Topics { list: Vec::new(), free: Vec::new(), by_name: Map::with_hasher(seed), by_id: Map::with_hasher(seed) }
+        Topics {
+            list: Vec::new(),
+            free: Vec::new(),
+            by_name: Map::with_hasher(seed),
+            by_id: Map::with_hasher(seed),
+            last: 0,
+            deleted: 0,
+        }
     }
 
     pub fn named(&self, name: &str) -> Option<&Topic> {
@@ -56,6 +68,18 @@ impl Topics {
         }
     }
 
+    /// The entry in the journal that an answer about this topic is based on. If there is no such topic, it may have been deleted just now.
+    pub fn based_on(&self, name: &str, id: Uuid) -> u64 {
+        self.find(name, id).map_or(self.deleted, |t| t.changed)
+    }
+
+    pub fn changed(&mut self, id: Uuid, entry: u64) {
+        self.last = entry;
+        if let Some(t) = self.by_id.get(&id).and_then(|i| self.list[*i as usize].as_mut()) {
+            t.changed = entry;
+        }
+    }
+
     pub fn sorted(&self) -> Vec<&Topic> {
         let mut all: Vec<&Topic> = self.list.iter().flatten().collect();
         all.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -64,7 +88,8 @@ impl Topics {
 
     pub fn add(&mut self, id: Uuid, name: &str, configs: Vec<(String, String)>) {
         let name: Arc<str> = name.into();
-        let topic = Some(Topic { id, name: name.clone(), slots: Vec::new(), limits: Limits::new(&configs), configs });
+        let limits = Limits::new(&configs);
+        let topic = Some(Topic { id, name: name.clone(), slots: Vec::new(), configs, limits, changed: 0 });
         let i = self.free.pop().unwrap_or(self.list.len() as u32);
         if i as usize == self.list.len() {
             self.list.push(topic);
@@ -76,7 +101,8 @@ impl Topics {
     }
 
     /// Returns the slots of its partitions.
-    pub fn remove(&mut self, id: Uuid) -> Vec<u32> {
+    pub fn remove(&mut self, id: Uuid, entry: u64) -> Vec<u32> {
+        (self.last, self.deleted) = (entry, entry);
         let Some(i) = self.by_id.remove(&id) else { return Vec::new() };
         self.free.push(i);
         let topic = self.list[i as usize].take().unwrap();
@@ -243,6 +269,9 @@ impl Core {
                 })
                 .collect(),
         };
+        let after = wanted.map_or(self.topics.last, |list| {
+            list.iter().map(|t| self.topics.based_on(t.name.unwrap_or(""), t.topic_id)).max().unwrap_or(0)
+        });
         let (host, port) = self.address(call);
         let message = MetadataResponse {
             brokers: vec![MetadataResponseBroker { node_id: node, host, port, rack: None }],
@@ -252,7 +281,7 @@ impl Core {
             ..Default::default()
         };
         let answer = answer(call, &message);
-        self.send(call.from, answer, out);
+        self.reply_after(after, call.from, answer, out);
     }
 
     pub(super) fn describe_cluster(&mut self, call: &Call, out: &mut Out) {
@@ -265,7 +294,7 @@ impl Core {
             ..Default::default()
         };
         let answer = answer(call, &message);
-        self.send(call.from, answer, out);
+        self.reply(call.from, answer, out);
     }
 
     /// One server is the coordinator of every group.
@@ -276,7 +305,7 @@ impl Core {
         let one = |key| Coordinator { key, node_id, host, port, ..Default::default() };
         let coordinators = r.coordinator_keys.iter().map(|k| one(*k)).collect();
         let answer = answer(call, &FindCoordinatorResponse { node_id, host, port, coordinators, ..Default::default() });
-        self.send(call.from, answer, out);
+        self.reply(call.from, answer, out);
     }
 
     fn plan(&self, t: &create_topics_request::CreatableTopic<'_>) -> Result<u32, Refusal> {
@@ -388,8 +417,96 @@ impl Core {
                 }
             })
             .collect();
+        let after = r.topics.iter().map(|t| self.topics.based_on(t.name, Uuid::ZERO)).max().unwrap_or(0);
         let answer = answer(call, &CreateTopicsResponse { topics, ..Default::default() });
-        self.send(call.from, answer, out);
+        self.reply_after(after, call.from, answer, out);
+    }
+
+    pub(super) fn create_partitions(&mut self, call: &Call, r: &CreatePartitionsRequest<'_>, out: &mut Out) {
+        use create_partitions_response::*;
+        let mut results = Vec::new();
+        for t in &r.topics {
+            let twice = r.topics.iter().filter(|x| x.name == t.name).count() > 1;
+            let plan = if twice {
+                Err((Error::InvalidRequest, "The request names this topic twice.".to_string()))
+            } else {
+                self.plan_more(t)
+            };
+            if let (Ok((id, old)), false) = (&plan, r.validate_only) {
+                let (id, old, first) = (*id, *old, self.parts.len() as u32);
+                self.change(&Change::MorePartitions { id, first, count: (t.count - old) as u32 });
+                self.welcome(id, t.name, old..t.count);
+            }
+            results.push((t.name, plan.err()));
+        }
+        let results = results.iter().map(|(name, error)| CreatePartitionsTopicResult {
+            name,
+            error_code: error.as_ref().map_or(0, |e| e.0.code()),
+            error_message: error.as_ref().map(|e| &e.1[..]),
+        });
+        let answer = answer(call, &CreatePartitionsResponse { results: results.collect(), ..Default::default() });
+        self.reply_after(self.topics.last, call.from, answer, out);
+    }
+
+    /// Which topic gets more partitions, and how many it has.
+    fn plan_more(&self, t: &create_partitions_request::CreatePartitionsTopic<'_>) -> Result<(Uuid, i32), Refusal> {
+        let topic = self.topics.find(t.name, Uuid::ZERO).map_err(|e| (e, e.text().to_string()))?;
+        let old = topic.slots.len() as i32;
+        let more = t.count - old;
+        if more <= 0 {
+            let text = format!("The topic has {old} partitions already, and a topic cannot get fewer.");
+            return Err((Error::InvalidPartitions, text));
+        }
+        if more > MOST {
+            return Err((Error::InvalidPartitions, format!("One request can create up to {MOST} partitions.")));
+        }
+        if let Some(a) = &t.assignments
+            && (a.len() as i32 != more || a.iter().any(|a| a.broker_ids != [self.settings.node]))
+        {
+            return Err((Error::InvalidReplicaAssignment, Error::InvalidReplicaAssignment.text().into()));
+        }
+        Ok((topic.id, old))
+    }
+
+    /// Records before an offset go, although they are not old yet.
+    pub(super) fn delete_records(&mut self, call: &Call, r: &DeleteRecordsRequest<'_>, out: &mut Out) {
+        use delete_records_response::*;
+        let mut after = 0;
+        let mut topics = Vec::new();
+        for t in &r.topics {
+            let mut partitions = Vec::new();
+            for p in &t.partitions {
+                let result = self.cut(t.name, p.partition_index, p.offset);
+                after = if result.is_ok() { self.log.added } else { after };
+                partitions.push(DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: *result.as_ref().unwrap_or(&-1),
+                    error_code: result.err().unwrap_or(Error::None).code(),
+                });
+            }
+            topics.push(DeleteRecordsTopicResult { name: t.name, partitions });
+        }
+        let answer = answer(call, &DeleteRecordsResponse { topics, ..Default::default() });
+        self.reply_after(after, call.from, answer, out);
+    }
+
+    /// Returns where the partition begins now. -1 stands for everything that is there.
+    fn cut(&mut self, name: &str, number: i32, offset: i64) -> Result<i64, Error> {
+        let topic = self.topics.find(name, Uuid::ZERO)?;
+        if !topic.limits.delete {
+            return Err(Error::PolicyViolation);
+        }
+        let slot = usize::try_from(number).ok().and_then(|n| topic.slots.get(n)).copied();
+        let part = slot.and_then(|s| self.parts[s as usize].as_deref()).ok_or(Error::UnknownTopicOrPartition)?;
+        let offset = if offset == -1 { part.durable } else { offset };
+        if offset < 0 || offset > part.durable {
+            return Err(Error::OffsetOutOfRange);
+        }
+        let start = part.start.max(offset);
+        if start > part.start {
+            self.change(&Change::Start { slot: slot.unwrap(), offset });
+        }
+        Ok(start)
     }
 
     pub(super) fn delete_topics(&mut self, call: &Call, r: &DeleteTopicsRequest<'_>, out: &mut Out) {
@@ -419,7 +536,7 @@ impl Core {
             error_message: e.message(),
         });
         let answer = answer(call, &DeleteTopicsResponse { responses: responses.collect(), ..Default::default() });
-        self.send(call.from, answer, out);
+        self.reply_after(self.topics.deleted, call.from, answer, out);
         // Consumers that wait for records of the topic learn about it now.
         waiting.into_iter().for_each(|id| self.end_wait(id, out));
     }

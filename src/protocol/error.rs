@@ -21,6 +21,7 @@ errors! {
     CorruptMessage = 2, "The checksum of the record batch is wrong.";
     UnknownTopicOrPartition = 3, "This topic or partition does not exist.";
     MessageTooLarge = 10, "The record batch is larger than max.message.bytes allows.";
+    OffsetMetadataTooLarge = 12, "The text that came with the offset is too long.";
     InvalidTopic = 17, "The topic name is not allowed: use up to 249 letters, digits, dots, underscores and hyphens.";
     InvalidRequiredAcks = 21, "acks has to be -1, 0 or 1.";
     IllegalGeneration = 22, "The group has moved on to another generation.";
@@ -37,6 +38,7 @@ errors! {
     InvalidReplicaAssignment = 39, "The replica assignment names a server that does not exist.";
     InvalidConfig = 40, "The configuration is not allowed.";
     InvalidRequest = 42, "The request contradicts itself.";
+    PolicyViolation = 44, "The topic keeps the last record of each key, so nothing can be cut off.";
     OutOfOrderSequence = 45, "The producer skipped a sequence number.";
     InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
     NonEmptyGroup = 68, "The group still has members.";

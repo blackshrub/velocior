@@ -117,6 +117,12 @@ impl Request {
         &self.body
     }
 
+    /// Its size in bytes.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.frame.len()
+    }
+
     pub fn client(&self) -> &str {
         self.client.unwrap_or("")
     }

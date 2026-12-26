@@ -5,6 +5,7 @@
 mod change;
 pub mod configs;
 mod data;
+mod groups;
 mod topics;
 
 use crate::{
@@ -117,6 +118,26 @@ pub struct Call {
     pub request: Request,
 }
 
+/// What is still needed of a request to answer it later.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    from: Address,
+    version: i16,
+    correlation: i32,
+}
+
+impl Asked {
+    fn answer<'a, M: Message<'a>>(self, message: &M) -> Answer {
+        Answer::Bytes(respond(message, self.version, self.correlation).buf)
+    }
+}
+
+impl Call {
+    fn asked(&self) -> Asked {
+        Asked { from: self.from, version: self.request.version, correlation: self.request.correlation }
+    }
+}
+
 pub enum Event {
     Call(Call),
     /// A journal write is done.
@@ -193,6 +214,12 @@ struct Fence {
 enum Timer {
     Fetch(u64),
     Check,
+    /// A group that everybody has to join, or where a member decides, and which time it is that somebody waits for it.
+    Joining(Arc<str>, u64),
+    Assigning(Arc<str>, u64),
+    /// A group and a member that may have fallen silent, or that got an id and may not come back with it.
+    Session(Arc<str>, Arc<str>),
+    Invited(Arc<str>, Arc<str>),
 }
 
 /// The journal, as the core sees it.
@@ -232,16 +259,18 @@ pub struct Core {
     topics: Topics,
     /// By slot. A slot is one partition, for as long as the data directory exists.
     parts: Vec<Option<Box<Part>>>,
+    groups: Map<Arc<str>, groups::Group>,
     log: Log,
-    /// Answers that wait until the journal reached the entry they are based on.
-    held: VecDeque<(u64, Held)>,
+    /// Answers that wait until the journal has reached an entry. The second number keeps those for the same entry in order.
+    held: BTreeMap<(u64, u64), Held>,
     /// Produce requests that wait because too much is queued.
     stalled: VecDeque<Call>,
     waits: Map<u64, data::Wait>,
     timers: BTreeMap<(i64, u64), Timer>,
     counter: u64,
-    /// Producer ids: the next one, and up to where they are reserved in the journal.
+    /// Producer ids: the next one, up to where they are reserved, and the entry in the journal that says so.
     producers: (i64, i64),
+    reserved: u64,
 }
 
 impl Core {
@@ -252,6 +281,7 @@ impl Core {
             random: Random(settings.seed),
             topics: Topics::new(seed),
             parts: Vec::new(),
+            groups: Map::with_hasher(seed),
             log: Log {
                 cursor: Cursor::default(),
                 chunk: 1,
@@ -272,12 +302,13 @@ impl Core {
                 settled: 0,
                 segment: 0,
             },
-            held: VecDeque::new(),
+            held: BTreeMap::new(),
             stalled: VecDeque::new(),
             waits: Map::with_hasher(seed),
             timers: BTreeMap::new(),
             counter: 0,
             producers: (0, 0),
+            reserved: 0,
             settings,
         }
     }
@@ -334,6 +365,7 @@ impl Core {
                 .write(&mut w);
             }
         }
+        self.write_groups(&mut w);
         Snapshot { table, changes: w.buf }
     }
 
@@ -382,6 +414,7 @@ impl Core {
         // Which ids of the last block were given out is not known, so the whole block is skipped.
         self.producers.0 = self.producers.1;
         self.timer(self.settings.check, Timer::Check);
+        self.wake_groups();
     }
 
     // ---- Running.
@@ -415,6 +448,10 @@ impl Core {
             match e.remove() {
                 Timer::Fetch(id) => self.end_wait(id, out),
                 Timer::Check => self.check(out),
+                Timer::Joining(group, round) => self.joining_ends(&group, round, out),
+                Timer::Assigning(group, round) => self.assigning_ends(&group, round, out),
+                Timer::Session(group, member) => self.session_ends(&group, &member, out),
+                Timer::Invited(group, member) => self.invitation_ends(&group, &member, out),
             }
         }
         self.launch(out);
@@ -447,30 +484,56 @@ impl Core {
                 self.stalled.push_back(call)
             }
             Body::Produce(r) => self.produce(&call, r, out),
+            // What it changes has to fit into a chunk.
+            _ if call.request.len() > self.settings.batch() / 2 => self.reply(call.from, Answer::Close, out),
             Body::Fetch(_) => self.fetch(call, out),
             Body::ListOffsets(r) => self.list_offsets(&call, r, out),
             Body::Metadata(r) => self.metadata(&call, r, out),
             Body::ApiVersions(_) => {
                 let answer = answer(&call, &api_versions(0));
-                self.send(call.from, answer, out)
+                self.reply(call.from, answer, out)
             }
             Body::FindCoordinator(r) => self.find_coordinator(&call, r, out),
             Body::DescribeCluster(_) => self.describe_cluster(&call, out),
             Body::CreateTopics(r) => self.create_topics(&call, r, out),
             Body::DeleteTopics(r) => self.delete_topics(&call, r, out),
+            Body::CreatePartitions(r) => self.create_partitions(&call, r, out),
+            Body::DeleteRecords(r) => self.delete_records(&call, r, out),
+            Body::DescribeConfigs(r) => self.describe_configs(&call, r, out),
+            Body::AlterConfigs(r) => self.alter_configs(&call, r, out),
+            Body::IncrementalAlterConfigs(r) => self.change_configs(&call, r, out),
             Body::InitProducerId(r) => self.init_producer(&call, r, out),
-            _ => self.send(call.from, Answer::Close, out),
+            Body::JoinGroup(r) => self.join_group(&call, r, out),
+            Body::SyncGroup(r) => self.sync_group(&call, r, out),
+            Body::Heartbeat(r) => self.heartbeat(&call, r, out),
+            Body::LeaveGroup(r) => self.leave_group(&call, r, out),
+            Body::OffsetCommit(r) => self.commit_offsets(&call, r, out),
+            Body::OffsetFetch(r) => self.fetch_offsets(&call, r, out),
+            Body::OffsetDelete(r) => self.delete_offsets(&call, r, out),
+            Body::ListGroups(r) => self.list_groups(&call, r, out),
+            Body::DescribeGroups(r) => self.describe_groups(&call, r, out),
+            Body::DeleteGroups(r) => self.delete_groups(&call, r, out),
         }
     }
 
-    /// Answers once everything the answer is based on is on disk.
-    fn send(&mut self, to: Address, answer: Answer, out: &mut Out) {
-        let reply = Reply { to, answer };
-        if self.log.durable == self.log.added {
-            out.replies.push(reply);
+    /// For an answer that tells nothing the journal could still lose.
+    fn reply(&mut self, to: Address, answer: Answer, out: &mut Out) {
+        out.replies.push(Reply { to, answer });
+    }
+
+    /// Answers once the journal is on disk up to this entry: the last change that the answer tells about. It does not wait for what others
+    /// write at the same time, so consumers go on even while the disk is full.
+    fn reply_after(&mut self, entry: u64, to: Address, answer: Answer, out: &mut Out) {
+        if entry <= self.log.durable {
+            self.reply(to, answer, out)
         } else {
-            self.held.push_back((self.log.added, Held::Reply(reply)));
+            self.hold(entry, Held::Reply(Reply { to, answer }))
         }
+    }
+
+    fn hold(&mut self, entry: u64, held: Held) {
+        self.counter += 1;
+        self.held.insert((entry, self.counter), held);
     }
 
     /// Looks for records that are older than their topic allows.
@@ -501,8 +564,9 @@ impl Core {
         if self.log.durable == self.log.added {
             out.clean = Some(clean)
         } else {
-            self.held.push_back((self.log.added, Held::Clean(clean)))
+            self.hold(self.log.added, Held::Clean(clean))
         }
+        self.check_groups();
     }
 
     // ---- Changing the state.
@@ -553,37 +617,60 @@ impl Core {
     fn change(&mut self, change: &Change<'_>) {
         let mut w = Writer::default();
         change.write(&mut w);
-        self.make_room(w.buf.len());
-        self.push(
-            Entry { kind: CHANGE, slot: 0, base: 0, len: w.buf.len() as u32, crc: crc32c::crc32c(&w.buf) },
-            w.buf[..].into(),
-        );
-        self.apply(change);
+        let fits = self.record(&w.buf);
+        debug_assert!(fits, "a change that is longer than a chunk");
+    }
+
+    /// The same for a change that is written down already. False if it is too long.
+    fn record(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > self.settings.batch() {
+            return false;
+        }
+        self.make_room(bytes.len());
+        let len = bytes.len() as u32;
+        self.push(Entry { kind: CHANGE, slot: 0, base: 0, len, crc: crc32c::crc32c(bytes) }, bytes.into());
+        // What takes effect is what a start of the server would read.
+        self.apply(&Change::read(&mut Reader::new(bytes)).expect("a change was written that cannot be read"));
+        true
+    }
+
+    /// A random id in the usual form, such as 3f2504e0-4f89-41d3-9a0c-0305e82c3301.
+    fn fresh_id(&mut self) -> String {
+        let (a, b) = (self.random.draw(), self.random.draw());
+        let (c, d) = (a >> 16 & 0xffff, a & 0xffff);
+        format!("{:08x}-{c:04x}-{d:04x}-{:04x}-{:012x}", a >> 32, b >> 48, b & 0xffff_ffff_ffff)
     }
 
     /// The only place where a change takes effect, now and after a start.
     fn apply(&mut self, change: &Change<'_>) {
+        let entry = self.log.added;
         match change {
             Change::NewTopic { id, name, first, count, configs } => {
                 let own = configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect();
                 self.topics.add(*id, name, own);
                 self.add_parts(*id, *first, *count);
+                self.topics.changed(*id, entry);
             }
-            Change::MorePartitions { id, first, count } => self.add_parts(*id, *first, *count),
+            Change::MorePartitions { id, first, count } => {
+                self.add_parts(*id, *first, *count);
+                self.topics.changed(*id, entry);
+            }
             Change::NoTopic { id } => {
-                for slot in self.topics.remove(*id) {
+                for slot in self.topics.remove(*id, entry) {
                     self.parts[slot as usize] = None;
                 }
+                self.forget_topic(*id);
             }
             Change::Configs { id, configs } => {
                 self.topics.configure(*id, configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect());
+                self.topics.changed(*id, entry);
             }
             Change::Start { slot, offset } => {
                 if let Some(p) = self.part(*slot) {
                     p.start = p.start.max(*offset);
                 }
             }
-            Change::Producers { next } => self.producers.1 = *next,
+            Change::Producers { next } => (self.producers.1, self.reserved) = (*next, entry),
             Change::Slots { next } => self.parts.resize_with(self.parts.len().max(*next as usize), || None),
             Change::Producer { slot, id, epoch, time, batches } => {
                 if let Some(p) = self.part(*slot) {
@@ -593,7 +680,9 @@ impl Core {
                     );
                 }
             }
-            _ => {}
+            Change::Group { .. } | Change::NoGroup { .. } | Change::Offsets { .. } | Change::NoOffsets { .. } => {
+                self.apply_group(change, entry)
+            }
         }
     }
 
@@ -659,8 +748,8 @@ impl Core {
                 self.end_wait(id, out);
             }
         }
-        while self.held.front().is_some_and(|h| h.0 <= self.log.durable) {
-            match self.held.pop_front().unwrap().1 {
+        while let Some(e) = self.held.first_entry().filter(|e| e.key().0 <= self.log.durable) {
+            match e.remove() {
                 Held::Reply(r) => out.replies.push(r),
                 Held::Clean(c) => out.clean = Some(c),
             }
@@ -742,7 +831,7 @@ impl Log {
 }
 
 fn answer<'a, M: Message<'a>>(call: &Call, message: &M) -> Answer {
-    Answer::Bytes(respond(message, call.request.version, call.request.correlation).buf)
+    call.asked().answer(message)
 }
 
 /// Which requests the server understands.
