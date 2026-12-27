@@ -338,3 +338,37 @@ fn whoever_hangs_up_while_joining_is_not_waited_for() {
         assert_eq!(c.hear::<HeartbeatResponse>(0).error_code, 0, "somebody disturbs the group");
     }
 }
+
+/// A topic that is made because somebody asks for it has as many partitions as the option says.
+#[test]
+fn the_option_says_how_many_partitions_a_new_topic_has() {
+    let program = || std::process::Command::new(env!("CARGO_BIN_EXE_velocior"));
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("partitions");
+    let _ = std::fs::remove_dir_all(&data);
+    for wrong in ["0", "-1", "many", "4000000000"] {
+        let end = program().args(["--partitions", wrong, "--help"]).output().unwrap();
+        assert_eq!(end.status.code(), Some(2), "{wrong}");
+    }
+    let mut server = program()
+        .args(["--listen", "127.0.0.1:0", "--partitions", "3", "--data"])
+        .arg(&data)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut line).unwrap();
+    let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
+    let mut count = 0;
+    for _ in 0..100 {
+        let topics = Some(vec![topic("new")]);
+        c.say(&MetadataRequest { topics, allow_auto_topic_creation: true, ..Default::default() }, 9);
+        count = c.hear::<MetadataResponse<'_>>(9).topics[0].partitions.len();
+        if count > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert_eq!(count, 3);
+}

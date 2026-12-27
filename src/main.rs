@@ -15,6 +15,7 @@ Usage: velocior [options]
                         disk: once it is on disk, so that it survives a power cut
                         system: once the system has it, as in Kafka. The disk has it a moment later,
                         or some seconds later while it cannot keep up
+  --partitions NUMBER   partitions of a topic when nobody says how many (1)
   --threads NUMBER      threads for connections (as many as processors, at most 8)
   --version, --help";
 
@@ -51,6 +52,10 @@ fn main() {
             "--confirm" => match value.as_str() {
                 "disk" => options.settings.durable = true,
                 "system" => options.settings.durable = false,
+                _ => wrong(),
+            },
+            "--partitions" => match value.parse() {
+                Ok(n) if (1..=options.settings.most_partitions).contains(&n) => options.settings.partitions = n,
                 _ => wrong(),
             },
             "--threads" => {
