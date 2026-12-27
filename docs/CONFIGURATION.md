@@ -1,0 +1,117 @@
+# Configuration
+
+Options apply to the whole server and are set when it starts. Topic settings apply to one topic and can change while the server runs.
+
+## Options of the server
+
+`velocior --help` prints a short version of this table.
+
+| Option | Default | Meaning | When to change it |
+| --- | --- | --- | --- |
+| `--listen ADDRESS` | `0.0.0.0:9092` | IP address and port for clients. Host names are not accepted. `0.0.0.0` stands for all IPv4 addresses of the machine. | To serve one network only. `127.0.0.1:9092` admits only clients on the same machine. velocior has no encryption and no access control yet. |
+| `--advertise ADDRESS` | The address a client connected to | Host name or IP address, with port, that the server gives to clients. They use it for all further connections. | If clients reach the server through an address that it does not know: a container with a mapped port, port forwarding or a load balancer. |
+| `--data FOLDER` | `./data` | Folder for records, offsets and settings. It is created if it does not exist. A relative path begins at the folder in which the server was started. | For every permanent installation, for example `/var/lib/velocior`. |
+| `--confirm WHEN` | `disk` | When a record counts as stored. `disk`: once it is on disk, so that it survives a power failure. `system`: once the operating system has it, as in Kafka by default. It then survives a crash of velocior, but a power failure can take the most recent records. They reach the disk a moment later, or some seconds later while the disk cannot keep up. | `system`, if this loss is acceptable and the disk limits the throughput. |
+| `--follow ADDRESS` | None | Host and port of a running Kafka. velocior copies all its topics with their settings, records and offsets, and the positions of all consumer groups. Producers of velocior are told to wait until it starts without this option. | For a [migration](../README.md#migration-in-four-steps). |
+| `--partitions NUMBER` | `1` | Partitions of a new topic when nobody names a number, from 1 to 200,000. Existing topics do not change. The server holds at most 200,000 partitions, all topics together. | If applications create their topics themselves and several consumers of a group have to share the work. |
+| `--auto-create yes\|no` | `yes` | Whether a topic is created when a client asks for one that does not exist. | `no`, if a wrong name must not create a topic. Every topic then has to be created before its first use. |
+| `--threads NUMBER` | One for each processor, at most 8 | Threads that serve the connections of clients. | On a machine with more than 8 processors, or if other programs need the processors. Compare the throughput before and after. |
+| `--metrics ADDRESS` | None | IP address and port for monitoring over HTTP. `/metrics` is for Prometheus, `/live` and `/ready` are health checks. `/ready` returns 503 while the server starts and while the disk is full. There is no authentication. | For monitoring. `127.0.0.1:9308` is reachable only from the same machine. |
+| `--version`, `--help` | | Prints the version or the options, and ends. | |
+
+An option and its value are two words: `--data /var/lib/velocior`. The form `--data=/var/lib/velocior` is refused. There is no configuration file, and velocior
+defines no environment variables. To change an option, end the server with `SIGTERM` and start it again with the new value. The options are in the line `ExecStart` of
+[the systemd unit](../packaging/velocior.service) and under `command` in [the compose file](../packaging/compose.yml).
+
+The exit code is 0 after `SIGTERM` or Ctrl+C, 1 if the server could not start, for example because its address is in use, and 2 if an option is wrong. With
+`--follow` it is also 1 if records are still missing at the end.
+
+## Topic settings
+
+Names, defaults and allowed values are those of Kafka 4.4.
+
+### Settings with an effect
+
+| Setting | Default | Allowed values | Effect |
+| --- | --- | --- | --- |
+| `cleanup.policy` | `delete` | `delete`, `compact`, or both with a comma | `delete`: records are removed when they exceed `retention.ms` or `retention.bytes`. `compact`: no record is removed, and `kafka-delete-records.sh` is refused. Compaction is not available yet, so every version of a key stays and the topic only grows. Both: the same as `delete`. |
+| `retention.ms` | `604800000` (7 days) | `-1` or more | How long records are kept, in milliseconds. The age counts from the time in the records. `-1`: no limit. |
+| `retention.bytes` | `-1` | `-1` or more | How many bytes each partition keeps. `-1`: no limit. |
+| `max.message.bytes` | `1048588` | `0` to `2147483647` | The largest batch of records in bytes, as the producer sends it. Larger ones are refused. A batch above 64 MiB is always refused. |
+| `message.timestamp.type` | `CreateTime` | `CreateTime`, `LogAppendTime` | `CreateTime`: records keep the time of the producer. `LogAppendTime`: the server replaces it with the time of arrival. |
+| `message.timestamp.before.max.ms` | `9223372036854775807` (no limit) | `0` or more | With `CreateTime`: a batch is refused if its first record is older than this, in milliseconds. |
+| `message.timestamp.after.max.ms` | `3600000` (1 hour) | `0` or more | With `CreateTime`: a batch is refused if one of its records is further in the future than this, in milliseconds. |
+
+The server checks retention every five minutes and removes records in groups. Some records therefore stay longer than `retention.ms`, and a partition can be larger
+than `retention.bytes`.
+
+All partitions share the files on the disk. A file is deleted when no partition needs any of its records, so a topic that keeps its records for a long time can also
+hold the disk space of records that other topics have already removed.
+
+**Labels.** A setting whose name begins with `label.`, such as `label.owner=billing`, is a note about the topic. The server only keeps it. The name can have up to
+100 bytes after `label.`, and the value up to 1,024. Kafka does not allow such settings.
+
+### Settings without an effect
+
+The other topic settings of Kafka are accepted so that existing tools and scripts work. They change nothing. The server still checks the value: `segment.bytes=5`,
+for example, is refused.
+
+| Settings | Reason |
+| --- | --- |
+| `delete.retention.ms`, `min.cleanable.dirty.ratio`, `min.compaction.lag.ms`, `max.compaction.lag.ms` | Compaction is not available yet. |
+| `compression.type`, `compression.gzip.level`, `compression.lz4.level`, `compression.zstd.level` | Batches are stored the way the producer compressed them. |
+| `segment.bytes`, `segment.ms`, `segment.jitter.ms`, `segment.index.bytes`, `index.interval.bytes`, `preallocate`, `file.delete.delay.ms`, `flush.messages`, `flush.ms` | They describe the files of Kafka. When records have to be on disk is decided by `--confirm`. |
+| `min.insync.replicas`, `unclean.leader.election.enable`, `leader.replication.throttled.replicas`, `follower.replication.throttled.replicas` | One server keeps one copy. |
+| `remote.storage.enable`, `remote.copy.lag.bytes`, `remote.copy.lag.ms`, `remote.log.copy.disable`, `remote.log.delete.on.disable`, `local.retention.bytes`, `local.retention.ms` | All records stay on the disk of the server. |
+| `errors.deadletterqueue.group.enable`, `max.decompressed.message.bytes` | The server has no use for them. |
+
+### Unknown settings
+
+A name that is not on this page is refused with `Unknown topic config name`, and a value that is not allowed with `Invalid value`. The topic is then not created, or
+it keeps the settings it had.
+
+`--follow` leaves out settings of the source that velocior does not accept. If one of them is `cleanup.policy`, `retention.ms` or `retention.bytes`, the copy of the
+topic keeps all its records.
+
+## Show and change topic settings
+
+`kafka-topics.sh` creates a topic with settings and shows the ones that were set:
+
+```sh
+kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders --partitions 3 --config retention.ms=86400000
+kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic orders
+```
+
+`kafka-configs.sh` shows and changes the settings of an existing topic:
+
+```sh
+# Show the settings that were set. With --all it also shows the defaults
+kafka-configs.sh --bootstrap-server localhost:9092 --describe --topic orders
+# Keep records for 7 days, and at most 1 GiB in each partition
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --topic orders --add-config retention.ms=604800000,retention.bytes=1073741824
+# Return to the default
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --topic orders --delete-config retention.bytes
+```
+
+A value with a comma needs brackets: `--add-config 'cleanup.policy=[compact,delete]'`. A change applies at once and stays after a restart.
+
+One server keeps one copy, so a `--replication-factor` above 1 is refused.
+
+The options of the server cannot change while it runs, and `kafka-configs.sh` is refused when it tries. It shows `--partitions` and `--auto-create` under their names in
+Kafka, `num.partitions` and `auto.create.topics.enable`:
+
+```sh
+kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all
+```
+
+## Settings of producers and consumers
+
+Clients keep their configuration. These settings work differently than with Kafka:
+
+| Setting | With velocior |
+| --- | --- |
+| `acks` | `1` and `all` mean the same: the server answers once the record counts as stored, which `--confirm` decides. |
+| `transactional.id` | The producer fails when it starts, because transactions are not available yet. |
+| `isolation.level` | `read_committed` and `read_uncommitted` return the same records, because transactions are not available yet. |
+| `group.protocol` | Only `classic` is available. With `consumer`, the consumer ends with an error. |
+| `auto.offset.reset` | `latest` does not apply to partitions that are added to a topic while a group reads it: the group begins with their first record. Kafka forgets the offsets of a group that was away for 7 days and then applies this setting. velocior keeps a committed offset for as long as the records after it. |
