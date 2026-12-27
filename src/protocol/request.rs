@@ -72,6 +72,8 @@ pub struct Request {
     frame: Frame,
     size: usize,
     work: usize,
+    /// The part of the work that every piece has again: the length of the names that are not in a list, such as the group.
+    again: usize,
     /// For a piece of a larger request: how far it goes on with the piece before. See `pieces`.
     pub goes_on: u8,
 }
@@ -129,9 +131,10 @@ impl Request {
             _ => Vec::new(),
         };
         let size = frame.len() + r.taken + size_of_val(&records[..]);
-        let work = pieces::work(&body, r.entries());
+        let again = r.alone;
+        let work = again + pieces::work(&body, r.entries() + r.listed);
         let records = records.into_iter();
-        Ok(Request { key, version, correlation, client, body, records, frame, size, work, goes_on: 0 })
+        Ok(Request { key, version, correlation, client, body, records, frame, size, work, again, goes_on: 0 })
     }
 
     pub fn body(&self) -> &Body<'_> {
@@ -190,13 +193,14 @@ impl Request {
         if self.work <= most {
             return vec![self];
         }
-        let Request { key, version, correlation, client, body, frame, size, work, .. } = self;
-        let bodies = pieces::cut(body, most);
+        let Request { key, version, correlation, client, body, frame, size, work, again, .. } = self;
+        let bodies = pieces::cut(body, most.saturating_sub(again));
         let all = bodies.len();
-        let one = |(goes_on, body)| {
-            let (frame, size, work) = (frame.clone(), size / all, if all > 1 { work.min(most) } else { work });
+        debug_assert!(all == 1 || again + bodies.iter().map(|b| b.1).sum::<usize>() >= work, "pieces that hide work");
+        let one = |(goes_on, part, body)| {
+            let (frame, size, work) = (frame.clone(), size / all, if all > 1 { again + part } else { work });
             let records = Vec::new().into_iter();
-            Request { key, version, correlation, client, body, records, frame, size, work, goes_on }
+            Request { key, version, correlation, client, body, records, frame, size, work, again, goes_on }
         };
         bodies.into_iter().map(one).collect()
     }
