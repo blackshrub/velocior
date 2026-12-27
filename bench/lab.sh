@@ -84,7 +84,7 @@ grow)
   for i in $(seq 40); do echo "key$i:value$i"; done | tool kafka-console-producer --bootstrap-server $S --topic m --reader-property parse.key=true --reader-property key.separator=: 2>/dev/null
   wait $W; n=$(grep -c -E '^(first|value)' "$D/read"); echo "records read: $n of 41"; [ "$n" = 41 ]; result=$? ;;
 move)
-  # A Kafka at work is copied into this server by the tool that comes with Kafka (bench/move.properties). Then both are read from the beginning and compared.
+  # A Kafka at work is copied into this server by the tool that comes with Kafka (bench/move.properties), and new records back (bench/return.properties). Both are read from the beginning and compared.
   T=60; O=127.0.0.1:19092; M=$D/old; mkdir -p "$M"
   sed "s#^log.dirs=.*#log.dirs=$M/data#; s/9092/19092/g; s/9093/19093/g" "$KAFKA/config/server.properties" > "$M/properties"
   "$KAFKA/bin/kafka-storage.sh" format --standalone -t AAAAAAAAAAAAAAAAAAAAAQ -c "$M/properties" > "$M/log" 2>&1
@@ -94,19 +94,24 @@ move)
   seq 20000 | awk '{print "source:shop\tk" $1 % 500 "\torder " $1}' > "$M/orders"; seq 3000 | awk '{print "source:shop\tc" $1 % 100 "\tcustomer " $1}' > "$M/customers"
   for t in orders customers; do at kafka-console-producer $O --topic $t --compression-codec lz4 --property parse.key=true --property parse.headers=true < "$M/$t" > /dev/null 2>&1 & W[${#t}]=$!; done; wait "${W[@]}"
   at kafka-console-consumer $O --topic orders --group billing --from-beginning --max-messages 12000 > /dev/null 2>&1 & B=$!; wait $B; before=$(at kafka-topics $O --list)
-  sed "s/kafka-1:9092/$O/; s/velocior:9092/$S/" "$here/move.properties" > "$M/move"; T=300 tool connect-mirror-maker "$M/move" --clusters new > "$M/copy" 2>&1 & C=$!
+  sed "s/kafka-1:9092/$O/; s/velocior:9092/$S/" "$here/move.properties" > "$M/move"; T=300 tool connect-mirror-maker "$M/move" --clusters velocior > "$M/copy" 2>&1 & C=$!
   ends() { at kafka-get-offsets "$1" --topic 'orders|customers' 2>/dev/null | sort; }; want=$(ends $O); until [ "$(ends $S)" = "$want" ]; do sleep 1; [ $SECONDS -gt 240 ] && { echo "not copied"; break; }; done
   all() { at kafka-console-consumer "$1" --include 'orders|customers' --from-beginning --max-messages "$3" --timeout-ms 20000 --formatter-property print.{key,partition,offset,timestamp,headers}=true 2>/dev/null | sort > "$2"; }
   compare() { local a b; all $O "$M/a" "$1" & a=$!; all $S "$M/b" "$1" & b=$!; wait $a $b; echo "records in Kafka: $(wc -l < "$M/a"), here: $(wc -l < "$M/b"), $(cmp -s "$M/a" "$M/b" && echo "all the same, with offset, time, key and header" || echo DIFFERENT)"; }
   compare 23000
   set_() { at kafka-topics "$1" --describe --topic 'orders|customers' | grep -oE 'Topic: \S+|PartitionCount: [0-9]+|(retention.ms|cleanup.policy)=\w+' | xargs; }; echo "settings: $([ "$(set_ $O)" = "$(set_ $S)" ] && echo the same || echo DIFFERENT)"
   echo "new topics in the old Kafka: $(comm -13 <(echo "$before") <(at kafka-topics $O --list) | xargs | sed 's/^$/none/')"
-  grep -c "Could not alter" "$M/copy" | sed 's/^/settings refused later: /'; end $C
-  # And back: writers come here now, and the old Kafka gets what they write, by the same file with the addresses swapped.
-  sed "s/kafka-1:9092/$S/; s/velocior:9092/$O/; s/^# old/old/" "$here/move.properties" > "$M/back"; T=300 tool connect-mirror-maker "$M/back" --clusters new > "$M/copy2" 2>&1 & C=$!
-  until grep -q "previously uncommitted partitions" "$M/copy2" || [ $SECONDS -gt 240 ]; do sleep .5; done; sleep 3
+  grep -c "Could not alter" "$M/copy" | sed 's/^/settings refused later: /'
+  # A group that was read with the old address goes on here. The tool rounds its position down, so it can start a little earlier and never later.
+  group() { at kafka-consumer-groups "$1" --describe --group billing 2>/dev/null | awk '$2 == "orders" {n += $4} END {print n + 0}'; }
+  until [ "$(group $S)" -ge 1 ] || [ $SECONDS -gt 250 ]; do sleep 1; done; sleep 12; echo "group billing: $(group $O) records read in Kafka, goes on here after $(group $S)"
+  # The way back. The producers stand still while the copy changes its direction.
+  stop=$(now); end $C; sed "s/kafka-1:9092/$O/; s/velocior:9092/$S/" "$here/return.properties" > "$M/back"; T=300 tool connect-mirror-maker "$M/back" --clusters kafka > "$M/copy2" 2>&1 & C=$!
+  until grep -q "previously uncommitted partitions" "$M/copy2" || [ $SECONDS -gt 240 ]; do sleep .2; done; sleep 3; echo "producers stood still for $((($(now) - stop) / 1000000000)) s"
   seq 20001 21000 | awk '{print "source:shop\tk" $1 % 500 "\torder " $1}' | at kafka-console-producer $S --topic orders --property parse.key=true --property parse.headers=true > /dev/null 2>&1; want=$(ends $S)
-  until [ "$(ends $O)" = "$want" ]; do sleep 1; [ $SECONDS -gt 290 ] && { echo "not copied back"; break; }; done; compare 24000; end $C; kill $K ;;
+  until [ "$(ends $O)" = "$want" ]; do sleep 1; [ $SECONDS -gt 290 ] && { echo "not copied back"; break; }; done; compare 24000
+  at kafka-console-consumer $S --topic orders --group billing --timeout-ms 8000 > /dev/null 2>&1 & B=$!; wait $B
+  until [ "$(group $O)" -gt 12000 ] || [ $SECONDS -gt 270 ]; do sleep 1; done; sleep 12; echo "group billing: $(group $S) records read here, goes on in Kafka after $(group $O)"; end $C; kill $K ;;
 labels)
   # A label of your own on a topic. It is still there after the server was killed.
   start; topic l 1; tool kafka-configs --bootstrap-server $S --topic l --alter --add-config label.owner=billing 2>&1 | grep -E '^(Completed|Caused)'
