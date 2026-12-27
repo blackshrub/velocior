@@ -53,13 +53,15 @@ impl Group {
 /// Kafka's own checks. What is missing in a request is something that the member has to say in this state.
 fn check(r: &ConsumerGroupHeartbeatRequest<'_>, version: i16) -> Result<(), Error> {
     let (joins, empty) = (r.member_epoch == 0, |s: Option<&str>| s.is_some_and(str::is_empty));
+    // Some clients send an empty pattern beside their names, and that means none.
+    let pattern = r.subscribed_topic_regex.is_some_and(|p| !p.is_empty());
     let nameless = r.group_id.is_empty() || empty(r.instance_id) || empty(r.rack_id);
     // In the first version the server gave out the ids.
     let unknown = r.member_id.is_empty() && !(joins && version == 0);
     let silent = r.rebalance_timeout_ms < 0 || r.subscribed_topic_names.is_none();
     let bad_join = joins && (silent || r.topic_partitions.as_ref().is_none_or(|t| !t.is_empty()));
     let bad_leave = r.member_epoch < AWAY || r.member_epoch == AWAY && r.instance_id.is_none();
-    if nameless || unknown || bad_join || bad_leave || r.subscribed_topic_regex.is_some() {
+    if nameless || unknown || bad_join || bad_leave || pattern {
         Err(Error::InvalidRequest)
     } else if r.server_assignor.is_some_and(|a| a != UNIFORM) {
         Err(Error::UnsupportedAssignor)
