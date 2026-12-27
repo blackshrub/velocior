@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 use velocior::{
-    core::{Now, Settings},
+    core::{Now, Settings, configs::TOPIC},
     server::{files, open},
 };
 
@@ -55,4 +55,18 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
     let (address, data) = (taken.local_addr().unwrap().to_string(), folder("taken"));
     assert_eq!(server(&["--listen", &address, "--data", data.to_str().unwrap()]).wait().unwrap().code(), Some(1));
     assert_eq!(server(&["--no-such-option"]).wait().unwrap().code(), Some(2));
+}
+
+/// Whoever adds an option or a setting of a topic also says what it does, in a row of its own or together with others.
+#[test]
+fn every_option_and_every_topic_setting_is_documented() {
+    let text = fs::read_to_string("docs/CONFIGURATION.md").unwrap();
+    let first_cells = text.lines().filter_map(|l| l.strip_prefix("| `")?.split(" | ").next());
+    let documented: Vec<&str> = first_cells.flat_map(|cell| cell.split([' ', ',', '`'])).collect();
+    let help = Command::new(env!("CARGO_BIN_EXE_velocior")).arg("--help").output().unwrap().stdout;
+    let help = String::from_utf8(help).unwrap();
+    let options = help.split([' ', ',', '\n']).filter(|word| word.starts_with("--"));
+    let missing: Vec<&str> =
+        options.chain(TOPIC.iter().map(|k| k.name)).filter(|name| !documented.contains(name)).collect();
+    assert!(missing.is_empty(), "docs/CONFIGURATION.md has no row for {missing:?}");
 }

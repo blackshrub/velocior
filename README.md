@@ -293,6 +293,7 @@ planned. Logs are stored for years, so the encryption also has to remain secure 
 
 ## Documentation
 
+- [Configuration](docs/CONFIGURATION.md)
 - [Design](docs/DESIGN.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Benchmarks and tests](bench)
