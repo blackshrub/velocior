@@ -51,6 +51,9 @@ errors! {
     GroupSubscribedToTopic = 86, "Consumers in this group still read from the topic.";
     InvalidRecord = 87, "The record batch is not valid.";
     UnknownTopicId = 100, "This topic id does not exist.";
+    FencedMemberEpoch = 110, "The group knows this member with another epoch. It has to give up its partitions and join again.";
+    UnreleasedInstanceId = 111, "Another member still uses this group instance id.";
+    StaleMemberEpoch = 113, "The member has a new epoch, which it learns with its next heartbeat.";
 }
 
 impl Error {

@@ -8,6 +8,8 @@ mod data;
 pub mod directory;
 mod groups;
 pub mod look;
+#[allow(dead_code, reason = "the server does not answer the new heartbeat yet")]
+mod members;
 mod producers;
 mod topics;
 
