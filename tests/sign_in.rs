@@ -6,6 +6,7 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -250,6 +251,24 @@ fn right_password() {
     assert_eq!(secret.len(), 32);
     #[cfg(unix)]
     assert_eq!(std::os::unix::fs::PermissionsExt::mode(&secret.permissions()) & 0o777, 0o600);
+}
+
+/// What `velocior user` prints goes into the file of users as it is.
+#[test]
+fn a_user_made_by_the_command() {
+    let line = |mechanism: Mechanism| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_velocior"));
+        command.args(["user", "carl", "--mechanism", mechanism.name()]);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all("Essig & Öl\n".as_bytes()).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let (server, _) = start(options("command", Some(Mechanism::ALL.map(line).concat()))).unwrap();
+    for mechanism in Mechanism::ALL {
+        let mut c = Client::new(server);
+        let (last, welcome) = c.begin(mechanism, "carl", "Essig & Öl");
+        assert_eq!(c.say(&last), Some((0, welcome)));
+    }
 }
 
 #[test]

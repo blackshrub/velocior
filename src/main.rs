@@ -1,4 +1,5 @@
 use std::{
+    io::{self, IsTerminal},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::exit,
@@ -8,6 +9,10 @@ use std::{
 use velocior::{
     core::Settings,
     follow,
+    front::{
+        scram::{Mechanism, is_name},
+        users::new_line,
+    },
     memory::Memory,
     server::{self, Tls},
 };
@@ -18,6 +23,8 @@ static MEMORY: Memory = Memory;
 const HELP: &str = "An event streaming server that speaks the Kafka protocol.
 
 Usage: velocior [options]
+       velocior user NAME [--mechanism SCRAM-SHA-256|SCRAM-SHA-512]
+                        asks for a password and prints the line that NAME needs in the file of users
 
   --listen ADDRESS      where to listen ([::]:9092, every address of the machine)
   --advertise ADDRESS   the address clients are told to use (the one they connected to)
@@ -59,7 +66,10 @@ fn main() {
     let (mut tls, mut cert, mut key, mut client_ca) = (None, None, None, None);
     let address =
         |value: &str| value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")));
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|a| a == "user").is_some() {
+        return user(args);
+    }
     while let Some(name) = args.next() {
         if name == "--help" || name == "-h" {
             return println!("{HELP}");
@@ -210,6 +220,64 @@ fn disk(folder: &Path) -> Option<u64> {
     // SAFETY: the call gets a valid path and only writes into `s`.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0).then_some(s.f_blocks as u64 * s.f_frsize as u64)
+}
+
+const NOT_HERE: &str = "only a name and --mechanism are accepted here. Everybody on this machine can read the arguments of a program, \
+so a password is typed when asked for, or comes from standard input";
+
+/// The server never needs the password, only the line that is made from it.
+fn user(mut args: impl Iterator<Item = String>) {
+    let (mut name, mut mechanism) = (None, Mechanism::Sha256);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return println!("{HELP}"),
+            "--mechanism" => {
+                let named = args.next().and_then(|m| Mechanism::named(&m));
+                mechanism = named.unwrap_or_else(|| stop("--mechanism has to be SCRAM-SHA-256 or SCRAM-SHA-512"));
+            }
+            _ if name.is_none() && !arg.starts_with('-') => name = Some(arg),
+            // This may be the password, so it is not repeated.
+            _ => stop(NOT_HERE),
+        }
+    }
+    let name = name.unwrap_or_else(|| stop("it needs a name: velocior user NAME"));
+    if !is_name(&name) {
+        stop("a name cannot be empty, begin with # or hold control characters")
+    }
+    let password = password().unwrap_or_else(|e| stop(&format!("the password cannot be used: {e}")));
+    if password.is_empty() {
+        stop("the password is empty")
+    }
+    println!("{}", new_line(&name, mechanism, &password));
+}
+
+/// Typed twice, because it is not shown and nobody would see a slip. Without a terminal it is one line from standard input.
+fn password() -> io::Result<String> {
+    let line = || {
+        let mut text = String::new();
+        io::stdin().read_line(&mut text)?;
+        Ok::<_, io::Error>(text.lines().next().unwrap_or("").to_string())
+    };
+    if !io::stdin().is_terminal() {
+        return line();
+    }
+    let done = |result| if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    // SAFETY: the settings of a terminal are plain numbers, for which 0 is fine.
+    let mut shown: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: the system fills them in, and keeps no pointer to them.
+    done(unsafe { libc::tcgetattr(0, &mut shown) })?;
+    let mut hidden = shown;
+    hidden.c_lflag = hidden.c_lflag & !libc::ECHO | libc::ECHONL;
+    // SAFETY: the system only reads them, here and below.
+    done(unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &hidden) })?;
+    eprint!("Password: ");
+    let first = line();
+    eprint!("Once more: ");
+    let second = line();
+    // SAFETY: as above.
+    done(unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &shown) })?;
+    let (first, second) = (first?, second?);
+    if first == second { Ok(first) } else { Err(io::Error::other("the two are not the same")) }
 }
 
 /// The options are wrong. No restart can help.
