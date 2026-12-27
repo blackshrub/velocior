@@ -19,6 +19,7 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         14 => p.ask::<SyncGroupRequest>(),
         15 => p.ask::<DescribeGroupsRequest>(),
         16 => p.ask::<ListGroupsRequest>(),
+        17 => p.ask::<SaslHandshakeRequest>(),
         18 => p.ask::<ApiVersionsRequest>(),
         19 => p.ask::<CreateTopicsRequest>(),
         20 => p.ask::<DeleteTopicsRequest>(),
@@ -26,6 +27,7 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         22 => p.ask::<InitProducerIdRequest>(),
         32 => p.ask::<DescribeConfigsRequest>(),
         33 => p.ask::<AlterConfigsRequest>(),
+        36 => p.ask::<SaslAuthenticateRequest>(),
         37 => p.ask::<CreatePartitionsRequest>(),
         42 => p.ask::<DeleteGroupsRequest>(),
         44 => p.ask::<IncrementalAlterConfigsRequest>(),
@@ -54,6 +56,7 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         14 => check::<SyncGroupResponse>(bytes, version),
         15 => check::<DescribeGroupsResponse>(bytes, version),
         16 => check::<ListGroupsResponse>(bytes, version),
+        17 => check::<SaslHandshakeResponse>(bytes, version),
         18 => check::<ApiVersionsResponse>(bytes, version),
         19 => check::<CreateTopicsResponse>(bytes, version),
         20 => check::<DeleteTopicsResponse>(bytes, version),
@@ -61,6 +64,7 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         22 => check::<InitProducerIdResponse>(bytes, version),
         32 => check::<DescribeConfigsResponse>(bytes, version),
         33 => check::<AlterConfigsResponse>(bytes, version),
+        36 => check::<SaslAuthenticateResponse>(bytes, version),
         37 => check::<CreatePartitionsResponse>(bytes, version),
         42 => check::<DeleteGroupsResponse>(bytes, version),
         44 => check::<IncrementalAlterConfigsResponse>(bytes, version),
@@ -368,6 +372,12 @@ impl<'a> Any<'a> for list_groups_request::ListGroupsRequest<'a> {
     }
 }
 
+impl<'a> Any<'a> for sasl_handshake_request::SaslHandshakeRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { mechanism: p.str("SaslHandshakeRequest", "mechanism") }
+    }
+}
+
 impl<'a> Any<'a> for api_versions_request::ApiVersionsRequest<'a> {
     fn any(p: &mut Pool<'a>) -> Self {
         Self {
@@ -494,6 +504,12 @@ impl<'a> Any<'a> for alter_configs_request::AlterConfigsResource<'a> {
 impl<'a> Any<'a> for alter_configs_request::AlterableConfig<'a> {
     fn any(p: &mut Pool<'a>) -> Self {
         Self { name: p.str("AlterableConfig", "name"), value: p.maybe(|p| p.str("AlterableConfig", "value")) }
+    }
+}
+
+impl<'a> Any<'a> for sasl_authenticate_request::SaslAuthenticateRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { auth_bytes: p.bytes() }
     }
 }
 

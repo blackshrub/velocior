@@ -32,6 +32,8 @@ errors! {
     InvalidSessionTimeout = 26, "The session timeout is outside the allowed range.";
     RebalanceInProgress = 27, "The group is rebalancing, so the member has to join again.";
     InvalidTimestamp = 32, "The time of the record is outside the range the topic accepts.";
+    UnsupportedSaslMechanism = 33, "The server does not offer this way to sign in.";
+    IllegalSaslState = 34, "The request does not fit into the sign-in at this point.";
     UnsupportedVersion = 35, "The server does not support this version of the request.";
     TopicAlreadyExists = 36, "A topic with this name already exists.";
     InvalidPartitions = 37, "The number of partitions is not allowed.";
@@ -43,6 +45,7 @@ errors! {
     OutOfOrderSequence = 45, "The producer skipped a sequence number.";
     InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
     KafkaStorageError = 56, "The disk has no space for more records at the moment.";
+    SaslAuthenticationFailed = 58, "The sign-in failed. Check the user name, the password and the mechanism.";
     NonEmptyGroup = 68, "The group still has members.";
     GroupIdNotFound = 69, "This group does not exist.";
     UnknownLeaderEpoch = 75, "The leader epoch is newer than the one the server knows.";

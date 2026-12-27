@@ -17,6 +17,7 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (14, "SyncGroup", 0, 5, 4),
     (15, "DescribeGroups", 0, 6, 5),
     (16, "ListGroups", 0, 5, 3),
+    (17, "SaslHandshake", 0, 1, 32767),
     (18, "ApiVersions", 0, 5, 3),
     (19, "CreateTopics", 2, 7, 5),
     (20, "DeleteTopics", 1, 6, 4),
@@ -24,6 +25,7 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (22, "InitProducerId", 0, 5, 2),
     (32, "DescribeConfigs", 1, 4, 4),
     (33, "AlterConfigs", 0, 2, 2),
+    (36, "SaslAuthenticate", 0, 2, 2),
     (37, "CreatePartitions", 0, 3, 2),
     (42, "DeleteGroups", 0, 3, 2),
     (44, "IncrementalAlterConfigs", 0, 1, 1),
@@ -93,6 +95,10 @@ macro_rules! every_message {
             OffsetFetchResponse,
             ProduceRequest,
             ProduceResponse,
+            SaslAuthenticateRequest,
+            SaslAuthenticateResponse,
+            SaslHandshakeRequest,
+            SaslHandshakeResponse,
             SyncGroupRequest,
             SyncGroupResponse
         );
@@ -8260,6 +8266,218 @@ pub mod produce_response {
         const KEY: i16 = 0;
         const VERSIONS: (i16, i16) = (3, 13);
         const FLEXIBLE: i16 = 9;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use sasl_authenticate_request::SaslAuthenticateRequest;
+pub mod sasl_authenticate_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SaslAuthenticateRequest<'a> {
+        /// The SASL authentication bytes from the client, as defined by the SASL mechanism.
+        pub auth_bytes: &'a [u8],
+    }
+    impl Default for SaslAuthenticateRequest<'_> {
+        fn default() -> Self {
+            Self { auth_bytes: &[] }
+        }
+    }
+    impl<'a> SaslAuthenticateRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.auth_bytes = r.bytes(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.bytes(self.auth_bytes, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for SaslAuthenticateRequest<'a> {
+        const KEY: i16 = 36;
+        const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use sasl_authenticate_response::SaslAuthenticateResponse;
+pub mod sasl_authenticate_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SaslAuthenticateResponse<'a> {
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// The error message, or null if there was no error.
+        pub error_message: Option<&'a str>,
+        /// The SASL authentication bytes from the server, as defined by the SASL mechanism.
+        pub auth_bytes: &'a [u8],
+        /// Number of milliseconds after which only re-authentication over the existing connection to create a new session can occur.
+        pub session_lifetime_ms: i64,
+    }
+    impl Default for SaslAuthenticateResponse<'_> {
+        fn default() -> Self {
+            Self { error_code: 0, error_message: Some(""), auth_bytes: &[], session_lifetime_ms: 0 }
+        }
+    }
+    impl<'a> SaslAuthenticateResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.auth_bytes = r.bytes(compact)?;
+            if v >= 1 {
+                s.session_lifetime_ms = r.i64()?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.bytes(self.auth_bytes, compact);
+            if v >= 1 {
+                w.i64(self.session_lifetime_ms);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for SaslAuthenticateResponse<'a> {
+        const KEY: i16 = 36;
+        const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use sasl_handshake_request::SaslHandshakeRequest;
+pub mod sasl_handshake_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SaslHandshakeRequest<'a> {
+        /// The SASL mechanism chosen by the client.
+        pub mechanism: &'a str,
+    }
+    impl Default for SaslHandshakeRequest<'_> {
+        fn default() -> Self {
+            Self { mechanism: "" }
+        }
+    }
+    impl<'a> SaslHandshakeRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = false;
+            let _ = v;
+            let mut s = Self::default();
+            s.mechanism = r.str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = false;
+            let _ = v;
+            w.str(self.mechanism, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for SaslHandshakeRequest<'a> {
+        const KEY: i16 = 17;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 32767;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use sasl_handshake_response::SaslHandshakeResponse;
+pub mod sasl_handshake_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SaslHandshakeResponse<'a> {
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// The mechanisms enabled in the server.
+        pub mechanisms: Vec<&'a str>,
+    }
+    impl Default for SaslHandshakeResponse<'_> {
+        fn default() -> Self {
+            Self { error_code: 0, mechanisms: Vec::new() }
+        }
+    }
+    impl<'a> SaslHandshakeResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = false;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.mechanisms = r.list(compact, |r| Ok(r.str(compact)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = false;
+            let _ = v;
+            w.i16(self.error_code);
+            w.list(Some(&self.mechanisms[..]), compact, |w, x| w.str(*x, compact));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for SaslHandshakeResponse<'a> {
+        const KEY: i16 = 17;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 32767;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)
