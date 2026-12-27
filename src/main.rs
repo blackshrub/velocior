@@ -86,9 +86,10 @@ fn main() {
             }
             "--metrics" => {
                 let address: SocketAddr =
-                    value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 127.0.0.1:9644")));
-                let listener = TcpListener::bind(address);
-                options.metrics = Some(listener.unwrap_or_else(|e| stop(&format!("cannot listen on {value}: {e}"))));
+                    value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 127.0.0.1:9308")));
+                let listener = TcpListener::bind(address)
+                    .unwrap_or_else(|e| fail(&format!("cannot listen on {value} for --metrics: {e}")));
+                options.metrics = Some(listener);
             }
             _ => stop(&format!("there is no option {name}, see --help")),
         }

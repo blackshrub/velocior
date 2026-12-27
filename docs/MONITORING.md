@@ -32,9 +32,9 @@ to. Prometheus reads its settings again after the signal `SIGHUP`.
 | Question | Metric or expression | Act when | First step |
 | --- | --- | --- | --- |
 | Does the server answer? | `up{job="velocior"}` | It is 0 for 1 minute. | Read the last lines the server printed. |
-| Can producers store records? | `velocior_disk_full` | It is 1. | Make the disk larger, or lower the retention of the largest topics. |
-| Will the disk last a day? | `predict_linear(velocior_disk_free_bytes[6h], 24 * 3600)` | It is below 0. | The same as for a full disk. |
-| Which topics receive the most? | `topk(5, sum by (topic) (rate(velocior_partition_bytes_in_total[1h])))` | The disk fills up. | Lower their retention. |
+| Can producers store records? | `velocior_disk_full` | It is 1. | Make space on the disk first, then lower the retention of the largest topics. See [Troubleshooting](TROUBLESHOOTING.md#the-disk-is-full). |
+| Will the disk last a day? | `predict_linear(velocior_disk_free_bytes[6h], 24 * 3600)` | It is below 0. | Make the disk larger, or lower the retention of the largest topics. |
+| Which topics receive the most? | `topk(5, sum by (topic) (rate(velocior_partition_bytes_in_total[1h])))` | The disk fills up. | Lower their retention before the disk is full. |
 | Do consumers keep up? | `kafka_consumergroup_lag_sum` | It rises for 15 minutes. | Start more members, up to one for each partition. |
 | Does every group have members? | `kafka_consumergroup_members` | It is 0 for a group in use. | Start the programs of this group. |
 | Do records arrive? | `rate(velocior_records_in_total[5m])` | It is 0 while producers run. | Read the errors that the producers report. |
@@ -90,8 +90,8 @@ server runs. In Prometheus, `rate()` turns them into values per second.
 | Rule | Fires when | First step |
 | --- | --- | --- |
 | `VelociorDown` | Prometheus has had no metrics for 1 minute. | Read the last lines the server printed. If `/live` answers, it is still reading its log. |
-| `VelociorDiskFull` | The disk has been full for 1 minute. | Make the disk larger, or lower the retention of the largest topics. |
-| `VelociorDiskFullWithinADay` | For 30 minutes, under 30% of the space for the log has been free, and will be used up within a day. | As for a full disk. |
+| `VelociorDiskFull` | The disk has been full for 1 minute. | Make space on the disk first, then lower the retention of the largest topics. See [Troubleshooting](TROUBLESHOOTING.md#the-disk-is-full). |
+| `VelociorDiskFullWithinADay` | For 30 minutes, under 30% of the space for the log has been free, and will be used up within a day. | Make the disk larger, or lower the retention of the largest topics. |
 | `VelociorRestarts` | The server has started more than twice within an hour. | Read what it printed before each start. Check whether memory ran out. |
 | `ConsumerGroupStopped` | Records wait, but the group has committed nothing for 20 minutes. | If it has no members, start them. Otherwise read their errors. |
 | `ConsumerGroupFallsBehind` | Over 1,000 records wait, and their number has risen for 15 minutes. | Start more members, up to one for each partition. |

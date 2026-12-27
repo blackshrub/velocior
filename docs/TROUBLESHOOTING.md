@@ -12,7 +12,7 @@ output, all others to standard error.
 | --- | --- | --- |
 | 0 | The server ended after SIGTERM or SIGINT. `--help` and `--version` also end with 0. | Nothing. |
 | 1 | The server could not start, stopped after a disk error, or did not finish `--follow`. | Read the last lines it printed. |
-| 2 | An option is wrong, or the address of `--metrics` cannot be used. | Correct it. The systemd service waits for `systemctl restart velocior`. |
+| 2 | An option is wrong. | Correct it. The systemd service waits for `systemctl restart velocior`. |
 
 ## Messages at the start
 
@@ -23,13 +23,14 @@ output, all others to standard error.
 | `velocior: NAME needs a value` | Nothing follows the last option. | Add its value. |
 | `velocior: NAME does not accept VALUE` | The option exists, but this value is not allowed. | Choose a value from [Configuration](CONFIGURATION.md). |
 | `velocior: VALUE is not an address like 0.0.0.0:9092` | `--listen` needs an IP address and a port. | Replace a host name with its IP address. |
-| `velocior: VALUE is not an address like 127.0.0.1:9644` | `--metrics` needs an IP address and a port. | Replace a host name with its IP address. |
+| `velocior: VALUE is not an address like 127.0.0.1:9308` | `--metrics` needs an IP address and a port. | Replace a host name with its IP address. |
 | `velocior: VALUE is not a number` | `--threads` needs a whole number. | Correct the value. |
-| `velocior: cannot listen on ADDRESS: REASON` | The address of `--listen` (exit code 1) or `--metrics` (exit code 2) cannot be used. | If the port is in use, find the program with `ss -ltnp`, or choose another port. |
+| `velocior: cannot listen on ADDRESS for --listen: REASON`, or `for --metrics` | The address of this option cannot be used. The exit code is 1, and the systemd service tries again every second. | If the port is in use, find the program with `ss -ltnp`, or choose another port. |
 | `velocior: cannot use the folder FOLDER: REASON` | The folder of `--data` cannot be created, or its file `lock` cannot be opened. | Correct what REASON names. The user that runs the server needs write access. |
-| `velocior: another server uses FOLDER` | The file `lock` in the folder cannot be locked. Another server runs with this data, or the file system has no file locks. | Stop the other server, or choose another folder with `--data`. |
-| `velocior: the data comes from a newer version of this program, or is damaged` | The stored state cannot be read. | After a return to an older version, start the newer one again. Otherwise see [Damaged data](#damaged-data). |
-| ``velocior: the file `flushed` is damaged`` | This file in the data folder does not match its checksum. | See [Damaged data](#damaged-data). |
+| `velocior: another server uses FOLDER` | Another server runs with this data. | Stop the other server, or choose another folder with `--data`. |
+| `velocior: cannot lock FOLDER: REASON` | The file `lock` in the folder cannot be locked, for example because the file system has no file locks. | Correct what REASON names, or choose a folder on another file system with `--data`. |
+| `velocior: cannot read the data in FOLDER: a newer version wrote it, or it is damaged. Start the newest version of velocior` | The stored state cannot be read. | If the newest version prints the same message, see [Damaged data](#damaged-data). |
+| `velocior: the file FOLDER/flushed is damaged` | This file in the data folder does not match its checksum. | See [Damaged data](#damaged-data). |
 | `velocior: segment NUMBER is damaged: REASON` | A file with stored records is too short, or does not match its checksum. | See [Damaged data](#damaged-data). |
 | `velocior: REASON` | The system reported an error while the server read its data or started its threads. The message does not name the file. | Check the access rights of all files in the data folder, then the system log. |
 
@@ -57,7 +58,7 @@ SOURCE is the address after `--follow`. An error with a number is an error code 
 
 | Message | Meaning | What to do |
 | --- | --- | --- |
-| `Following SOURCE: all its topics are copied. Writing to them here has to wait until --follow is gone` | The copy begins. Producers cannot write to these topics here while the server runs with `--follow`. | Wait for the line with `caught up`. |
+| `Following SOURCE: copying all its topics. Until --follow is gone, clients can only read here` | The copy begins. Producers cannot write to these topics here while the server runs with `--follow`. | Wait for the line with `caught up`. |
 | `Following SOURCE: caught up with N topics, N records copied. New ones follow as they come` | The records of the source are here, and new ones are copied at once. `, N partitions are left out` can stand after `copied`. | If partitions are left out, look for their lines with `is not copied any further`. |
 | `Following SOURCE: REASON. It tries again until it works` | The source does not answer, or answers with an error. The line appears at most once a minute. | Check the address, the network and the source. Records need Kafka 2.3 or later there, positions of groups 2.5. |
 | `Following SOURCE: topic TOPIC waits: its settings cannot be read (error N)` | The topic is not copied until the source gives its settings. | Allow access to the settings of the topic at the source. |
