@@ -50,9 +50,10 @@ fn all(directory: &Directory) -> Vec<Sought> {
 impl Front {
     pub(super) fn about(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
         let (settings, directory, peer) = (self.settings.clone(), self.directory.clone(), peer.clone());
-        let heavy = request.work() > HEAVY * self.piece;
+        let (heavy, now) = (request.work() > HEAVY * self.piece, self.now.wall);
         self.write(from, heavy, move || match request.body() {
             Body::DescribeCluster(_) => answer(&request, &describe_cluster(&settings, &peer)),
+            Body::DescribeQuorum(r) => answer(&request, &describe_quorum(&settings, &peer, directory.safe(), now, r)),
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &peer, r)),
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, &request, r),
             _ => answer(&request, &api_versions(0)),
@@ -144,6 +145,58 @@ fn describe_cluster<'a>(settings: &'a Settings, peer: &'a Peer) -> DescribeClust
         cluster_id: &settings.cluster,
         controller_id: settings.node,
         brokers: vec![DescribeClusterBroker { broker_id: settings.node, host, port, ..Default::default() }],
+        ..Default::default()
+    }
+}
+
+/// Where Kafka keeps what its controllers have decided. Nobody can read it here: that is a part of the journal.
+const DECISIONS: &str = "__cluster_metadata";
+
+/// Who decides about topics and settings: this server, which needs no other vote. `safe` changes are on disk.
+///
+/// The count is the one of this run: it begins again at a restart, until the position that storage format 2 gives every entry replaces it.
+fn describe_quorum<'a>(
+    settings: &'a Settings,
+    peer: &'a Peer,
+    safe: u64,
+    now: i64,
+    r: &DescribeQuorumRequest<'a>,
+) -> DescribeQuorumResponse<'a> {
+    use describe_quorum_response::*;
+    let (node, (host, port), end) = (settings.node, address(settings, peer), safe as i64);
+    let its_only = |t: &describe_quorum_request::TopicData| {
+        t.topic_name == DECISIONS && t.partitions.len() == 1 && t.partitions[0].partition_index == 0
+    };
+    // Kafka refuses all when anything else is named, also beside the right one.
+    let right = r.topics.len() == 1 && its_only(&r.topics[0]);
+    let voter = ReplicaState {
+        replica_id: node,
+        log_end_offset: end,
+        last_fetch_timestamp: now,
+        last_caught_up_timestamp: now,
+        ..Default::default()
+    };
+    let one = |p: &describe_quorum_request::PartitionData| match right {
+        true => PartitionData {
+            leader_id: node,
+            high_watermark: end,
+            current_voters: vec![voter.clone()],
+            ..Default::default()
+        },
+        false => PartitionData {
+            partition_index: p.partition_index,
+            error_code: Error::UnknownTopicOrPartition.code(),
+            ..Default::default()
+        },
+    };
+    let all = |t: &describe_quorum_request::TopicData<'a>| TopicData {
+        topic_name: t.topic_name,
+        partitions: t.partitions.iter().map(one).collect(),
+    };
+    let controller = || Listener { name: "CONTROLLER", host, port: port as u16 };
+    DescribeQuorumResponse {
+        topics: r.topics.iter().map(all).collect(),
+        nodes: right.then(|| Node { node_id: node, listeners: vec![controller()] }).into_iter().collect(),
         ..Default::default()
     }
 }

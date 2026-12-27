@@ -738,6 +738,7 @@ impl Core {
             | Body::ApiVersions(_)
             | Body::FindCoordinator(_)
             | Body::DescribeCluster(_)
+            | Body::DescribeQuorum(_)
             | Body::DescribeConfigs(_) => unreachable!("the front takes care of these"),
         }
     }
@@ -926,6 +927,7 @@ impl Core {
         }
         // Before anybody hears that a topic exists, everybody can know it.
         self.topics.publish(self.log.durable, &self.directory);
+        self.directory.set_safe(self.log.durable);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {
             out.replies.push(Reply { to, answer: Answer::Stored(Ok(stored)) });
