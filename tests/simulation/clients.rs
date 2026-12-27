@@ -4,12 +4,15 @@
 //! confirmed. If not, those hold that were known before the last flush began, and what is left is an earlier state without holes.
 use crate::world::{HONEST, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use velocior::protocol::{
-    batch::{self, Batch},
-    error::Error,
-    messages::*,
-    request::hear,
-    wire::{Message, Records, Uuid},
+use velocior::{
+    journal::BATCH,
+    protocol::{
+        batch::{self, Batch},
+        error::Error,
+        messages::*,
+        request::hear,
+        wire::{Message, Records, Uuid},
+    },
 };
 
 /// Milliseconds: a client does not send a batch again that is older. The server forgets a producer after a day.
@@ -104,6 +107,12 @@ enum Asked {
     Id(usize),
 }
 
+/// The number of a batch that these clients made: it is at the start of the first value, see `Clients::batch`.
+fn made(bytes: &[u8]) -> Option<u64> {
+    let value = batch::records(bytes).next()?.value?;
+    Some(u64::from_le_bytes(value.get(..8)?.try_into().unwrap()))
+}
+
 pub struct Clients {
     pub topics: BTreeMap<Uuid, Topic>,
     wanted: Vec<Wanted>,
@@ -112,6 +121,8 @@ pub struct Clients {
     again: Vec<(u64, i64, Uuid, i32, u64)>,
     asked: BTreeMap<u64, (i16, Asked)>,
     batches: u64,
+    /// For each batch the number of the first request with it. Once it is confirmed, the last request at that time, and its offset.
+    order: BTreeMap<u64, (u64, Option<(u64, i64)>)>,
     names: u64,
     ids: BTreeSet<i64>,
     facts: u64,
@@ -160,6 +171,7 @@ impl Clients {
             again: Vec::new(),
             asked: BTreeMap::new(),
             batches: 0,
+            order: BTreeMap::new(),
             names: 0,
             ids: BTreeSet::new(),
             facts: 0,
@@ -373,6 +385,7 @@ impl Clients {
             ..Default::default()
         };
         let number = w.send(&r, 13);
+        self.order.extend(data.iter().map(|d| (d.1.0, (number, None))));
         if acks != 0 {
             let parts = data.iter().map(|d| (*d.0, d.1.0)).collect();
             self.asked.insert(number, (13, Asked::Produce(id, parts)));
@@ -435,6 +448,7 @@ impl Clients {
         trace!("batch {batch} goes to {:?} {}, producer {id}, {:?}", p.topic, p.part, Batch::read(&f.bytes).unwrap());
         let number = w.send_on(line, &r, 13);
         self.again.push((number, f.time, p.topic, p.part, batch));
+        self.order.entry(batch).or_insert((number, None));
         self.producers[i].flights[flight].request = Some(number);
         self.asked.insert(number, (13, Asked::Again(i, batch)));
     }
@@ -618,7 +632,7 @@ impl Clients {
                         continue;
                     }
                     assert_eq!(a.error_code, 0, "a batch was refused: {a:?}");
-                    self.learn(id, part, a.base_offset, batch);
+                    self.confirmed(w, id, part, a.base_offset, batch);
                 }
             }
             Asked::Again(i, batch) => {
@@ -629,7 +643,7 @@ impl Clients {
                 if a.error_code == 0 {
                     let at = self.producers[i].flights.iter().position(|f| f.batch == batch).unwrap();
                     assert_eq!(self.producers[i].flights.remove(at).unwrap().request, Some(number));
-                    self.learn(id, part, a.base_offset, batch);
+                    self.confirmed(w, id, part, a.base_offset, batch);
                     return;
                 }
                 let at = self.producers[i].flights.iter().position(|f| f.batch == batch).unwrap();
@@ -743,6 +757,12 @@ impl Clients {
     }
 
     /// A batch lies here, says the server. That must never change.
+    /// The server has said where a batch is. Every request from now on is sent after that.
+    fn confirmed(&mut self, w: &World, id: Uuid, part: i32, base: i64, batch: u64) {
+        self.order.get_mut(&batch).unwrap().1.get_or_insert((w.last(), base));
+        self.learn(id, part, base, batch);
+    }
+
     fn learn(&mut self, id: Uuid, part: i32, base: i64, batch: u64) {
         let fact = self.fact();
         trace!("fact {fact}: batch {batch} is at {base} in {id:?} {part}");
@@ -881,7 +901,32 @@ impl Clients {
     }
 
     /// Reads everything there is, and compares it with everything that was promised. Stops if the server ends again.
+    /// If a batch was confirmed before another one was sent, it has the smaller moment, whatever partitions they are in. The numbers of the requests
+    /// are the clock.
+    pub fn check_order(&self, w: &World) {
+        let (mut heard, mut sent) = (Vec::new(), Vec::new());
+        for (e, bytes) in w.left.iter().filter(|c| c.0.kind == BATCH) {
+            let Some(order) = made(bytes).and_then(|n| self.order.get(&n)) else { continue };
+            sent.push((order.0, e.moment));
+            heard.extend(order.1.filter(|h| h.1 == e.base).map(|h| (h.0, e.moment)));
+        }
+        heard.sort_unstable();
+        sent.sort_unstable();
+        trace!("{} batches in the journal, {} of them confirmed", sent.len(), heard.len());
+        let (mut heard, mut latest) = (heard.into_iter().peekable(), None);
+        for (at, moment) in sent {
+            while let Some(h) = heard.next_if(|h| h.0 < at) {
+                latest = latest.max(Some(h.1));
+            }
+            assert!(
+                latest < Some(moment),
+                "the batch at moment {moment} was sent after the one at {latest:?} was confirmed"
+            );
+        }
+    }
+
     pub fn check(&mut self, w: &mut World) {
+        self.check_order(w);
         let number = w.send(&MetadataRequest { topics: None, ..Default::default() }, 13);
         let Some(bytes) = self.wait(w, number) else { return };
         let r: MetadataResponse = read(&bytes, 13);

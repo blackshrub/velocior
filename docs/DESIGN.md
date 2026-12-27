@@ -95,6 +95,10 @@ flush per partition, so durability becomes expensive exactly when there are many
 Here every partition writes to the same log, which the source code calls the journal. Whatever arrived while the last write was on its way goes out in the next one, for all
 partitions together. The batch grows with the load by itself, so there is nothing to tune.
 
+Every entry of the log holds its *moment*: how many records and other changes came before it, over all topics and partitions. A batch covers one
+moment for each of its offsets, any other change covers one, and a start goes on behind the last change that counts. An offset means something else in
+each partition. A moment means the same in every topic, partition and group, so any two changes have an order.
+
 The log is a chain of *chunks*, each a file of 64 MB. What was in that file before has a large effect. A write into fresh space makes the file
 system record that the space is now in use, which costs extra writes and a second flush. A write into used space is one single write. Measured on
 ext4 on a virtual SSD (`bench/disk`), each write durable:

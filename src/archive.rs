@@ -32,8 +32,8 @@ use std::{
     },
 };
 
-const MAGIC: u64 = 0x3354_4e45_4d47_4553;
-const FOOT: usize = 80;
+const MAGIC: u64 = 0x3454_4e45_4d47_4553;
+const FOOT: usize = 88;
 /// One read of old records gives up after this many segments, once it has something.
 const SPAN: usize = 8;
 /// Memory for the runs, marks and tables of segments that are read from.
@@ -100,6 +100,8 @@ pub struct Row {
 pub struct Snapshot {
     pub table: Vec<Row>,
     pub changes: Vec<u8>,
+    /// The moment of the first change after this point, see `journal`.
+    pub moment: u64,
 }
 
 /// Chunks of the journal that are complete: all their groups, the state after the last one, and how far each cell has come there.
@@ -228,12 +230,14 @@ struct Foot {
     changes: u64,
     len: u64,
     changes_crc: u32,
+    /// The one of the snapshot.
+    moment: u64,
 }
 
 impl Foot {
     fn write(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(FOOT);
-        [MAGIC, self.run, self.span, self.index, self.changes, self.len]
+        [MAGIC, self.run, self.span, self.index, self.changes, self.len, self.moment]
             .iter()
             .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         let [runs, marks, rows, cells] = self.counts;
@@ -248,7 +252,7 @@ impl Foot {
     fn read(b: &[u8]) -> Option<Foot> {
         let (long, int) = (
             |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap()),
-            |i: usize| u32::from_le_bytes(b[48 + i * 4..][..4].try_into().unwrap()),
+            |i: usize| u32::from_le_bytes(b[56 + i * 4..][..4].try_into().unwrap()),
         );
         (b.len() == FOOT && long(0) == MAGIC && int(7) == crc32c::crc32c(&b[..FOOT - 4])).then(|| Foot {
             chunks: int(6).saturating_add(1),
@@ -260,6 +264,7 @@ impl Foot {
             changes: long(4),
             len: long(5),
             changes_crc: int(5),
+            moment: long(6),
         })
     }
 }
@@ -361,7 +366,7 @@ impl Archive {
         }
         let (index, counts) = archive.load(id, &foot)?;
         let mark = Position { run: foot.run, span: foot.span, counts };
-        Ok((archive, Some((Snapshot { table: index.table, changes }, id, mark))))
+        Ok((archive, Some((Snapshot { table: index.table, changes, moment: foot.moment }, id, mark))))
     }
 
     /// Reads a whole segment and compares it with its checksums.
@@ -558,6 +563,7 @@ impl Archive {
             changes: pos + parts.iter().map(|p| p.len() as u64).sum::<u64>(),
             len: job.snapshot.changes.len() as u64,
             changes_crc: crc32c::crc32c(&job.snapshot.changes),
+            moment: job.snapshot.moment,
         };
         for p in parts.into_iter().chain([&job.snapshot.changes[..], &foot.write()]) {
             sink.write(p)?;

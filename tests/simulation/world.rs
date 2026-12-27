@@ -15,12 +15,13 @@ use std::{
 };
 use velocior::{
     archive::{Archive, Settle},
-    buf::{BLOCK, Buf},
+    buf::{BLOCK, Buf, Bytes},
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
-    journal::{Hand, Job, Journal, Kept, Next, Way},
+    journal::{BATCH, Entry, Hand, Job, Journal, Kept, Next, Way},
     protocol::{
+        batch::Batch,
         request::{Frame, Refused, Request, ask},
         wire::Message,
     },
@@ -134,6 +135,8 @@ pub struct World {
     pub crashes: u64,
     /// How often the core had its turn.
     pub rounds: u64,
+    /// What the last start has found behind the last segment: every change that counts, by its moment.
+    pub left: Vec<(Entry, Bytes)>,
     turns: Arc<Turns>,
     /// Whether the server has the same options at every start.
     pub same: bool,
@@ -183,6 +186,7 @@ impl World {
             starts: 0,
             crashes: 0,
             rounds: 0,
+            left: Vec::new(),
             turns,
             speeds,
             settings,
@@ -256,6 +260,7 @@ impl World {
             let disk = Arc::new(files::Disk(self.model.clone()));
             match server::open(disk, Path::new("/data"), self.settings.clone(), self.now) {
                 Ok(Opened { disk, archive, journal, core }) => {
+                    self.look_at_moments(&disk, core.moment());
                     self.server = Some(Server {
                         fronts: [(); 2].map(|_| core.front(self.piece)),
                         helpers: Vec::from([(); 4].map(|_| core.front(self.piece).of_helper())),
@@ -298,6 +303,34 @@ impl World {
             self.settings = shape(&mut self.random, self.settings.clone());
         }
         self.chunk = self.chunk.max(self.settings.chunk);
+    }
+
+    /// No two changes share a moment, later offsets of a partition have later ones, and the server goes on right behind the last change that counts.
+    fn look_at_moments(&mut self, disk: &Arc<Disk>, next: u64) {
+        let found = server::left(disk, self.settings.long);
+        self.left.clear();
+        if self.model.ended().is_some() {
+            return;
+        }
+        let (mut end, mut left) = found.expect("what the start has read can be read again");
+        left.sort_by_key(|c| c.0.moment);
+        let mut ends = BTreeMap::new();
+        for (e, bytes) in &left {
+            assert!(e.moment >= end, "{e:?} begins before {end}, where the change before it ends");
+            let batch = (e.kind == BATCH).then(|| Batch::read(bytes).unwrap());
+            end = e.moment + batch.map_or(1, |b| b.count as u64);
+            if let Some(b) = batch {
+                let before = ends.insert(e.slot, b.end());
+                assert!(before.is_none_or(|x| x <= e.base), "{e:?} has a later moment than the offsets behind it");
+            }
+        }
+        assert_eq!(next, end, "the server does not go on behind the last change that counts");
+        self.left = left;
+    }
+
+    /// Every request that is sent from now on has a higher number.
+    pub fn last(&self) -> u64 {
+        self.number
     }
 
     fn any_end(&mut self) -> End {

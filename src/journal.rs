@@ -4,11 +4,14 @@
 //! form a *group*, and a group goes to its file as a whole. It starts at a disk block:
 //!
 //! ```text
-//! head (64 bytes) | one entry of 32 bytes for each change | the payloads, one after the other | zeros up to the next block
+//! head (80 bytes) | one entry of 32 bytes for each change | the payloads, one after the other | zeros up to the next block
 //! ```
 //!
 //! The checksum of a group covers its head and entries. Each entry holds the checksum of its payload, which for a record batch is the one the
 //! producer calculated. So the payload is never summed a second time.
+//!
+//! Every change has a *moment*: how many records and other changes came before it, over all topics and partitions. The head holds the first
+//! number and the first moment of the group, and an entry only how far its own are from there.
 //!
 //! Groups do not wait for each other, and in a crash any of those that were on their way can get lost. The numbers make one order out of them.
 //! Every change has the next number of its *cell*, and what counts after a crash is an unbroken beginning of every cell. Whoever hears that a
@@ -39,8 +42,8 @@ use std::{
     time::Duration,
 };
 
-const MAGIC: u32 = 0x4c4e_524a;
-const HEAD: usize = 64;
+const MAGIC: u32 = 0x324e_524a;
+const HEAD: usize = 80;
 const ENTRY: usize = 32;
 /// Behind so many bytes that were put into a file one after the other, a block stays empty.
 ///
@@ -71,6 +74,9 @@ pub struct Entry {
     pub slot: u64,
     /// The cell counts its changes.
     pub number: u64,
+    /// So many records and other changes came before it, over all partitions. A batch covers one moment for each of its offsets, and any other
+    /// change covers one.
+    pub moment: u64,
     /// For a batch the offset of its first record.
     pub base: i64,
     pub len: u32,
@@ -256,6 +262,8 @@ fn close(run: u64, cells: u64, time: i64, (place, way): (Place, Way), group: Gro
     let key = |e: &Entry| ((e.kind as u64) << 56 | e.slot, e.number);
     let mut places: Vec<_> = changes.iter().map(|c| key(&c.0)).zip(0..).collect();
     places.sort_unstable();
+    let first = |f: fn(&Entry) -> u64| changes.iter().map(|c| f(&c.0)).min().unwrap_or(0);
+    let (number, moment) = (first(|e| e.number), first(|e| e.moment));
     let mut h = Vec::with_capacity(HEAD + ENTRY * changes.len());
     h.extend_from_slice(&MAGIC.to_le_bytes());
     h.extend_from_slice(&[0; 4]);
@@ -266,10 +274,13 @@ fn close(run: u64, cells: u64, time: i64, (place, way): (Place, Way), group: Gro
     h.extend_from_slice(&(len as u64).to_le_bytes());
     h.extend_from_slice(&(changes.len() as u64).to_le_bytes());
     h.extend_from_slice(&cells.to_le_bytes());
+    h.extend_from_slice(&number.to_le_bytes());
+    h.extend_from_slice(&moment.to_le_bytes());
     for (_, i) in &places {
         let e = &changes[*i as usize].0;
         h.extend_from_slice(&(e.kind as u64 | e.slot << 8).to_le_bytes());
-        h.extend_from_slice(&e.number.to_le_bytes());
+        h.extend_from_slice(&distance(e.number, number).to_le_bytes());
+        h.extend_from_slice(&distance(e.moment, moment).to_le_bytes());
         h.extend_from_slice(&e.base.to_le_bytes());
         h.extend_from_slice(&e.len.to_le_bytes());
         h.extend_from_slice(&e.crc.to_le_bytes());
@@ -277,6 +288,13 @@ fn close(run: u64, cells: u64, time: i64, (place, way): (Place, Way), group: Gro
     let crc = crc32c::crc32c(&h[8..]);
     h[4..8].copy_from_slice(&crc.to_le_bytes());
     Job { place, way, len, time, run, cells, head: h, changes, places }
+}
+
+/// How far a number of an entry is from the first one of its group. A hand submits its group before that could need more than 32 bits.
+fn distance(number: u64, first: u64) -> u32 {
+    let d = number - first;
+    debug_assert!(d <= u32::MAX as u64, "changes in one group are too far apart");
+    d as u32
 }
 
 impl Job {
@@ -368,7 +386,9 @@ fn entry(group: &[u8], i: usize) -> Entry {
     Entry {
         kind: group[at],
         slot: u64_at(group, at) >> 8,
-        number: u64_at(group, at + 8),
+        // `sound` has made sure that these fit.
+        number: u64_at(group, 64).wrapping_add(u32_at(group, at + 8) as u64),
+        moment: u64_at(group, 72).wrapping_add(u32_at(group, at + 12) as u64),
         base: u64_at(group, at + 16) as i64,
         len: u32_at(group, at + 24),
         crc: u32_at(group, at + 28),
@@ -390,6 +410,14 @@ fn sound(group: &[u8]) -> bool {
     let count = u64_at(group, 48);
     let start = count.saturating_mul(ENTRY as u64).saturating_add(HEAD as u64);
     if start > group.len() as u64 || crc32c::crc32c(&group[8..start as usize]) != u32_at(group, 4) {
+        return false;
+    }
+    // No number and no moment may go beyond what 64 bits can hold.
+    let fits = |first: usize, by: usize| {
+        let mut ends = (0..count as usize).map(|i| u32_at(group, HEAD + ENTRY * i + by) as u64);
+        ends.all(|d| u64_at(group, first).checked_add(d).is_some())
+    };
+    if !fits(64, 8) || !fits(72, 12) {
         return false;
     }
     // A record can look like a group. If it could also say that it is longer than it is, the groups behind it would be skipped.
@@ -544,7 +572,7 @@ pub fn begin(chunk: u64, time: i64, run: &Mark, before: &Mark) -> Job {
     w.list(Some(&before.counts), true, |w, n| w.u64(*n));
     let mut group = Group { chunk, ..Default::default() };
     let (len, crc) = (w.buf.len() as u32, crc32c::crc32c(&w.buf));
-    group.add(Entry { kind: RUN, slot: 0, number: 0, base: 0, len, crc }, w.buf[..].into());
+    group.add(Entry { kind: RUN, slot: 0, number: 0, moment: 0, base: 0, len, crc }, w.buf[..].into());
     close(run.run, run.counts.len() as u64, time, (Place { chunk, pos: 0 }, Way::Write), group)
 }
 
@@ -1264,6 +1292,7 @@ fn together(all: impl Iterator<Item = Arc<Snapshot>>) -> Snapshot {
     for s in all {
         sum.table.extend_from_slice(&s.table);
         sum.changes.extend_from_slice(&s.changes);
+        sum.moment = sum.moment.max(s.moment);
     }
     sum.table.sort_unstable_by_key(|r: &Row| r.slot);
     sum
@@ -1301,6 +1330,14 @@ impl Hand {
     pub fn is_empty(&self) -> bool {
         self.group.is_none()
     }
+
+    /// Submits the group if a change at this moment would be too far from its first one. Moments only grow, and numbers grow no faster.
+    pub fn close_before(&mut self, moment: u64) {
+        let far = |g: &Group| g.changes.first().is_some_and(|c| moment.saturating_sub(c.0.moment) > u32::MAX as u64);
+        if self.group.as_ref().is_some_and(far) {
+            self.submit();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1313,13 +1350,13 @@ mod tests {
 
     fn change(cell: u64, number: u64, b: Vec<u8>) -> (Entry, Bytes) {
         let (len, crc) = (b.len() as u32, crc32c::crc32c(&b));
-        (Entry { kind: CHANGE, slot: cell, number, base: 0, len, crc }, b[..].into())
+        (Entry { kind: CHANGE, slot: cell, number, moment: 3 * number, base: 0, len, crc }, b[..].into())
     }
 
     fn records(slot: u64, number: u64, base: i64, value: &[u8]) -> (Entry, Bytes) {
         let b = batch::build(&[(1, b"key", value)], -1, -1, -1);
         let (len, crc) = (b.len() as u32, batch::Batch::check(&b).unwrap().crc);
-        (Entry { kind: BATCH, slot, number, base, len, crc }, b[..].into())
+        (Entry { kind: BATCH, slot, number, moment: 3 * number, base, len, crc }, b[..].into())
     }
 
     fn at(chunk: u64, pos: usize) -> Place {
@@ -1367,6 +1404,46 @@ mod tests {
         disk.splice(0..BLOCK, []);
         assert!(found(&disk, at(4, 0)).is_none());
         assert!(found(&written(RUN_1, 1, at(4, 0), vec![change(0, 1, vec![1])]), at(5, 0)).is_none());
+    }
+
+    #[test]
+    fn a_group_keeps_the_moments_of_its_changes() {
+        // Several partitions, and a change that came before all of them. On disk it lies last, so the first number and moment are not those of the
+        // first entry.
+        let mut all =
+            vec![records(9, 101, 7, b"a"), change(0, 100, vec![1]), records(2, 103, 0, b"b"), records(9, 104, 8, b"c")];
+        let moments = [5_000_000_001, 5_000_000_000, 5_000_004_001, 5_000_004_002];
+        all.iter_mut().zip(moments).for_each(|(c, m)| c.0.moment = m);
+        let disk = written(RUN_1, 1, at(4, 0), all);
+        let group = found(&disk, at(4, 0)).unwrap();
+        let seen: Vec<_> = group.parts.iter().map(|p| (p.0.slot, p.0.number, p.0.moment)).collect();
+        let right = [(2, 103, moments[2]), (9, 101, moments[0]), (9, 104, moments[3]), (0, 100, moments[1])];
+        assert_eq!(seen, right);
+        // The first number or moment of a file that nobody wrote can lead beyond 64 bits.
+        let spoiled = |from: usize, first: u64| {
+            let mut disk = disk.clone();
+            disk[from..from + 8].copy_from_slice(&first.to_le_bytes());
+            let crc = crc32c::crc32c(&disk[8..HEAD + 4 * ENTRY]);
+            disk[4..8].copy_from_slice(&crc.to_le_bytes());
+            found(&disk, at(4, 0)).is_some()
+        };
+        assert!(spoiled(64, u64::MAX - 4) && spoiled(72, u64::MAX - 4002), "the last one still fits");
+        assert!(!spoiled(64, u64::MAX - 3) && !spoiled(72, u64::MAX - 4001));
+    }
+
+    #[test]
+    fn changes_that_are_too_far_apart_come_into_two_groups() {
+        let journal = memory_first();
+        let mut hand = Hand::new(journal.clone());
+        let far = 1 + u32::MAX as u64;
+        for (number, moment) in [(1, 10), (2, 11), (3, 10 + far), (4, 9 + 2 * far)] {
+            hand.close_before(moment);
+            let (mut e, b) = change(0, number, vec![number as u8; 9]);
+            e.moment = moment;
+            hand.group(9, 0).add(e, b);
+        }
+        // A batch can say that it covers two thousand million offsets, so this happens after three of them.
+        assert_eq!(hand.group.as_ref().unwrap().changes.iter().map(|c| c.0.number).collect::<Vec<_>>(), [3, 4]);
     }
 
     #[test]

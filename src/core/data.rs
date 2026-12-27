@@ -206,7 +206,7 @@ impl Core {
         part.took(&b, now);
         self.traffic.stored.add(b.end() - b.base, b.len as usize);
         self.producers.took(slot, &b, now, &mut self.random);
-        self.push(BATCH, slot, b.base, b.crc, a.bytes);
+        self.push(BATCH, slot, Some(&b), b.crc, a.bytes);
         Ok(Stored { base: b.base, time, start })
     }
 
@@ -231,7 +231,7 @@ impl Core {
         part.took(&b, now);
         let start = part.start;
         self.producers.took(slot, &b, now, &mut self.random);
-        self.push(BATCH, slot, b.base, b.crc, bytes);
+        self.push(BATCH, slot, Some(&b), b.crc, bytes);
         Ok(Stored { start, ..stored })
     }
 

@@ -581,6 +581,20 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     Ok(Opened { disk, archive, journal, core })
 }
 
+/// What a start would find now: the moment after the last segment, and every change behind it that counts. Only tests need this.
+#[doc(hidden)]
+pub fn left(disk: &Arc<Disk>, long: usize) -> io::Result<(u64, Vec<(journal::Entry, crate::buf::Bytes)>)> {
+    let (_, last) = Archive::open(disk.clone(), long)?;
+    let (snapshot, segment, mark) = last.unwrap_or_default();
+    let strange = |_| io::Error::other("the journal cannot be read");
+    let mut all = Vec::new();
+    for old in assemble(mark.clone(), disk.recover(segment, mark.span)?).map_err(strange)? {
+        let change = |(g, i): &(u32, u32)| old.groups[*g as usize].change(*i);
+        all.extend(old.order.iter().map(change).map(|(e, _, bytes)| (*e, bytes.clone())));
+    }
+    Ok((snapshot.moment, all))
+}
+
 /// Opens the data directory and starts all threads. Returns the address the server listens on.
 pub fn start(options: Options) -> io::Result<SocketAddr> {
     let Options { listen, data, threads, memory, settings, metrics } = options;

@@ -442,6 +442,8 @@ struct Log {
     /// Counts changes: ever made, and on disk with everything before them.
     added: u64,
     durable: u64,
+    /// The moment of the next change: how many records and other changes came before it, over all partitions and all runs.
+    moment: u64,
     /// What is on disk although something before it is not: the first number, the group, and which changes of the group are left.
     early: BTreeMap<u64, (Arc<Kept>, Range<u32>)>,
     /// The chunk of the last change.
@@ -550,6 +552,7 @@ impl Core {
             let p = self.part(row.slot).ok_or(Malformed)?;
             (p.start, p.end, p.durable, p.bytes, p.max_time) = (row.start, row.end, row.end, row.bytes, row.max_time);
         }
+        self.log.moment = snapshot.moment;
         Ok(())
     }
 
@@ -577,23 +580,31 @@ impl Core {
                 .write(&mut w);
         }
         self.write_groups(&mut w);
-        Snapshot { table, changes: w.buf }
+        Snapshot { table, changes: w.buf, moment: self.log.moment }
     }
 
     /// Takes over one of the changes in a group that an earlier run of the server wrote.
     pub fn replay(&mut self, group: &Kept, i: u32) -> Result<(), Malformed> {
         let part @ (e, _, payload) = group.change(i);
-        if e.kind != BATCH {
+        let batch = if e.kind == BATCH { Some(Batch::read(payload).ok_or(Malformed)?) } else { None };
+        // Those of several cells do not come back in the order of their moments.
+        self.log.moment = self.log.moment.max(e.moment.saturating_add(moments(batch.as_ref())));
+        let Some(batch) = batch else {
             self.apply(&Change::read(&mut Reader::new(payload))?);
             return Ok(());
-        }
-        let batch = Batch::read(payload).ok_or(Malformed)?;
+        };
         if let Some(p) = self.part(e.slot) {
             p.took(&batch, group.time);
             self.producers.took(e.slot, &batch, group.time, &mut self.random);
             self.show(group, part, &mut Vec::new());
         }
         Ok(())
+    }
+
+    /// The moment of the next change. Only tests need this.
+    #[doc(hidden)]
+    pub fn moment(&self) -> u64 {
+        self.log.moment
     }
 
     /// Everything is read back.
@@ -924,6 +935,7 @@ impl Core {
     /// Makes sure that a payload of this length has a place in the journal. This comes before the change takes effect, because the first change
     /// in another chunk is also a point at which the state is stored.
     fn make_room(&mut self, len: usize) {
+        self.hand.close_before(self.log.moment);
         let chunk = self.hand.group(len, self.log.chunk).chunk;
         if chunk > self.log.chunk {
             self.end_chunks(chunk);
@@ -939,10 +951,12 @@ impl Core {
         }
     }
 
-    /// Needs a place, see `make_room`.
-    fn push(&mut self, kind: u8, slot: u64, base: i64, crc: u32, payload: Bytes) {
+    /// Needs a place, see `make_room`. A batch comes with its header.
+    fn push(&mut self, kind: u8, slot: u64, batch: Option<&Batch>, crc: u32, payload: Bytes) {
         self.log.added += 1;
-        let entry = Entry { kind, slot, number: self.log.added, base, len: payload.len() as u32, crc };
+        let (number, moment, base) = (self.log.added, self.log.moment, batch.map_or(0, |b| b.base));
+        let entry = Entry { kind, slot, number, moment, base, len: payload.len() as u32, crc };
+        self.log.moment += moments(batch);
         self.hand.group(payload.len(), self.log.chunk).add(entry, payload);
     }
 
@@ -960,7 +974,7 @@ impl Core {
             return false;
         }
         self.make_room(bytes.len());
-        self.push(CHANGE, 0, 0, crc32c::crc32c(bytes), bytes.into());
+        self.push(CHANGE, 0, None, crc32c::crc32c(bytes), bytes.into());
         // What takes effect is what a start of the server would read.
         self.apply(&Change::read(&mut Reader::new(bytes)).expect("a change was written that cannot be read"));
         true
@@ -1090,6 +1104,12 @@ impl Core {
             out.freed.extend(self.part(slot).and_then(|p| p.recent.pop_front()).map(|s| s.bytes));
         }
     }
+}
+
+/// How many moments a change covers: a batch one for each of its offsets, and any other change one. A batch always covers at least one, so that no
+/// two changes have the same moment.
+fn moments(batch: Option<&Batch>) -> u64 {
+    batch.map_or(1, |b| b.count.max(1) as u64)
 }
 
 fn answer<'a, M: Message<'a>>(call: &Call, message: &M) -> Answer {

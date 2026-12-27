@@ -130,6 +130,12 @@ fn run(seed: u64) -> [u64; 5] {
     g.leave_all(&mut w);
     c.leave(&mut w);
     g.gone(&mut w, &mut c);
+    // The next start finds the moments of everything that is left.
+    w.end();
+    while !w.runs() {
+        w.start(true);
+    }
+    c.check_order(&w);
     [w.starts, w.crashes, c.checked, g.commits, h.answers]
 }
 
