@@ -146,6 +146,7 @@ dependencies = [
 name = "velocior-fuzz"
 version = "0.0.0"
 dependencies = [
+ "crc32c",
  "libfuzzer-sys",
  "velocior",
 ]

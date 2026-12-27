@@ -1,8 +1,32 @@
-//! Writes the start material for the target `requests`: every request that Kafka's own library wrote into `protocol/vectors.bin`.
+//! Writes the start material for the target `requests`: every request that Kafka's own library wrote into `protocol/vectors.bin`. With the word
+//! `batches` it writes that of the target `batches`, which we build ourselves: there are none in that file.
+use velocior::protocol::batch::{self, COVERED};
 use velocior::protocol::messages::{self, APIS};
 use velocior::protocol::wire::{Message, Reader};
 
+/// A batch with a record taken out, one with each compression, and one with the same time for all records.
+fn batches() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/batches");
+    std::fs::create_dir_all(folder).unwrap();
+    let own = batch::build(&[(100, b"key", b"one"), (90, b"", b"two"), (250, b"key", &[7; 300])], 7, 0, 5);
+    let mut all = vec![batch::thin(&own, |offset| offset != 1)];
+    for attributes in [0, 1, 2, 3, 4, 8] {
+        let mut b = own.clone();
+        b[22] = attributes;
+        let crc = crc32c::crc32c(&b[COVERED..]);
+        b[17..21].copy_from_slice(&crc.to_be_bytes());
+        all.push(b);
+    }
+    for (i, b) in all.iter().enumerate() {
+        std::fs::write(format!("{folder}/{i}"), b).unwrap();
+    }
+    println!("{} batches in {folder}", all.len());
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("batches") {
+        return batches();
+    }
     let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/corpus/requests");
     std::fs::create_dir_all(folder).unwrap();
     let (mut r, mut count) = (Reader::new(include_bytes!("../../protocol/vectors.bin")), 0);

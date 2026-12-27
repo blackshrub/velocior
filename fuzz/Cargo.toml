@@ -12,6 +12,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+crc32c = "0.6.9"
 libfuzzer-sys = "0.4"
 velocior = { path = ".." }
 
@@ -24,6 +25,13 @@ debug = "line-tables-only"
 [[bin]]
 name = "requests"
 path = "fuzz_targets/requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batches"
+path = "fuzz_targets/batches.rs"
 test = false
 doc = false
 bench = false
