@@ -561,3 +561,34 @@ fn everybody_may_do_everything() {
         assert_eq!(c.hear::<DescribeGroupsResponse<'_>>(5).groups[0].authorized_operations, on_group);
     }
 }
+
+/// Clients hear which cluster this is. It is the one that the file in the data folder names, also after a restart, and another folder is another cluster.
+#[test]
+fn a_cluster_keeps_its_identity() {
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("identity");
+    let _ = std::fs::remove_dir_all(&home);
+    let said = |data: &str| {
+        let data = home.join(data);
+        let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
+            .args(["--listen", "127.0.0.1:0", "--data"])
+            .arg(&data)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut line).unwrap();
+        let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
+        c.say(&MetadataRequest { topics: Some(Vec::new()), ..Default::default() }, 9);
+        let id = c.hear::<MetadataResponse<'_>>(9).cluster_id.unwrap().to_string();
+        c.say(&DescribeClusterRequest::default(), 0);
+        assert_eq!(c.hear::<DescribeClusterResponse<'_>>(0).cluster_id, id);
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert!(std::fs::read_to_string(data.join("identity")).unwrap().contains(&format!("\ncluster {id}\n")), "{id}");
+        id
+    };
+    let id = said("one");
+    assert_eq!(id.len(), 22);
+    assert_eq!(said("one"), id);
+    assert_ne!(said("two"), id);
+}
