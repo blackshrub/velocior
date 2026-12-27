@@ -31,7 +31,7 @@ const commands = [
         <h1>Kafka-compatible event streaming with one log for all partitions</h1>
         <p>Kafka applications connect to velocior after a change of the server address. With one log, one flush stores the records of every partition. At the same constant load, velocior used less than half the CPU time of the next system. By default, a record is on disk before it is acknowledged.</p>
         <div class="act"><a class="button" href="#evaluation">Evaluate velocior</a><a href="#migration">Migration from Kafka</a><a href={HOME}>Source code</a></div>
-        <p class="note"><b>Pre-release for one server.</b> Not intended for production data yet. Transactions, encryption and access control are not available yet. <a href="#status">Project status</a></p>
+        <p class="note"><b>Version 1.0 is in development.</b> It is not intended for production data yet. Transactions, encryption and access control are not complete. <a href="#status">Project status</a></p>
         <p class="note">Open source in Rust, one edition, Apache License 2.0. The server is built from source in about two minutes.</p>
       </div>
       <figure class="chart">
@@ -76,10 +76,10 @@ const commands = [
     </div></section>
 
     <section id="status"><div class="in">
-      <div class="head"><h2>Project status</h2><p>There is no release yet. velocior is suitable for evaluation and tests, and not for production data.</p></div>
+      <div class="head"><h2>Project status</h2><p>The first release is version 1.0, for production on one server and on several. It has to meet <a href="/roadmap#criteria-for-the-release">nine criteria</a>, among them 10,000 simulated runs without the loss of an acknowledged record and 72 hours of continuous operation under load. Until then, velocior is suitable for evaluation and tests, and not for production data.</p></div>
       <div class="three">
         <div><h3>Overview</h3><dl class="facts small">
-          <div><dt>Version</dt><dd>Pre-release, built from source</dd></div><div><dt>First release</dt><dd>No date. See the <a href="/roadmap">roadmap</a></dd></div><div><dt>Public since</dt><dd>26 December 2026</dd></div>
+          <div><dt>Version</dt><dd>1.0 in development, built from source</dd></div><div><dt>Release of 1.0</dt><dd>When the <a href="/roadmap#criteria-for-the-release">criteria</a> are met</dd></div><div><dt>Public since</dt><dd>26 December 2026</dd></div>
           <div><dt>Platform</dt><dd>Linux</dd></div><div><dt>Licence</dt><dd><a href={file('LICENSE')}>Apache License 2.0</a></dd></div>
           <div><dt>Independent audit</dt><dd>Not carried out</dd></div><div><dt>Support</dt><dd><a href={`${HOME}/issues`}>Public issue tracker</a></dd></div><div><dt>Announcements</dt><dd><a href={`${HOME}/releases`}>Releases on GitHub</a></dd></div></dl></div>
         <div><h3>Available</h3><ul>{status.map(([yes]) => <li set:html={inline(yes!)} />)}</ul></div>
@@ -122,8 +122,8 @@ const commands = [
       <p class="note">Corrections are welcome in the <a href={`${HOME}/issues`}>issue tracker</a>.</p>
       <h3 class="sub" id="licences">Planned features that other vendors license separately</h3>
       <p class="lead" set:html={intro('Comparison with ten systems', 'Planned features that other vendors license separately')} />
-      <table class="data few fold"><thead><tr><th scope="col">Feature</th><th scope="col">Commercial edition</th><th scope="col">Release of velocior</th></tr></thead>
-        <tbody>{licensed.rows.map(([what, by, , release]) => <tr><th scope="row">{what}<Fold of={what!} /></th><td data-label="Commercial edition">{by}</td><td data-label="Release of velocior">{release}</td></tr>)}</tbody></table>
+      <table class="data few fold"><thead><tr><th scope="col">Feature</th><th scope="col">Commercial edition</th><th scope="col">Planned for</th></tr></thead>
+        <tbody>{licensed.rows.map(([what, by, , version]) => <tr><th scope="row">{what}<Fold of={what!} /></th><td data-label="Commercial edition">{by}</td><td data-label="Planned for">{version}</td></tr>)}</tbody></table>
       <p class="note"><a href="/roadmap#features-other-vendors-license-separately">Complete list with sources</a></p>
     </div></section>
 
@@ -138,7 +138,7 @@ const commands = [
     </div></section>
 
     <section id="reliability"><div class="in">
-      <div class="head"><h2>Reliability</h2><p>velocior runs on one server today. If the server fails, the service stops until it is restarted. If its drive fails, the data is lost. Copies on several servers are planned for the third release. The following tests verify that an acknowledged record is still present after a crash or a power failure.</p></div>
+      <div class="head"><h2>Reliability</h2><p>velocior runs on one server today. If the server fails, the service stops until it is restarted. If its drive fails, the data is lost. Copies on several servers are part of version 1.0 and not available yet. The following tests verify that an acknowledged record is still present after a crash or a power failure.</p></div>
       <div class="two">
         <figure class="chart crash"><figcaption><h3>Recovery time after a crash under load</h3><p>Seconds until the server answers, lower is better</p></figcaption>
           <Bars rows={crash} />

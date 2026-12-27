@@ -49,7 +49,7 @@ bodies! {
     InitProducerId InitProducerIdRequest, DescribeConfigs DescribeConfigsRequest, AlterConfigs AlterConfigsRequest,
     CreatePartitions CreatePartitionsRequest, DeleteGroups DeleteGroupsRequest,
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
-    DescribeCluster DescribeClusterRequest,
+    DescribeQuorum DescribeQuorumRequest, DescribeCluster DescribeClusterRequest,
 }
 
 /// The bytes of one request, without the length in front. Shared, because records in it are still needed when the request is done.
@@ -145,8 +145,10 @@ impl Request {
     pub fn is_only_for_sender(&self) -> bool {
         use Body::*;
         let reads = matches!(self.body, Fetch(_) | ListOffsets(_) | OffsetFetch(_) | Metadata(_) | FindCoordinator(_));
-        let describes =
-            matches!(self.body, DescribeGroups(_) | DescribeConfigs(_) | DescribeCluster(_) | ListGroups(_));
+        let describes = matches!(
+            self.body,
+            DescribeGroups(_) | DescribeConfigs(_) | DescribeCluster(_) | ListGroups(_) | DescribeQuorum(_)
+        );
         reads || describes || matches!(self.body, JoinGroup(_) | Heartbeat(_) | InitProducerId(_) | ApiVersions(_))
     }
 

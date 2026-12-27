@@ -261,6 +261,46 @@ fn a_producer_has_to_keep_to_the_rules_of_the_topic() {
 }
 
 /// Kafka's older clients get their id with the first answer. Whoever hangs up before that cannot come back, so nobody has to wait for them.
+/// Kafka's tools show the version of a cluster and who leads its controllers.
+#[test]
+fn the_tools_of_kafka_see_a_version_and_a_leader() {
+    let mut c = Client::new(server("tools", Settings::default()));
+    c.say(&ApiVersionsRequest { client_software_name: "test", client_software_version: "1", ..Default::default() }, 4);
+    let about: ApiVersionsResponse = c.hear(4);
+    let can: Vec<_> = about.supported_features.iter().map(|f| (f.name, f.min_version, f.max_version)).collect();
+    let does: Vec<_> =
+        about.finalized_features.iter().map(|f| (f.name, f.min_version_level, f.max_version_level)).collect();
+    assert_eq!((can, does), (vec![("metadata.version", 33, 33)], vec![("metadata.version", 33, 33)]));
+    assert_eq!((about.error_code, about.finalized_features_epoch), (0, 0));
+
+    // How far the decisions have come on the disk, or the error for a question about anything else.
+    let quorum = |c: &mut Client, topic_name: &str, partitions: &[i32]| -> Result<i64, Vec<i16>> {
+        use describe_quorum_request::*;
+        let partitions = partitions.iter().map(|&partition_index| PartitionData { partition_index }).collect();
+        c.say(&DescribeQuorumRequest { topics: vec![TopicData { topic_name, partitions }] }, 2);
+        let r: DescribeQuorumResponse = c.hear(2);
+        let all = &r.topics[0].partitions;
+        if all.iter().any(|p| p.error_code != 0) {
+            assert!(r.nodes.is_empty() && all.iter().all(|p| p.current_voters.is_empty() && p.leader_id == 0));
+            return Err(all.iter().map(|p| p.error_code).collect());
+        }
+        let ([p], [node]) = (&all[..], &r.nodes[..]) else { panic!("one partition on one server: {r:?}") };
+        let [voter] = &p.current_voters[..] else { panic!("one vote: {p:?}") };
+        assert_eq!(
+            (p.leader_id, voter.replica_id, voter.log_end_offset),
+            (node.node_id, node.node_id, p.high_watermark)
+        );
+        assert!((now() - voter.last_fetch_timestamp).abs() < 60_000, "{voter:?}");
+        Ok(p.high_watermark)
+    };
+    let before = quorum(&mut c, "__cluster_metadata", &[0]).unwrap();
+    c.create("orders", 1, &[]);
+    assert!(quorum(&mut c, "__cluster_metadata", &[0]).unwrap() > before);
+    assert_eq!(quorum(&mut c, "__cluster_metadata", &[1]), Err(vec![3]));
+    assert_eq!(quorum(&mut c, "__cluster_metadata", &[0, 1]), Err(vec![3, 3]));
+    assert_eq!(quorum(&mut c, "orders", &[0]), Err(vec![3]));
+}
+
 #[test]
 fn whoever_hangs_up_while_joining_is_not_waited_for() {
     let address = server("members", Settings { durable: false, ..Default::default() });
