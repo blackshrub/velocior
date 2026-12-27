@@ -11,7 +11,7 @@ work without it.
 
 ## Requirements
 
-1. A confirmed record is on disk, not only in the page cache. This is the default. The weaker durability of Kafka's default can be selected as an option.
+1. An acknowledged record is on disk, not only in the page cache. This is the default. The durability of Kafka's default can be selected with `--confirm system`.
 2. One program without a Java runtime, ready for the first message without configuration.
 3. Throughput increases with the number of cores, up to all cores of the machine.
 4. A partition needs a few hundred bytes of memory, no file handles and no threads.
@@ -22,7 +22,7 @@ work without it.
 ## Overview
 
 ```
- clients ──► network threads ──────────► cells ──────────► journal: a chain of chunks
+ clients ──► network threads ──────────► cells ──────────► log: a chain of chunks
               sockets, protocols,         decisions           │
               checksums, readers,         one lock each       ▼ a chunk that is full
               names of topics            ┌──┬──┬──┬──┐      segments: sorted, or just an index next to the chunk
@@ -80,15 +80,15 @@ have had their turn. Three kinds of work go to other threads:
 - Long answers are written by helpers too.
 - Old records are read from the disk by threads that do nothing else. A slow disk holds up only those who asked for them.
 
-### One journal for all partitions
+### One log for all partitions
 
 Kafka keeps files per partition and leaves it to the operating system when they reach the disk. Asking Kafka to flush each batch means one
-flush per partition, so the promise becomes expensive exactly when there are many partitions.
+flush per partition, so durability becomes expensive exactly when there are many partitions.
 
-Here every partition writes to the same journal. Whatever arrived while the last write was on its way goes out in the next one, for all
+Here every partition writes to the same log, which the source code calls the journal. Whatever arrived while the last write was on its way goes out in the next one, for all
 partitions together. The batch grows with the load by itself, so there is nothing to tune.
 
-The journal is a chain of *chunks*, files of 64 MB in total, and all their blocks were written before the first use. This has a large effect. A write into fresh space makes the file system record that the space is now in use, which costs extra writes and a second flush. A write
+The log is a chain of *chunks*, files of 64 MB in total, and all their blocks were written before the first use. This has a large effect. A write into fresh space makes the file system record that the space is now in use, which costs extra writes and a second flush. A write
 into used space is one single write. Measured on ext4 on a virtual SSD (`bench/disk`), each write durable:
 
 | 64 KB writes | Writes/s | p50 | p99 |
@@ -104,13 +104,13 @@ their way at the same time, and no group waits for another one. Every change has
 
 These numbers make one order out of all groups. After a crash any of the last writes can be missing while others behind them are there. A start
 collects every complete group and puts the changes together, cell by cell, by number. What counts is an unbroken beginning of every cell. For the
-same reason a record is confirmed once its own write and those with earlier changes of the same cell are done. It never waits for an unrelated write. One rule tells a start where to stop looking: no write begins more than 8 MB behind the oldest one that is still on its way. Every
+same reason a record is acknowledged once its own write and those with earlier changes of the same cell are done. It never waits for an unrelated write. One rule tells a start where to stop looking: no write begins more than 8 MB behind the oldest one that is still on its way. Every
 run writes down the distance it keeps, so what a start finds never depends on the options of today.
 
 Each start of the server begins a *run* with a random number that no client ever sees. A group names its run and its place. So an old group from
 an earlier use of a file is never taken for a new one, and neither is a record whose content imitates a group.
 
-### Confirmation by the operating system
+### Acknowledgement by the operating system
 
 With `--confirm system`, a record counts once the operating system has it, as in Kafka's default. It survives a crash of the program, but the
 last moments before a power cut may be lost. What is left then is still an unbroken beginning of every cell. A file named `flushed` says up to
@@ -121,8 +121,8 @@ write to the same one. In the usual case a request stays on one core from the so
 happens. The more data waits for the disk, the slower the next write goes, and a write that has to wait does so on a thread that no client
 depends on.
 
-*Planned:* the promise as a setting of a topic. A topic with the weaker promise lives in cells of its own that write to a journal of their own, so
-neither kind slows down the other. A third kind stays in memory only.
+*Planned:* the durability as a setting of a topic. A topic with acknowledgement by the operating system lives in cells of its own that write to a log
+of their own, so neither kind slows down the other. A third kind stays in memory only.
 
 ### From chunk to segment
 
@@ -131,7 +131,7 @@ A full chunk turns into a segment, and there are two ways:
 - **Long pieces stay.** If most records of the chunk already lie together in pieces of 32 KB or more, its files stay where they are. One small
   file is added: a sorted copy of the short pieces and an index. These records are written once.
 - **Short pieces are sorted.** With many partitions and small batches, the records are written again, each partition in one piece. The records
-  are still in memory at that point, so nothing is read back. The files of the chunk are used again for the journal.
+  are still in memory at that point, so nothing is read back. The files of the chunk are used again for the log.
 
 Finding a piece costs a disk about as much time as reading 32 KB, so reading stays fast both ways, and large streams do not pay for a second
 write.
@@ -140,13 +140,13 @@ write.
 time, until the pieces are long enough. This is also the moment to keep only the newest record of each key, for topics that ask for it.
 
 - A segment never changes. It can be copied to object storage as it is.
-- A segment goes once all its records are expired, and its files are used again for the journal. As long as one partition still needs it, the
-  whole segment stays. Giving back a part of a segment is planned.
+- A segment is deleted once all its records are expired, and its files are used again for the log. As long as one partition still needs it, the
+  whole segment stays. Giving back a part of a segment is planned. The age of a record without a time counts from when it was stored.
 - With each segment goes the state after it: topics, groups, offsets, producers. The state is a table of keys and values. *Planned:* the thread that
   makes the segment writes only what the chunk has changed in that table, and merges old changes from time to time. No cell stops for it.
-- Starting means reading that table and the journal after it. Nothing about older segments is read or kept in memory.
+- Starting means reading that table and the log after it. Nothing about older segments is read or kept in memory.
 
-Work in the background goes in small steps, so that it does not get in the way of the journal.
+Work in the background goes in small steps, so that it does not get in the way of the log.
 
 ### Reading
 
@@ -173,29 +173,29 @@ partitions hear about it. A partition repeats nothing that it has heard before, 
 - **Disconnected clients.** Their waiting requests are discarded. The end of a connection is noticed at once, also while the server is busy with what came
   before. Work whose result only the sender would have received is not done, and a group does not wait for a member that never got its id.
 
-## Further functions on the same records (planned)
+## Further features on the same records (planned)
 
-The architecture allows the following functions without a second system.
+The architecture allows the following features without a second system.
 
-**Queues.** Several workers share a topic, and each record is confirmed by itself. A queue is a state in the cell of the partition: which records are
-confirmed, which are out with whom and until when, and an order by time and priority for those that wait. The record itself is stored once, no
+**Queues.** Several workers share a topic, and each record is acknowledged by itself. A queue is a state in the cell of the partition: which records are
+acknowledged, which are out with whom and until when, and an order by time and priority for those that wait. The record itself is stored once, no
 matter how many queues it is in. Share groups of Kafka, consumers of NATS and queues of RabbitMQ are the same thing from here.
 
 **Names with wildcards.** A sorted index of keys in each segment finds the last record of a key, all records of `orders.eu.*`, or that a key is still
 at the version somebody has seen.
 
-**Messages without storage.** They pass from one network thread to another, without cell and journal, on the same connection as all others.
+**Messages without storage.** They pass from one network thread to another, without cell and log, on the same connection as all others.
 
 **Protocols.** NATS, AMQP 0-9-1 and MQTT next to Kafka. Each one is a front of the network threads. What it stores can be read through all others.
 
 ## Clusters (planned)
 
 A cell is what is copied. Its numbered changes go to the same cell on other servers, and a change counts once most of them have it. All cells of a
-server share its journal, so the write that makes a change safe here is the same one that a copy needs, and what goes from one server to another
+server share its log, so the write that makes a change safe here is the same one that a copy needs, and what goes from one server to another
 at the same moment travels together. Moving load means that another server becomes the first for a cell. When there are more servers than the
 cells can serve, every cell splits in two.
 
-**Object storage.** Segments are copied there as they are. For topics that ask for it the journal goes there too: a group becomes an object, any server
+**Object storage.** Segments are copied there as they are. For topics that ask for it the log goes there too: a group becomes an object, any server
 in the reach of the client takes the records, and the cell only gets to know where they lie. The loss or the addition of a server then moves no data.
 
 ## Protocol
@@ -211,9 +211,9 @@ The server takes memory in the normal pages of the system. Huge pages looked fas
 ## How it is tested
 
 - **Simulation** (`tests/simulation`). The real cells, the real code for files and segments and the real order of requests on a connection run on
-  a disk in memory that loses, tears and reorders what was not durable. Random clients produce, consume, retry, join groups, and one of them is hostile. The server crashes at any moment. After every crash each confirmed record is present once and in order, and no
+  a disk in memory that loses, tears and reorders what was not durable. Random clients produce, consume, retry, join groups, and one of them is hostile. The server crashes at any moment. After every crash each acknowledged record is present once and in order, and no
   other record exists. One number repeats one run exactly. Rare moments have separate tests.
 - **Threads** (`tests/connections.rs`). The real server with sockets, hundreds of clients, and rules that make everything happen in small steps.
 - **Real programs.** The command line tools of Kafka and ten client libraries (`tests/clients`) run against the real program.
-- **Real crashes.** The process is killed under load, started again, and every confirmed record is compared (`bench/lab.sh kill`).
-- **Speed.** One load tool (`bench/load`), the same settings and the same promise for every broker, with the script in the repository.
+- **Real crashes.** The process is killed under load, started again, and every acknowledged record is compared (`bench/lab.sh kill`).
+- **Speed.** One load tool (`bench/load`), the same settings and the same durability for every broker, with the script in the repository.

@@ -2,7 +2,7 @@
 import word from '../art/word.svg?raw';
 import { HOME } from '../data/repo';
 const here = Astro.url.pathname.replace(/\/$/, '');
-const links = [['Performance', '/#performance'], ['Migration', '/#migration'], ['Comparison', '/#comparison'], ['Architecture', '/#architecture'], ['Benchmarks', '/benchmarks'], ['Roadmap', '/roadmap'], ['GitHub', HOME]] as const;
+const links = [['Performance', '/#performance'], ['Status', '/#status'], ['Migration', '/#migration'], ['Comparison', '/#comparison'], ['Evaluation', '/#evaluation'], ['Benchmarks', '/benchmarks'], ['Roadmap', '/roadmap'], ['GitHub', HOME]] as const;
 ---
 <header class="top"><div class="in">
   <a class="word" href="/" aria-label="velocior, home page"><Fragment set:html={word} /></a>

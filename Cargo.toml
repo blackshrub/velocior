@@ -4,6 +4,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.93"
 license = "Apache-2.0"
 repository = "https://github.com/blackshrub/velocior"
 homepage = "https://velocior.io"
@@ -15,6 +16,7 @@ description = "An event streaming server that speaks the Kafka protocol"
 keywords = ["kafka", "streaming", "broker", "log", "queue"]
 categories = ["database-implementations", "network-programming"]
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

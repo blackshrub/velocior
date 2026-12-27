@@ -5,9 +5,9 @@ import * as roadmap from '../../../docs/ROADMAP.md';
 import * as design from '../../../docs/DESIGN.md';
 
 export const getStaticPaths = () => [
-  { params: { page: 'benchmarks' }, props: { doc: results, folder: 'bench/results', title: 'Benchmark results: velocior, Kafka, Confluent, NATS and Redpanda', description: 'Five event streaming servers under the same seven loads: 49 measurements, test conditions and every individual run. Measured on 27 December 2026.' } },
-  { params: { page: 'roadmap' }, props: { doc: roadmap, folder: 'docs', title: 'Roadmap | velocior', description: 'Functions of velocior by release, with the status of each one: available, in development or planned.' } },
-  { params: { page: 'design' }, props: { doc: design, folder: 'docs', title: 'Design | velocior', description: 'Architecture of velocior: one journal for all partitions, one order across all topics, confirmation from disk.' } },
+  { params: { page: 'benchmarks' }, props: { doc: results, folder: 'bench/results', title: 'Benchmark results: velocior, Kafka, Confluent, NATS and Redpanda', description: 'Five event streaming systems under the same seven loads: 49 measurements, test conditions and every individual run. Measured on 27 December 2026.' } },
+  { params: { page: 'roadmap' }, props: { doc: roadmap, folder: 'docs', title: 'Roadmap | velocior', description: 'Features of velocior by release, with the status of each one: available, in development or planned.' } },
+  { params: { page: 'design' }, props: { doc: design, folder: 'docs', title: 'Design | velocior', description: 'Architecture of velocior: one log for all partitions, acknowledgement from disk, and how each part is tested.' } },
 ];
 const { doc, folder, title, description } = Astro.props;
 
@@ -18,7 +18,14 @@ const lead = (to: string) => {
   const [name, part] = to.split('#'), at = new URL(name!, `file:///${folder}/`).pathname.slice(1).replace(/\/$/, '');
   return (pages[at] ?? `https://github.com/blackshrub/velocior/blob/main/${at}`) + (part ? `#${part}` : '');
 };
-const html = (await doc.compiledContent()).replace(/href="([^"]+)"/g, (_: string, to: string) => `href="${lead(to)}"`)
-  .replace(/<table/g, '<div class="wide" tabindex="0" role="group" aria-label="Table"><table').replace(/<\/table>/g, '</table></div>');
+// The states get the marks of the home page. On a phone the cells of a table stand below each other, each with the name of its column. Tables of numbers stay as they are.
+const plain = (h: string) => h.replace(/<[^>]+>/g, '').trim();
+const table = (all: string) => {
+  const heads = [...all.matchAll(/<th[^>]*>(.*?)<\/th>/gs)].map((m) => plain(m[1]!)), numbers = /right/.test(all);
+  const rows = all.replace(/<tr>(.*?)<\/tr>/gs, (_, row: string) => { let k = 0; return `<tr>${row.replace(/<td([^>]*)>/g, (_: string, rest: string) => `<td${k ? ` data-label="${heads[k]}"` : ''}${(k++, rest)}>`)}</tr>`; })
+    .replace(/(<td[^>]*>)(Available|In development|Planned)(?:: (.*?)|(; .*?|))(<\/td>)/gs, (_, open: string, state: string, how: string | undefined, more: string, end: string) => `${open}<span class="state ${{ Available: 'done', 'In development': 'part' }[state] ?? 'open'}">${state}</span>${how || more ? `<span class="how">${how ?? more.slice(2)}</span>` : ''}${end}`);
+  return `<div class="wide${numbers ? '' : ' stack'}"${numbers ? ' tabindex="0" role="group" aria-label="Table"' : ''}>${rows}</div>`;
+};
+const html = (await doc.compiledContent()).replace(/href="([^"]+)"/g, (_: string, to: string) => `href="${lead(to)}"`).replace(/<table.*?<\/table>/gs, table);
 ---
 <Base title={title} description={description}><main id="main" class="doc" set:html={html} /></Base>

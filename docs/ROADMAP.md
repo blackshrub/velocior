@@ -1,7 +1,7 @@
 # Roadmap
 
-This document lists the functions of velocior with their status and the release for which they are planned. Before each release, the proposals (KIPs), the
-release plan and the most requested issues of Apache Kafka are reviewed, and functions with a high demand receive priority. Statements about Kafka refer to
+This document lists the features of velocior with their status and the release for which they are planned. Before each release, the proposals (KIPs), the
+release plan and the most requested issues of Apache Kafka are reviewed, and features with a high demand receive priority. Statements about Kafka refer to
 version 4.4, as of 26 December 2026.
 
 - **Available**: implemented, and the named test verifies it.
@@ -10,11 +10,11 @@ version 4.4, as of 26 December 2026.
 
 No dates are given. The order of the releases is the order of the work.
 
-## Functions based on one log
+## Features based on one log
 
-velocior writes all topics and partitions to one log. Functions that follow from this design have priority in every release.
+velocior writes all topics and partitions to one log. Features that follow from this design have priority in every release.
 
-| Function | Other systems | Status |
+| Feature | Other systems | Status |
 | --- | --- | --- |
 | One common order: every record and every change of a topic, group or setting has a position in the log | No other system known to us has an order across partitions | In development |
 | Consistent backup: a copy of the whole server at one position, during operation | One partition after the other, each at a different time | Planned |
@@ -25,9 +25,10 @@ velocior writes all topics and partitions to one log. Functions that follow from
 
 The tools for the migration are part of the product. They include the return to the previous system.
 
-| Function | Method | Status |
+| Feature | Method | Status |
 | --- | --- | --- |
 | Applications of Kafka, Confluent, Redpanda, WarpStream and AutoMQ connect by changing the address | The protocol is the same, so the client library and the code remain unchanged. Tested with ten libraries for Java, Python, Go, Node.js, Rust and .NET | Available: `tests/clients/run.sh` |
+| Kafka Connect, Kafka Streams and Confluent Schema Registry work without a change | Tested with their internal topics and after `kill -9`. Compacted topics are accepted and keep every version | Available: `tests/tools/run.sh` |
 | Topics, settings and records are copied during operation | MirrorMaker 2, which is part of Kafka, with [this configuration](../bench/move.properties) | Available: `bench/lab.sh move` |
 | Return to the previous system: new records are copied back | The same configuration with the two addresses exchanged | Available: `bench/lab.sh move` |
 | Copy with one command: `velocior --follow kafka-1:9092` | Every record keeps its offset, also in topics with gaps, and every group keeps its exact position. After a restart, the copy continues where it stopped. First release | In development |
@@ -44,9 +45,9 @@ stores the messages and the applications remain unchanged.
 
 For installations with one Kafka server.
 
-| Function | Apache Kafka | Status |
+| Feature | Apache Kafka | Status |
 | --- | --- | --- |
-| Confirmed records are on disk | Records are confirmed when the operating system has them in memory. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) recommends to leave flushing to the system | Available: `bench/lab.sh kill` for a killed server, `tests/simulation` for power failures |
+| Acknowledged records are on disk | Records are acknowledged when the operating system has them in memory. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) recommends to leave flushing to the system | Available: `bench/lab.sh kill` for a killed server, `tests/simulation` for power failures |
 | First answer 31 ms after the first start and 61 ms after a restart, without a format step. Recovery after a crash under load within 0.08 to 0.15 s | 1.7 s after the first start, in addition to the format step, and 1.8 s after a restart. 14.4 to 15.1 s after a crash. [KIP-1262](https://cwiki.apache.org/confluence/x/joE8G) removes the format step, planned for 4.5 | Available: `bench/compare.sh`, `bench/lab.sh kill` |
 | 4 MB of memory without load | 400 MB | Available: `bench/compare.sh` |
 | Continued operation with a full disk: producers wait, consumers continue, and writing resumes when space is available | With one data folder the server shuts down. [KIP-1201](https://cwiki.apache.org/confluence/x/Nw9JFg) is under discussion | Available: `bench/lab.sh full` |
@@ -59,11 +60,11 @@ For installations with one Kafka server.
 | Reading old records does not slow down new records | Reads from disk can block a network thread. [KAFKA-7504](https://issues.apache.org/jira/browse/KAFKA-7504), open since 2018 | In development |
 | 100,000 partitions on one small server | Each partition has a folder with files that remain open | Planned |
 
-## Second release: functions requested since 2015
+## Second release: features requested since 2015
 
-All functions work with existing Kafka clients.
+All features work with existing Kafka clients.
 
-| Function | Apache Kafka | Status |
+| Feature | Apache Kafka | Status |
 | --- | --- | --- |
 | Filtered topics: `orders-eu` contains the records of `orders` with the header `region=eu`, and only these are transferred | [KAFKA-6020](https://issues.apache.org/jira/browse/KAFKA-6020), open since 2017 | Planned |
 | Delayed delivery: a header contains the time of delivery | [KIP-1277](https://cwiki.apache.org/confluence/x/0oc8G) is under discussion | Planned |
@@ -82,7 +83,7 @@ All functions work with existing Kafka clients.
 
 ## Third release: several servers
 
-| Function | Apache Kafka | Status |
+| Feature | Apache Kafka | Status |
 | --- | --- | --- |
 | Automatic distribution of the load | The [included tool](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) cannot calculate a plan | Planned |
 | Removal of a server with one command | An administrator writes the plan. [KAFKA-1753](https://issues.apache.org/jira/browse/KAFKA-1753), open since 2014 | Planned |
@@ -93,7 +94,7 @@ All functions work with existing Kafka clients.
 
 ## Fourth release: object storage
 
-| Function | Apache Kafka | Status |
+| Feature | Apache Kafka | Status |
 | --- | --- | --- |
 | Topics in object storage without copies on local disks | [KIP-1150](https://cwiki.apache.org/confluence/x/agyWF) is accepted and in no release | Planned |
 | Compacted topics in object storage | Excluded from tiered storage. [KIP-1272](https://cwiki.apache.org/confluence/x/bYM8G) is under discussion | Planned |
@@ -101,14 +102,14 @@ All functions work with existing Kafka clients.
 
 Later: access to the same records through the protocols of Redis, a search engine and Postgres.
 
-## Functions other vendors license separately
+## Features other vendors license separately
 
-velocior has one edition. The following functions belong to a paid edition or service of another vendor, according to these pages on 27 December 2026:
+velocior has one edition. The following features belong to a paid edition or service of another vendor, according to these pages on 27 December 2026:
 [Confluent](https://docs.confluent.io/platform/current/installation/license.html), [Redpanda](https://docs.redpanda.com/current/get-started/licensing/overview/),
 [AutoMQ](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features), [Synadia](https://www.synadia.com/platform) for NATS and
 [Aeron Premium](https://aeron.io/aeron-premium/). All of them are planned for velocior, in this order. Encryption of connections is in development.
 
-| Function | Licensed by | Implementation in velocior | Release |
+| Feature | Licensed by | Implementation in velocior | Release |
 | --- | --- | --- | --- |
 | Audit log | Confluent, Redpanda, Synadia, AutoMQ | Every change is an entry with its position and its author | First |
 | Restoration of a topic or of the whole server, recovery of deleted topics | Redpanda, WarpStream | Every position can be opened again while its records exist | First |
@@ -120,7 +121,7 @@ velocior has one edition. The following functions belong to a paid edition or se
 | Schemas checked by the server, and rights on schemas | Confluent, Redpanda, Synadia | The registry uses the same log, so the valid schema of each record is known | Second |
 | A console with sign-in and roles | Confluent, Redpanda, Synadia, AutoMQ | Part of the same program, without a separate database | Second |
 | A second cluster with identical offsets, in both directions | Confluent, Redpanda, AutoMQ | The copy is the same log | Third |
-| Automatic distribution of the load | Confluent, Redpanda, AutoMQ | Responsibility moves without the data | Third |
+| Automatic distribution of the load | Confluent, Redpanda, AutoMQ | Partition leadership moves without copying data | Third |
 | Several regions with a selectable leader | Confluent, Redpanda, AutoMQ | Every server accepts every record, and one copy crosses the zones | Third |
 | Several teams on one cluster | Confluent | An empty topic has no cost. A team is a prefix with rights and limits | Third |
 | A standby with automatic takeover | Aeron | Included in the second cluster | Third |
@@ -132,13 +133,16 @@ velocior has one edition. The following functions belong to a paid edition or se
 | MQTT, HTTP, further connectors | Confluent, Synadia | An additional protocol for the same log | Later |
 | Builds for FIPS | Confluent, Redpanda, Synadia | | Later |
 
-## Long-term security
+## Security
 
-Logs are stored for years. Connections that are recorded today and disks that are copied today could be decrypted by future quantum computers. The first
-function in this table is in development, the others are planned.
+velocior has no encryption, authentication or access control yet. Logs are stored for years, and connections that are recorded today and disks that are copied
+today could be decrypted by future quantum computers. The encryption of connections and the post-quantum key exchange are in development, the other features in
+this table are planned.
 
-| Function | Method | Release |
+| Feature | Method | Release |
 | --- | --- | --- |
+| Encryption of connections | TLS, with the settings that Kafka clients already have | First |
+| Authentication and access control as in Kafka | SASL (PLAIN and SCRAM), client certificates and access control lists | Second |
 | Post-quantum key exchange | X25519MLKEM768 according to [RFC 10024](https://www.rfc-editor.org/info/rfc10024) is preferred. X25519 remains available for clients without support. [Java 27](https://openjdk.org/jeps/527), [Go 1.24](https://go.dev/doc/go1.24) and [OpenSSL 3.5](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md) offer it by default. The server reports how many clients connect without it | First |
 | Certificates signed with ML-DSA | For the internal certificates of a company. Public authorities do not issue them yet | First |
 | Post-quantum encryption of records and copies | AES-256, with a key for each topic or customer. Each key is wrapped with X25519 and ML-KEM together. A new wrapping does not change the records | Second |
@@ -152,9 +156,9 @@ function in this table is in development, the others are planned.
 
 ## Not yet available
 
-Clusters, transactions, queues, compaction and access control. Kafka has these functions and fifteen years of use in production. Each of them is listed above.
+Clusters, transactions, queues, compaction and access control. Kafka has these features and fifteen years of use in production. Each of them is listed above.
 
-When the disk is saturated for a long time, the slowest one percent of the confirmations takes longer than in Kafka. This is being improved.
+When the disk is saturated for a long time, the slowest one percent of the acknowledgements takes longer than in Kafka. This is being improved.
 
 ## Requests
 

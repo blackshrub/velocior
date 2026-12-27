@@ -69,7 +69,7 @@ NAMES = ['orders-0', 'orders-1', 'payments-0', 'payments-1', 'clicks-0', 'clicks
 def chart(theme, name, phone):
     c = DAY if theme == 'day' else NIGHT; data = json.loads((HERE.parent / 'bench/results/2026-12-27.json').read_text())['steady']
     order = ['velocior', 'Kafka', 'Confluent', 'NATS', 'Redpanda']
-    parts = [('Processor time', 'seconds of one core', 'processor', lambda v: f'{v:.1f} s'), ('Peak memory', '', 'memory', lambda v: f'{v:,.0f} MB'), ('Longest confirmation', 'of 6 million records', 'longest', lambda v: f'{v:.2f} ms')]
+    parts = [('CPU time', 'CPU-seconds', 'processor', lambda v: f'{v:.1f} s'), ('Peak memory', '', 'memory', lambda v: f'{v:,.0f} MB'), ('Maximum latency', 'of 6 million records', 'longest', lambda v: f'{v:.2f} ms')]
     body = ''; bar = lambda x, y, w, h, f: f'<path fill="{f}" d="M{num(x)} {num(y)}h{num(max(w - 3, 0))}a3 3 0 0 1 3 3v{num(h - 6)}a3 3 0 0 1 -3 3h{num(-max(w - 3, 0))}z"/>'
     say = ' '.join(f'{t}: ' + ', '.join(f'{s} {f(data[s][k])}' for s in order) + '.' for t, _, k, f in parts)
     if not phone:
@@ -110,13 +110,13 @@ def logs(theme, name, phone):
         for i in range(n):
             for j in range(ORDER.count(i)): out += box(x + first + j * (cell + gap), top + i * step, c['other'], str(j), c['on'])
             out += text('Flush', x + first + 2 * (cell + gap) + 16 * k, top + i * step + cell * .7, size, c['soft'], 500)
-        return out + text('6 partitions: 6 logs to flush, no common order', x, top + n * step + 40 * k, 18 * k, c['text'], 600)
+        return out + text('6 partitions: 6 logs to flush', x, top + n * step + 40 * k, 18 * k, c['text'], 600)
     def one(x, y):
         out = head(x, y, 'velocior: one log for all partitions', 'Each record has one position in the common order'); top = y + 78 * k; out += rows(x, top); at = lambda j: x + first + j * (cell + gap)
         for j, i in enumerate(ORDER): out += box(at(j), top + i * step, c['ours'], str(j), c['onours'])
         low = top + n * step + 20 * k
         out += text('Log', x, low + cell * .7, size, c['text'], 700) + ''.join(box(at(j), low, c['ours'], str(j), c['onours'], cell + (gap - 1.5 if j < len(ORDER) - 1 else 0)) for j in range(len(ORDER))) + text('Flush', at(len(ORDER)) - gap + 16 * k, low + cell * .7, size, c['soft'], 500)
-        return out + text('6 partitions: 1 log to flush, 1 order', x, low + cell + 38 * k, 18 * k, c['text'], 600)
+        return out + text('6 partitions: 1 log to flush', x, low + cell + 38 * k, 18 * k, c['text'], 600)
     if phone: h = 1010; body = apart(0, 0) + one(0, 505)
     else: h = 426; body = apart(0, 0) + one(680, 0)
     picture(name, w, h, 'Kafka: six partitions, each with a log and a numbering of its own, so there are six logs to flush. velocior: the records of the same six partitions stand in one log, in one order, which is flushed once.', body)

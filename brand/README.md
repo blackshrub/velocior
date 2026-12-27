@@ -24,7 +24,7 @@ Public Sans, 700 for headings and 400 for text ([SIL Open Font License](https://
 ## Language
 
 Public texts are formal, precise and short. A heading describes the content of its section. Every number has a unit, the conditions of its measurement and a
-source. Where another system is better, the text says so. A function is described as available only if a test in this repository verifies it.
+source. Where another system is better, the text says so. A feature is described as available only if a test in this repository verifies it.
 
 ## Charts
 

@@ -15,6 +15,12 @@ function section(file: File, heading: string): string {
   return text.slice(at + 4, text.indexOf('\n## ', at + 4));
 }
 
+/** The first paragraph below a smaller heading. */
+export function intro(heading: string, sub: string): string {
+  const text = section('README', heading), at = text.indexOf(`\n### ${sub}\n`); if (at < 0) throw new Error(`README, "${heading}": no heading "${sub}"`);
+  return inline(text.slice(at).split('\n\n')[1]!.replace(/\s*\n\s*/g, ' '));
+}
+
 /** Every table of a section: its heading row and its rows. */
 export function tables(file: File, heading: string): { head: string[]; rows: string[][] }[] {
   return section(file, heading).split(/\n(?!\|)/).map((part) => part.split('\n').filter((l) => l.startsWith('|')).map((l) => l.replace(/^\||\|\s*$/g, '').split('|').map((c) => c.trim()))).filter((t) => t.length > 2)
