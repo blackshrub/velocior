@@ -125,8 +125,11 @@ impl Request {
         let mut body = body(key, version, &mut r)?;
         let records = match &mut body {
             Body::Produce(p) => {
-                let all = p.topic_data.iter_mut().flat_map(|t| &mut t.partition_data);
-                all.map(|p| (std::mem::replace(&mut p.records, Records::Null), None)).collect()
+                // Exactly as long as needed: a list that grows takes more memory than is counted below.
+                let mut all = Vec::with_capacity(p.topic_data.iter().map(|t| t.partition_data.len()).sum());
+                let each = p.topic_data.iter_mut().flat_map(|t| &mut t.partition_data);
+                all.extend(each.map(|p| (std::mem::replace(&mut p.records, Records::Null), None)));
+                all
             }
             _ => Vec::new(),
         };
