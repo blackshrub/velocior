@@ -21,10 +21,10 @@ Version 1.0 is released when all its features are available and every criterion 
 | Continuous operation under load, with terminated processes, full disks and lost connections | 72 hours with constant memory and latency | Not carried out |
 | Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 94 of 103 tests pass (`tests/librdkafka`). The other nine need compaction, transactions, access control or share groups. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
 | Update | An update to the next version and the return to the previous one, with the same data | Not carried out |
-| Malformed input | 24 hours of fuzzing without a fault | 79,244 malformed requests in the simulation, no fault |
+| Malformed input | 24 hours of fuzzing without a fault | 125.7 million random batches in 10 minutes and 11.6 million random requests in 50 seconds without a fault, after repairs, and 79,244 malformed requests in the simulation |
 | Performance | The default setting is compared with four other systems on dedicated hardware. No result is worse than the published one | 49 measurements with the option `--confirm system` |
 | Documentation | Installation, configuration, monitoring, backup, recovery, update and storage format | [Design document](DESIGN.md) |
-| Packages | Signed programs for x86-64 and ARM64, a container image and a list of all components | Built from source, also as a container image |
+| Packages | Signed programs for x86-64 and ARM64, a container image and a list of all components | `packaging/build.sh` builds the programs, the image for both and the list. They are neither signed nor published yet |
 
 ## Version 1.0
 
@@ -106,7 +106,7 @@ quantum computers. The encryption of connections and the post-quantum key exchan
 | Identity of each cluster | Created at the first start and stored with the data. At present every server reports the same identity, `local` | Planned |
 | Documented storage format | Published with test files. A second, independent reader has to agree with the server in every test run | Planned |
 | Updates in both directions | A new version writes the previous format until the administrator changes this setting, so a return remains possible. If a file contains an unknown part, the server stops with a clear message | Planned |
-| Reproducible builds | The same source produces identical files. Each release has a list of its components and two signatures, one of them with ML-DSA | Planned |
+| Reproducible builds | The same source produces identical files. Each release has a list of its components and two signatures, one of them with ML-DSA | In development: identical files and the list are done, the signatures are not |
 | ARM as an equivalent platform | Tested and measured like x86 | Planned |
 
 ## Migration
