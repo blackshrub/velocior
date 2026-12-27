@@ -11,41 +11,49 @@ const TIME: f64 = 1.0;
 /// So many bytes stay free, or this part of all room if that is less.
 const CUSHION: f64 = 64e6;
 const PART: f64 = 0.25;
-/// The speed of the disk is an average over so many seconds.
-const AVERAGE: f64 = 0.25;
+/// The speed of the disk is an average over so many seconds. It does not show in less, because no disk works evenly.
+const AVERAGE: f64 = 1.0;
 
 /// What somebody saw at one moment.
 #[derive(Clone, Copy)]
 pub struct Look {
     pub time: Duration,
-    /// Bytes that were put into the memory of the system so far, and those that reached the disk on another way.
-    pub put: u64,
+    /// Bytes that went to the disk directly, and have reached it.
     pub landed: u64,
-    /// See `Files::room`.
-    pub room: (u64, u64),
+    /// Bytes that it has written from the memory of the system, and how long it worked on them.
+    pub done: u64,
+    pub busy: Duration,
+    /// Bytes in that memory that it does not have yet, and how many there may be.
+    pub used: u64,
+    pub most: u64,
 }
 
 #[derive(Default)]
 pub struct Pace {
     last: Option<Look>,
-    /// Bytes a second that reach the disk.
-    disk: f64,
+    /// Bytes a second that reach the disk, from the memory and directly.
+    slow: Option<f64>,
+    direct: f64,
 }
 
 impl Pace {
     /// How many bytes a second can go from now on.
     pub fn after(&mut self, look: Look) -> f64 {
-        let used = |l: &Look| (l.room.1 - l.room.0.min(l.room.1)) as f64;
         if let Some(last) = self.last.replace(look) {
-            let time = (look.time - last.time).as_secs_f64();
-            // What came into the memory and is not there any more has reached the disk.
-            let done = (look.put - last.put) as f64 - (used(&look) - used(&last)) + (look.landed - last.landed) as f64;
+            let (time, busy) = ((look.time - last.time).as_secs_f64(), (look.busy - last.busy).as_secs_f64());
+            let part = |time: f64| (time / AVERAGE).min(1.0);
+            // The room would say the same, but in jumps: a segment comes at once, and then its chunk goes at once.
+            if busy > 0.0 {
+                let now = (look.done - last.done) as f64 / busy;
+                self.slow = Some(self.slow.map_or(now, |s| s + part(busy) * (now - s)));
+            }
             if time > 0.0 {
-                self.disk += (time / AVERAGE).min(1.0) * (done / time - self.disk);
+                self.direct += part(time) * ((look.landed - last.landed) as f64 / time - self.direct);
             }
         }
-        let (left, all) = (look.room.0 as f64, look.room.1 as f64);
-        left / TIME + (self.disk - CUSHION.min(all * PART) / TIME).max(0.0)
+        let left = look.most.saturating_sub(look.used) as f64;
+        let disk = self.slow.unwrap_or(0.0) + self.direct;
+        left / TIME + (disk - CUSHION.min(look.most as f64 * PART) / TIME).max(0.0)
     }
 }
 
@@ -56,13 +64,20 @@ mod tests {
     /// Clients send as much as they can, up to 2 GB/s. The disk writes as many MB/s as `disk` says for each hundredth of a second. Returns MB/s and
     /// the room that is left in MB, each time.
     fn run(all: f64, steps: usize, disk: impl Fn(usize) -> f64) -> Vec<(f64, f64)> {
-        let (mut pace, mut used, mut put, mut seen) = (Pace::default(), 0.0, 0.0, Vec::new());
+        let (mut pace, mut used, mut written, mut seen) = (Pace::default(), 0.0, 0.0, Vec::new());
+        let (mut done, mut busy) = (0, Duration::ZERO);
         for i in 0..steps {
             let time = Duration::from_millis(10 * i as u64);
-            let room = (((all - used) * 1e6) as u64, (all * 1e6) as u64);
-            let speed = (pace.after(Look { time, put: (put * 1e6) as u64, landed: 0, room }) / 1e6).min(2000.0);
-            let bytes = speed / 100.0;
-            (put, used) = (put + bytes, (used + bytes - disk(i) / 100.0).max(0.0));
+            let bytes = |mb: f64| (mb * 1e6) as u64;
+            if bytes(written) >= done + 32_000_000 {
+                // One more segment is on the disk. Before that nobody knows how long it takes.
+                (done, busy) = (bytes(written), time);
+            }
+            let look = Look { time, landed: 0, done, busy, used: bytes(used), most: bytes(all) };
+            let speed = (pace.after(look) / 1e6).min(2000.0);
+            used += speed / 100.0;
+            let now = (disk(i) / 100.0).min(used);
+            (used, written) = (used - now, written + now);
             seen.push((speed, all - used));
         }
         seen

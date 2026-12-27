@@ -552,6 +552,14 @@ impl Groups {
             self.sent(w, c, place, Stored::new(serial, -1, String::new()));
             list.push((place, serial));
         }
+        // Whoever asks right now may find nothing, also in new partitions that nobody has looked at.
+        for (_, asked) in self.asked.values_mut() {
+            if let Asked::Offsets(g, values) = asked
+                && *g == group
+            {
+                values.values_mut().for_each(|allowed| allowed.push((-1, String::new())));
+            }
+        }
         self.deleted.insert(group);
         let number = w.send(&DeleteGroupsRequest { groups_names: vec![&name(group)] }, v);
         trace!("somebody deletes group {group}, request {number}");

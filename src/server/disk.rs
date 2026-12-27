@@ -59,7 +59,7 @@ const OPEN: usize = 512;
 /// One write in the background, the pause after it, and how much may gather in the memory of the disk itself.
 ///
 /// Written in one go, a segment keeps the disk busy for a tenth of a second or two, and the journal waits behind it. In small steps nobody
-/// notices it.
+/// notices it. Where writes do not wait for the disk there is no pause: the sooner the segment is there, the sooner the chunk can go.
 const STEP: usize = 1 << 20;
 const PAUSE: Duration = Duration::from_millis(8);
 const FLUSH: u64 = 4 << 20;
@@ -75,6 +75,10 @@ const LONG_REST: Duration = Duration::from_secs(10);
 /// If this part of what the system takes into its memory is used, the disk has to begin with it. The system itself waits for seconds before that,
 /// or until there is so much that it holds up everybody who writes.
 const EARLY: u64 = 8;
+/// While chunks go into segments as a whole, a flush leaves those out that were not written to before this time. A moment later they would be
+/// gone, and the disk had their records twice.
+const YOUNG: Duration = Duration::from_secs(2);
+
 struct Chunk {
     path: PathBuf,
     file: Arc<dyn File>,
@@ -101,6 +105,8 @@ struct Chunks {
     heavy: Option<u64>,
     /// When the file system has read its maps of free space.
     maps: Option<Duration>,
+    /// Chunks that nobody needs any more, but the system still has what was in them. It would write that to the disk.
+    full: Vec<u64>,
     /// Chunks whose files can be used again, those whose files can go, and the one with which that happens right now.
     spare: Vec<u64>,
     waste: Vec<u64>,
@@ -140,6 +146,9 @@ struct Closed {
     file: Arc<dyn File>,
     /// The file of its chunk can go then.
     all: bool,
+    /// When it was complete, and how many bytes of the journal it has.
+    since: Duration,
+    len: u64,
 }
 
 /// A file of a segment that is open for reading, and whether that is the one of its chunk.
@@ -148,12 +157,12 @@ type Opened = ((u64, bool), Arc<dyn File>);
 /// What the disk may not have yet, if writes do not wait for it.
 #[derive(Default)]
 pub struct Behind {
-    /// Files of chunks that were written to. Only the files: a chunk also has its memory, and seconds can pass before a flush.
-    files: BTreeMap<u64, Arc<dyn File>>,
+    /// Files of chunks that were written to, and since when. Only the files: a chunk also has its memory, and seconds can pass before a flush.
+    files: BTreeMap<u64, (Duration, Arc<dyn File>)>,
     /// Segments that are complete.
     segments: Vec<Closed>,
-    /// Segments that nobody needs any more, and the last write that was on its way when that was clear.
-    unused: Vec<(u64, u64)>,
+    /// Segments that nobody needs any more, with the last write that was on its way when that was clear, and the last chunk.
+    unused: Vec<(u64, u64, u64)>,
     /// Chunks from an earlier run whose files can go, once everything else is on disk.
     old: Vec<u64>,
     /// Files got a name.
@@ -161,8 +170,10 @@ pub struct Behind {
     /// Chunks that a flush has taken, or that an earlier run may have flushed. What they have is not lost any more, whatever happens. So their
     /// files are needed until their segments are on disk.
     sure: BTreeSet<u64>,
-    /// Much waits for the disk.
-    much: bool,
+    /// So long much has been waiting for the disk.
+    much: Option<Duration>,
+    /// The first chunk that the last flush has left out. Everything before it is on disk.
+    pub left: Option<u64>,
 }
 
 impl Behind {
@@ -174,11 +185,27 @@ impl Behind {
             && !self.names
     }
 
-    /// The files of all segments behind this one, and of their chunks if they need those. Nothing will be written to them any more.
-    fn complete(&self, last: u64) -> Vec<Arc<dyn File>> {
-        let new = self.segments.iter().filter(|s| s.id > last);
-        new.flat_map(|s| [Some(&s.file), self.files.get(&s.id)]).flatten().cloned().collect()
+    /// The next segment after this one, if the disk should begin with it. Nothing will be written to its files any more.
+    fn next(&self, last: u64) -> Option<&Closed> {
+        self.much.and_then(|_| self.segments.iter().find(|s| s.id > last))
     }
+}
+
+/// What the disk was told to write before a flush: segments up to this one, and when it was done with that.
+#[derive(Default)]
+pub struct Early {
+    last: u64,
+    end: Duration,
+}
+
+/// How much waits for the disk, and what it does.
+pub struct Load {
+    /// Bytes that the system has in its memory and the disk does not have yet, and how many there may be.
+    pub used: u64,
+    pub most: u64,
+    /// So many bytes of the journal the disk has written, and so long it took. Only while it always had more to write.
+    pub done: u64,
+    pub busy: Duration,
 }
 
 pub struct Disk {
@@ -197,8 +224,11 @@ pub struct Disk {
     flights: Mutex<Flights>,
     behind: Mutex<Behind>,
     written: Condvar,
-    /// `Behind::much` was set.
+    /// `Behind::next` has something.
     early: Condvar,
+    /// See `Load`. The time in microseconds.
+    done: AtomicU64,
+    busy: AtomicU64,
     /// Complete segments that still have to get their name.
     closed: Mutex<Vec<Closed>>,
     /// Recently read files, the last one first, and all others that somebody still has.
@@ -314,6 +344,8 @@ impl Disk {
             behind: Mutex::default(),
             written: Condvar::new(),
             early: Condvar::new(),
+            done: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
             closed: Mutex::default(),
             open: Mutex::default(),
             lent: Mutex::default(),
@@ -435,18 +467,19 @@ impl Disk {
         // Whatever an earlier run wrote may still be on its way to the disk. More is built on it now, so all of it has to be there before anything
         // else is on disk for certain.
         let mut behind = Behind { names: true, ..Default::default() };
-        behind.files.extend(chunks.files.range(..=last).map(|(number, c)| (*number, c.file.clone())));
+        let zero = Duration::ZERO;
+        behind.files.extend(chunks.files.range(..=last).map(|(number, c)| (*number, (zero, c.file.clone()))));
         behind.sure.extend(behind.files.keys());
         for id in self.list()?.into_iter().filter(|id| *id > flushed) {
             let index = indexes.contains(&id);
             if index {
-                behind.files.insert(id, self.open_chunk(id)?.file);
+                behind.files.insert(id, (zero, self.open_chunk(id)?.file));
             }
             let path = self.path(id, if index { Kind::Index } else { Kind::Segment });
             let file = self.files.open(&path, false)?;
             // It was found to be sound.
             file.mark(true);
-            behind.segments.push(Closed { id, index, path, file, all: false });
+            behind.segments.push(Closed { id, index, path, file, all: false, since: zero, len: 0 });
         }
         // Up to the last segment, only an index still needs the file of its chunk.
         behind.old = files.range(..=segment).filter(|id| !indexes.contains(id)).copied().collect();
@@ -483,7 +516,9 @@ impl Disk {
     fn discard(&self, old: impl IntoIterator<Item = u64>) -> io::Result<()> {
         for number in old {
             let path = self.path(number, Kind::Chunk);
-            let is_free = |c: &Chunks| c.hand == Some(number) || c.spare.contains(&number) || c.waste.contains(&number);
+            let is_free = |c: &Chunks| {
+                c.hand == Some(number) || [&c.full, &c.spare, &c.waste].iter().any(|l| l.contains(&number))
+            };
             // An earlier try can have come this far.
             if is_free(&self.chunks.lock().unwrap()) {
                 continue;
@@ -503,8 +538,8 @@ impl Disk {
                 self.files.open(&path, true)?.resize(self.size)?;
             }
             let mut c = self.chunks.lock().unwrap();
-            if size >= self.size && c.spare.len() < SPARE.max(self.ahead(&c) as usize) {
-                c.spare.push(number);
+            if size >= self.size && c.full.len() + c.spare.len() < SPARE.max(self.ahead(&c) as usize) {
+                if self.durable { &mut c.spare } else { &mut c.full }.push(number);
             } else {
                 c.waste.push(number);
             }
@@ -605,7 +640,11 @@ impl Disk {
                         false if c.memory.is_empty() => Duration::MAX,
                         false => LONG_REST,
                     };
-                    let nothing = |c: &mut Chunks| self.missing(c).is_none() && c.waste.is_empty();
+                    let nothing = |c: &mut Chunks| {
+                        self.missing(c).is_none()
+                            && c.waste.is_empty()
+                            && c.full.iter().all(|n| c.memory.contains_key(n))
+                    };
                     quiet = self.changed.wait_timeout_while(c, time, nothing).unwrap().1.timed_out();
                 }
                 Err(e) => {
@@ -621,7 +660,7 @@ impl Disk {
     /// Whether there is something to do for `tend`.
     pub fn is_untidy(&self) -> bool {
         let c = self.chunks.lock().unwrap();
-        self.missing(&c).is_some() || !c.waste.is_empty()
+        self.missing(&c).is_some() || !c.waste.is_empty() || c.full.iter().any(|n| !c.memory.contains_key(n))
     }
 
     /// Makes one more chunk ready, or deletes a file that nobody needs. After a quiet time one of those goes that are ahead without need. False if
@@ -642,10 +681,23 @@ impl Disk {
         if quiet {
             c.heavy = None;
         }
+        if c.made > c.newest
+            && let Some(i) = c.full.iter().position(|n| !c.memory.contains_key(n))
+        {
+            let number = c.full.remove(i);
+            c.hand = Some(number);
+            drop(c);
+            let result =
+                self.files.open(&self.path(number, Kind::Chunk), true).and_then(|f| f.reserve(self.size, true));
+            c = self.chunks.lock().unwrap();
+            c.hand = None;
+            if result.is_ok() { &mut c.spare } else { &mut c.waste }.push(number);
+            return Ok(true);
+        }
         if let Some(number) = self.missing(&c) {
             // A file that an earlier run has made ahead of time has its number already.
             let own = c.spare.iter().position(|n| *n == number);
-            let free = own.or_else(|| c.spare.iter().rposition(|n| !c.memory.contains_key(n)));
+            let free = own.or(c.spare.len().checked_sub(1));
             let (old, now) = (free.map(|i| c.spare.remove(i)), self.files.clock());
             c.again.remove(&number);
             (c.made, c.hand) = (c.made.max(number), old);
@@ -731,14 +783,19 @@ impl Disk {
 
     // ---- Writes.
 
-    /// See `Files::room`.
-    pub fn room(&self) -> (u64, u64) {
+    pub fn load(&self) -> Load {
         let room = self.files.room();
-        if room.1 - room.0.min(room.1) > room.1 / EARLY {
-            self.behind.lock().unwrap().much = true;
+        let mut b = self.behind.lock().unwrap();
+        b.much = (room.used > room.stop / EARLY).then(|| b.much.unwrap_or_else(|| self.files.clock()));
+        if b.much.is_some() {
             self.early.notify_one();
         }
-        room
+        drop(b);
+        // The system would begin with the oldest files. Those are chunks, and most of the small ones are gone before they have to be on the disk. It
+        // would also send as much as it can at once, and then everybody else who needs the disk waits behind that.
+        let most = if room.begin >= room.stop / 2 { room.begin } else { room.stop };
+        let (done, busy) = (self.done.load(Relaxed), Duration::from_micros(self.busy.load(Relaxed)));
+        Load { used: room.used, most, done, busy }
     }
 
     /// Puts a group together in its file, or begins to write it. That goes on by itself, and `back` says when it is over.
@@ -839,14 +896,15 @@ impl Disk {
     /// The next flush has to take this file, if writes do not wait for the disk.
     fn wrote(&self, place: Place, chunk: &Chunk) {
         if !self.durable {
-            self.behind.lock().unwrap().files.entry(place.chunk).or_insert_with(|| chunk.file.clone());
+            let new = || (self.files.clock(), chunk.file.clone());
+            self.behind.lock().unwrap().files.entry(place.chunk).or_insert_with(new);
             self.written.notify_one();
         }
     }
 
     /// Flushes behind the writes for as long as the server runs. Only for those that do not wait for the disk.
     pub fn flush(&self) -> io::Result<()> {
-        let (mut taken, mut told, mut last) = (Behind::default(), false, 0);
+        let (mut taken, mut told, mut early) = (Behind::default(), false, Early::default());
         loop {
             if taken.is_empty() {
                 drop(self.written.wait_while(self.behind.lock().unwrap(), |b| b.is_empty()).unwrap());
@@ -870,22 +928,36 @@ impl Disk {
                 && !left.is_zero()
             {
                 let behind = self.behind.lock().unwrap();
-                drop(self.early.wait_timeout_while(behind, left, |b| !std::mem::take(&mut b.much)).unwrap());
-                self.write_early(&mut last)?;
+                drop(self.early.wait_timeout_while(behind, left, |b| b.next(early.last).is_none()).unwrap());
+                self.write_early(&mut early)?;
             }
         }
     }
 
-    /// Has the disk write everything that is complete, from behind the segment `last` on. Nothing is certain after that, but it is done.
-    pub fn write_early(&self, last: &mut u64) -> io::Result<()> {
-        let (files, newest) = {
+    /// Has the disk write the next segment if much waits. Nothing is certain after that, but it is done.
+    pub fn write_early(&self, early: &mut Early) -> io::Result<()> {
+        let (files, begin, len) = {
             let b = self.behind.lock().unwrap();
-            (b.complete(*last), b.segments.last().map_or(*last, |s| s.id))
+            let Some(s) = b.next(early.last) else { return Ok(()) };
+            early.last = s.id;
+            let files: Vec<_> =
+                [Some(&s.file), b.files.get(&s.id).map(|f| &f.1)].into_iter().flatten().cloned().collect();
+            // Since then the disk could have worked on it.
+            (files, early.end.max(s.since).max(b.much.unwrap()), s.len)
         };
-        self.on_disk(&files.iter().map(|f| &**f).collect::<Vec<_>>(), |all| {
-            self.files.all(all.len(), &|i| all[i].bring())
-        })?;
-        *last = newest;
+        let files: Vec<&dyn File> = files.iter().map(|f| &**f).collect();
+        let (mut size, mut behind) = (0, 0);
+        for f in &files {
+            let all = f.size()?;
+            (size, behind) = (size + all, behind + f.behind().unwrap_or(all));
+        }
+        self.on_disk(&files, |all| self.files.bring(all))?;
+        early.end = self.files.clock();
+        // If somebody else had written most of it, this says nothing about the disk.
+        if behind > size / 2 {
+            self.done.fetch_add((len as f64 * behind as f64 / size as f64) as u64, Relaxed);
+            self.busy.fetch_add(early.end.saturating_sub(begin).as_micros() as u64, Relaxed);
+        }
         Ok(())
     }
 
@@ -901,27 +973,35 @@ impl Disk {
             let f = self.flights.lock().unwrap();
             f.all.iter().find(|w| w.1.group.is_none()).map_or(f.count + 1, |w| *w.0)
         };
+        let (now, twice) = (self.files.clock(), self.signs.twice.load(Relaxed));
         {
             let mut b = self.behind.lock().unwrap();
-            let numbers: Vec<u64> = b.files.keys().copied().collect();
-            b.sure.extend(numbers);
-            taken.files.append(&mut b.files);
+            let b = &mut *b;
+            // The files up to the last segment are those that belong to one.
+            let last = b.segments.last().map_or(0, |s| s.id);
+            for (number, file) in b.files.extract_if(.., |n, f| !twice || *n <= last || now - f.0 >= YOUNG) {
+                b.sure.insert(number);
+                taken.files.insert(number, file);
+            }
             taken.segments.append(&mut b.segments);
             taken.unused.append(&mut b.unused);
             taken.old.append(&mut b.old);
             taken.names |= std::mem::take(&mut b.names);
+            taken.left = b.files.first_key_value().map(|f| *f.0);
         }
         self.flush_all(taken)?;
         // The journal says that nobody needs them, but after a power cut that could be missing while it is not on the disk.
-        let unused: Vec<u64> = taken.unused.iter().filter(|u| u.1 < first).map(|u| u.0).collect();
+        let left = taken.left.unwrap_or(u64::MAX);
+        let sure = |u: &(u64, u64, u64)| u.1 < first && u.2 < left;
+        let unused: Vec<u64> = taken.unused.iter().filter(|u| sure(u)).map(|u| u.0).collect();
         self.delete(&unused)?;
-        taken.unused.retain(|u| u.1 >= first);
+        taken.unused.retain(|u| !sure(u));
         Ok(())
     }
 
     /// Has all chunks, segments and names on disk. Then the files go that were only kept in case of a power cut before that.
     fn flush_all(&self, taken: &mut Behind) -> io::Result<()> {
-        let all = taken.files.values().chain(taken.segments.iter().map(|s| &s.file));
+        let all = taken.files.values().map(|f| &f.1).chain(taken.segments.iter().map(|s| &s.file));
         let all: Vec<&dyn File> = all.map(|f| &**f).collect();
         self.on_disk(&all, |all| self.files.sync(all))?;
         taken.files.clear();
@@ -1026,7 +1106,9 @@ impl Store for Disk {
         self.signs.twice.store(closed.last().is_some_and(|c| !c.index), Relaxed);
         let mut chunks = self.chunks.lock().unwrap();
         for c in closed.iter_mut().filter(|c| ids.contains(&c.id)) {
-            c.all = chunks.files.remove(&c.id).is_some() && !c.index;
+            let chunk = chunks.files.remove(&c.id);
+            c.len = chunk.as_ref().map_or(0, |c| c.end.load(Relaxed));
+            c.all = chunk.is_some() && !c.index;
         }
         drop(chunks);
         if self.durable {
@@ -1038,14 +1120,17 @@ impl Store for Disk {
             for c in &mut closed {
                 // Until something is flushed, a power cut may take it, and then it does not matter whether it was in the chunk or in the segment.
                 // So most small records only reach the disk once: the chunk goes before anybody has written it.
-                if !b.sure.remove(&c.id) && std::mem::take(&mut c.all) {
+                if !c.index {
                     b.files.remove(&c.id);
+                }
+                if !b.sure.remove(&c.id) && std::mem::take(&mut c.all) {
                     free.push(c.id);
                 }
             }
             b.segments.extend(closed);
             b.names = true;
             self.written.notify_one();
+            self.early.notify_one();
         }
         self.discard(free)
     }
@@ -1099,8 +1184,8 @@ impl Store for Disk {
         if self.durable {
             return self.delete(&[id]);
         }
-        let last = self.flights.lock().unwrap().count;
-        self.behind.lock().unwrap().unused.push((id, last));
+        let (last, chunk) = (self.flights.lock().unwrap().count, self.chunks.lock().unwrap().newest);
+        self.behind.lock().unwrap().unused.push((id, last, chunk));
         self.written.notify_one();
         Ok(())
     }
@@ -1130,7 +1215,7 @@ impl Sink for Growing<'_> {
                 if self.disk.durable && self.at.is_multiple_of(FLUSH) {
                     self.file.sync()?;
                 }
-                if !self.disk.signs.hurry.load(Relaxed) {
+                if self.disk.durable && !self.disk.signs.hurry.load(Relaxed) {
                     self.disk.files.wait(PAUSE);
                 }
             }
@@ -1148,7 +1233,8 @@ impl Sink for Growing<'_> {
             self.file.resize(size)?;
         }
         let Growing { disk, path, file, id, index, .. } = *self;
-        disk.closed.lock().unwrap().push(Closed { id, index, path, file, all: false });
+        let since = disk.files.clock();
+        disk.closed.lock().unwrap().push(Closed { id, index, path, file, all: false, since, len: 0 });
         Ok(())
     }
 }

@@ -19,7 +19,7 @@ use crate::{
     protocol::pieces::PIECE,
     turns::Turns,
 };
-use disk::{Begun, Disk};
+use disk::{Begun, Disk, Load};
 use files::Files;
 use pace::{Look, Pace};
 use std::{
@@ -280,17 +280,21 @@ impl Shared {
 
     /// Tells the journal how much the system takes into its memory, for as long as there are groups.
     fn watch(&self) {
+        let mut pace = Pace::default();
         loop {
             self.journal.wait_until_busy();
-            let (mut pace, mut quiet, mut short) = (Pace::default(), Duration::ZERO, false);
+            let (mut quiet, mut short) = (Duration::ZERO, false);
             while quiet < QUIET {
                 // Whatever comes between the two looks counts twice, so it is never too much.
                 let (put, landed) = self.journal.done_so_far();
-                let room = self.disk.room();
-                self.journal.allow(put, room);
+                let Load { used, most, done, busy } = self.disk.load();
+                let left = most.saturating_sub(used);
+                self.journal.allow(put, (left, most));
                 let begin = self.clock.elapsed();
-                let speed = pace.after(Look { time: begin, put, landed, room });
-                let rest = Duration::from_secs_f64(room.0 as f64 / FASTEST).clamp(LOOK, LONG_LOOK);
+                // If the system does not say how much it takes, nothing goes into its memory, and there is nothing to share out.
+                let look = Look { time: begin, landed, done, busy, used, most };
+                let speed = if most > 0 { pace.after(look) } else { f64::INFINITY };
+                let rest = Duration::from_secs_f64(left as f64 / FASTEST).clamp(LOOK, LONG_LOOK);
                 short = self.share_out(speed, begin + rest, short);
                 quiet = if self.journal.was_busy() { Duration::ZERO } else { quiet + rest };
             }

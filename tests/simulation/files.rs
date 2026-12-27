@@ -19,7 +19,7 @@ use velocior::{
     archive::Source,
     buf::{BLOCK, Bytes, Map},
     hash::Random,
-    server::files::{File, Files},
+    server::files::{File, Files, Room},
 };
 
 const SECTOR: usize = 512;
@@ -436,10 +436,11 @@ impl Files for Disk {
         Some(self.0.free)
     }
 
-    fn room(&self) -> (u64, u64) {
+    fn room(&self) -> Room {
         let random = &mut self.0.state.lock().unwrap().random;
-        let room = (4096 << random.below(9)) * random.below(3);
-        (room, room << random.below(5))
+        let left = (4096 << random.below(9)) * random.below(3);
+        let stop = left << random.below(5);
+        Room { used: stop - left, begin: stop / 4 * random.below(4), stop }
     }
 
     fn read_maps(&self, _: &Path) {}

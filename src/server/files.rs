@@ -1,11 +1,13 @@
 //! What the server needs from a file system. There are two of them: the one of the machine, and one in the tests that forgets everything that was
 //! not flushed when the power goes.
-use super::{flights::Flights, room::Room};
+pub use super::room::Room;
+use super::{flights::Flights, room::Gauge};
 use crate::{
     archive::Source,
     buf::{BLOCK, Bytes, Map},
 };
 use std::{
+    collections::VecDeque,
     fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -40,8 +42,24 @@ pub trait Files: Send + Sync {
     /// Has these files on disk when it returns. All at once, because the disk can then answer them with one flush. The file system has a journal
     /// too, and it would write to that for each file that still has something to bring. If all the content is there before, once is enough.
     fn sync(&self, files: &[&dyn File]) -> io::Result<()> {
-        self.all(files.len(), &|i| files[i].bring())?;
+        self.bring(files)?;
         self.all(files.len(), &|i| files[i].sync())
+    }
+    /// Has the disk write what the system still has of these files, and waits for that. Only a few pieces are on their way at a time: everybody
+    /// else who needs the disk has to wait behind them. After a power cut the file system may still not find them.
+    fn bring(&self, files: &[&dyn File]) -> io::Result<()> {
+        let mut begun = VecDeque::new();
+        for file in files {
+            for at in (0..file.size()?).step_by(PIECE as usize) {
+                if begun.len() == PIECES {
+                    let (first, at): (&&dyn File, u64) = begun.pop_front().unwrap();
+                    first.bring(at..at + PIECE, true)?;
+                }
+                file.bring(at..at + PIECE, false)?;
+                begun.push_back((file, at));
+            }
+        }
+        begun.iter().try_for_each(|(file, at)| file.bring(*at..*at + PIECE, true))
     }
     /// Waits until some of the writes are over that began with `File::send`. Returns their numbers, and how they ended.
     fn back(&self) -> Vec<(u64, io::Result<()>)>;
@@ -51,9 +69,8 @@ pub trait Files: Send + Sync {
     fn clock(&self) -> Duration;
     /// Bytes that are free on the disk with this folder, if the system says it.
     fn free(&self, folder: &Path) -> Option<u64>;
-    /// How many bytes in files the system would still take into its memory before it holds up whoever changes them, and how many if it had brought
-    /// everything to the disk.
-    fn room(&self) -> (u64, u64);
+    /// How much the system has in its memory that is not on the disk yet, and how much it takes. All zero if it does not say that.
+    fn room(&self) -> Room;
     /// Has the file system read its maps of free space, while the caller goes on. It would read one when it looks for space, too. But then
     /// everybody else has to wait until the disk answers, and that takes seconds if it is busy with a flush.
     fn read_maps(&self, folder: &Path);
@@ -78,8 +95,12 @@ pub trait File: Source {
     fn map(&self, size: u64) -> Option<Arc<Map>>;
     /// Somebody has filled a part of that memory. A real system does not have to be told, it is the same memory.
     fn filled(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
-    /// What was written to it is on its way to the disk, and this waits for that. After a power cut the file system may still not find it.
-    fn bring(&self) -> io::Result<()> {
+    /// So many bytes were written to it and are not on the disk yet, if the system says it.
+    fn behind(&self) -> Option<u64> {
+        None
+    }
+    /// What was written to this part is on its way to the disk, or it is there if `wait`.
+    fn bring(&self, _part: Range<u64>, _wait: bool) -> io::Result<()> {
         Ok(())
     }
     /// Everything that was written to it is on disk, together with its size.
@@ -97,6 +118,9 @@ pub trait File: Source {
 
 /// So many threads work at the same time, or wait for flushes.
 const HANDS: usize = 16;
+/// See `Files::bring`. For a longer piece ext4 can wait for the disk in the middle of a change to its own records.
+const PIECE: u64 = 1 << 20;
+const PIECES: usize = 4;
 /// So long somebody else may still be writing to a file.
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -119,7 +143,7 @@ pub struct System {
     begin: Instant,
     /// The writes that go on by themselves. How they do that shows with the first one.
     flights: Arc<OnceLock<Flights>>,
-    room: Mutex<Room>,
+    room: Mutex<Gauge>,
 }
 
 pub struct Open {
@@ -248,7 +272,7 @@ impl Files for System {
         None
     }
 
-    fn room(&self) -> (u64, u64) {
+    fn room(&self) -> Room {
         self.room.lock().unwrap().now().unwrap_or_default()
     }
 
@@ -280,23 +304,31 @@ impl Source for Open {
     }
 
     fn is_near(&self, part: &Range<u64>) -> bool {
+        let (from, to) = (part.start / PAGE, part.end.div_ceil(PAGE));
+        self.pages(from..to).is_some_and(|p| p[0] == to - from)
+    }
+}
+
+const PAGE: u64 = 4096;
+
+impl Open {
+    /// How many of these pages the system has in its memory, how many of those were changed since they were on the disk, and how many are on their way
+    /// there. Linux before 6.5 does not say it.
+    fn pages(&self, part: Range<u64>) -> Option<[u64; 3]> {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
-            const PAGE: u64 = 4096;
             /// The number of `cachestat`, the same on all machines this runs on.
             const CACHESTAT: libc::c_long = 451;
-            // The first and the last byte, and five numbers from the system. The first is how many pages it has.
-            let (from, to) = (part.start / PAGE, part.end.div_ceil(PAGE));
-            let (question, mut answer) = ([from * PAGE, (to - from) * PAGE], [0u64; 5]);
-            // SAFETY: the call reads two numbers and writes five. Linux before 6.5 says that it does not know it.
+            let (question, mut answer) = ([part.start * PAGE, (part.end - part.start) * PAGE], [0u64; 5]);
+            // SAFETY: the call reads two numbers and writes five.
             let done = unsafe { libc::syscall(CACHESTAT, self.file.as_raw_fd(), &question, &mut answer, 0) } == 0;
-            done && answer[0] == to - from
+            done.then_some([answer[0], answer[1], answer[2]])
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = part;
-            false
+            None
         }
     }
 }
@@ -425,12 +457,17 @@ impl File for Open {
         Ok(())
     }
 
+    fn behind(&self) -> Option<u64> {
+        self.pages(0..self.size().ok()?.div_ceil(PAGE)).map(|p| (p[1] + p[2]) * PAGE)
+    }
+
     #[cfg(target_os = "linux")]
-    fn bring(&self) -> io::Result<()> {
+    fn bring(&self, part: Range<u64>, wait: bool) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        let all = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
-        // SAFETY: a plain system call on an open file. Zero means up to its end.
-        match unsafe { libc::sync_file_range(self.file.as_raw_fd(), 0, 0, all) } {
+        let (at, len) = (part.start as i64, (part.end - part.start) as i64);
+        let how = if wait { libc::SYNC_FILE_RANGE_WAIT_AFTER } else { libc::SYNC_FILE_RANGE_WRITE };
+        // SAFETY: a plain system call on an open file.
+        match unsafe { libc::sync_file_range(self.file.as_raw_fd(), at, len, how) } {
             0 => Ok(()),
             // The system tells an error only once, so this one counts. Some file systems do not have the call.
             _ => Err(io::Error::last_os_error()).or_else(|e| match e.kind() {

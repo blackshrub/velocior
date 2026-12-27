@@ -26,7 +26,7 @@ use velocior::{
     },
     server::{
         self, Opened,
-        disk::{Begun, Behind, Disk},
+        disk::{Begun, Behind, Disk, Early, Load},
     },
 };
 
@@ -482,7 +482,8 @@ impl World {
                 }
             }
             if !self.settings.durable && self.random.below(5) == 0 && s.journal.was_busy() {
-                let (there, room) = (s.journal.done_so_far().0, s.disk.room());
+                let (there, Load { used, most, .. }) = (s.journal.done_so_far().0, s.disk.load());
+                let room = (most.saturating_sub(used), most);
                 s.put.1 = there + room.0;
                 s.journal.allow(there, room);
                 let share = (self.random.below(3) > 0).then(|| 1 << self.random.below(24));
@@ -527,8 +528,8 @@ impl World {
                 self.flushes.0 += self.model.is_calm() as u64;
                 let early = self.random.below(4) == 0;
                 let run = move || {
-                    let result =
-                        if early { disk.write_early(&mut 0) } else { Ok(()) }.and_then(|_| disk.flush_now(&mut behind));
+                    let result = if early { disk.write_early(&mut Early::default()) } else { Ok(()) }
+                        .and_then(|_| disk.flush_now(&mut behind));
                     Done::Flushed(behind, result)
                 };
                 (Role::Flusher, Box::new(run))
@@ -668,9 +669,12 @@ impl World {
             Done::Made(Err(e)) if full(&e) => return,
             Done::Made(Err(e)) => panic!("no new file for the journal: {e}"),
             Done::Flushed(behind, result) => {
+                let whole = behind.left.is_none();
                 s.behind = Some(behind);
                 match result {
-                    Ok(()) => self.flushes.1 = self.flushes.0,
+                    // What is in a chunk that was left out can still get lost.
+                    Ok(()) if whole => self.flushes.1 = self.flushes.0,
+                    Ok(()) => {}
                     Err(e) if full(&e) => {}
                     Err(e) => panic!("the journal cannot be flushed: {e}"),
                 }

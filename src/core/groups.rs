@@ -525,7 +525,8 @@ impl Core {
             if first {
                 (m.asks, m.peer) = (Asks::Until(now + after), Some(call.peer.clone()));
             }
-            if first && g.timer.is_none() {
+            // The timer can be later than that, if somebody with more patience has left since.
+            if first && g.timer.is_none_or(|t| t.0 > now + after) {
                 self.wait_for_group(id, after, Timer::Assigning);
             }
             return self.reply(call.from, answer, out);

@@ -138,12 +138,14 @@ impl Settings {
             return shape;
         }
         // Whoever waits for the disk gains from more changes in fewer writes. The others gain from handing them over at once. They are also
-        // faster than the file system, which has to give each segment its name. With smaller chunks the memory is free again sooner.
+        // faster than the file system, which has to give each segment its name. With smaller chunks the memory is free again sooner. So it is when
+        // less of the journal stays there for consumers: they find the rest in the segments, and the system has those in memory as well.
         Shape {
             chunk: self.chunk / 2,
             chunks: self.chunks * 4,
             flights: self.flights * 8,
             flying: self.flying / 4,
+            cache: self.cache / 4,
             span: u64::MAX,
             ..shape
         }

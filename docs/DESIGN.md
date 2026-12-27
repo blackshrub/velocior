@@ -136,8 +136,12 @@ Producers slow down before the room is gone, and evenly instead of standing stil
 second, until groups go exactly as fast as the disk takes them. 64 MB stay free, because no disk works evenly. Meanwhile the clients take turns, so
 nobody waits much longer than the others.
 
-The system begins to write when it has much, or after five seconds. By then most of the room can be gone. So the server has the disk begin much
-earlier, with the files that are complete.
+The system begins to write by itself when it has much, or after five seconds. It takes the oldest files first, and those are chunks that would be
+gone a moment later. It also sends as much as it can at once, and then everybody else who needs the disk waits behind that. So the server stays
+below that level. It has the disk write complete segments much earlier, one after the other, with 4 MB on their way at a time. How long that takes
+tells it how fast the disk is.
+
+A flush makes everything certain that came before it, except for chunks of the last two seconds whose records are about to go into a segment.
 
 Two details keep the file system from standing still as well:
 

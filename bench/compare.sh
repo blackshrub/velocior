@@ -25,6 +25,9 @@
 #
 # Every server runs with the settings it comes with. What had to be added is in `start` below. VELOCIOR and LOAD name the two programs of this
 # repository (default target/release), SERVER_CORES (0-7) and LOAD_CORES (8-15) keep server and load apart. DATA/run is deleted at the start.
+#
+# How much of what was written may wait for the disk depends on the memory that is free, and that is another one each time. With MEMORY=8G every
+# server has exactly so much for itself and for its files (this needs systemd).
 set -u
 export LC_ALL=C
 [ "${INSIDE:-}" ] || exec env INSIDE=1 unshare -n bash "$0" "$@"
@@ -86,12 +89,13 @@ redpanda() {
 }
 
 # Starts a program on the cores of the server and remembers its number.
+own=(); [ "${MEMORY:-}" ] && own=(systemd-run --quiet --scope --collect --slice-inherit -p MemoryMax="$MEMORY")
 run() {
   if [ "$1" = as ]; then
     shift
-    taskset -c "$SERVER_CORES" setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp LOG_DIR="$D/logs" "$@" >> "$D/log" 2>&1 &
+    "${own[@]}" taskset -c "$SERVER_CORES" setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp LOG_DIR="$D/logs" "$@" >> "$D/log" 2>&1 &
   else
-    taskset -c "$SERVER_CORES" "$@" >> "$D/log" 2>&1 &
+    "${own[@]}" taskset -c "$SERVER_CORES" "$@" >> "$D/log" 2>&1 &
   fi
   P=$!
 }

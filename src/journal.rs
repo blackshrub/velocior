@@ -857,7 +857,8 @@ impl Journal {
         }
         let open = *self.signs.files.lock().unwrap().get(&chunk)?;
         let (room, plenty) = (s.put + size <= s.most, s.put + size <= s.plenty);
-        if room && open.put && s.gone + size > s.pace {
+        // On any way: what goes around the memory takes the disk away from what is in it.
+        if s.gone + size > s.pace {
             if !std::mem::replace(&mut s.short, true) {
                 self.begun.notify_one();
             }
@@ -1279,11 +1280,11 @@ mod tests {
         // A group can be larger than what may go at once.
         assert!(!journal.pace(Some(size - 1), 1) && journal.pace(Some(1), 1));
         assert_eq!([way(journal.take(0)), way(next(5))], [Some(Way::Put), None]);
-        // Without room the group goes around the memory, and nobody has to slow it down.
-        assert!(journal.allow(0, (0, 0)));
-        assert_eq!(way(journal.take(0)), Some(Way::Send));
+        // Without room the group goes around the memory, but it needs its share as well.
+        assert!(!journal.allow(0, (0, 0)) && journal.pace(Some(size), size));
+        assert_eq!([way(journal.take(0)), way(next(6))], [Some(Way::Send), None]);
         journal.allow(0, (u64::MAX / 2, u64::MAX / 2));
-        assert_eq!(way(next(6)), None);
+        assert_eq!(way(journal.take(0)), None);
         assert!(journal.pace(None, 0));
         assert_eq!([way(journal.take(0)), way(next(7))], [Some(Way::Put); 2]);
         journal.audit();
