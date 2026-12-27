@@ -3,24 +3,25 @@
 #
 #   sudo PYTHON=/path/to/python VELOCIOR=target/release/velocior tests/endurance/run.sh HOURS
 #
-# HOURS can be a fraction, from 0.05 (3 minutes) on. PYTHON needs the package confluent-kafka. RATE is the number of records a second (500), and SEED brings back
-# the times of an earlier run: log.txt begins with it.
+# HOURS can be a fraction, from 0.05 (3 minutes) on. PYTHON needs the package confluent-kafka. RATE is the number of records a second (2000), DISK the size of the
+# disk in MB (1000), and SEED brings back the times of an earlier run: log.txt begins with it.
 # One producer and two consumers (clients.py) work all the time. Every 30 to 90 seconds there is one disturbance, each kind in turn: the server is killed and
-# started again, it is ended and started again, it is stopped for 5 seconds, its disk is full for 10 seconds, all its connections are cut.
-# Everything runs in a network of its own, and the data lies on a memory disk of 400 MB that only this script sees. WORK keeps log.txt (each disturbance and each
+# started again, it is ended and started again, it is stopped for 5 seconds, its disk is full for 10 seconds, all its connections are cut. In the second half no
+# server is started again, so that memory which slowly grows shows.
+# Everything runs in a network of its own, and the data lies on a memory disk that only this script sees. WORK keeps log.txt (each disturbance and each
 # fault with its second of the run), samples.csv (a line every 10 seconds), server.log and clients.log. One line for each check, OK or WRONG. Ends with the number
 # of wrong ones.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 duration=$(awk -v hours="${1:?the number of hours, 0.05 is 3 minutes}" 'BEGIN { printf "%d", hours * 3600 + 0.5 }')
 [ "$duration" -ge 180 ] || { echo 'At least 0.05 hours: a shorter run has nothing to compare.' >&2; exit 2; }
-export VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") PYTHON=${PYTHON:-python3} WORK=${WORK:-${TMPDIR:-/tmp}/velocior-endurance} RATE=${RATE:-500}
+export VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") PYTHON=${PYTHON:-python3} WORK=${WORK:-${TMPDIR:-/tmp}/velocior-endurance} RATE=${RATE:-2000}
 [ -x "$VELOCIOR" ] || exit 2
 # Every server ends with this script, however it ends.
 [ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net --mount --pid --fork --kill-child --mount-proc "$0" "$@"
 trap 'exit 130' INT TERM
 ip link set lo up; rm -rf "$WORK"; mkdir -p "$WORK/disk"
-mount -t tmpfs -o size=400m tmpfs "$WORK/disk" || exit 2
+mount -t tmpfs -o size="${DISK:-1000}m" tmpfs "$WORK/disk" || exit 2
 
 note() { printf '%6d  %s\n' "$1" "$2" >> "$WORK/log.txt"; }
 
@@ -73,7 +74,10 @@ next=$((30 + RANDOM % 61))
 while kill -0 "$clients" 2> /dev/null; do
   sleep 0.5
   if ! kill -0 "$server" 2> /dev/null; then ended
-  elif [ "$SECONDS" -ge "$next" ] && [ "$next" -le $((duration - 40)) ]; then disturb $((turn++ % 5)); next=$((SECONDS + 30 + RANDOM % 61)); fi
+  elif [ "$SECONDS" -ge "$next" ] && [ "$next" -le $((duration - 40)) ]; then
+    kind=$((turn++ % 5)); [ "$SECONDS" -lt $((duration / 2)) ] || kind=$((2 + turn % 3))
+    disturb "$kind"; next=$((SECONDS + 30 + RANDOM % 61))
+  fi
 done
 wait "$clients"; wrong=$?
 [ "$wrong" -lt 99 ] || { echo "WRONG  the clients broke off, see clients.log in $WORK"; wrong=1; }

@@ -147,9 +147,9 @@ def third(second, start=0):
     return (second - start - 5) * 3 // (duration - start)
 
 
-# 20 MB are 4 minutes at the usual rate. A consumer that is further behind misses records.
+# 40 MB are 2 minutes at the usual rate. A consumer that is further behind misses records.
 admin = AdminClient(server)  # has to stay until the answer is there
-admin.create_topics([NewTopic(topic, partitions, 1, config={"retention.bytes": "20000000"})])[topic].result(30)
+admin.create_topics([NewTopic(topic, partitions, 1, config={"retention.bytes": "40000000"})])[topic].result(30)
 # No record is ever given up, and none waits for others: the latency is that of the server.
 producer = Producer(server | {"enable.idempotence": True, "acks": "all", "message.timeout.ms": 0, "linger.ms": 0})
 readers = [threading.Thread(target=consume, args=(name,), daemon=True) for name in ("consumer 1", "consumer 2")]
@@ -157,6 +157,7 @@ writer = threading.Thread(target=produce, daemon=True)
 for thread in [*readers, threading.Thread(target=confirm, daemon=True), writer]:
     thread.start()
 
+half = duration // 2  # from then on it is always the same server
 peaks, quiet = [0] * 3, [Counter(), Counter(), Counter()]
 with open(f"{work}/samples.csv", "w", buffering=1) as samples:
     samples.write("seconds,memory_kb,median_ms,p99_ms,lag,free_bytes,disturbed\n")
@@ -166,8 +167,8 @@ with open(f"{work}/samples.csv", "w", buffering=1) as samples:
             batch, lag = Counter(round(latency, 2) for latency in latencies), behind()
             latencies.clear()
         disturbed, used, disk = age("disturbed") < 20, memory(), os.statvfs(f"{work}/disk")
-        if second > 60:
-            peaks[third(second, 60)] = max(peaks[third(second, 60)], used or 0)
+        if second > half + 10:
+            peaks[third(second, half)] = max(peaks[third(second, half)], used or 0)
         if not disturbed:
             quiet[third(second)].update(batch)
         times = f"{share(batch, 0.5) or ''},{share(batch, 0.99) or ''}"
@@ -195,7 +196,7 @@ result(not (count["lost"] or count["refused"] or count["back"]),
        f"no record lost: {sum(read)} read in order, {count['lost']} missing, {count['refused']} never confirmed, {count['again']} read again after a rebalance or "
        f"a restart ({count['twice']} of them stored twice), {count['back']} times back without a reason")
 result(sum(acknowledged) and not behind(), f"every acknowledged record was read: {behind()} of {sum(acknowledged)} were not")
-result(peaks[0] and peaks[2] <= 1.25 * peaks[0], f"memory: at most {peaks[2] / 1024:.0f} MB in the last third, {peaks[0] / 1024:.0f} MB in the first")
+result(peaks[0] and peaks[2] <= 1.25 * peaks[0], f"memory in the second half: at most {peaks[2] / 1024:.0f} MB in its last third, {peaks[0] / 1024:.0f} MB in its first")
 first, last = share(quiet[0], 0.99), share(quiet[2], 0.99)
 result(0 < last <= 2 * first, f"latency: 99 % within {last} ms in the last third, {first} ms in the first, both without the disturbed lines")
 group = Consumer(server | {"group.id": "readers"})
