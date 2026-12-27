@@ -146,8 +146,8 @@ is gone. Only after a wrong option does it wait for `systemctl restart velocior`
 
 | Message | Reason | Remedy |
 | --- | --- | --- |
-| `Address already in use (os error 98)` | Another program uses the port. | `ss -ltnp` as root shows which one. Stop it, or choose another port with `--listen`. |
+| `cannot listen on 0.0.0.0:9092: Address already in use (os error 98)` | Another program uses the port. | `ss -ltnp` as root shows which one. Stop it, or choose another port with `--listen`. |
 | `another server uses FOLDER` | A second velocior runs with the same data folder. | Stop one of the two, or give each its own folder with `--data`. |
-| `Permission denied (os error 13)` | The account of the server may not write to the data folder. | Make this account the owner of the folder. If a container uses a folder of the machine instead of the volume: `chown -R 65532:65532 FOLDER`. |
+| `cannot use the folder FOLDER: Permission denied (os error 13)` | The account of the server may not write to the data folder. | Make this account the owner of the folder. If a container uses a folder of the machine instead of the volume: `chown -R 65532:65532 FOLDER`. |
 | `there is no option --dta, see --help` | An option is misspelled. The program ends with exit code 2. | Compare the options with `velocior --help` and correct the unit or the compose file. |
 | In the client: `Connection to node 1 (localhost/127.0.0.1:9092) could not be established`, or `UnknownHostException` | The client reached the server once, but not the address that the server then told it. | Set `--advertise` to a name or address that the machine of the client can reach, as described under [Container](#container). |

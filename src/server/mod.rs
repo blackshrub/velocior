@@ -429,8 +429,12 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
 /// Opens the data directory and starts all threads. Returns the address the server listens on.
 pub fn start(options: Options) -> io::Result<SocketAddr> {
     let Options { listen, data, threads, memory, settings, metrics } = options;
-    fs::create_dir_all(&data)?;
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
+    // The system only says what went wrong, not where.
+    let with = |what: String| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    let folder = || with(format!("cannot use the folder {}", data.display()));
+    fs::create_dir_all(&data).map_err(folder())?;
+    let lock =
+        fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock")).map_err(folder())?;
     lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
     #[cfg(unix)]
     make_room_for_files(&lock);
@@ -443,7 +447,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     // Before the journal is read, because that can take long.
     let watcher = metrics.map(|listener| watcher::start(listener, started.clone())).transpose()?;
     let Opened { disk, archive, journal, core } = open(files, &data, settings, now(clock))?;
-    let listener = mio::net::TcpListener::bind(listen)?;
+    let listener = mio::net::TcpListener::bind(listen).map_err(with(format!("cannot listen on {listen}")))?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();

@@ -53,7 +53,17 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
     }
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (address, data) = (taken.local_addr().unwrap().to_string(), folder("taken"));
-    assert_eq!(server(&["--listen", &address, "--data", data.to_str().unwrap()]).wait().unwrap().code(), Some(1));
+    let fails = |listen: &str, data: &Path, why: &str| {
+        let options = ["--listen", listen, "--data", data.to_str().unwrap()];
+        let end = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).output().unwrap();
+        let said = String::from_utf8(end.stderr).unwrap();
+        assert!(end.status.code() == Some(1) && said.contains(why), "{:?}: {said}", end.status);
+    };
+    fails(&address, &data, &format!("cannot listen on {address}: "));
+    // Root may write everywhere, but nobody can make a folder inside a file.
+    fs::write(data.join("file"), "").unwrap();
+    let inside = data.join("file/data");
+    fails("127.0.0.1:0", &inside, &format!("cannot use the folder {}: ", inside.display()));
     assert_eq!(server(&["--no-such-option"]).wait().unwrap().code(), Some(2));
 }
 
