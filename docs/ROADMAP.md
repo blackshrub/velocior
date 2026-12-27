@@ -24,7 +24,7 @@ Version 1.0 is released when all its features are available and every criterion 
 | Malformed input | 24 hours of fuzzing without a fault | 79,244 malformed requests in the simulation, no fault |
 | Performance | The default setting is compared with four other systems on dedicated hardware. No result is worse than the published one | 49 measurements with the option `--confirm system` |
 | Documentation | Installation, configuration, monitoring, backup, recovery, update and storage format | [Design document](DESIGN.md) |
-| Packages | Signed programs for x86-64 and ARM64, a container image and a list of all components | Built from source |
+| Packages | Signed programs for x86-64 and ARM64, a container image and a list of all components | Built from source, also as a container image |
 
 ## Version 1.0
 
@@ -100,6 +100,7 @@ quantum computers. The encryption of connections and the post-quantum key exchan
 | --- | --- | --- |
 | Version and controller for the tools of Kafka | `kafka-features.sh` and `kafka-metadata-quorum.sh` receive the same kind of answer as from Kafka 4.4. Verified by `tests/connections.rs` | Available |
 | Metrics, health checks and alerts | Reported by the server for Prometheus with `--metrics`, under the names of kafka_exporter where it has them. `/live` and `/ready` for health checks. [Six alert rules](alerts.yml), verified with `promtool test rules tests/alerts.yml` | Available |
+| Container image and systemd unit | The image has 40 MB and contains no shell. Image and service run without root privileges, and systemd restarts the service after a fault. Verified by `packaging/test.sh`: the server stops within a second, and a second container returns every record of the first | Available |
 | List of connected clients | Name, version, address and use of each client, in the answer to an administrator | Planned |
 | Audit log | Every change is an entry in the log, with its position and its author | Planned |
 | Identity of each cluster | Created at the first start and stored with the data. At present every server reports the same identity, `local` | Planned |

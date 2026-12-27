@@ -95,22 +95,20 @@ fn main() {
     }
     let data = options.data.display().to_string();
     let word = options.settings.follower.clone();
-    let held = source.is_some().then(hold_signals);
-    let address = server::start(options).unwrap_or_else(|e| stop(&e.to_string()));
+    let ends = hold_signals();
+    let address = server::start(options).unwrap_or_else(|e| fail(&e.to_string()));
     println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis());
-    if let (Some(source), Some(word)) = (source, word) {
-        let f = follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| stop(&e.to_string()));
-        if let Some(set) = held {
-            unsafe { libc::sigwait(&set, &mut 0) };
-            exit(if f.finish(std::time::Duration::from_secs(10)) { 0 } else { 1 });
-        }
-    }
-    loop {
-        std::thread::park();
-    }
+    let follower = source.zip(word).map(|(source, word)| {
+        follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| fail(&e.to_string()))
+    });
+    unsafe { libc::sigwait(&ends, &mut 0) };
+    // What was acknowledged is where `--confirm` says already, so a server without a source has nothing to finish.
+    let finished = follower.is_none_or(|f| f.finish(std::time::Duration::from_secs(10)));
+    exit(if finished { 0 } else { 1 });
 }
 
-/// The signals that end a program. They wait for `sigwait`, in this thread and in all that it starts from now on.
+/// The signals that end a program. They wait for `sigwait`, in this thread and in all that it starts from now on. Without this the first process
+/// of a container would not even notice them.
 fn hold_signals() -> libc::sigset_t {
     unsafe {
         let mut set = std::mem::zeroed();
@@ -122,9 +120,15 @@ fn hold_signals() -> libc::sigset_t {
     }
 }
 
+/// The options are wrong. No restart can help.
 fn stop<T>(why: &str) -> T {
     eprintln!("velocior: {why}");
     exit(2)
+}
+
+fn fail<T>(why: &str) -> T {
+    eprintln!("velocior: {why}");
+    exit(1)
 }
 
 fn random() -> u64 {

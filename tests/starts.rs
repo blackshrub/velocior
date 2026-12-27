@@ -1,7 +1,9 @@
 //! What a start makes of the files that earlier runs have left.
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::Arc,
 };
 use velocior::{
@@ -32,4 +34,25 @@ fn the_options_do_not_say_where_the_journal_ends() {
     assert_eq!(run(&data, 2, false, 1 << 20), 2);
     // If a start could miss one of them, the next run would begin there again, and what is in it would be gone.
     assert_eq!((run(&data, 3, true, 128 << 10), run(&data, 4, false, 256 << 10)), (3, 4));
+}
+
+/// `docker stop` and systemd ask with a signal. Whoever does not answer is killed after a while, and that looks like a fault.
+#[test]
+fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
+    let server = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap()
+    };
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let data = folder("signal");
+        let mut p = server(&["--listen", "127.0.0.1:0", "--data", data.to_str().unwrap()]);
+        let mut line = String::new();
+        BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.starts_with("Ready on "), "{line}");
+        assert_eq!(unsafe { libc::kill(p.id() as i32, signal) }, 0);
+        assert_eq!(p.wait().unwrap().code(), Some(0));
+    }
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (address, data) = (taken.local_addr().unwrap().to_string(), folder("taken"));
+    assert_eq!(server(&["--listen", &address, "--data", data.to_str().unwrap()]).wait().unwrap().code(), Some(1));
+    assert_eq!(server(&["--no-such-option"]).wait().unwrap().code(), Some(2));
 }

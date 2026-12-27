@@ -58,6 +58,7 @@ production data.
 | Adding partitions without missed records | **Transactions.** Applications that use them cannot move yet |
 | Retention by age, size or offset | **Backup while the server runs.** Stop the server before you copy its data folder |
 | Metrics for Prometheus with alert rules, and health checks | **Object storage.** All records stay on the disk of the server |
+| Container image and systemd unit, verified by one test | **Signed binaries.** velocior is built from source |
 | Copying a running Kafka with one command, and back with MirrorMaker 2 | **Compaction.** Compacted topics are accepted and keep every version |
 | Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Queues (share groups), quotas, Windows, macOS** |
 
@@ -163,7 +164,7 @@ same log, so that applications can move one at a time.
 
 ## Evaluation
 
-**Requirements.** Linux, Git and Rust 1.93 or later. The build takes about two minutes on 8 cores. No binary or container image is available yet.
+**Requirements.** Linux, Git and Rust 1.93 or later. The build takes about two minutes on 8 cores. Binaries and images are not published yet.
 
 ```sh
 git clone https://github.com/blackshrub/velocior
@@ -171,6 +172,12 @@ cd velocior
 cargo build --release
 target/release/velocior
 ```
+
+**Container.** `docker compose -f packaging/compose.yml up -d` builds an image of 40 MB and starts the server on `localhost:9092`. The image contains no shell, and
+the server runs without root privileges.
+
+**Service.** [packaging/velocior.service](packaging/velocior.service) is a unit for systemd. The service has no privileges and sees only its own data folder, and
+systemd restarts it after a fault. `packaging/test.sh` verifies the image and the unit.
 
 The server listens on port 9092 and stores its data in `./data`. Test it with the tools that come with Kafka:
 
