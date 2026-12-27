@@ -270,7 +270,7 @@ pub fn ask<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32, clie
 
 /// Reads a response as a client does, without the length in front.
 pub fn hear<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> Result<(i32, M), Malformed> {
-    let mut r = Reader::new(bytes);
+    let mut r = Reader::limited(bytes);
     let correlation = r.i32()?;
     if version >= M::FLEXIBLE && M::KEY != ApiVersionsRequest::KEY {
         r.skip_tags()?;

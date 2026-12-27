@@ -62,8 +62,10 @@ impl Batch {
     }
 
     /// When its age begins to count: at the latest time of its records, or when it was stored here if they have none.
+    /// Without records it says itself in a copy: it goes with the first record after it.
     pub fn since(&self, stored: i64) -> i64 {
-        if self.max_time < 0 { stored } else { self.max_time }
+        let time = if self.records == 0 { self.first_time.min(stored) } else { self.max_time };
+        if time < 0 { stored } else { time }
     }
 
     pub fn last_sequence(&self) -> i32 {
