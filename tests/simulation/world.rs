@@ -177,6 +177,11 @@ impl World {
         }
     }
 
+    /// From the next start on the server is a copy, and only who knows the word can store something.
+    pub fn follow(&mut self, word: &str) {
+        self.settings.follower = Some(word.into());
+    }
+
     pub fn durable(&self) -> bool {
         self.settings.durable
     }

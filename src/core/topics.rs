@@ -166,8 +166,11 @@ impl Part {
         from.next().map_or(0, |s| s.base)
     }
 
-    /// Counts a batch in. Its first offset has to be set.
+    /// Counts a batch in. Its first offset has to be set. A partition begins where its first batch does, which is not 0 in a copy.
     pub fn took(&mut self, b: &Batch) {
+        if self.end == 0 {
+            (self.start, self.durable) = (b.base, b.base);
+        }
         self.end = b.end();
         self.bytes += b.len as i64;
         self.max_time = self.max_time.max(b.max_time);

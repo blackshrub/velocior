@@ -306,7 +306,7 @@ impl Archive {
                 self.store.read(id, pos, &mut buf)?;
                 let mut read = 0;
                 for (b, bytes) in batch::split(&buf) {
-                    if b.base != offset || Batch::check(bytes).is_err() {
+                    if b.base != offset || Batch::sound(bytes).is_err() {
                         return Ok(false);
                     }
                     (offset, read) = (b.end(), read + bytes.len() as u64);
@@ -315,7 +315,7 @@ impl Archive {
                     // One batch that is larger than the buffer.
                     let mut buf = Buf::new((end - pos) as usize);
                     self.store.read(id, pos, &mut buf)?;
-                    let Some((b, bytes)) = batch::split(&buf).next().filter(|b| Batch::check(b.1).is_ok()) else {
+                    let Some((b, bytes)) = batch::split(&buf).next().filter(|b| Batch::sound(b.1).is_ok()) else {
                         return Ok(false);
                     };
                     (offset, read) = (b.end(), bytes.len() as u64);

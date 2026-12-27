@@ -24,6 +24,8 @@ impl Front {
         let mut untaken = request.untaken();
         let (Body::Produce(r), mut batches) = request.batches() else { unreachable!() };
         let (now, largest) = (self.now.wall, self.settings.batch());
+        let follower = self.settings.follower.as_deref();
+        let placed = follower.is_some() && r.transactional_id == follower;
         let mut begun = results.len();
         'all: for t in &r.topic_data {
             if begun >= t.partition_data.len() {
@@ -41,8 +43,14 @@ impl Front {
                     let topic = topic.as_ref().map_err(|e| *e)?;
                     let slot = topic.slot(p.index).ok_or(Error::UnknownTopicOrPartition)?;
                     let limits = &topic.limits;
-                    if b.len > limits.message || b.len as usize > largest {
+                    if b.len as usize > largest || !placed && b.len > limits.message {
                         return Err(Error::MessageTooLarge);
+                    }
+                    if placed {
+                        return Ok((slot, false));
+                    }
+                    if b.records != b.count {
+                        return Err(Error::InvalidRecord);
                     }
                     let early = b.first_time < now.saturating_sub(limits.early);
                     if !limits.stamp && (early || b.max_time > now.saturating_add(limits.late)) {
@@ -53,10 +61,12 @@ impl Front {
                 self.spent += 2 + batch.as_ref().map_or(0, |b| b.1.len() / 2048);
                 let result = match batch {
                     _ if !(-1..=1).contains(&r.acks) => Err(Error::InvalidRequiredAcks),
+                    // Clients take it as "not yet" and go on asking.
+                    _ if follower.is_some() && !placed => Err(Error::NotLeaderOrFollower),
                     Err(e) => Err(e),
                     Ok((batch, bytes)) => place(&batch).map(|(slot, stamp)| {
                         let to = Address { piece: results.len() as u32, ..to };
-                        Append { to, slot, stamp, batch, bytes }
+                        Append { to, slot, stamp, placed, batch, bytes }
                     }),
                 };
                 *left -= result.is_err() as usize;

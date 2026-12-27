@@ -48,6 +48,9 @@ const EVENT: u64 = 4;
 
 #[derive(Clone)]
 pub struct Settings {
+    /// What stands in place of a transaction in requests that place batches. Nobody outside of this process knows it. While there is one, nobody
+    /// else can store records.
+    pub follower: Option<String>,
     pub node: i32,
     pub cluster: String,
     /// The address clients are told to use. Without it they get the one they already reached the server at.
@@ -86,6 +89,7 @@ impl Default for Settings {
         Settings {
             node: 1,
             cluster: "local".into(),
+            follower: None,
             advertised: None,
             seed: 1,
             run: 1,
@@ -229,6 +233,8 @@ pub struct Append {
     pub slot: u64,
     /// The server sets the time of its records.
     pub stamp: bool,
+    /// The batch goes to the offsets it carries. Only for the copy of another server.
+    pub placed: bool,
     pub batch: Batch,
     /// Nobody else has these bytes, so what the server decides about the batch is written right there.
     pub bytes: Bytes,

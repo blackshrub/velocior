@@ -16,6 +16,8 @@ pub struct Batch {
     pub crc: u32,
     pub attributes: i16,
     pub count: i32,
+    /// Fewer than offsets if compaction took some out, or none at all.
+    pub records: i32,
     pub first_time: i64,
     pub max_time: i64,
     pub producer: i64,
@@ -44,8 +46,10 @@ impl Batch {
             attributes: i16::from_be_bytes(at(b, 21)),
             // Compaction can remove records from a batch. The offsets it covers stay the same, and those are what counts here.
             count: if (count as i64) <= last as i64 + 1 { last.checked_add(1)? } else { return None },
+            records: count,
             first_time: i64::from_be_bytes(at(b, 27)),
-            max_time: i64::from_be_bytes(at(b, 35)),
+            // Without records there is no time either: it goes with the batch before it, whatever its source has written here.
+            max_time: if count > 0 { i64::from_be_bytes(at(b, 35)) } else { -1 },
             producer: i64::from_be_bytes(at(b, 43)),
             epoch: i16::from_be_bytes(at(b, 51)),
             sequence: i32::from_be_bytes(at(b, 53)),
@@ -72,11 +76,15 @@ impl Batch {
 
     /// Everything a producer has to get right. One request holds one batch for each partition.
     pub fn check(b: &[u8]) -> Result<Batch, Error> {
+        Batch::sound(b).and_then(|b| if b.records == b.count { Ok(b) } else { Err(Error::InvalidRecord) })
+    }
+
+    /// The same for a batch that was stored before, here or elsewhere: compaction may have taken records out of it, even all of them.
+    pub fn sound(b: &[u8]) -> Result<Batch, Error> {
         let batch = Batch::read(b).ok_or(Error::InvalidRecord)?;
-        let count = i32::from_be_bytes(at(b, 57));
         let control = batch.attributes & 0x20 != 0;
         let identity = batch.producer < 0 || (batch.epoch >= 0 && batch.sequence >= 0);
-        if batch.len as usize != b.len() || count != batch.count || count < 1 || control || !identity {
+        if batch.len as usize != b.len() || batch.count < 1 || batch.records < 0 || control || !identity {
             return Err(Error::InvalidRecord);
         }
         if crc32c::crc32c(&b[COVERED..]) != batch.crc { Err(Error::CorruptMessage) } else { Ok(batch) }
@@ -162,7 +170,7 @@ pub fn records(b: &[u8]) -> impl Iterator<Item = Record<'_>> {
 /// The first record of a batch from `start` on that is at least as new as `time`: its offset and time. A compressed batch is not opened: the
 /// consumer skips to the right record itself.
 pub fn find_time(b: &[u8], start: i64, time: i64) -> Option<(i64, i64)> {
-    let head = Batch::read(b).filter(|h| h.end() > start && h.max_time >= time)?;
+    let head = Batch::read(b).filter(|h| h.records > 0 && h.end() > start && h.max_time >= time)?;
     let found = records(b).find(|r| r.offset >= start && r.time >= time).map(|r| (r.offset, r.time));
     // The one that was meant can lie before the start, and then the search goes on in the next batch.
     let deleted = head.base < start && !head.compressed();
@@ -171,7 +179,7 @@ pub fn find_time(b: &[u8], start: i64, time: i64) -> Option<(i64, i64)> {
 
 /// The latest time of the records of a batch from `start` on.
 pub fn latest(b: &[u8], start: i64) -> Option<i64> {
-    let head = Batch::read(b).filter(|h| h.end() > start)?;
+    let head = Batch::read(b).filter(|h| h.records > 0 && h.end() > start)?;
     if head.base >= start || head.compressed() {
         return Some(head.max_time);
     }
@@ -217,6 +225,31 @@ pub fn build(records: &[(i64, &[u8], &[u8])], producer: i64, epoch: i16, sequenc
     set(51, &epoch.to_be_bytes());
     set(53, &sequence.to_be_bytes());
     set(57, &count.to_be_bytes());
+    let crc = crc32c::crc32c(&o[COVERED..]);
+    o[17..21].copy_from_slice(&crc.to_be_bytes());
+    o
+}
+
+/// What compaction leaves of an uncompressed batch: the records at the offsets that `keep` names. It covers the same offsets as before, even
+/// without any record, and then it also says the same time.
+pub fn thin(b: &[u8], keep: impl Fn(i64) -> bool) -> Vec<u8> {
+    let (mut o, mut rest, mut count, mut max) = (b[..HEAD].to_vec(), &b[HEAD..], 0i32, None);
+    for r in records(b) {
+        let mut one = Reader::new(rest);
+        let len = varint(&mut one).unwrap_or(0) as usize;
+        let (one, after) = rest.split_at(rest.len() - one.left() + len);
+        rest = after;
+        if keep(r.offset) {
+            o.extend_from_slice(one);
+            (count, max) = (count + 1, max.max(Some(r.time)));
+        }
+    }
+    let len = o.len() as i32 - 12;
+    o[8..12].copy_from_slice(&len.to_be_bytes());
+    o[57..61].copy_from_slice(&count.to_be_bytes());
+    if let Some(max) = max {
+        o[35..43].copy_from_slice(&max.to_be_bytes());
+    }
     let crc = crc32c::crc32c(&o[COVERED..]);
     o[17..21].copy_from_slice(&crc.to_be_bytes());
     o

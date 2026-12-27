@@ -28,6 +28,8 @@ struct Client {
     buf: Vec<u8>,
     said: i32,
     heard: i32,
+    /// What it says in place of a transaction.
+    word: Option<&'static str>,
 }
 
 impl Client {
@@ -35,7 +37,7 @@ impl Client {
         let stream = TcpStream::connect(server).unwrap();
         stream.set_nodelay(true).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        Client { stream, buf: Vec::new(), said: 0, heard: 0 }
+        Client { stream, buf: Vec::new(), said: 0, heard: 0, word: None }
     }
 
     fn say<'a>(&mut self, message: &impl Message<'a>, version: i16) {
@@ -65,7 +67,8 @@ impl Client {
         let data = |(index, b)| PartitionProduceData { index, records: Records::Here(b) };
         let topic =
             TopicProduceData { name, partition_data: all.into_iter().map(data).collect(), ..Default::default() };
-        self.say(&ProduceRequest { acks, timeout_ms: 1000, topic_data: vec![topic], ..Default::default() }, 7);
+        let (transactional_id, topic_data) = (self.word, vec![topic]);
+        self.say(&ProduceRequest { transactional_id, acks, timeout_ms: 1000, topic_data }, 7);
     }
 
     fn create(&mut self, name: &str, num_partitions: i32, configs: &[(&str, &str)]) {
@@ -258,6 +261,60 @@ fn a_producer_has_to_keep_to_the_rules_of_the_topic() {
         (r.topics[0].partitions[0].error_code, r.topics[0].partitions[0].low_watermark)
     };
     assert_eq!((cut("strict"), cut("stamped")), ((44, -1), (0, 1)));
+}
+
+/// What copies another server says a secret word, and only with it a batch goes to the offsets it brings along. Nobody else can store anything
+/// until the copy ends.
+#[test]
+fn only_a_copy_decides_where_its_batches_go() {
+    let batch = |base: i64, keep: fn(i64) -> bool| {
+        let mut b = batch::build(&[(now(), b"key".as_slice(), b"value".as_slice()); 3], -1, -1, -1);
+        b[..8].copy_from_slice(&base.to_be_bytes());
+        b[12..16].copy_from_slice(&5i32.to_be_bytes());
+        batch::thin(&b, keep)
+    };
+    let (whole, thin, empty) = (batch(40, |_| true), batch(43, |o| o != 44), batch(46, |_| false));
+    let send = |c: &mut Client, word, b: &[u8]| {
+        c.word = word;
+        c.produce_all(TOPIC, -1, [(0, b), (1, b)]);
+        let r: ProduceResponse<'_> = c.hear(7);
+        let [a, b] = [0, 1].map(|i| &r.responses[0].partition_responses[i]);
+        assert_eq!((a.error_code, a.base_offset), (b.error_code, b.base_offset));
+        (a.error_code, a.base_offset)
+    };
+
+    let mut c = Client::new(server("alone", Settings { durable: false, ..Default::default() }));
+    assert_eq!([None, Some("word")].map(|word| send(&mut c, word, &whole)), [(0, 0), (0, 3)]);
+    for word in [None, Some("word")] {
+        assert_eq!([&thin, &empty].map(|b| send(&mut c, word, b)), [(87, -1); 2]);
+    }
+    assert_eq!(send(&mut c, None, &whole), (0, 6));
+
+    let follower = Some("word".into());
+    let mut c = Client::new(server("copy", Settings { follower, durable: false, ..Default::default() }));
+    let refused = |c: &mut Client| {
+        for word in [None, Some("other"), Some("")] {
+            assert_eq!([&whole, &thin, &empty].map(|b| send(c, word, b)), [(6, -1); 3]);
+        }
+    };
+    refused(&mut c);
+    // The first batch may begin anywhere, the others only where the one before ends.
+    let (hole, early) = (batch(44, |_| true), batch(37, |_| true));
+    let all = [&whole, &whole, &hole, &early, &thin, &empty, &thin, &whole, &empty];
+    let results = all.map(|b| send(&mut c, Some("word"), b));
+    assert_eq!(results, [(0, 40), (0, 40), (1, -1), (1, -1), (0, 43), (0, 46), (0, 43), (0, 40), (0, 46)]);
+    refused(&mut c);
+    for partition in [0, 1] {
+        c.fetch(partition, 40, 1);
+        let r: FetchResponse<'_> = c.hear(11);
+        let p = &r.responses[0].partitions[0];
+        let Records::Here(records) = p.records else { panic!("nothing is there") };
+        let found: Vec<_> =
+            batch::split(records).map(|(b, bytes)| (b.base, b.end(), b.records, &bytes[12..16])).collect();
+        assert_eq!((p.log_start_offset, p.high_watermark), (40, 49));
+        // The epoch is the one that the metadata here says, not the one of the source.
+        assert_eq!(found, [(40, 43, 3, &[0; 4][..]), (43, 46, 2, &[0; 4]), (46, 49, 0, &[0; 4])]);
+    }
 }
 
 /// Kafka's older clients get their id with the first answer. Whoever hangs up before that cannot come back, so nobody has to wait for them.

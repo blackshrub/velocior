@@ -164,7 +164,7 @@ impl Request {
             if let Records::Here(b) = records
                 && b.len() > LONG
             {
-                *checked = Some(Batch::check(b).map(drop));
+                *checked = Some(Batch::sound(b).map(drop));
             }
         }
     }
@@ -228,7 +228,7 @@ impl Iterator for Batches<'_> {
         let (records, checked) = self.records.next()?;
         let Records::Here(b) = records else { return Some(Err(Error::InvalidRecord)) };
         let batch = match checked {
-            None => Batch::check(b),
+            None => Batch::sound(b),
             Some(result) => result.and_then(|_| Batch::read(b).ok_or(Error::InvalidRecord)),
         };
         Some(batch.map(|batch| (batch, part_of(self.frame, b))))
