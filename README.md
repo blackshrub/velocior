@@ -31,10 +31,10 @@ needed half the processor time of the next best and about a third of the memory.
 
 We ran seven such tests: a steady stream, readers at the front, readers who catch up, small batches, bursts, and full speed with large and with small
 batches. velocior used the least processor time in all seven, never more than 54 percent of the next best. Over everything we measured it comes
-**first in 31 of 42 lines**.
+**first in 32 of 49 lines**.
 
-The other eleven are in the same list. When the disk is the limit, Kafka and Confluent write 4 percent more, and with batches of 4 KB NATS writes 8 percent
-more. We work on both. [All numbers and every run](bench/results/2026-12-27.md), [the script to repeat it](bench/compare.sh). Pulsar, Iggy and AutoMQ are next.
+The other seventeen are in the same list. In Redpanda half of the records are confirmed within 0.29 ms, here within 0.32, and at full speed that gap is wide.
+When the disk is the limit, Kafka and Confluent write 4 percent more, and with batches of 4 KB NATS writes 8 percent more. We work on all of it. [All numbers and every run](bench/results/2026-12-27.md), [the script to repeat it](bench/compare.sh). Pulsar, Iggy and AutoMQ are next.
 
 ## Ten systems, and what each asks you to accept
 
