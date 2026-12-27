@@ -85,7 +85,7 @@ of the server changes, and the data is copied while the existing system remains 
    velocior --data /var/lib/velocior --follow kafka-1:9092
    ```
 
-2. **Stop the applications.** velocior reports `caught up` as soon as it has copied the existing records. Then stop the producers and consumers.
+2. **Stop the applications.** The message `caught up` says that all existing records are copied. Then stop the producers and consumers.
 
 3. **Switch.** End velocior with Ctrl+C or `SIGTERM`. It copies the last records and positions, reports `all records are here` and returns the exit code 0. If
    records are missing, it states their number and returns the exit code 1. Then start it without `--follow`.
