@@ -56,6 +56,11 @@ impl Part {
         Part { topic, index, next: 0, from: 0, asked: -1, start: 0, new, deleted, first, over, behind, copied }
     }
 
+    /// Up to where it is here, -1 if nobody has looked yet.
+    pub fn copied(&self) -> i64 {
+        self.copied.load(Relaxed)
+    }
+
     fn go_on(&mut self, end: i64) {
         self.first = end == 0;
         self.next = if self.first { self.start } else { end };
@@ -89,15 +94,16 @@ pub fn run(all: &Following, address: &str, inbox: Receiver<Vec<Part>>, news: &Se
     Ok(())
 }
 
-/// The offsets at a time (-1: the end, -2: the start) of the partitions, each as its error if it has one.
-fn offsets(link: &mut Link, parts: &[&Part], time: i64) -> io::Result<Vec<Result<i64, i16>>> {
+/// The offsets at a time (-1: the end, -2: the start) of the partitions, each as its error if it has one. With an isolation level of 1 the end is
+/// before the first open transaction.
+pub fn offsets(link: &mut Link, parts: &[&Part], time: i64, isolation_level: i8) -> io::Result<Vec<Result<i64, i16>>> {
     use list_offsets_request::*;
     let partition =
         |p: &&Part| ListOffsetsPartition { partition_index: p.index, current_leader_epoch: -1, timestamp: time };
     let topics = parts.chunk_by(|a, b| a.topic == b.topic);
     let topics =
         topics.map(|t| ListOffsetsTopic { name: &t[0].topic, partitions: t.iter().map(partition).collect() }).collect();
-    link.say(&ListOffsetsRequest { replica_id: -1, isolation_level: 1, topics, ..Default::default() }, OFFSETS)?;
+    link.say(&ListOffsetsRequest { replica_id: -1, isolation_level, topics, ..Default::default() }, OFFSETS)?;
     let mut buf = Vec::new();
     let r: ListOffsetsResponse<'_> = link.hear(&mut buf, OFFSETS)?;
     let mut found = HashMap::new();
@@ -174,8 +180,8 @@ impl Copy<'_> {
         }
         new.sort_by_key(|i| (&self.parts[*i].topic, self.parts[*i].index));
         let parts: Vec<&Part> = new.iter().map(|i| &self.parts[*i]).collect();
-        let [start, end] = [-2, -1].map(|time| offsets(&mut self.there, &parts, time));
-        let [mine, from] = [-1, -2].map(|time| offsets(&mut self.here, &parts, time));
+        let [start, end] = [-2, -1].map(|time| offsets(&mut self.there, &parts, time, 1));
+        let [mine, from] = [-1, -2].map(|time| offsets(&mut self.here, &parts, time, 1));
         let all = start?.into_iter().zip(end?).zip(mine?.into_iter().zip(from?));
         for (i, one) in new.into_iter().zip(all) {
             let (start, end, mine, from) = match one {

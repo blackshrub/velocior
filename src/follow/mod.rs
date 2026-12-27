@@ -271,13 +271,12 @@ impl Following {
                 if taken.contains_key(&key) || self.left_out.lock().unwrap().contains(&key) {
                     continue;
                 }
-                match r.brokers.iter().find(|b| b.node_id == p.leader_id && (0..=65535).contains(&b.port)) {
-                    Some(b) => {
-                        let host = if b.host.contains(':') { format!("[{}]", b.host) } else { b.host.to_string() };
+                match leader(&r, p.leader_id) {
+                    Some(address) => {
                         let copied = Arc::new(AtomicI64::new(-1));
                         self.copied.lock().unwrap().insert(key.clone(), copied.clone());
                         let part = Part::new(name.into(), p.partition_index, copied);
-                        free.entry(format!("{host}:{}", b.port)).or_default().push(part);
+                        free.entry(address).or_default().push(part);
                     }
                     None => missing = true,
                 }
@@ -347,6 +346,65 @@ impl Following {
         }
     }
 
+    /// Before this server stops: waits so long for what is still on its way, first the records and then the positions of the groups. Says what the
+    /// source had at the end and this server does not. Whether everything is here.
+    pub fn finish(&self, patience: Duration) -> bool {
+        let until = Instant::now() + patience;
+        while !matches!(self.missing(), Ok((0, ..))) && Instant::now() < until {
+            thread::sleep(groups::SOON);
+        }
+        let positions = self.last_look(until.saturating_duration_since(Instant::now()).max(PAUSE.0));
+        let missing = self.missing();
+        match &missing {
+            Ok((0, ..)) => println!("Following {}: all records are here", self.source),
+            Ok((parts, records, one)) => println!(
+                "Following {}: records missing here: {records} ({parts}, for example {one}). Before programs write here, start it with --follow again",
+                self.source
+            ),
+            Err(e) => println!("Following {}: nobody can say whether all records are here, {e}", self.source),
+        }
+        positions && matches!(missing, Ok((0, ..)))
+    }
+
+    /// How many records of the source are not here, in how many of its partitions, and the name of one of these.
+    fn missing(&self) -> io::Result<(u64, String, String)> {
+        let (mut there, mut buf) = (Link::new(&self.source)?, Vec::new());
+        there.say(&MetadataRequest { topics: None, ..Default::default() }, METADATA)?;
+        let r: MetadataResponse<'_> = there.hear(&mut buf, METADATA)?;
+        let mut all: BTreeMap<String, Vec<Part>> = BTreeMap::new();
+        for t in &r.topics {
+            let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
+            for p in &t.partitions {
+                let address = leader(&r, p.leader_id);
+                let address =
+                    address.ok_or_else(|| wrong(format!("{name} partition {} has no leader", p.partition_index)))?;
+                let key = (name.to_string(), p.partition_index);
+                // Nothing of it is here as long as nobody has begun with it.
+                let copied = self.copied.lock().unwrap().get(&key).cloned().unwrap_or(Arc::new(AtomicI64::new(-1)));
+                all.entry(address).or_default().push(Part::new(key.0, key.1, copied));
+            }
+        }
+        let (mut count, mut records, mut one) = (0, 0, String::new());
+        for (address, parts) in &all {
+            let (mut link, parts) = (Link::new(address)?, parts.iter().collect::<Vec<_>>());
+            // With the records of transactions that are not decided yet: whoever switches now would lose them.
+            let [begin, end] = [-2, -1].map(|time| copy::offsets(&mut link, &parts, time, 0));
+            for ((p, begin), end) in parts.iter().zip(begin?).zip(end?) {
+                let name = || format!("{} partition {}", p.topic, p.index);
+                let (Ok(begin), Ok(end)) = (begin, end) else {
+                    return Err(wrong(format!("{} cannot be read", name())));
+                };
+                let left = end - p.copied().max(begin);
+                if left > 0 {
+                    (count, records) = (count + 1, records + left as u64);
+                    one = if one.is_empty() { name() } else { one };
+                }
+            }
+        }
+        let number: usize = all.values().map(|p| p.len()).sum();
+        Ok((records, format!("in {count} of {number} partitions"), one))
+    }
+
     /// Whether it still has to be compared. That is asked once, and after that it counts as compared.
     fn is_new(&self, p: &Part) -> bool {
         self.compared.lock().unwrap().insert((p.topic.clone(), p.index))
@@ -356,6 +414,12 @@ impl Following {
         println!("Topic {} partition {} is not copied any further: {why}", p.topic, p.index);
         self.left_out.lock().unwrap().insert((p.topic.clone(), p.index));
     }
+}
+
+/// The address of the server that leads a partition.
+fn leader(r: &MetadataResponse<'_>, id: i32) -> Option<String> {
+    let b = r.brokers.iter().find(|b| b.node_id == id && (0..=65535).contains(&b.port))?;
+    Some(if b.host.contains(':') { format!("[{}]:{}", b.host, b.port) } else { format!("{}:{}", b.host, b.port) })
 }
 
 fn create(here: &mut Link, name: &str, num_partitions: i32, set: &Set) -> io::Result<i16> {

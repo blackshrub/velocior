@@ -78,8 +78,7 @@ fn main() {
         let f = follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| stop(&e.to_string()));
         if let Some(set) = held {
             unsafe { libc::sigwait(&set, &mut 0) };
-            f.last_look(std::time::Duration::from_secs(10));
-            exit(0);
+            exit(if f.finish(std::time::Duration::from_secs(10)) { 0 } else { 1 });
         }
     }
     loop {

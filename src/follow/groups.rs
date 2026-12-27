@@ -11,7 +11,7 @@ const LIST: i16 = 2;
 const POSITIONS: i16 = 7;
 const COMMIT: i16 = 7;
 /// How often it looks whether the records before a position have come.
-const SOON: Duration = Duration::from_millis(20);
+pub const SOON: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 pub struct Groups {

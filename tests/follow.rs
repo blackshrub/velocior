@@ -118,6 +118,15 @@ impl Program {
     }
 }
 
+impl Program {
+    /// Asks it to stop. Whether it says that everything is here, and all that it has said.
+    fn end(&mut self) -> (bool, String) {
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let end = self.0.wait().unwrap();
+        (end.success(), std::fs::read_to_string(&self.2).unwrap())
+    }
+}
+
 /// As kill -9 does it.
 impl Drop for Program {
     fn drop(&mut self) {
@@ -549,11 +558,32 @@ fn the_last_positions_come_along_at_the_switch() {
     }
     // The next look is seconds away.
     commit(source, "reads", "orders", 0, 87);
-    unsafe { libc::kill(p.0.id() as i32, libc::SIGTERM) };
-    assert!(p.0.wait().unwrap().success());
+    let (all, said) = p.end();
+    assert!(all && said.contains("all records are here"), "{said}");
     drop(p);
     let p = Program::start(&data, None);
     assert_eq!((position(p.1, "reads", "orders", 0), end_of(p.1, "orders")), (87, 100));
+}
+
+/// Whoever switches too early would lose records without noticing. So the program says what is missing, and a script can tell by its end.
+#[test]
+fn it_says_what_is_missing_when_it_stops() {
+    let source = server("missing-source", Settings::default());
+    ["wide", "whole"].iter().for_each(|name| new_topic(source, name, 1, &[]));
+    ["wide", "whole"].iter().for_each(|name| put_some(source, name, 0, 7));
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("missing-here");
+    let _ = std::fs::remove_dir_all(&data);
+    let p = Program::start(&data, None);
+    // More partitions than there: this topic cannot be copied.
+    new_topic(p.1, "wide", 3, &[]);
+    drop(p);
+    let mut p = Program::start(&data, Some(source));
+    until("the other topic is here", || end_of(p.1, "whole") == 7);
+    let (all, said) = p.end();
+    assert!(
+        !all && said.contains("records missing here: 7 (in 1 of 2 partitions, for example wide partition 0)"),
+        "{said}"
+    );
 }
 
 #[test]
