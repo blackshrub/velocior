@@ -211,3 +211,25 @@ fn a_wrong_request_gets_an_answer_too() {
         assert_eq!(answer.contains("\r\nAllow: GET\r\n"), status == "405");
     }
 }
+
+/// docs/MONITORING.md explains every metric there is, and none that there is not.
+#[test]
+fn every_metric_is_documented() {
+    let (_, metrics) = server("every_metric_is_documented");
+    let answer = say(metrics, "GET /metrics HTTP/1.1\r\nConnection: close\r\n\r\n");
+    let reported: BTreeSet<&str> =
+        answer.lines().filter_map(|line| line.strip_prefix("# TYPE ")?.split(' ').next()).collect();
+
+    let page = include_str!("../docs/MONITORING.md");
+    let missing: Vec<_> = reported.iter().filter(|name| !page.contains(&format!("`{name}`"))).collect();
+    assert!(missing.is_empty(), "docs/MONITORING.md lacks {missing:?}");
+
+    let table = page.split("\n## ").find(|part| part.starts_with("Every metric")).unwrap();
+    let mut names =
+        table.split('`').skip(1).step_by(2).filter(|name| name.starts_with("velocior_") || name.starts_with("kafka_"));
+    assert_eq!(
+        names.find(|name| !reported.contains(name)),
+        None,
+        "docs/MONITORING.md explains what the server does not report"
+    );
+}

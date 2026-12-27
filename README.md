@@ -200,7 +200,7 @@ after somebody has created it.
 **Monitoring.** With `--metrics 127.0.0.1:9308`, the server reports its state to Prometheus at `/metrics`: the lag of every consumer group, the offsets of every
 partition, throughput, connections and free disk space. Groups and partitions have the metric names of kafka_exporter, so dashboards made for it can be used. `/live`
 and `/ready` answer health checks. [Six alert rules](docs/alerts.yml) state the cause and what to do. The address needs no access from outside: the metrics have no
-authentication.
+authentication. [docs/MONITORING.md](docs/MONITORING.md) explains what to watch, every metric and every alert.
 
 ## Comparison with ten systems
 
