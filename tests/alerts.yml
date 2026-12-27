@@ -1,0 +1,45 @@
+# Every alert of docs/alerts.yml fires when it should, and none does while everything is well: promtool test rules tests/alerts.yml
+rule_files: [../docs/alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: everything is well
+    interval: 1m
+    input_series:
+      - {series: 'up{job="velocior", instance="a"}', values: '1x600'}
+      - {series: 'velocior_disk_full{instance="a"}', values: '0x600'}
+      # It fills up, but there is still much.
+      - {series: 'velocior_disk_free_bytes{instance="a"}', values: '900000-1000x600'}
+      - {series: 'velocior_log_bytes{instance="a"}', values: '100000+1000x600'}
+      - {series: 'process_start_time_seconds{job="velocior", instance="a"}', values: '100x300 200x300'}
+      # One group has a steady lag, and the other one has read everything and stands still.
+      - {series: 'kafka_consumergroup_lag_sum{consumergroup="g", topic="t"}', values: '5000x600'}
+      - {series: 'kafka_consumergroup_current_offset_sum{consumergroup="g", topic="t"}', values: '0+100x600'}
+      - {series: 'kafka_consumergroup_lag_sum{consumergroup="h", topic="t"}', values: '0x600'}
+      - {series: 'kafka_consumergroup_current_offset_sum{consumergroup="h", topic="t"}', values: '70x600'}
+    promql_expr_test:
+      - {expr: 'count(ALERTS)', eval_time: 30m, exp_samples: []}
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 5h, exp_samples: []}
+      - {expr: 'count(ALERTS{alertstate="firing"})', eval_time: 9h, exp_samples: []}
+  - name: everything goes wrong
+    interval: 1m
+    input_series:
+      - {series: 'up{job="velocior", instance="a"}', values: '0x600'}
+      - {series: 'velocior_disk_full{instance="a"}', values: '1x600'}
+      - {series: 'velocior_disk_free_bytes{instance="a"}', values: '200000-300x600'}
+      - {series: 'velocior_log_bytes{instance="a"}', values: '800000+300x600'}
+      - {series: 'process_start_time_seconds{job="velocior", instance="a"}', values: '100+600x600'}
+      - {series: 'kafka_consumergroup_lag_sum{consumergroup="g", topic="t"}', values: '2000+50x600'}
+      - {series: 'kafka_consumergroup_current_offset_sum{consumergroup="g", topic="t"}', values: '0+10x600'}
+      - {series: 'kafka_consumergroup_lag_sum{consumergroup="h", topic="t"}', values: '3x600'}
+      - {series: 'kafka_consumergroup_current_offset_sum{consumergroup="h", topic="t"}', values: '70x600'}
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 7h
+        exp_samples:
+          - {labels: '{alertname="VelociorDown"}', value: 1}
+          - {labels: '{alertname="VelociorDiskFull"}', value: 1}
+          - {labels: '{alertname="VelociorDiskFullWithinADay"}', value: 1}
+          - {labels: '{alertname="VelociorRestarts"}', value: 1}
+          - {labels: '{alertname="ConsumerGroupStopped"}', value: 1}
+          - {labels: '{alertname="ConsumerGroupFallsBehind"}', value: 1}
+      - {expr: 'ALERTS{alertname="ConsumerGroupStopped"}', eval_time: 7h, exp_samples: [{labels: 'ALERTS{alertname="ConsumerGroupStopped", alertstate="firing", consumergroup="h", topic="t", severity="warning"}', value: 1}]}

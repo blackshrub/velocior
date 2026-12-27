@@ -49,7 +49,7 @@ velocior writes all topics and partitions to one log. The following features res
 | A new consumer group reads after 0.65 s, most of which is the start of the client | 3.6 to 4.9 s. By default, the server waits [3 s](https://github.com/apache/kafka/blob/4.4/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java) for further members | Available: `bench/lab.sh groups` |
 | No missed records when a topic receives more partitions | A group that reads only new records missed 25 of 41 in the same test. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) warns that consumers can miss records. [KIP-1327](https://cwiki.apache.org/confluence/x/KY4mGQ) was withdrawn, [KIP-1282](https://cwiki.apache.org/confluence/x/mIY8G) is under discussion | Available: `bench/lab.sh grow` |
 | The position of a consumer group is kept as long as the records after it exist | Positions are deleted seven days after the last member has left. [KIP-1411](https://cwiki.apache.org/confluence/x/XoUmGQ) is under discussion | In development |
-| Lag of every group and size of every partition, reported by the server | Requires an additional program. [KIP-999](https://cwiki.apache.org/confluence/x/nwqZE) is a draft, [KIP-1257](https://cwiki.apache.org/confluence/x/MAEXG) is accepted and in no release | Planned |
+| Lag of every group and size of every partition, reported by the server | Requires an additional program. [KIP-999](https://cwiki.apache.org/confluence/x/nwqZE) is a draft, [KIP-1257](https://cwiki.apache.org/confluence/x/MAEXG) is accepted and in no release | Available: `tests/metrics.rs` |
 | One size limit for all topics together, which prevents a full disk | Limits per partition only. [KAFKA-1489](https://issues.apache.org/jira/browse/KAFKA-1489), open since 2014 | Planned |
 | Custom labels for topics, for example the owner | [KAFKA-5072](https://issues.apache.org/jira/browse/KAFKA-5072), open since 2017 | Available: `bench/lab.sh labels` |
 | Reading old records does not slow down new records | Reads from disk can block a network thread. [KAFKA-7504](https://issues.apache.org/jira/browse/KAFKA-7504), open since 2018 | In development |
@@ -99,7 +99,8 @@ quantum computers. The encryption of connections and the post-quantum key exchan
 | Feature | Method | Status |
 | --- | --- | --- |
 | Version and controller for the tools of Kafka | `kafka-features.sh` and `kafka-metadata-quorum.sh` receive the same kind of answer as from Kafka 4.4. Verified by `tests/connections.rs` | Available |
-| Metrics, health, connected clients and alerts | Reported by the server for Prometheus, with a file of alert rules | Planned |
+| Metrics, health checks and alerts | Reported by the server for Prometheus with `--metrics`, under the names of kafka_exporter where it has them. `/live` and `/ready` for health checks. [Six alert rules](alerts.yml), verified with `promtool test rules tests/alerts.yml` | Available |
+| List of connected clients | Name, version, address and use of each client, in the answer to an administrator | Planned |
 | Audit log | Every change is an entry in the log, with its position and its author | Planned |
 | Identity of each cluster | Created at the first start and stored with the data. At present every server reports the same identity, `local` | Planned |
 | Documented storage format | Published with test files. A second, independent reader has to agree with the server in every test run | Planned |

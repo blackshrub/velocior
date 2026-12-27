@@ -56,7 +56,8 @@ production data.
 | Producing and consuming, consumer groups, idempotent producers | **Clusters and replication.** If the server fails, the service stops until it is restarted |
 | Creating, changing and deleting topics and their configuration | **Encryption, authentication, access control.** Operate velocior only in an isolated network |
 | Adding partitions without missed records | **Transactions.** Applications that use them cannot move yet |
-| Retention by age, size or offset | **Metrics of the server.** kafka_exporter and the tools of Kafka show the lag of consumer groups |
+| Retention by age, size or offset | **Backup while the server runs.** Stop the server before you copy its data folder |
+| Metrics for Prometheus with alert rules, and health checks | **Object storage.** All records stay on the disk of the server |
 | Copying a running Kafka with one command, and back with MirrorMaker 2 | **Compaction.** Compacted topics are accepted and keep every version |
 | Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Queues (share groups), quotas, Windows, macOS** |
 
@@ -188,6 +189,11 @@ kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic greetings --
 `velocior --help` lists all options. `--confirm system` acknowledges records before they are on disk, as Kafka does by default. The published benchmarks use this
 option. `--partitions 6` gives a new topic six partitions if the client names no number. The default is one, as in Kafka. With `--auto-create no`, a topic exists only
 after somebody has created it.
+
+**Monitoring.** With `--metrics 127.0.0.1:9308`, the server reports its state to Prometheus at `/metrics`: the lag of every consumer group, the offsets of every
+partition, throughput, connections and free disk space. Groups and partitions have the metric names of kafka_exporter, so dashboards made for it can be used. `/live`
+and `/ready` answer health checks. [Six alert rules](docs/alerts.yml) state the cause and what to do. The address needs no access from outside: the metrics have no
+authentication.
 
 ## Comparison with ten systems
 

@@ -422,6 +422,17 @@ impl Disk {
         Ok(found)
     }
 
+    /// The bytes that all files of the log take.
+    pub fn log_size(&self) -> io::Result<u64> {
+        // Files come and go all the time.
+        let sizes = self.files.list(&self.log)?.into_iter().map(|p| Ok(self.files.size(&p)?.unwrap_or(0)));
+        sizes.sum()
+    }
+
+    pub fn free(&self) -> Option<u64> {
+        self.files.free(&self.log)
+    }
+
     /// The first chunk of the run, as soon as a better one is ready. There is no reason to stay in it any longer. Says it once.
     pub fn stale(&self) -> Option<u64> {
         let mut c = self.chunks.lock().unwrap();

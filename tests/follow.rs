@@ -155,7 +155,8 @@ fn a_copy_has_every_record_where_the_source_has_it() {
     std::fs::remove_file(copy.with_extension("out")).ok();
     // The secret word lets this test leave holes in the source and begin above 0, as a Kafka does after compaction and retention.
     let settings = Settings { follower: Some("word".into()), durable: false, ..Default::default() };
-    let options = Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 64 << 20, settings };
+    let options =
+        Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 64 << 20, settings, metrics: None };
     let source = start(options).unwrap();
     create(source);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
@@ -217,7 +218,8 @@ fn server(name: &str, settings: Settings) -> SocketAddr {
     let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
     let settings = Settings { durable: false, ..settings };
-    start(Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 64 << 20, settings }).unwrap()
+    start(Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 64 << 20, settings, metrics: None })
+        .unwrap()
 }
 
 fn new_topic(at: SocketAddr, name: &str, num_partitions: i32, set: &[(&str, &str)]) {
@@ -415,7 +417,13 @@ fn a_partition_that_cannot_be_read_stops_no_other() {
     }
     follow::start(copy, address.to_string(), "word".into(), Duration::from_millis(200)).unwrap();
     ["lonely", "busy"].iter().for_each(|name| same(source, copy, name, 0));
-    let connections = door.connections.load(Relaxed);
+    // Not all of them come before the first records.
+    let mut connections = 0;
+    until("all connections are open", || {
+        sleep(Duration::from_millis(500));
+        let now = door.connections.load(Relaxed);
+        std::mem::replace(&mut connections, now) == now
+    });
     // What it asks for was deleted, and: somebody else leads it now.
     for error in [1, 6] {
         let before = door.refused.load(Relaxed);

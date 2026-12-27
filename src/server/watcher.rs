@@ -41,9 +41,15 @@ const LIMIT: usize = 256 << 20;
 /// What there is to say, in this order.
 #[derive(Clone, Copy)]
 enum Family {
+    Partitions,
     Newest,
     Oldest,
     Stored,
+    Leader,
+    Preferred,
+    Replicas,
+    InSync,
+    TooFew,
     Members,
     Committed,
     CommittedSum,
@@ -54,18 +60,30 @@ enum Family {
     BytesIn,
     BytesOut,
     Connections,
+    Brokers,
+    Broker,
+    DiskFull,
+    LogSize,
+    Free,
+    Begun,
     Version,
 }
 use Family::*;
 
 /// The name and the meaning of each. Those with `kafka` have the names of kafka_exporter, so that dashboards made for it find them.
 const FAMILIES: [(&str, &str); Version as usize + 1] = [
+    ("kafka_topic_partitions", "Partitions of a topic"),
     ("kafka_topic_partition_current_offset", "The offset after the newest record of a partition"),
     ("kafka_topic_partition_oldest_offset", "The offset of the oldest record of a partition"),
     (
         "velocior_partition_bytes_in_total",
         "Bytes that were ever stored in a partition, with those that are deleted by now",
     ),
+    ("kafka_topic_partition_leader", "The number of the server that leads a partition"),
+    ("kafka_topic_partition_leader_is_preferred", "1 if the first server of a partition leads it"),
+    ("kafka_topic_partition_replicas", "Servers that keep a partition"),
+    ("kafka_topic_partition_in_sync_replica", "Servers that have everything of a partition"),
+    ("kafka_topic_partition_under_replicated_partition", "1 if a server lacks something of a partition"),
     ("kafka_consumergroup_members", "Members of a consumer group"),
     ("kafka_consumergroup_current_offset", "The offset a consumer group has committed, or -1"),
     (
@@ -82,6 +100,12 @@ const FAMILIES: [(&str, &str); Version as usize + 1] = [
     ("velocior_bytes_in_total", "Bytes of records stored since the start"),
     ("velocior_bytes_out_total", "Bytes of records sent to consumers since the start"),
     ("velocior_connections", "Open connections of clients"),
+    ("kafka_brokers", "Servers that belong together"),
+    ("kafka_broker_info", "The number and the address of a server"),
+    ("velocior_disk_full", "1 if records wait for space on the disk"),
+    ("velocior_log_bytes", "Bytes that the log takes on the disk"),
+    ("velocior_disk_free_bytes", "Bytes that are free on the disk with the log"),
+    ("process_start_time_seconds", "When the server started, in seconds since 1970"),
     ("velocior_build_info", "The version of the server"),
 ];
 
@@ -347,6 +371,15 @@ impl Report {
                     text.line(Newest, &labels, e.durable);
                     text.line(Oldest, &labels, e.start);
                     text.line(Stored, &labels, e.bytes);
+                    // The same as the answers to clients say.
+                    text.line(Leader, &labels, server.node);
+                    text.line(Preferred, &labels, 1);
+                    text.line(Replicas, &labels, 1);
+                    text.line(InSync, &labels, 1);
+                    text.line(TooFew, &labels, 0);
+                    if labels[0].1 == "0" {
+                        text.line(Partitions, &labels[1..], topic.count());
+                    }
                 }
                 self.told += extents.len();
                 self.question()
@@ -366,6 +399,19 @@ impl Report {
                 text.line(BytesIn, &[], t.stored.bytes);
                 text.line(BytesOut, &[], t.sent.bytes + old.sent_bytes.load(Relaxed));
                 text.line(Connections, &[], server.open.load(Relaxed));
+                text.line(Brokers, &[], 1);
+                if let Some(address) = &server.advertised {
+                    text.line(Broker, &[("address", address), ("id", &server.node.to_string())], 1);
+                }
+                text.line(DiskFull, &[], server.is_full() as u8);
+                // Without a number nobody takes a fault for an empty disk.
+                if let Ok(size) = server.disk.log_size() {
+                    text.line(LogSize, &[], size);
+                }
+                if let Some(free) = server.disk.free() {
+                    text.line(Free, &[], free);
+                }
+                text.line(Begun, &[], server.begun);
                 text.line(Version, &[("version", env!("CARGO_PKG_VERSION"))], 1);
                 return None;
             }

@@ -4,7 +4,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use velocior::{
     core::Settings,
@@ -50,7 +50,7 @@ fn server(name: &str) -> (SocketAddr, SocketAddr) {
         data,
         threads: 2,
         memory: 64 << 20,
-        settings: Settings::default(),
+        settings: Settings { advertised: Some(("log.example.com".into(), 9092)), ..Default::default() },
         metrics: Some(listener),
     };
     (start(options).unwrap(), metrics)
@@ -126,6 +126,15 @@ fn the_numbers_are_what_clients_did() {
     assert_eq!(status, "200");
     let (group, bytes) = (r#"consumergroup="a\"b\\c\nd""#, records.len());
     for line in [
+        r#"kafka_topic_partitions{topic="t"} 600"#,
+        r#"kafka_topic_partition_leader{partition="599",topic="t"} 1"#,
+        r#"kafka_topic_partition_leader_is_preferred{partition="599",topic="t"} 1"#,
+        r#"kafka_topic_partition_replicas{partition="599",topic="t"} 1"#,
+        r#"kafka_topic_partition_in_sync_replica{partition="599",topic="t"} 1"#,
+        r#"kafka_topic_partition_under_replicated_partition{partition="599",topic="t"} 0"#,
+        "kafka_brokers 1",
+        r#"kafka_broker_info{address="log.example.com:9092",id="1"} 1"#,
+        "velocior_disk_full 0",
         r#"kafka_topic_partition_current_offset{partition="0",topic="t"} 5"#,
         r#"kafka_topic_partition_current_offset{partition="599",topic="t"} 0"#,
         r#"kafka_topic_partition_oldest_offset{partition="0",topic="t"} 0"#,
@@ -147,10 +156,17 @@ fn the_numbers_are_what_clients_did() {
     ] {
         assert!(text.lines().any(|l| l == line), "this is missing: {line}");
     }
-    // Three numbers of each partition, two of each offset, and nine more. None is missing where a question ended, and none is there twice.
+    // Eight numbers of each partition, two of each offset, and 16 more. None is missing where a question ended, and none is there twice.
     let numbers: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
     let names: BTreeSet<_> = numbers.iter().map(|l| l.rsplit_once(' ').unwrap().0).collect();
-    assert_eq!((numbers.len(), names.len()), (5 * 600 + 9, 5 * 600 + 9));
+    assert_eq!((numbers.len(), names.len()), (10 * 600 + 16, 10 * 600 + 16));
+    let value = |name| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok()).unwrap();
+    // The first files are there already, but nothing beyond them.
+    let settings = Settings::default();
+    assert!((settings.chunk..16 * settings.chunk).contains(&value("velocior_log_bytes")));
+    assert!(value("velocior_disk_free_bytes") > 0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    assert!((now - 60..=now).contains(&value("process_start_time_seconds")));
 
     drop(c);
     let begin = Instant::now();

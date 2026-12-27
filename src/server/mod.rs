@@ -77,6 +77,11 @@ pub struct Shared {
     /// Bytes of requests that are not answered yet.
     load: AtomicUsize,
     memory: usize,
+    /// Its number, and the address it tells clients if it was given one.
+    node: i32,
+    advertised: Option<String>,
+    /// When it started, in seconds since 1970.
+    begun: i64,
 }
 
 /// Threads that get old records from segments.
@@ -431,6 +436,8 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     make_room_for_files(&lock);
     let (durable, seed) = (settings.durable, settings.hashes());
     let clock = Instant::now() - Duration::from_millis(1);
+    let (node, begun) = (settings.node, now(clock).wall / 1000);
+    let advertised = settings.advertised.as_ref().map(|(host, port)| format!("{host}:{port}"));
     let files = Arc::new(files::System::default());
     let started = watcher::Started::default();
     // Before the journal is read, because that can take long.
@@ -464,6 +471,9 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         open: AtomicUsize::new(0),
         load: AtomicUsize::new(0),
         memory,
+        node,
+        advertised,
+        begun,
     });
     let spawn = |name: String, work: fn(&Shared)| {
         let shared = shared.clone();
