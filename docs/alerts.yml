@@ -52,7 +52,7 @@ groups:
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "Group {{ $labels.consumergroup }} has committed nothing in {{ $labels.topic }} for 15 minutes"
+          summary: "Group {{ $labels.consumergroup }} has committed nothing in {{ $labels.topic }} for 20 minutes"
           description: >-
             {{ $value }} records wait for it. If kafka_consumergroup_members is 0, its programs do not run. Otherwise they do not get past a record or
             do not commit. A group that nobody needs any more can be deleted with kafka-consumer-groups.sh --delete.

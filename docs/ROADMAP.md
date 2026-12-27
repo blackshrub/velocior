@@ -23,7 +23,7 @@ Version 1.0 is released when all its features are available and every criterion 
 | Update | An update to the next version and the return to the previous one, with the same data | Not carried out |
 | Malformed input | 24 hours of fuzzing without a fault | 125.7 million random batches in 10 minutes and 11.6 million random requests in 50 seconds without a fault, after repairs, and 79,244 malformed requests in the simulation |
 | Performance | The default setting is compared with four other systems on dedicated hardware. No result is worse than the published one | 49 measurements with the option `--confirm system` |
-| Documentation | Installation, configuration, monitoring, backup, recovery, update and storage format | [Design document](DESIGN.md) |
+| Documentation | Installation, configuration, monitoring, backup, recovery, update and storage format | [Installation and update](INSTALL.md), [configuration](CONFIGURATION.md) and the [design document](DESIGN.md) |
 | Packages | Signed programs for x86-64 and ARM64, a container image and a list of all components | `packaging/build.sh` builds the programs, the image for both and the list. They are neither signed nor published yet |
 
 ## Version 1.0
