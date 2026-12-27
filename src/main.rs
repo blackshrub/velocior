@@ -36,6 +36,8 @@ Usage: velocior [options]
   --cert FILE           the certificate for them, followed by those that vouch for it (PEM)
   --key FILE            the key of that certificate (PEM)
   --client-ca FILE      clients there have to show a certificate that is signed by one of these (PEM)
+  --users FILE          clients have to sign in (SCRAM-SHA-256 or SCRAM-SHA-512) as somebody in this file, which has
+                        lines like NAME:SCRAM-SHA-256:8192:SALT:STOREDKEY:SERVERKEY
   --threads NUMBER      threads for connections (as many as processors, at most 4)
   --metrics ADDRESS     where /live, /ready and /metrics for Prometheus answer over HTTP (nowhere)
   --version, --help";
@@ -46,6 +48,7 @@ fn main() {
     let mut options = server::Options {
         listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9092)),
         tls: None,
+        users: None,
         data: PathBuf::from("data"),
         threads: cores.min(4),
         memory: 256 << 20,
@@ -76,6 +79,7 @@ fn main() {
                 Some(a) => options.settings.advertised = Some(a),
                 None => wrong(),
             },
+            "--users" => options.users = Some(value.into()),
             "--data" => options.data = value.into(),
             "--confirm" => match value.as_str() {
                 "disk" => options.settings.durable = true,

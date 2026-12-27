@@ -78,8 +78,16 @@ impl Server {
         };
         let settings = Settings { durable: false, ..Default::default() };
         let data = folder.join("data");
-        let mut options =
-            Options { listen: local, tls: Some(tls), data, threads: 4, memory: 64 << 20, settings, metrics: None };
+        let mut options = Options {
+            listen: local,
+            tls: Some(tls),
+            users: None,
+            data,
+            threads: 4,
+            memory: 64 << 20,
+            settings,
+            metrics: None,
+        };
         change(&mut options);
         let (plain, secure) = start(options).unwrap();
         let server = Server { plain, secure: secure.unwrap(), folder, signer };

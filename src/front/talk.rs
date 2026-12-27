@@ -1,8 +1,8 @@
 //! What is said on one connection, without the socket: which request can start, and which answer is the next one to send.
-use super::{Front, Slow, State};
+use super::{Front, Slow, State, sign_in, sign_in::SignIn};
 use crate::{
-    core::{Address, Answer, Event, Peer},
-    protocol::request::{Frame, Refused, Request, overlaps},
+    core::{Address, Answer, Event, Peer, Reply},
+    protocol::request::{Body, Frame, Refused, Request, overlaps},
 };
 use std::{collections::VecDeque, sync::Arc};
 
@@ -17,6 +17,7 @@ pub struct Talk {
     kind: i16,
     /// A request that has to wait for those before it.
     next: Option<Next>,
+    sign_in: SignIn,
 }
 
 /// Nearly all of them are small ones, and a connection has only one of these, so a box would only cost time.
@@ -35,7 +36,7 @@ struct Waiting {
 
 impl Talk {
     pub fn new(here: Address, peer: Arc<Peer>) -> Talk {
-        Talk { here, peer, asked: 0, answers: VecDeque::new(), kind: -1, next: None }
+        Talk { here, peer, asked: 0, answers: VecDeque::new(), kind: -1, next: None, sign_in: SignIn::New }
     }
 
     pub fn id(&self) -> u64 {
@@ -60,6 +61,11 @@ impl Talk {
         self.answers.back().map(|w| &w.state).filter(|s| s.is_beginning())
     }
 
+    /// The client has to sign in before it can ask for anything else.
+    pub fn is_shut(&self, front: &Front) -> bool {
+        front.users.is_some() && self.peer.user.get().is_none()
+    }
+
     /// Whether the last request can begin or go on. `quiet` says that all answers until now are sent.
     ///
     /// Those of one kind may overlap if their answers are short. So a producer sends the next batch before it has heard about the last one. All
@@ -77,7 +83,8 @@ impl Talk {
     /// A request has arrived.
     pub fn hear(&mut self, frame: Frame, quiet: bool, front: &mut Front) -> Result<(), Refused> {
         debug_assert!(!self.waits());
-        let large = front.is_large(&frame);
+        // A helper cannot take part in a sign-in.
+        let large = !self.is_shut(front) && front.is_large(&frame);
         self.next = Some(if large { Next::Large(frame) } else { Next::Request(Request::read(frame)?) });
         self.go_on(quiet, front);
         Ok(())
@@ -94,7 +101,7 @@ impl Talk {
         };
         let to = Address { order: self.asked, ..self.here };
         let (kind, bytes, state) = match next {
-            Next::Request(r) => (r.key, r.len(), front.begin(to, &self.peer, r)),
+            Next::Request(r) => (r.key, r.len(), self.begin(to, r, front)),
             Next::Large(frame) => {
                 let (kind, bytes) = (i16::from_be_bytes([frame[0], frame[1]]), frame.len());
                 front.slow.push(Slow::Request(to, self.peer.clone(), frame));
@@ -104,6 +111,35 @@ impl Talk {
         self.kind = kind;
         self.answers.push_back(Waiting { bytes, state });
         self.asked += 1;
+    }
+
+    /// Everything that is not large begins here. Before the sign-in only what belongs to it is answered, and anything else ends the connection.
+    fn begin(&mut self, to: Address, r: Request, front: &mut Front) -> State {
+        let users = match &front.users {
+            Some(users) if self.peer.user.get().is_none() => users,
+            _ => return front.begin(to, &self.peer, r),
+        };
+        match r.body() {
+            Body::ApiVersions(_) => front.begin(to, &self.peer, r),
+            Body::SaslHandshake(h) => {
+                let result = self.sign_in.choose(r.version, h.mechanism);
+                State::Ready(sign_in::answer(&r, result.map(|()| "")))
+            }
+            Body::SaslAuthenticate(a) => match self.sign_in.go_on(a.auth_bytes, users) {
+                Ok((text, name)) => {
+                    if let Some(name) = name {
+                        let _ = self.peer.user.set(name);
+                    }
+                    State::Ready(sign_in::answer(&r, Ok(&text)))
+                }
+                Err(e) => {
+                    // Until its answer is there, nothing that came after it can start.
+                    front.late.push(Reply { to, answer: sign_in::answer(&r, Err(e)) });
+                    State::Away
+                }
+            },
+            _ => State::Ready(Answer::Close),
+        }
     }
 
     /// A helper has begun with the last request.

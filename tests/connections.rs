@@ -121,6 +121,7 @@ fn server(name: &str, settings: Settings) -> SocketAddr {
     let options = Options {
         listen: ([127, 0, 0, 1], 0).into(),
         tls: None,
+        users: None,
         data,
         threads: 4,
         memory: 64 << 20,
@@ -267,6 +268,7 @@ fn all_topics_together_stay_below_their_limit() {
     let options = Options {
         listen: ([127, 0, 0, 1], 0).into(),
         tls: None,
+        users: None,
         data,
         threads: 2,
         memory: 4 << 20,

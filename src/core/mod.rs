@@ -210,13 +210,15 @@ pub struct Peer {
     pub reached_at: (String, i32),
     /// Its connection is encrypted.
     pub secure: bool,
+    /// Who has signed in. Stays empty if nobody has to.
+    pub user: std::sync::OnceLock<String>,
     /// When the connection ended. From then on nobody waits for answers.
     end: AtomicI64,
 }
 
 impl Peer {
     pub fn new(address: String, reached_at: (String, i32)) -> Peer {
-        Peer { address, reached_at, secure: false, end: AtomicI64::new(i64::MAX) }
+        Peer { address, reached_at, secure: false, user: Default::default(), end: AtomicI64::new(i64::MAX) }
     }
 
     /// The connection has ended. Has to be known here before the core hears of it.
@@ -912,7 +914,9 @@ impl Core {
             | Body::FindCoordinator(_)
             | Body::DescribeCluster(_)
             | Body::DescribeQuorum(_)
-            | Body::DescribeConfigs(_) => unreachable!("the front takes care of these"),
+            | Body::DescribeConfigs(_)
+            | Body::SaslHandshake(_)
+            | Body::SaslAuthenticate(_) => unreachable!("the front takes care of these"),
         }
     }
 

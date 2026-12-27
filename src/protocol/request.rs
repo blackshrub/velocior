@@ -51,6 +51,7 @@ bodies! {
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
     DescribeQuorum DescribeQuorumRequest, DescribeCluster DescribeClusterRequest,
     ConsumerGroupHeartbeat ConsumerGroupHeartbeatRequest, ConsumerGroupDescribe ConsumerGroupDescribeRequest,
+    SaslHandshake SaslHandshakeRequest, SaslAuthenticate SaslAuthenticateRequest,
 }
 
 /// The bytes of one request, without the length in front. Shared, because records in it are still needed when the request is done.

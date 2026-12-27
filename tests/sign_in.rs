@@ -1,0 +1,276 @@
+//! Signing in with real sockets: what a server with a users file answers, what it does not answer, and when.
+use aws_lc_rs::{digest, hmac, pbkdf2};
+use std::{
+    fs,
+    io::{ErrorKind, Read, Write},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use velocior::{
+    core::Settings,
+    front::{
+        scram::{Mechanism, from_base64, to_base64},
+        users::new_line,
+    },
+    protocol::{messages::*, request, wire::Message},
+    server::{Options, start},
+};
+
+const BOTH: [&str; 2] = ["SCRAM-SHA-256", "SCRAM-SHA-512"];
+const WRONG: i16 = 58;
+
+/// It runs until the test program ends, so its folder stays there until the next time.
+fn options(name: &str, users: Option<String>) -> Options {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sign-in").join(name);
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let users = users.map(|text| {
+        fs::write(folder.join("users"), text).unwrap();
+        folder.join("users")
+    });
+    let settings = Settings { durable: false, ..Default::default() };
+    let listen = ([127, 0, 0, 1], 0).into();
+    // One thread for all connections: whoever kept it waiting would hold up the others.
+    Options {
+        listen,
+        tls: None,
+        users,
+        data: folder.join("data"),
+        threads: 1,
+        memory: 64 << 20,
+        settings,
+        metrics: None,
+    }
+}
+
+/// Knows one user with both mechanisms.
+fn server(name: &str) -> (SocketAddr, PathBuf) {
+    let lines = Mechanism::ALL.map(|m| new_line("anna", m, "right").trim_end().to_string() + "\n");
+    let options = options(name, Some(lines.concat()));
+    let data = options.data.clone();
+    (start(options).unwrap().0, data)
+}
+
+/// What a client says last if it has this password, and what only a server that knows its keys can say then.
+fn proof(mechanism: Mechanism, password: &str, bare: &str, challenge: &str) -> (String, String) {
+    let (slow, mac, hash) = match mechanism {
+        Mechanism::Sha256 => (pbkdf2::PBKDF2_HMAC_SHA256, hmac::HMAC_SHA256, &digest::SHA256),
+        Mechanism::Sha512 => (pbkdf2::PBKDF2_HMAC_SHA512, hmac::HMAC_SHA512, &digest::SHA512),
+    };
+    let field = |key| challenge.split(',').find_map(|f| f.strip_prefix(key)).unwrap();
+    let mut salted = vec![0; hash.output_len()];
+    let salt = from_base64(field("s=")).unwrap();
+    pbkdf2::derive(slow, field("i=").parse().unwrap(), &salt, password.as_bytes(), &mut salted);
+    let sign = |key: &[u8], text: &str| hmac::sign(&hmac::Key::new(mac, key), text.as_bytes()).as_ref().to_vec();
+    let client = sign(&salted, "Client Key");
+    let last = format!("c=biws,r={}", field("r="));
+    let all = format!("{bare},{challenge},{last}");
+    let signature = sign(digest::digest(hash, &client).as_ref(), &all);
+    let proof: Vec<u8> = client.iter().zip(signature).map(|(a, b)| a ^ b).collect();
+    let server = sign(&sign(&salted, "Server Key"), &all);
+    (format!("{last},p={}", to_base64(&proof)), format!("v={}", to_base64(&server)))
+}
+
+struct Client {
+    stream: TcpStream,
+    said: i32,
+    heard: i32,
+}
+
+impl Client {
+    fn new(server: SocketAddr) -> Client {
+        let stream = TcpStream::connect(server).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        Client { stream, said: 0, heard: 0 }
+    }
+
+    fn frame<'a>(&mut self, message: &impl Message<'a>, version: i16) -> Vec<u8> {
+        self.said += 1;
+        request::ask(message, version, self.said, "test")
+    }
+
+    fn ask<'a>(&mut self, message: &impl Message<'a>, version: i16) {
+        let frame = self.frame(message, version);
+        self.stream.write_all(&frame).unwrap();
+    }
+
+    /// The next answer without its header, or nothing if the connection has ended. Answers come in the order of the requests.
+    fn answer(&mut self) -> Option<Vec<u8>> {
+        let mut len = [0; 4];
+        match self.stream.read_exact(&mut len) {
+            Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => return None,
+            read => read.unwrap(),
+        }
+        let mut b = vec![0; u32::from_be_bytes(len) as usize];
+        self.stream.read_exact(&mut b).unwrap();
+        self.heard += 1;
+        assert_eq!(b[..4], self.heard.to_be_bytes());
+        Some(b.split_off(4))
+    }
+
+    fn choose(&mut self, mechanism: &str) -> Vec<u8> {
+        self.ask(&SaslHandshakeRequest { mechanism }, 1);
+        self.answer().unwrap()
+    }
+
+    /// Goes as far as the last message and returns it, with the answer that a real server gives to it.
+    fn begin(&mut self, mechanism: Mechanism, name: &str, password: &str) -> (String, String) {
+        assert_eq!(self.choose(mechanism.name()), offer(0, &BOTH));
+        let bare = format!("n={name},r=abcdefgh");
+        self.ask(&SaslAuthenticateRequest { auth_bytes: format!("n,,{bare}").as_bytes() }, 1);
+        let (error, challenge) = outcome(&self.answer().unwrap());
+        assert_eq!(error, 0);
+        proof(mechanism, password, &bare, &challenge)
+    }
+
+    fn sign_in(&mut self) {
+        let (last, welcome) = self.begin(Mechanism::Sha256, "anna", "right");
+        self.ask(&SaslAuthenticateRequest { auth_bytes: last.as_bytes() }, 1);
+        assert_eq!(outcome(&self.answer().unwrap()), (0, welcome));
+    }
+
+    /// Something that has nothing to do with the sign-in.
+    fn list(&mut self) -> Vec<u8> {
+        self.frame(&MetadataRequest::default(), 4)
+    }
+}
+
+/// The answer to SaslHandshake.
+fn offer(error: i16, names: &[&str]) -> Vec<u8> {
+    let mut b = [&error.to_be_bytes()[..], &(names.len() as i32).to_be_bytes()].concat();
+    names.iter().for_each(|n| b.extend([&(n.len() as i16).to_be_bytes(), n.as_bytes()].concat()));
+    b
+}
+
+/// The error in the answer to SaslAuthenticate, and what the mechanism says. Around that are a message for people and the end of the session.
+fn outcome(b: &[u8]) -> (i16, String) {
+    let message = i16::from_be_bytes([b[2], b[3]]).max(0) as usize;
+    let words = b[4 + message + 4..b.len() - 8].to_vec();
+    (i16::from_be_bytes([b[0], b[1]]), String::from_utf8(words).unwrap())
+}
+
+#[test]
+fn right_password() {
+    let (server, data) = server("right");
+    for mechanism in Mechanism::ALL {
+        let mut c = Client::new(server);
+        c.ask(&ApiVersionsRequest::default(), 0);
+        assert_eq!(c.answer().unwrap()[..2], [0, 0]);
+        // It can choose again if the server does not have the first one.
+        assert_eq!(c.choose("GSSAPI"), offer(33, &BOTH));
+        let (last, welcome) = c.begin(mechanism, "anna", "right");
+        c.ask(&SaslAuthenticateRequest { auth_bytes: last.as_bytes() }, 1);
+        assert_eq!(outcome(&c.answer().unwrap()), (0, welcome));
+        let list = c.list();
+        c.stream.write_all(&list).unwrap();
+        assert!(c.answer().is_some());
+        // It has a name already.
+        assert_eq!(c.choose(BOTH[0]), offer(34, &[]));
+    }
+    let secret = fs::metadata(data.join("secret")).unwrap();
+    assert_eq!(secret.len(), 32);
+    #[cfg(unix)]
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&secret.permissions()) & 0o777, 0o600);
+}
+
+#[test]
+fn wrong_password_and_unknown_name() {
+    let (server, _) = server("wrong");
+    let mut answers = Vec::new();
+    for (mechanism, name) in Mechanism::ALL.into_iter().flat_map(|m| [(m, "anna"), (m, "nobody")]) {
+        let mut c = Client::new(server);
+        let (last, _) = c.begin(mechanism, name, "wrong");
+        let begin = Instant::now();
+        c.ask(&SaslAuthenticateRequest { auth_bytes: last.as_bytes() }, 1);
+        let answer = c.answer().unwrap();
+        assert!(begin.elapsed() >= Duration::from_millis(95), "{name}: {:?}", begin.elapsed());
+        assert_eq!(outcome(&answer), (WRONG, String::new()));
+        assert_eq!(c.answer(), None);
+        answers.push(answer);
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]));
+}
+
+/// All of them wait at the same time, on one thread.
+#[test]
+fn nobody_holds_up_the_others() {
+    let (server, _) = server("many");
+    let mut all: Vec<_> = (0..20).map(|_| Client::new(server)).collect();
+    let last: Vec<_> = all.iter_mut().map(|c| c.begin(Mechanism::Sha256, "anna", "wrong").0).collect();
+    let begin = Instant::now();
+    for (c, last) in all.iter_mut().zip(&last) {
+        c.ask(&SaslAuthenticateRequest { auth_bytes: last.as_bytes() }, 1);
+    }
+    Client::new(server).sign_in();
+    for c in &mut all {
+        assert_eq!(outcome(&c.answer().unwrap()).0, WRONG);
+        assert_eq!(c.answer(), None);
+    }
+    // One after the other would take two seconds.
+    assert!(begin.elapsed() < Duration::from_millis(1500), "{:?}", begin.elapsed());
+}
+
+#[test]
+fn nothing_else_before_the_sign_in() {
+    let (server, _) = server("before");
+    let mut c = Client::new(server);
+    c.ask(&MetadataRequest::default(), 4);
+    assert_eq!(c.answer(), None);
+    // Also in the middle of it.
+    let mut c = Client::new(server);
+    c.begin(Mechanism::Sha256, "anna", "right");
+    c.ask(&ProduceRequest::default(), 7);
+    assert_eq!(c.answer(), None);
+    // The sign-in begins with the mechanism.
+    let mut c = Client::new(server);
+    c.ask(&SaslAuthenticateRequest { auth_bytes: b"n,,n=anna,r=abcdefgh" }, 1);
+    assert_eq!(outcome(&c.answer().unwrap()).0, 34);
+    assert_eq!(c.answer(), None);
+}
+
+#[test]
+fn large_frames() {
+    const MOST: usize = 8 << 10;
+    let (server, _) = server("large");
+    let mut c = Client::new(server);
+    let around = request::ask(&SaslHandshakeRequest { mechanism: "" }, 1, 1, "test").len() - 4;
+    let fits = "x".repeat(MOST - around);
+    assert_eq!(c.choose(&fits), offer(33, &BOTH));
+    // The length alone is enough. Nothing of the request has come yet.
+    c.stream.write_all(&(MOST as i32 + 1).to_be_bytes()).unwrap();
+    assert_eq!(c.answer(), None);
+    let mut c = Client::new(server);
+    c.sign_in();
+    assert_eq!(c.choose(&"x".repeat(4 * MOST)), offer(34, &[]));
+}
+
+#[test]
+fn what_comes_behind_waits_for_the_outcome() {
+    let (server, _) = server("behind");
+    for password in ["right", "wrong"] {
+        let mut c = Client::new(server);
+        let (last, _) = c.begin(Mechanism::Sha512, "anna", password);
+        let mut both = c.frame(&SaslAuthenticateRequest { auth_bytes: last.as_bytes() }, 1);
+        both.extend(c.list());
+        c.stream.write_all(&both).unwrap();
+        let right = password == "right";
+        assert_eq!(outcome(&c.answer().unwrap()).0, if right { 0 } else { WRONG });
+        assert_eq!(c.answer().is_some(), right);
+    }
+}
+
+#[test]
+fn without_users_nobody_signs_in() {
+    let mut c = Client::new(start(options("without", None)).unwrap().0);
+    assert_eq!(c.choose(BOTH[0]), offer(34, &[]));
+    c.ask(&MetadataRequest::default(), 4);
+    assert!(c.answer().is_some());
+}
+
+#[test]
+fn a_bad_line_stops_the_start() {
+    let text = new_line("anna", Mechanism::Sha256, "right").trim_end().to_string() + "\nbert:secret\n";
+    let why = start(options("bad", Some(text))).unwrap_err().to_string();
+    assert!(why.contains("line 2") && !why.contains("bert"), "{why}");
+}

@@ -45,9 +45,13 @@ use std::{
 };
 pub use tls::Tls;
 
+use crate::front::{scram, users::Users};
+
 pub struct Options {
     pub listen: SocketAddr,
     pub tls: Option<Tls>,
+    /// The file with those who may sign in. With it, everybody has to.
+    pub users: Option<PathBuf>,
     pub data: PathBuf,
     pub threads: usize,
     /// Requests that are being worked on may use this much memory. Beyond it the server stops reading from sockets for a moment.
@@ -628,9 +632,34 @@ pub fn left(disk: &Arc<Disk>, settings: &Settings) -> io::Result<Left> {
     Ok(Left { settled: archive.batches()?, moment: snapshot.moment, changes, archive })
 }
 
+/// Reads who may sign in. For a name that is not there the server makes up a salt from a secret. The secret has to stay the same, or whoever asks
+/// again after a restart sees which names are real.
+fn read_users(file: &Path, data: &Path, files: &dyn Files) -> io::Result<Users> {
+    let path = data.join("secret");
+    let secret = match fs::read(&path) {
+        Ok(b) => b.try_into().map_err(|_| io::Error::other(format!("{} is damaged", path.display())))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (secret, new) = (scram::random(), data.join("secret.new"));
+            let mut options = fs::OpenOptions::new();
+            options.create(true).truncate(true).write(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let mut f = options.open(&new)?;
+            io::Write::write_all(&mut f, &secret)?;
+            f.sync_all()?;
+            fs::rename(new, path)?;
+            files.sync_folder(data)?;
+            secret
+        }
+        Err(e) => return Err(e),
+    };
+    let wrong = |why: String| io::Error::other(format!("{}: {why}", file.display()));
+    Users::read(&fs::read(file).map_err(|e| wrong(e.to_string()))?, &secret).map_err(|e| wrong(e.to_string()))
+}
+
 /// Opens the data directory and starts all threads. Returns the address the server listens on, and the one for encrypted connections.
 pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
-    let Options { listen, tls, data, threads, memory, settings, metrics } = options;
+    let Options { listen, tls, users, data, threads, memory, settings, metrics } = options;
     let keys = tls.map(tls::Keys::new).transpose().map_err(io::Error::other)?;
     // The system only says what went wrong, not where.
     let with = |what: String| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
@@ -656,6 +685,7 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
     let started = watcher::Started::default();
     // Before the journal is read, because that can take long.
     let watcher = metrics.map(|listener| watcher::start(listener, started.clone())).transpose()?;
+    let users = users.map(|file| read_users(&file, &data, &*files)).transpose()?.map(Arc::new);
     let Opened { disk, archive, journal, core } = open(files, &data, settings, now(clock))?;
     let bind = |address: SocketAddr, option| {
         mio::net::TcpListener::bind(address).map_err(with(format!("cannot listen on {address} for {option}")))
@@ -665,7 +695,12 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
     let address = (listener.local_addr()?, secure.as_ref().map(|l| l.local_addr()).transpose()?);
     let (polls, mail): (Vec<_>, Vec<_>) =
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
-    let fronts: Vec<_> = polls.into_iter().map(|poll| (core.front(PIECE), poll)).collect();
+    let front = |poll| {
+        let mut front = core.front(PIECE);
+        front.users.clone_from(&users);
+        (front, poll)
+    };
+    let fronts: Vec<_> = polls.into_iter().map(front).collect();
     let helpers = READERS + fronts.len().div_ceil(NETS_PER_HELPER);
     let helpers: Vec<_> = (0..helpers).map(|_| core.front(PIECE).of_helper()).collect();
     let shared = Arc::new(Shared {

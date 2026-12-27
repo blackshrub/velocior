@@ -158,6 +158,7 @@ fn a_copy_has_every_record_where_the_source_has_it() {
     let options = Options {
         listen: ([127, 0, 0, 1], 0).into(),
         tls: None,
+        users: None,
         data,
         threads: 2,
         memory: 64 << 20,
@@ -228,6 +229,7 @@ fn server(name: &str, settings: Settings) -> SocketAddr {
     start(Options {
         listen: ([127, 0, 0, 1], 0).into(),
         tls: None,
+        users: None,
         data,
         threads: 2,
         memory: 64 << 20,

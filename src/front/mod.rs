@@ -8,6 +8,7 @@
 mod about;
 mod records;
 pub mod scram;
+mod sign_in;
 pub mod talk;
 pub mod users;
 
@@ -48,6 +49,10 @@ pub struct Front {
     pub events: Vec<Event>,
     /// What a helper has to do.
     pub slow: Vec<Slow>,
+    /// Those who may sign in. Without them nobody has to.
+    pub users: Option<Arc<users::Users>>,
+    /// The answers to sign-ins that failed. They wait a while, and with them the connections end.
+    pub late: Vec<Reply>,
 }
 
 /// Work that would keep others waiting.
@@ -135,8 +140,20 @@ pub struct Pieces {
 impl Front {
     pub fn new(settings: Arc<Settings>, directory: Arc<Directory>, piece: usize) -> Front {
         let topics = Lately::new(directory.clone(), settings.hashes());
-        let (events, slow) = Default::default();
-        Front { now: Now::default(), settings, directory, topics, piece, spent: 0, share: piece, events, slow }
+        let (events, slow, users, late) = Default::default();
+        Front {
+            now: Now::default(),
+            settings,
+            directory,
+            topics,
+            piece,
+            spent: 0,
+            share: piece,
+            events,
+            slow,
+            users,
+            late,
+        }
     }
 
     /// For a helper. It only looks through the records of a large request. The core gets them bit by bit, from the thread that has the
@@ -217,6 +234,10 @@ impl Front {
             | Body::DescribeQuorum(_)
             | Body::FindCoordinator(_)
             | Body::DescribeConfigs(_) => self.about(from, peer, request),
+            // Nobody has to sign in, or this client has done it.
+            Body::SaslHandshake(_) | Body::SaslAuthenticate(_) => {
+                State::Ready(sign_in::answer(&request, Err(Error::IllegalSaslState)))
+            }
             _ => self.call(from, peer, request),
         }
     }

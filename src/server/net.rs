@@ -221,6 +221,11 @@ struct Connection {
     waits: [bool; 2],
 }
 
+/// The largest request of a client that has not signed in yet.
+const STRANGER: usize = 8 << 10;
+/// So many milliseconds pass until a client hears that its sign-in failed.
+const PAUSE: i64 = 100;
+
 const READ: usize = 0;
 const WRITE: usize = 1;
 
@@ -236,6 +241,8 @@ struct Net {
     waiting: [Turns<usize>; 2],
     /// Encrypted connections in the order they came: until when they need to have their keys, their places and their numbers.
     young: VecDeque<(i64, usize, u64)>,
+    /// Sign-ins that failed, in their order: when the client hears it.
+    late: VecDeque<(i64, Reply)>,
     front: Front,
     hand: Hand,
     scratch: Vec<u8>,
@@ -254,6 +261,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         todo: Vec::new(),
         waiting: [(); 2].map(|_| Turns::new(shared.seed, 0)),
         young: VecDeque::new(),
+        late: VecDeque::new(),
         front,
         scratch: vec![0; SCRATCH],
         shared,
@@ -269,7 +277,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
             let empty = p.replies.is_empty() && p.helped.is_empty() && p.streams.is_empty();
             (!empty).then(|| std::mem::take(&mut *p))
         };
-        let alarm = if me == 0 { shared.alarm.load(SeqCst) } else { i64::MAX }.min(net.limit());
+        let alarm = if me == 0 { shared.alarm.load(SeqCst) } else { i64::MAX }.min(net.limit()).min(net.turn_away());
         let more = !net.todo.is_empty() || net.waiting.iter().any(|w| !w.is_empty());
         let wait = if called || post.is_some() || again || more {
             Some(Duration::ZERO)
@@ -446,6 +454,23 @@ impl Net {
                 self.remove(i);
             }
             self.young.pop_front();
+        }
+        i64::MAX
+    }
+
+    /// Tells those whose sign-in failed a while ago, and then their connections end. Returns when the next one is told.
+    fn turn_away(&mut self) -> i64 {
+        let at = self.front.now.steady + PAUSE;
+        self.late.extend(self.front.late.drain(..).map(|r| (at, r)));
+        while let Some((at, r)) = self.late.pop_front() {
+            if self.shared.now().steady < at {
+                self.late.push_front((at, r));
+                return at;
+            }
+            self.with(r.to, |talk, front| {
+                talk.answer(r.to, r.answer, front);
+                talk.know(Answer::Close);
+            });
         }
         i64::MAX
     }
@@ -856,7 +881,8 @@ impl Connection {
                 }
             };
             // Something else than a Kafka client, or a request beyond the limit.
-            if len < 8 || len as usize > REQUEST {
+            let most = if self.talk.is_shut(front) { STRANGER } else { REQUEST };
+            if len < 8 || len as usize > most {
                 self.stop(front);
                 return all;
             }
