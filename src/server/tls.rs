@@ -20,9 +20,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    thread,
     time::Duration,
 };
+
+use super::watch;
 
 /// So much of what is said fits into one record.
 pub const RECORD: usize = 16 << 10;
@@ -108,21 +109,13 @@ impl Keys {
         Ok(Keys { now: Mutex::new(tls.config(&files?)?), tls, hasher, seen })
     }
 
-    /// Looks for new files again and again. If they are broken, that is said once, and what was there before stays.
     pub fn watch(&self) {
-        let mut seen = self.seen;
-        loop {
-            thread::sleep(self.tls.look);
-            let files = self.tls.read();
-            let now = self.hasher.hash_one(&files);
-            if std::mem::replace(&mut seen, now) == now {
-                continue;
-            }
-            match files.and_then(|files| self.tls.config(&files)) {
-                Ok(config) => *self.now.lock().unwrap() = config,
-                Err(why) => eprintln!("The new certificate is not used, and the one from before stays: {why}."),
-            }
-        }
+        let take = |files: Contents| {
+            let config = self.tls.config(&files?)?;
+            *self.now.lock().unwrap() = config;
+            Ok(())
+        };
+        watch("certificate", self.tls.look, &self.hasher, self.seen, || self.tls.read(), take)
     }
 }
 

@@ -29,7 +29,7 @@ use pace::Pace;
 use std::{
     collections::VecDeque,
     fs,
-    hash::BuildHasher,
+    hash::{BuildHasher, Hash, RandomState},
     io,
     net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
@@ -50,8 +50,7 @@ use crate::front::{scram, users::Users};
 pub struct Options {
     pub listen: SocketAddr,
     pub tls: Option<Tls>,
-    /// The file with those who may sign in. With it, everybody has to.
-    pub users: Option<PathBuf>,
+    pub users: Option<UserFile>,
     pub data: PathBuf,
     pub threads: usize,
     /// Requests that are being worked on may use this much memory. Beyond it the server stops reading from sockets for a moment.
@@ -59,6 +58,15 @@ pub struct Options {
     pub settings: Settings,
     /// Where `/live`, `/ready` and `/metrics` answer over HTTP, if they shall.
     pub metrics: Option<TcpListener>,
+}
+
+/// The file with those who may sign in. With it, everybody has to.
+pub struct UserFile {
+    pub path: PathBuf,
+    /// How often to look whether it has changed.
+    pub look: Duration,
+    /// How long it may take until a client has signed in. After that it has to go.
+    pub patience: Duration,
 }
 
 pub struct Shared {
@@ -100,6 +108,7 @@ pub struct Shared {
     begun: i64,
     /// For the encrypted port, if there is one.
     keys: Option<tls::Keys>,
+    users: Option<Guests>,
 }
 
 /// Threads that get old records from segments.
@@ -632,12 +641,12 @@ pub fn left(disk: &Arc<Disk>, settings: &Settings) -> io::Result<Left> {
     Ok(Left { settled: archive.batches()?, moment: snapshot.moment, changes, archive })
 }
 
-/// Reads who may sign in. For a name that is not there the server makes up a salt from a secret. The secret has to stay the same, or whoever asks
-/// again after a restart sees which names are real.
-fn read_users(file: &Path, data: &Path, files: &dyn Files) -> io::Result<Users> {
+/// For a name that is not there the server makes up a salt from a secret. The secret has to stay the same, or whoever asks again after a restart
+/// sees which names are real.
+fn read_secret(data: &Path, files: &dyn Files) -> io::Result<[u8; 32]> {
     let path = data.join("secret");
-    let secret = match fs::read(&path) {
-        Ok(b) => b.try_into().map_err(|_| io::Error::other(format!("{} is damaged", path.display())))?,
+    match fs::read(&path) {
+        Ok(b) => b.try_into().map_err(|_| io::Error::other(format!("{} is damaged", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let (secret, new) = (scram::random(), data.join("secret.new"));
             let mut options = fs::OpenOptions::new();
@@ -649,12 +658,67 @@ fn read_users(file: &Path, data: &Path, files: &dyn Files) -> io::Result<Users> 
             f.sync_all()?;
             fs::rename(new, path)?;
             files.sync_folder(data)?;
-            secret
+            Ok(secret)
         }
-        Err(e) => return Err(e),
-    };
-    let wrong = |why: String| io::Error::other(format!("{}: {why}", file.display()));
-    Users::read(&fs::read(file).map_err(|e| wrong(e.to_string()))?, &secret).map_err(|e| wrong(e.to_string()))
+        Err(e) => Err(e),
+    }
+}
+
+/// Those who may sign in now. Whoever has done so stays, whatever the file says later.
+struct Guests {
+    file: UserFile,
+    secret: [u8; 32],
+    now: Arc<Mutex<Arc<Users>>>,
+    hasher: RandomState,
+    seen: u64,
+}
+
+impl Guests {
+    fn new(file: UserFile, secret: [u8; 32]) -> Result<Guests, String> {
+        let (hasher, text) = (RandomState::new(), file.read());
+        let seen = hasher.hash_one(&text);
+        Ok(Guests { now: Arc::new(Mutex::new(file.users(text, &secret)?)), file, secret, hasher, seen })
+    }
+
+    fn watch(&self) {
+        let take = |text| {
+            let users = self.file.users(text, &self.secret)?;
+            *self.now.lock().unwrap() = users;
+            Ok(())
+        };
+        watch("file of users", self.file.look, &self.hasher, self.seen, || self.file.read(), take)
+    }
+}
+
+impl UserFile {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        fs::read(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
+    fn users(&self, text: Result<Vec<u8>, String>, secret: &[u8; 32]) -> Result<Arc<Users>, String> {
+        Users::read(&text?, secret).map(Arc::new).map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+}
+
+/// Looks for new files again and again, and takes them if they are right. If they are broken, that is said once, and what was there before stays.
+fn watch<F: Hash>(
+    what: &str,
+    look: Duration,
+    hasher: &RandomState,
+    mut seen: u64,
+    read: impl Fn() -> F,
+    take: impl Fn(F) -> Result<(), String>,
+) {
+    loop {
+        thread::sleep(look);
+        let files = read();
+        let now = hasher.hash_one(&files);
+        if std::mem::replace(&mut seen, now) != now
+            && let Err(why) = take(files)
+        {
+            eprintln!("The new {what} is not used, and the one from before stays: {why}.");
+        }
+    }
 }
 
 /// Opens the data directory and starts all threads. Returns the address the server listens on, and the one for encrypted connections.
@@ -685,7 +749,8 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
     let started = watcher::Started::default();
     // Before the journal is read, because that can take long.
     let watcher = metrics.map(|listener| watcher::start(listener, started.clone())).transpose()?;
-    let users = users.map(|file| read_users(&file, &data, &*files)).transpose()?.map(Arc::new);
+    let users =
+        users.map(|file| Guests::new(file, read_secret(&data, &*files)?).map_err(io::Error::other)).transpose()?;
     let Opened { disk, archive, journal, core } = open(files, &data, settings, now(clock))?;
     let bind = |address: SocketAddr, option| {
         mio::net::TcpListener::bind(address).map_err(with(format!("cannot listen on {address} for {option}")))
@@ -697,7 +762,7 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
     let front = |poll| {
         let mut front = core.front(PIECE);
-        front.users.clone_from(&users);
+        front.users = users.as_ref().map(|u| u.now.clone());
         (front, poll)
     };
     let fronts: Vec<_> = polls.into_iter().map(front).collect();
@@ -731,6 +796,7 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
         advertised,
         begun,
         keys,
+        users,
     });
     let spawn = |name: String, work: fn(&Arc<Shared>)| {
         let shared = shared.clone();
@@ -769,6 +835,9 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
     spawn("later".into(), |s| s.write_later())?;
     if shared.keys.is_some() {
         spawn("certificates".into(), |s| s.keys.iter().for_each(|k| k.watch()))?;
+    }
+    if shared.users.is_some() {
+        spawn("users".into(), |s| s.users.iter().for_each(|u| u.watch()))?;
     }
     let mut listeners = [Some(listener), secure];
     for (i, (front, poll)) in fronts.into_iter().enumerate() {

@@ -14,7 +14,7 @@ use velocior::{
         users::new_line,
     },
     memory::Memory,
-    server::{self, Tls},
+    server::{self, Tls, UserFile},
 };
 
 #[global_allocator]
@@ -44,7 +44,8 @@ Usage: velocior [options]
   --key FILE            the key of that certificate (PEM)
   --client-ca FILE      clients there have to show a certificate that is signed by one of these (PEM)
   --users FILE          clients have to sign in (SCRAM-SHA-256 or SCRAM-SHA-512) as somebody in this file, which has
-                        lines like NAME:SCRAM-SHA-256:8192:SALT:STOREDKEY:SERVERKEY
+                        lines like NAME:SCRAM-SHA-256:8192:SALT:STOREDKEY:SERVERKEY. A change counts within a minute,
+                        and whoever has signed in before stays connected
   --threads NUMBER      threads for connections (as many as processors, at most 4)
   --metrics ADDRESS     where /live, /ready and /metrics for Prometheus answer over HTTP (nowhere)
   --version, --help";
@@ -66,6 +67,7 @@ fn main() {
     let (mut tls, mut cert, mut key, mut client_ca) = (None, None, None, None);
     let address =
         |value: &str| value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")));
+    let look = Duration::from_secs(60);
     let mut args = std::env::args().skip(1).peekable();
     if args.next_if(|a| a == "user").is_some() {
         return user(args);
@@ -89,7 +91,7 @@ fn main() {
                 Some(a) => options.settings.advertised = Some(a),
                 None => wrong(),
             },
-            "--users" => options.users = Some(value.into()),
+            "--users" => options.users = Some(UserFile { path: value.into(), look, patience: Duration::from_secs(30) }),
             "--data" => options.data = value.into(),
             "--confirm" => match value.as_str() {
                 "disk" => options.settings.durable = true,
@@ -131,7 +133,7 @@ fn main() {
         Some(_) => stop("--max-log-size has to be 1GB or more"),
         None => stop(&format!("--max-log-size does not accept {text}, but for example 800GB, 1.5TiB or 80%")),
     });
-    let (look, patience) = (Duration::from_secs(60), Duration::from_secs(10));
+    let patience = Duration::from_secs(10);
     options.tls = match (tls, cert, key) {
         (Some(listen), Some(cert), Some(key)) => Some(Tls { listen, cert, key, client_ca, look, patience }),
         (Some(_), ..) => stop("--tls needs --cert and --key"),

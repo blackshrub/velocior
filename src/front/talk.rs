@@ -170,8 +170,8 @@ impl Talk {
         answer: impl Fn(Result<&str, Error>) -> Answer,
         front: &mut Front,
     ) -> State {
-        let users = front.users.as_ref().expect("without users nobody signs in");
-        match self.sign_in.go_on(message, users) {
+        let users = front.users.as_ref().expect("without users nobody signs in").lock().unwrap().clone();
+        match self.sign_in.go_on(message, &users) {
             Ok(Outcome::More(text)) => State::Ready(answer(Ok(&text))),
             Ok(Outcome::Welcome(w)) => {
                 self.signed_in(w.name);
@@ -179,8 +179,7 @@ impl Talk {
             }
             // Until there is an answer, nothing that came after it is even looked at: nobody knows yet what it means.
             Ok(Outcome::Check(password)) => {
-                let (users, right, wrong) =
-                    (users.clone(), answer(Ok("")), answer(Err(Error::SaslAuthenticationFailed)));
+                let (right, wrong) = (answer(Ok("")), answer(Err(Error::SaslAuthenticationFailed)));
                 let check = move || password.check(&users).map_or((wrong, None), |name| (right, Some(name)));
                 front.slow.push(Slow::Check(to, Box::new(check)));
                 State::Away

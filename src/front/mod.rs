@@ -29,7 +29,11 @@ use crate::{
     },
     slice::Part,
 };
-use std::{hash::Hash, io, sync::Arc};
+use std::{
+    hash::Hash,
+    io,
+    sync::{Arc, Mutex},
+};
 
 /// An answer that is more work than this many pieces is written by a helper.
 const HEAVY: usize = 4;
@@ -49,8 +53,8 @@ pub struct Front {
     pub events: Vec<Event>,
     /// What a helper has to do.
     pub slow: Vec<Slow>,
-    /// Those who may sign in. Without them nobody has to.
-    pub users: Option<Arc<users::Users>>,
+    /// Those who may sign in now. Without them nobody has to.
+    pub users: Option<Arc<Mutex<Arc<users::Users>>>>,
     /// The answers to sign-ins that failed. They wait a while, and with them the connections end.
     pub late: Vec<Reply>,
 }

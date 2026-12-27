@@ -229,6 +229,9 @@ const PAUSE: i64 = 100;
 const READ: usize = 0;
 const WRITE: usize = 1;
 
+const KEYS: usize = 0;
+const NAME: usize = 1;
+
 struct Net {
     shared: Arc<Shared>,
     me: u32,
@@ -239,8 +242,9 @@ struct Net {
     todo: Vec<usize>,
     /// Those that a round had no time for, first the ones that read and then the ones that write. The addresses they come from take turns.
     waiting: [Turns<usize>; 2],
-    /// Encrypted connections in the order they came: until when they need to have their keys, their places and their numbers.
-    young: VecDeque<(i64, usize, u64)>,
+    /// Connections in the order they came, first those that need keys and then those that have to sign in: until when, their places and their
+    /// numbers.
+    young: [VecDeque<(i64, usize, u64)>; 2],
     /// Sign-ins that failed, in their order: when the client hears it.
     late: VecDeque<(i64, Reply)>,
     front: Front,
@@ -260,7 +264,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         free: Vec::new(),
         todo: Vec::new(),
         waiting: [(); 2].map(|_| Turns::new(shared.seed, 0)),
-        young: VecDeque::new(),
+        young: Default::default(),
         late: VecDeque::new(),
         front,
         scratch: vec![0; SCRATCH],
@@ -381,8 +385,11 @@ impl Net {
         let mut peer = Peer::new(format!("/{there}"), reached_at);
         peer.secure = secure;
         let connection = self.shared.connections.fetch_add(1, Relaxed);
-        if let Some(k) = keys {
-            self.young.push_back((self.shared.now().steady + k.tls.patience.as_millis() as i64, i, connection));
+        let (keys, name) = (keys.map(|k| k.tls.patience), self.shared.users.as_ref().map(|u| u.file.patience));
+        for (young, patience) in self.young.iter_mut().zip([keys, name]) {
+            if let Some(p) = patience {
+                young.push_back((self.shared.now().steady + p.as_millis() as i64, i, connection));
+            }
         }
         let host = self.shared.host(there);
         let here = Address { thread: self.me, place: i as u32, connection, host, ..Default::default() };
@@ -444,19 +451,27 @@ impl Net {
         }
     }
 
-    /// When the first client has taken too long to agree on keys. Those that already have go now.
+    /// When the next client has taken too long to agree on keys or to sign in. Those that already have go now.
     fn limit(&mut self) -> i64 {
-        while let Some((end, i, id)) = self.young.front().copied() {
-            let c = self.connections[i].as_ref().filter(|c| c.talk.id() == id);
-            if c.and_then(|c| c.tls.as_ref()).is_some_and(|t| !t.is_ready()) {
-                if self.shared.now().steady < end {
-                    return end;
+        let mut next = i64::MAX;
+        for what in [KEYS, NAME] {
+            while let Some((end, i, id)) = self.young[what].front().copied() {
+                let c = self.connections[i].as_ref().filter(|c| c.talk.id() == id);
+                let waits = |c: &Connection| match what {
+                    KEYS => c.tls.as_ref().is_some_and(|t| !t.is_ready()),
+                    _ => c.talk.is_shut(&self.front),
+                };
+                if c.is_some_and(waits) {
+                    if self.shared.now().steady < end {
+                        next = next.min(end);
+                        break;
+                    }
+                    self.remove(i);
                 }
-                self.remove(i);
+                self.young[what].pop_front();
             }
-            self.young.pop_front();
         }
-        i64::MAX
+        next
     }
 
     /// Tells those whose sign-in failed a while ago, and then their connections end. Returns when the next one is told.

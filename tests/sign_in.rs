@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
 use velocior::{
@@ -17,7 +18,7 @@ use velocior::{
         users::new_line,
     },
     protocol::{messages::*, request, wire::Message},
-    server::{Options, Tls, start},
+    server::{Options, Tls, UserFile, start},
 };
 
 const BOTH: [&str; 2] = ["SCRAM-SHA-256", "SCRAM-SHA-512"];
@@ -33,8 +34,9 @@ fn options(name: &str, users: Option<String>) -> Options {
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
     let users = users.map(|text| {
-        fs::write(folder.join("users"), text).unwrap();
-        folder.join("users")
+        let path = folder.join("users");
+        fs::write(&path, text).unwrap();
+        UserFile { path, look: Duration::from_millis(20), patience: Duration::from_secs(30) }
     });
     let settings = Settings { durable: false, ..Default::default() };
     let listen = ([127, 0, 0, 1], 0).into();
@@ -410,6 +412,59 @@ fn without_users_nobody_signs_in() {
     assert_eq!(c.choose(BOTH[0]), offer(34, &[]));
     c.ask(&MetadataRequest::default(), 4);
     assert!(c.answer().is_some());
+}
+
+/// The file of users can change while the server runs.
+#[test]
+fn new_users_need_no_restart() {
+    let options = options("again", Some(users()));
+    let file = options.users.as_ref().unwrap().path.clone();
+    let (server, _) = start(options).unwrap();
+    let line = |name| new_line(name, Mechanism::Sha512, "right").trim_end().to_string() + "\n";
+    let may = |name| {
+        let mut c = Client::new(server);
+        let (last, _) = c.begin(Mechanism::Sha512, name, "right");
+        c.say(&last).unwrap().0 == 0
+    };
+    let soon = |name| {
+        let begin = Instant::now();
+        while !may(name) {
+            assert!(begin.elapsed() < Duration::from_secs(20), "{name} cannot sign in");
+        }
+    };
+    let mut anna = Client::new(server);
+    anna.sign_in();
+    assert!(!may("carl"));
+    fs::write(&file, line("carl")).unwrap();
+    soon("carl");
+    assert!(!may("anna"), "she is not in the file any more");
+    anna.ask(&MetadataRequest::default(), 4);
+    assert!(anna.answer().is_some(), "she has signed in before");
+    // Nothing of a broken file counts, and the server goes on looking.
+    fs::write(&file, line("dora") + "emil:secret\n").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(may("carl") && !may("dora"));
+    fs::write(&file, line("dora")).unwrap();
+    soon("dora");
+    assert!(!may("carl"));
+}
+
+/// Whoever does not sign in cannot hold a connection. Whoever has done so may be silent for as long as it likes.
+#[test]
+fn strangers_have_to_go() {
+    let mut options = options("strangers", Some(users()));
+    let patience = Duration::from_secs(2);
+    options.users.as_mut().unwrap().patience = patience;
+    let (server, _) = start(options).unwrap();
+    let mut anna = Client::new(server);
+    anna.sign_in();
+    let begin = Instant::now();
+    let (mut silent, mut halfway) = (Client::new(server), Client::new(server));
+    halfway.begin(Mechanism::Sha256, "anna", "right");
+    assert!(silent.hear().is_none() && halfway.hear().is_none());
+    assert!(begin.elapsed() > patience * 9 / 10, "{:?}", begin.elapsed());
+    anna.ask(&MetadataRequest::default(), 4);
+    assert!(anna.answer().is_some());
 }
 
 #[test]
