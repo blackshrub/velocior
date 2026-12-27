@@ -14,6 +14,7 @@
 //! Only the outcome goes to the journal: a group that is stable, or empty again. After a start of the server its members go on as if nothing had
 //! happened. A round that was not over begins again.
 mod consumers;
+pub mod patterns;
 
 use super::{
     Answer, Asked, At, Call, Core, Out, Peer, Timer, answer,
