@@ -404,7 +404,10 @@ pub struct Opened {
 
 /// Reads what earlier runs left: the state after the last segment, and the journal behind it. Then begins a new run.
 pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) -> io::Result<Opened> {
-    let strange = |_| io::Error::other("the data comes from a newer version of this program, or is damaged");
+    let strange = |_| {
+        let why = "a newer version wrote it, or it is damaged. Start the newest version of velocior";
+        io::Error::other(format!("cannot read the data in {}: {why}", data.display()))
+    };
     let (shape, run) = (settings.shape(), settings.run);
     let disk = Arc::new(Disk::open(files, data, &shape)?);
     let (archive, last) = Archive::open(disk.clone())?;
@@ -435,7 +438,10 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     fs::create_dir_all(&data).map_err(folder())?;
     let lock =
         fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock")).map_err(folder())?;
-    lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
+    lock.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => io::Error::other(format!("another server uses {}", data.display())),
+        fs::TryLockError::Error(e) => with(format!("cannot lock {}", data.display()))(e),
+    })?;
     #[cfg(unix)]
     make_room_for_files(&lock);
     let (durable, seed) = (settings.durable, settings.hashes());
@@ -447,7 +453,8 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     // Before the journal is read, because that can take long.
     let watcher = metrics.map(|listener| watcher::start(listener, started.clone())).transpose()?;
     let Opened { disk, archive, journal, core } = open(files, &data, settings, now(clock))?;
-    let listener = mio::net::TcpListener::bind(listen).map_err(with(format!("cannot listen on {listen}")))?;
+    let listener =
+        mio::net::TcpListener::bind(listen).map_err(with(format!("cannot listen on {listen} for --listen")))?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();

@@ -42,28 +42,31 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
     let server = |options: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap()
     };
-    for signal in [libc::SIGTERM, libc::SIGINT] {
-        let data = folder("signal");
-        let mut p = server(&["--listen", "127.0.0.1:0", "--data", data.to_str().unwrap()]);
-        let mut line = String::new();
-        BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        assert!(line.starts_with("Ready on "), "{line}");
-        assert_eq!(unsafe { libc::kill(p.id() as i32, signal) }, 0);
-        assert_eq!(p.wait().unwrap().code(), Some(0));
-    }
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (address, data) = (taken.local_addr().unwrap().to_string(), folder("taken"));
-    let fails = |listen: &str, data: &Path, why: &str| {
-        let options = ["--listen", listen, "--data", data.to_str().unwrap()];
+    let fails = |listen: &str, metrics: &str, data: &Path, why: &str| {
+        let options = ["--listen", listen, "--metrics", metrics, "--data", data.to_str().unwrap()];
         let end = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).output().unwrap();
         let said = String::from_utf8(end.stderr).unwrap();
         assert!(end.status.code() == Some(1) && said.contains(why), "{:?}: {said}", end.status);
     };
-    fails(&address, &data, &format!("cannot listen on {address}: "));
+    let free = "127.0.0.1:0";
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let data = folder("signal");
+        let mut p = server(&["--listen", free, "--data", data.to_str().unwrap()]);
+        let mut line = String::new();
+        BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert!(line.starts_with("Ready on "), "{line}");
+        fails(free, free, &data, &format!("another server uses {}", data.display()));
+        assert_eq!(unsafe { libc::kill(p.id() as i32, signal) }, 0);
+        assert_eq!(p.wait().unwrap().code(), Some(0));
+    }
+    let taken = std::net::TcpListener::bind(free).unwrap();
+    let (address, data) = (taken.local_addr().unwrap().to_string(), folder("taken"));
+    fails(&address, free, &data, &format!("cannot listen on {address} for --listen: "));
+    fails(free, &address, &data, &format!("cannot listen on {address} for --metrics: "));
     // Root may write everywhere, but nobody can make a folder inside a file.
     fs::write(data.join("file"), "").unwrap();
     let inside = data.join("file/data");
-    fails("127.0.0.1:0", &inside, &format!("cannot use the folder {}: ", inside.display()));
+    fails(free, free, &inside, &format!("cannot use the folder {}: ", inside.display()));
     assert_eq!(server(&["--no-such-option"]).wait().unwrap().code(), Some(2));
 }
 

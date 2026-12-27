@@ -273,13 +273,15 @@ const FLUSHED: &str = "flushed";
 
 impl Disk {
     pub fn open(files: Arc<dyn Files>, data: &Path, shape: &Shape) -> io::Result<Disk> {
-        let flushed = match files.size(&data.join(FLUSHED))? {
+        let path = data.join(FLUSHED);
+        let flushed = match files.size(&path)? {
             Some(_) => {
                 let mut b = [0; 12];
-                files.look(&data.join(FLUSHED))?.read(0, &mut b)?;
+                files.look(&path)?.read(0, &mut b)?;
                 let (number, crc) = b.split_at(8);
                 if crc32c::crc32c(number).to_le_bytes() != crc {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "the file `flushed` is damaged"));
+                    let why = format!("the file {} is damaged", path.display());
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, why));
                 }
                 u64::from_le_bytes(number.try_into().unwrap())
             }

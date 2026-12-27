@@ -86,7 +86,7 @@ pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> 
         IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
         ip => ip,
     };
-    println!("Following {source}: all its topics are copied. Writing to them here has to wait until --follow is gone");
+    println!("Following {source}: copying all its topics. Until --follow is gone, clients can only read here");
     let f = Arc::new(Following {
         source,
         here: SocketAddr::new(ip, here.port()).to_string(),
