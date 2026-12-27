@@ -9,7 +9,7 @@ use velocior::{
     core::Settings,
     protocol::{
         batch,
-        messages::{join_group_request::*, sync_group_request::*, *},
+        messages::{join_group_request::*, offset_commit_request::*, sync_group_request::*, *},
         request,
         wire::{Message, Records},
     },
@@ -371,4 +371,35 @@ fn the_option_says_how_many_partitions_a_new_topic_has() {
     server.kill().unwrap();
     server.wait().unwrap();
     assert_eq!(count, 3);
+}
+
+/// Whoever asks what they may do hears the same as from Kafka without access lists.
+#[test]
+fn everybody_may_do_everything() {
+    let mut c = Client::new(server("operations", Settings { durable: false, ..Default::default() }));
+    c.create("orders", 1, &[]);
+    let offset = OffsetCommitRequestTopic {
+        name: "orders",
+        partitions: vec![OffsetCommitRequestPartition::default()],
+        ..Default::default()
+    };
+    c.say(&OffsetCommitRequest { group_id: "g", topics: vec![offset], ..Default::default() }, 8);
+    assert_eq!(c.hear::<OffsetCommitResponse<'_>>(8).topics[0].partitions[0].error_code, 0);
+    // Kafka 4.4 says so to its own client library. Whoever does not ask gets the lowest number.
+    for (asks, on_topic, on_cluster, on_group) in [(true, 3576, 8096, 3400), (false, i32::MIN, i32::MIN, i32::MIN)] {
+        let r = MetadataRequest {
+            topics: Some(vec![topic("orders")]),
+            include_topic_authorized_operations: asks,
+            include_cluster_authorized_operations: asks,
+            ..Default::default()
+        };
+        c.say(&r, 8);
+        let r: MetadataResponse<'_> = c.hear(8);
+        assert_eq!((r.topics[0].topic_authorized_operations, r.cluster_authorized_operations), (on_topic, on_cluster));
+        c.say(&DescribeClusterRequest { include_cluster_authorized_operations: asks, ..Default::default() }, 0);
+        assert_eq!(c.hear::<DescribeClusterResponse<'_>>(0).cluster_authorized_operations, on_cluster);
+        let r = DescribeGroupsRequest { groups: vec!["g"], include_authorized_operations: asks };
+        c.say(&r, 5);
+        assert_eq!(c.hear::<DescribeGroupsResponse<'_>>(5).groups[0].authorized_operations, on_group);
+    }
 }

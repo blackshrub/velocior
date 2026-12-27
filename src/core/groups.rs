@@ -22,6 +22,7 @@ use crate::buf::Bytes;
 use crate::protocol::{
     error::Error,
     messages::*,
+    operation,
     wire::{Reader, Uuid, Writer},
 };
 use std::{
@@ -1274,6 +1275,7 @@ impl Core {
                 protocol_type: &g.kind,
                 protocol_data: protocol,
                 members: members.collect(),
+                authorized_operations: operation::allowed(r.include_authorized_operations, operation::GROUP),
                 ..Default::default()
             });
         }
