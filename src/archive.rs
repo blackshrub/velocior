@@ -560,6 +560,10 @@ struct Tally {
     weights: BTreeMap<u64, Weight>,
     /// Something is wrong with these, so they stay as they are.
     bad: Vec<u64>,
+    /// The partitions whose records no limit removes, see `Archive::beyond`.
+    stays: Vec<u64>,
+    /// Somebody was told that there is too much, and that nothing can be done.
+    over: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -570,6 +574,15 @@ struct Weight {
     live: u64,
     /// What its own file has besides records.
     index: u64,
+    /// How much of what is needed no limit removes. Counted when somebody asks.
+    stays: Option<u64>,
+}
+
+impl Weight {
+    /// At least half of it goes in a merge. So whatever is written frees at least as much, and nothing is merged for ever.
+    fn half(&self) -> bool {
+        2 * (self.live + self.index) <= self.all
+    }
 }
 
 impl Tally {
@@ -592,9 +605,8 @@ impl Tally {
             }
             all
         };
-        // At least half of each goes. So whatever is written frees at least as much, and nothing is merged for ever.
         let gain = |ids: &Vec<u64>| ids.iter().filter_map(weigh).map(|w| w.all - w.live - w.index).sum::<u64>();
-        let half = groups(&|w| 2 * (w.live + w.index) <= w.all).into_iter().max_by_key(gain).filter(|g| !g.is_empty());
+        let half = groups(&Weight::half).into_iter().max_by_key(gain).filter(|g| !g.is_empty());
         // Many small ones make reading slow, and each has a table of all partitions.
         half.or_else(|| groups(&|w| w.live + w.index <= large / SMALL as u64).into_iter().find(|g| g.len() >= SMALL))
     }
@@ -1192,9 +1204,66 @@ impl Archive {
         Ok(gone.len())
     }
 
+    /// If all segments together take more than `most`: up to which one the records have to go, except those of the partitions in `stays`. The oldest
+    /// go first, until a little less than `most` is left, so that this does not come again at once. The newest quarter never goes: what stays could
+    /// take all the space, and then nobody else would have any records.
+    pub fn beyond(&self, most: u64, stays: &[u64]) -> io::Result<Option<u64>> {
+        let mut tally = self.tally.lock().unwrap();
+        let segments = self.segments.read().unwrap().ids.clone();
+        let Tally { starts, weights, bad, stays: before, over, .. } = &mut *tally;
+        if before != stays {
+            *before = stays.to_vec();
+            weights.values_mut().for_each(|w| w.stays = None);
+        }
+        // What a merge frees counts as free already.
+        let size = |id: &u64, w: &Weight| if w.half() && !bad.contains(id) { w.live + w.index } else { w.all };
+        let all: u64 = segments.iter().filter_map(|id| Some(size(id, weights.get(id)?))).sum();
+        if all <= most {
+            *over = false;
+            return Ok(None);
+        }
+        let (mut left, mut newer, mut last) = (all, all, None);
+        let start = |slot| match stays.binary_search(&slot) {
+            Ok(_) => starts.get(slot as usize).copied().unwrap_or(0),
+            Err(_) => i64::MAX,
+        };
+        for id in self.settled(&segments) {
+            let Some(w) = weights.get_mut(id) else { break };
+            newer -= size(id, w);
+            if newer < most / 4 || left <= most - most / 32 {
+                break;
+            }
+            if w.stays.is_none() {
+                w.stays = Some(self.peek(*id)?.live(&start));
+                self.store.wait();
+            }
+            let stays = w.stays.unwrap();
+            if stays < w.live {
+                last = Some(*id);
+                left -= size(id, w) - if stays == 0 { 0 } else { (stays + w.index).min(size(id, w)) };
+            }
+        }
+        if last.is_none() && !std::mem::replace(over, true) {
+            eprintln!(
+                "The records on disk take {all} bytes, and only {most} are allowed. The rest belongs to topics without a limit or is too new."
+            );
+        }
+        Ok(last)
+    }
+
+    /// Where the records of this partition end in this segment. Zero if it has none up to there.
+    pub fn end(&self, id: u64, slot: u64) -> io::Result<i64> {
+        Ok(self.index(id)?.row(slot).map_or(0, |r| r.end))
+    }
+
     fn weigh(&self, id: u64, index: &Index, start: &dyn Fn(u64) -> i64) -> io::Result<Weight> {
         let records: u64 = index.runs.iter().filter(|r| r.pos < IN_CHUNK).map(|r| r.len).sum();
-        Ok(Weight { all: self.store.takes(id)?, live: index.live(start), index: self.store.size(id)? - records })
+        Ok(Weight {
+            all: self.store.takes(id)?,
+            live: index.live(start),
+            index: self.store.size(id)? - records,
+            stays: None,
+        })
     }
 
     /// The segments that may go: a start never needs them.
@@ -1304,7 +1373,7 @@ impl Archive {
         let mut maker = self.maker(last.index.table.clone());
         let slots: Vec<u64> = maker.index.table.iter().map(|r| r.slot).collect();
         let (mut sink, mut pos, mut rest) = (self.store.create_merged(new, chunks, size + changes.len() as u64)?, 0, 0);
-        let ahead = ((4 << 20) / old.len()).clamp(16 << 10, 256 << 10);
+        let (ahead, step) = (((4 << 20) / old.len()).clamp(16 << 10, 256 << 10), (2 * self.long).max(4 << 10));
         for slot in slots {
             let from = start(slot);
             for o in &mut old {
@@ -1330,8 +1399,8 @@ impl Archive {
                     }
                     // Nobody waits for this, so everybody else goes first.
                     rest += len;
-                    while rest >= 2 * self.long {
-                        rest -= 2 * self.long;
+                    while rest >= step {
+                        rest -= step;
                         self.store.wait();
                     }
                 }
@@ -1373,6 +1442,8 @@ mod tests {
         flushed: u64,
         /// Where somebody read, and how much.
         reads: Mutex<Vec<(u64, usize)>>,
+        /// Somebody who still reads from some segments, and how often the others have to wait for that.
+        reader: Mutex<Option<(u32, List)>>,
     }
 
     impl Store for Memory {
@@ -1399,6 +1470,7 @@ mod tests {
         }
 
         fn commit_merged(&self, _: u64) -> io::Result<bool> {
+            self.reader.lock().unwrap().iter_mut().for_each(|r| r.0 = 3);
             Ok(!self.late.swap(false, Relaxed))
         }
 
@@ -1418,7 +1490,14 @@ mod tests {
             None
         }
 
-        fn wait(&self) {}
+        fn wait(&self) {
+            let mut reader = self.reader.lock().unwrap();
+            match reader.as_mut() {
+                Some((0, _)) => *reader = None,
+                Some((left, _)) => *left -= 1,
+                None => {}
+            }
+        }
 
         fn all(&self, count: usize, work: &(dyn Fn(usize) -> io::Result<()> + Sync)) -> io::Result<()> {
             (0..count).try_for_each(work)
@@ -1462,6 +1541,7 @@ mod tests {
         }
 
         fn remove(&self, id: u64) -> io::Result<()> {
+            assert!(self.reader.lock().unwrap().is_none(), "somebody still reads from it");
             self.segments.lock().unwrap().remove(&id).expect("it is there");
             Ok(())
         }
@@ -1798,12 +1878,16 @@ mod tests {
         store: Arc<Memory>,
         archive: Archive,
         random: Random,
-        /// By slot, first offset and the rest: the moment, the time of the only record, and the bytes.
+        /// By slot and first offset: the moment, the time of the records, and the bytes.
         all: BTreeMap<(u64, i64), (u64, i64, Vec<u8>)>,
         rows: Vec<Row>,
         starts: Vec<i64>,
         moment: u64,
         segments: u64,
+        /// A batch has at most so many records.
+        records: u64,
+        /// Nothing expires while a merge waits.
+        calm: bool,
     }
 
     impl Story {
@@ -1812,7 +1896,18 @@ mod tests {
             let archive = Archive::new(store.clone(), List::default(), (300, large), OURS);
             let rows = (0..slots).map(|slot| Row { slot, start: 0, end: 0, bytes: 0, max_time: i64::MIN }).collect();
             let (all, starts) = (BTreeMap::new(), vec![0; slots as usize]);
-            Story { store, archive, random: Random(seed), all, rows, starts, moment: 0, segments: 0 }
+            Story {
+                store,
+                archive,
+                random: Random(seed),
+                all,
+                rows,
+                starts,
+                moment: 0,
+                segments: 0,
+                records: 1,
+                calm: false,
+            }
         }
 
         /// One more segment with batches of these partitions, in this order.
@@ -1822,16 +1917,17 @@ mod tests {
             for &slot in slots {
                 let (row, time) = (&mut self.rows[slot as usize], self.moment as i64 * 10);
                 let value = vec![slot as u8; 1 + self.random.below(200) as usize];
-                let mut one = batch::build(&[(time, b"k", &value)], -1, -1, -1);
+                let count = 1 + self.random.below(self.records);
+                let mut one = batch::build(&vec![(time, &b"k"[..], &value[..]); count as usize], -1, -1, -1);
                 one[..8].copy_from_slice(&row.end.to_be_bytes());
                 let base = row.end;
-                (row.end, row.bytes, row.max_time) = (base + 1, row.bytes + one.len() as i64, time);
+                (row.end, row.bytes, row.max_time) = (base + count as i64, row.bytes + one.len() as i64, time);
                 let entry =
                     Entry { kind: BATCH, slot, number: 0, moment: self.moment, base, len: one.len() as u32, crc: 0 };
                 found.push((entry, buf.len(), one.len()));
                 buf.extend_from_slice(&one);
                 self.all.insert((slot, base), (self.moment, time, one));
-                self.moment += 1;
+                self.moment += count;
             }
             let mut kept = Buf::new(buf.len());
             kept.copy_from_slice(&buf);
@@ -1858,6 +1954,7 @@ mod tests {
                 match self.archive.merge(&|slot| self.starts[slot as usize]).unwrap() {
                     Merge::Nothing => return (count, gone),
                     // More can expire until then.
+                    Merge::Waits if self.calm => {}
                     Merge::Waits => {
                         let slot = self.random.below(self.rows.len() as u64) as usize;
                         self.starts[slot] = self.starts[slot].max(self.rows[slot].end - 100);
@@ -1885,8 +1982,19 @@ mod tests {
                 assert!(all.0 == moment && all.2 == bytes[..], "slot {slot}, offset {base}");
                 assert!(found.insert((slot, base), ()).is_none(), "slot {slot}, offset {base} is there twice");
             }
-            for (slot, base) in self.all.keys() {
-                assert!(*base < self.starts[*slot as usize] || found.contains_key(&(*slot, *base)), "{slot} {base}");
+            let end = |bytes: &[u8]| Batch::read(bytes).unwrap().end();
+            for ((slot, base), (.., one)) in &self.all {
+                assert!(
+                    end(one) <= self.starts[*slot as usize] || found.contains_key(&(*slot, *base)),
+                    "{slot} {base}"
+                );
+            }
+            // Each says which chunks it stands for. If something is needed of all of them, none is missing.
+            let (mut before, whole) = (0, self.calm && self.starts.contains(&0));
+            for id in archive.segments.read().unwrap().iter() {
+                let first = last_chunk(*id) + 1 - archive.foot(*id).unwrap().about.chunks as u64;
+                assert!(first > before && (!whole || first == before + 1), "{first} comes after {before}");
+                before = last_chunk(*id);
             }
             for (slot, row) in self.rows.iter().enumerate() {
                 let start = self.starts[slot].min(row.end);
@@ -1898,7 +2006,7 @@ mod tests {
                     read.extend_from_slice(&b);
                 }
                 let mut wanted: Vec<u8> = Vec::new();
-                for (_, (.., one)) in self.all.range((slot, from)..(slot, row.end)) {
+                for (_, (.., one)) in self.all.range((slot, 0)..(slot, row.end)).filter(|a| end(&a.1.2) > from) {
                     wanted.extend_from_slice(one);
                 }
                 assert!(wanted.starts_with(&read) && read.is_empty() == wanted.is_empty(), "slot {slot} from {from}");
@@ -1910,7 +2018,7 @@ mod tests {
     fn merged_segments_have_what_is_needed_and_nothing_else() {
         let (mut merged, mut gone) = (0, 0);
         for seed in 0..150 {
-            let mut s = Story::new(seed, 5, 1 << (12 + seed % 4));
+            let mut s = Story { records: 1 + seed % 3, ..Story::new(seed, 5, 1 << (12 + seed % 4)) };
             for _ in 0..40 {
                 let slots: Vec<u64> =
                     (0..1 + s.random.below(30)).map(|_| s.random.below(5).min(s.random.below(5))).collect();
@@ -1946,13 +2054,13 @@ mod tests {
 
     #[test]
     fn a_topic_that_stays_does_not_keep_the_others() {
-        let mut s = Story::new(1, 2, 1 << 16);
+        let mut s = Story { calm: true, ..Story::new(1, 2, 1 << 16) };
         for _ in 0..200 {
             // One record in a hundred stays for good. The others go after a while.
             let mut slots = vec![0; 100];
             slots[50] = 1;
             s.add(&slots);
-            s.starts[0] = s.rows[0].end - 500;
+            s.starts[0] = 0.max(s.rows[0].end - 500);
             s.clean();
             s.merge();
         }
@@ -2019,6 +2127,68 @@ mod tests {
         assert!(left.contains(&20) && left.len() < 30, "{left:?}");
         assert!(left.iter().any(|id| last_chunk(*id) > 20 && id >> TURN > 0), "{left:?}");
         assert!(left.iter().any(|id| last_chunk(*id) < 20 && id >> TURN > 0), "{left:?}");
+    }
+
+    #[test]
+    fn a_merge_waits_for_those_who_read() {
+        let mut s = Story::new(4, 2, 24_000);
+        (0..20).for_each(|_| s.add(&[&[0; 20][..], &[1; 4]].concat()));
+        s.starts[0] = s.rows[0].end;
+        s.clean();
+        // `Memory::remove` fails if somebody still has the list.
+        *s.store.reader.lock().unwrap() = Some((u32::MAX, s.archive.segments.read().unwrap().clone()));
+        assert!(s.merge() > 0);
+        assert!(s.store.reader.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_limit_for_all_removes_the_oldest_records_first() {
+        for seed in 0..60 {
+            let mut s = Story { records: 1 + seed % 3, calm: true, ..Story::new(seed, 5, 1 << (13 + seed % 3)) };
+            // The records of these stay, and are a small or a large part of everything.
+            let stays: Vec<u64> = (0..5).filter(|_| s.random.below(3) == 0).collect();
+            let (most, much) = (60_000 + 20_000 * (seed % 3), [2, 8, 22][s.random.below(3) as usize]);
+            let mut gone = 0;
+            for _ in 0..80 {
+                let any = |s: &mut Story| match s.random.below(30) < much && !stays.is_empty() {
+                    true => stays[s.random.below(stays.len() as u64) as usize],
+                    false => s.random.below(5),
+                };
+                let slots: Vec<u64> = (0..20).map(|_| any(&mut s)).collect();
+                s.add(&slots);
+                s.clean();
+                s.merge();
+                while let Some(last) = s.archive.beyond(most, &stays).unwrap() {
+                    let before = s.starts.clone();
+                    for slot in (0..5).filter(|slot| !stays.contains(slot)) {
+                        let end = s.archive.end(last, slot).unwrap();
+                        s.starts[slot as usize] = s.starts[slot as usize].max(end);
+                    }
+                    assert_ne!(s.starts, before, "it asks for the same once more");
+                    gone += 1;
+                    s.clean();
+                    s.merge();
+                }
+                let needed = |(slot, base): &(u64, i64), one: &[u8]| {
+                    let start = s.starts[*slot as usize];
+                    if Batch::read(one).unwrap().base.max(*base) >= start { one.len() as u64 } else { 0 }
+                };
+                let fixed: u64 = s.all.iter().filter(|a| stays.contains(&a.0.0)).map(|a| needed(a.0, &a.1.2)).sum();
+                let size = s.size();
+                // The indexes and the last segments come on top.
+                assert!(
+                    size <= most + 12_000 || fixed > most / 3,
+                    "{size} bytes are left, {fixed} of them stay, {most} are allowed"
+                );
+                // Whoever has a limit keeps the newest records, and all of them lose what is older than the same moment.
+                let limited = |slot: &u64| !stays.contains(slot);
+                let there = s.all.iter().filter(|a| limited(&a.0.0) && needed(a.0, &a.1.2) > 0);
+                let removed = s.all.iter().filter(|a| limited(&a.0.0) && needed(a.0, &a.1.2) == 0);
+                let (oldest, newest) = (there.map(|a| a.1.0).min(), removed.map(|a| a.1.0).max());
+                assert!(newest.is_none() || newest < oldest, "{newest:?} is gone, and {oldest:?} is still there");
+            }
+            assert!(gone > 3 || stays.len() == 5, "seed {seed}: the limit was passed {gone} times");
+        }
     }
 
     /// A server that runs for months writes many segments, and maybe nobody ever asks for one that it has to read again.

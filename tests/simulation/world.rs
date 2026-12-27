@@ -54,7 +54,7 @@ enum Done {
     Again(u64, io::Result<Kept>),
     Settled(Settle, io::Result<Option<u64>>),
     /// And how often segments were merged.
-    Cleaned(io::Result<Vec<(u64, i64)>>, u64),
+    Cleaned(io::Result<(Vec<(u64, i64)>, bool)>, u64),
     Helped(Front, io::Result<Helped>),
     Made(io::Result<bool>),
     Flushed(Behind, io::Result<()>),
@@ -126,6 +126,8 @@ pub struct World {
     pub flushes: (u64, u64),
     /// How often old segments were merged.
     pub merges: u64,
+    /// How often records went because all topics together were too large.
+    pub full: u64,
     /// Everything that the server has found at its start is on the disk.
     pub solid: bool,
     /// So much time has passed since a flush began that the next one is certain.
@@ -172,6 +174,7 @@ impl World {
             partitions: 1 + random.below(3) as u32,
             most_partitions: 1000,
             check: [50, 500, 5000][random.below(3) as usize],
+            most: (random.below(3) == 0).then(|| 50_000 << random.below(6)),
             slice: [1, 30, 1000, 4000][random.below(4) as usize],
             ..Default::default()
         };
@@ -187,6 +190,7 @@ impl World {
             given: BTreeMap::new(),
             flushes: (0, 0),
             merges: 0,
+            full: 0,
             solid: true,
             late: false,
             flushed: 1,
@@ -221,6 +225,22 @@ impl World {
     /// The largest batch that has a place in the journal.
     pub fn batch(&self) -> usize {
         self.settings.batch()
+    }
+
+    /// Records only go because of the limits of their own topic.
+    pub fn without_most(mut self) -> World {
+        self.settings.most = None;
+        self
+    }
+
+    /// How much of the disk all topics together may take.
+    pub fn most(&self) -> Option<u64> {
+        self.settings.most
+    }
+
+    /// The log had at most so many bytes so far.
+    pub fn written(&self) -> u64 {
+        self.server.as_ref().map_or(0, |s| s.journal.chunk() * self.chunk)
     }
 
     /// The largest chunk that any run of the server had.
@@ -784,11 +804,12 @@ impl World {
                 return self.make_space();
             }
             Done::Settled(_, Err(e)) => panic!("a segment cannot be written: {e}"),
-            Done::Cleaned(Ok(starts), merges) => {
+            Done::Cleaned(Ok((starts, again)), merges) => {
                 self.merges += merges;
+                self.full += again as u64;
                 trace!("  merged {merges} times");
                 trace!("  too old, by slot: {:?}", starts.iter().filter(|s| s.1 > 0).collect::<Vec<_>>());
-                vec![Event::Expired(starts)]
+                vec![Event::Expired(starts, again)]
             }
             Done::Cleaned(Err(e), _) => panic!("old segments cannot be removed: {e}"),
             Done::Helped(mut front, Ok(helped)) => {

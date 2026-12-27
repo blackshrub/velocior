@@ -1,6 +1,6 @@
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::exit,
     sync::mpsc,
     time::{Duration, Instant},
@@ -21,6 +21,8 @@ Usage: velocior [options]
                         disk: once it is on disk, so that it survives a power cut
                         system: once the system has it, as in Kafka. The disk has it a moment later,
                         or some seconds later while it cannot keep up
+  --max-log-size SIZE   how much of the disk all topics together may take, as in 800GB or 80% (no limit). Then the
+                        oldest records are removed first, except those of topics without any retention
   --follow ADDRESS      copy all topics and groups of the Kafka at this address, with their offsets, while it runs.
                         Until you start without this option, producers here are told to wait
   --partitions NUMBER   partitions of a topic when nobody says how many (1)
@@ -40,7 +42,7 @@ fn main() {
         settings: Settings { seed: random(), run: random(), ..Default::default() },
         metrics: None,
     };
-    let (mut source, mut chosen) = (None, false);
+    let (mut source, mut chosen, mut most) = (None, false, None);
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         if name == "--help" || name == "-h" {
@@ -83,6 +85,7 @@ fn main() {
                 "no" => options.settings.auto_create = false,
                 _ => wrong(),
             },
+            "--max-log-size" => most = Some(value),
             "--threads" => {
                 options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number")))
             }
@@ -96,6 +99,11 @@ fn main() {
             _ => stop(&format!("there is no option {name}, see --help")),
         }
     }
+    options.settings.most = most.map(|text: String| match size(&text, || disk(&options.data)) {
+        Some(most) if most >= 1_000_000_000 => most,
+        Some(_) => stop("--max-log-size has to be 1GB or more"),
+        None => stop(&format!("--max-log-size does not accept {text}, but for example 800GB, 1.5TiB or 80%")),
+    });
     if !chosen && !has_ipv6() {
         options.listen.set_ip(Ipv4Addr::UNSPECIFIED.into());
     }
@@ -151,6 +159,34 @@ fn hold_signals() -> libc::sigset_t {
     }
 }
 
+/// A number of bytes with its unit, or a share of the disk.
+fn size(text: &str, disk: impl Fn() -> Option<u64>) -> Option<u64> {
+    let unit = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let number: f64 = text[..unit].parse().ok()?;
+    let one = match &text[unit..] {
+        "%" if number <= 100.0 => disk()? as f64 / 100.0,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "MiB" => (1u64 << 20) as f64,
+        "GiB" => (1u64 << 30) as f64,
+        "TiB" => (1u64 << 40) as f64,
+        _ => return None,
+    };
+    Some((number * one) as u64)
+}
+
+/// The size of the disk with this folder, which may not be there yet.
+fn disk(folder: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = std::path::absolute(folder).ok()?;
+    let there = folder.ancestors().find(|f| f.exists())?;
+    let path = std::ffi::CString::new(there.as_os_str().as_bytes()).ok()?;
+    // SAFETY: the call gets a valid path and only writes into `s`.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0).then_some(s.f_blocks as u64 * s.f_frsize as u64)
+}
+
 /// The options are wrong. No restart can help.
 fn stop<T>(why: &str) -> T {
     eprintln!("velocior: {why}");
@@ -166,4 +202,21 @@ fn random() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     // The standard library seeds this from the system, and each one is different.
     std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_have_a_unit() {
+        let size = |text| size(text, || Some(2_000_000_000_000));
+        let sizes = [("800GB", 800_000_000_000), ("1.5TiB", 1_649_267_441_664), ("80%", 1_600_000_000_000)];
+        sizes.iter().for_each(|(text, bytes)| assert_eq!(size(text), Some(*bytes), "{text}"));
+        ["", "800", "GB", "-1GB", "800gb", "101%", "1.2.3GB", "8 GB", "1e3GB"]
+            .iter()
+            .for_each(|text| assert_eq!(size(text), None, "{text}"));
+        let (whole, part) = (disk(Path::new("/")).unwrap(), disk(Path::new("/no/such/folder")).unwrap());
+        assert!(whole == part && whole > 0);
+    }
 }

@@ -27,7 +27,7 @@ use velocior::{
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.
 #[test]
 fn a_new_partition_is_not_taken_for_a_deleted_one() {
-    let mut worlds = (1..100).map(World::new).filter(World::durable);
+    let mut worlds = (1..100).map(|seed| World::new(seed).without_most()).filter(World::durable);
     for mut w in worlds.by_ref().take(5) {
         w.start(true);
         w.hold(Role::Cleaner, true);
@@ -112,7 +112,7 @@ fn records_on_their_way_outlast_their_file() {
     // How a file gets its next use depends on the promise and on the file system. How often each kind had its turn, and how often it was the file of
     // a chunk.
     let mut kinds: BTreeMap<_, (usize, usize)> = BTreeMap::new();
-    for mut w in (1..).map(World::new) {
+    for mut w in (1..).map(|seed| World::new(seed).without_most()) {
         let count = kinds.entry((w.durable(), w.model.direct)).or_default();
         if count.0 == 8 {
             if kinds.len() == 4 && kinds.values().all(|c| c.0 == 8) {

@@ -247,6 +247,48 @@ fn old_records_come_as_they_were_sent() {
     });
 }
 
+/// The limit for all topics together holds without waiting for the next check, which comes after five minutes. The records of a topic without a
+/// limit of its own all stay.
+#[test]
+fn all_topics_together_stay_below_their_limit() {
+    use list_offsets_request::*;
+    const MOST: u64 = 24 << 20;
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("most");
+    let _ = std::fs::remove_dir_all(&data);
+    let settings = Settings { most: Some(MOST), chunk: 1 << 20, cache: 1 << 20, ..Default::default() };
+    let log = data.join("log");
+    let options =
+        Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 4 << 20, settings, metrics: None };
+    let c = &mut Client::new(start(options).unwrap());
+    c.create("first", 1, &[]);
+    c.create("second", 1, &[]);
+    c.create("stays", 1, &[("retention.ms", "-1")]);
+    let batch = |len: usize| batch::build(&[(now(), b"", &vec![7; len])], -1, -1, -1);
+    for n in 0..800 {
+        let (name, len) = if n % 10 == 0 { ("stays", 20_000) } else { (["first", "second"][n % 2], 100_000) };
+        c.produce_all(name, -1, [(0, &batch(len)[..])]);
+        c.stored();
+    }
+    let size =
+        || -> u64 { std::fs::read_dir(&log).unwrap().flatten().filter_map(|f| Some(f.metadata().ok()?.len())).sum() };
+    let mut start = |name| {
+        let partitions = vec![ListOffsetsPartition { partition_index: 0, current_leader_epoch: -1, timestamp: -2 }];
+        let topics = vec![ListOffsetsTopic { name, partitions }];
+        c.say(&ListOffsetsRequest { replica_id: -1, topics, ..Default::default() }, 7);
+        c.hear::<ListOffsetsResponse<'_>>(7).topics[0].partitions[0].offset
+    };
+    // The journal has a few files of its own, and merging goes on for a moment.
+    let begin = std::time::Instant::now();
+    while size() > MOST + (8 << 20) {
+        assert!(begin.elapsed() < Duration::from_secs(20), "{} bytes are left", size());
+        thread::sleep(Duration::from_millis(20));
+    }
+    // More than half of the records are gone, but none of the newest quarter, and as much of the one as of the other.
+    let (first, second) = (start("first") as f64 / 320.0, start("second") as f64 / 400.0);
+    assert!(first > 0.5 && first < 0.8 && (first - second).abs() < 0.04, "{first} and {second} of them are gone");
+    assert_eq!(start("stays"), 0);
+}
+
 /// A helper reads the large ones, and in the meantime nothing on the same connection may overtake them.
 #[test]
 fn large_requests_keep_their_place() {

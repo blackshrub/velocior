@@ -984,7 +984,7 @@ impl Clients {
             |c: &Clients| c.topics[&id].parts[part as usize].starts.iter().filter(|s| s.1 <= sure).map(|s| s.0).max();
         let deleted = of(self).unwrap_or(0);
         let (mut next, mut found) = (0, BTreeSet::new());
-        let (mut high, mut start) = (0, 0);
+        let (mut high, mut start, mut empty) = (0, 0, 0);
         for round in 0.. {
             assert!(round < 1_000_000, "the partition never ends");
             let limit = 1 << (10 + w.random.below(12));
@@ -1005,7 +1005,10 @@ impl Clients {
                 next = after;
                 break;
             }
-            assert!(after > next, "records from {next} to {end} are missing");
+            // Then an answer ends before those that are gone, and the next one says so.
+            empty = if after > next { 0 } else { empty + 1 };
+            let most = if w.most().is_some() { 2 } else { 0 };
+            assert!(empty <= most, "records from {next} to {end} are missing");
             next = after;
         }
         assert_eq!(next, high);
@@ -1032,6 +1035,8 @@ impl Clients {
             last = k.end;
         }
         assert!(last >= high, "a hole from {last} to {high}");
+        // All topics together can be too large, and then everybody with a limit loses the oldest records. An index can be as large as its chunk.
+        let full = (retention.is_some() || bytes.is_some()) && w.most().is_some_and(|most| 2 * w.written() > most);
         // Records may only be gone for a reason.
         for (base, k) in p.known.iter_mut().filter(|k| k.1.end <= start && !k.1.removed) {
             let old = retention.is_some_and(|r| p.sent[&k.batch].max_time < now - r);
@@ -1039,7 +1044,7 @@ impl Clients {
             let size = |s: &Sent| s.len as i64 * (1 + s.late as i64);
             let after = p.sent.values().filter(|s| s.base.is_none_or(|b| b >= k.end)).map(size).sum::<i64>();
             let many = bytes.is_some_and(|b| after >= b);
-            assert!(k.end <= p.cut || old || many, "batch {} at {base} is gone for no reason", k.batch);
+            assert!(k.end <= p.cut || old || many || full, "batch {} at {base} is gone for no reason", k.batch);
             k.removed = true;
         }
         p.high = high;

@@ -506,7 +506,7 @@ impl Shared {
         let mut clean = self.cleans.next();
         loop {
             match clean.run(&self.archive) {
-                Ok(starts) => self.tell(Some(Event::Expired(starts))),
+                Ok((starts, again)) => self.tell(Some(Event::Expired(starts, again))),
                 Err(e) => eprintln!("Old segments cannot be removed: {e}"),
             }
             self.look_for_space();

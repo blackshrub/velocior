@@ -91,6 +91,8 @@ pub struct Settings {
     pub most_producers: usize,
     /// How often old records are looked for, in milliseconds.
     pub check: i64,
+    /// All topics together may take so much of the disk. Then the oldest records go, except those of topics without any limit.
+    pub most: Option<u64>,
     /// How much work is done in one go, in steps of about a quarter of a microsecond. After that the results go out and new events come in.
     pub slice: u64,
 }
@@ -120,6 +122,7 @@ impl Default for Settings {
             most_partitions: 200_000,
             most_producers: 200_000,
             check: 300_000,
+            most: None,
             slice: 4000,
         }
     }
@@ -294,8 +297,8 @@ pub enum Event {
     Written(Arc<Kept>),
     /// The settler wants to know the state after this chunk. No change can get into it any more.
     End(u64),
-    /// Records before these offsets are too old.
-    Expired(Vec<(u64, i64)>),
+    /// Records before these offsets are too old. True if the next check comes as soon as they are gone.
+    Expired(Vec<(u64, i64)>, bool),
     /// The disk has more or less space than before, see `Signs`.
     Space,
 }
@@ -392,9 +395,11 @@ pub struct Out {
 
 /// Work for the archive: which partitions to check for old records, and where the records of every partition begin.
 pub struct Clean {
-    /// Slot, the time and the number of bytes before which records may go.
+    /// Slot, and the time and the number of bytes before which records may go.
     checks: Vec<(u64, i64, i64)>,
     starts: Map<u64, i64>,
+    /// See `Settings::most`, and the slots whose records stay nevertheless, in order.
+    most: Option<(u64, Vec<u64>)>,
     /// Slots from here on did not exist when this was put together.
     known: u64,
 }
@@ -405,10 +410,24 @@ impl Clean {
         if slot < self.known { self.starts.get(&slot).copied().unwrap_or(i64::MAX) } else { 0 }
     }
 
-    /// Removes the segments nobody needs, and finds out which records are too old: for each slot, up to which offset.
-    pub fn run(&self, archive: &Archive) -> io::Result<Vec<(u64, i64)>> {
+    /// Removes the segments nobody needs, and finds out which records are too old: for each slot, up to which offset. True if there are too many
+    /// of all topics together, so that this has to go on as soon as those are gone.
+    pub fn run(&self, archive: &Archive) -> io::Result<(Vec<(u64, i64)>, bool)> {
         archive.clean(&|slot| self.start(slot), self.known)?;
-        self.checks.iter().map(|&(slot, time, bytes)| Ok((slot, archive.expired(slot, time, bytes)?))).collect()
+        let (last, stays) = match &self.most {
+            Some((most, stays)) => (archive.beyond(*most, stays)?, &stays[..]),
+            None => (None, &[][..]),
+        };
+        let mut again = false;
+        let end = |&(slot, time, bytes)| {
+            let mut end = archive.expired(slot, time, bytes)?;
+            if let Some(id) = last.filter(|_| stays.binary_search(&slot).is_err()) {
+                end = end.max(archive.end(id, slot)?);
+                again |= end > self.start(slot);
+            }
+            Ok((slot, end))
+        };
+        Ok((self.checks.iter().map(end).collect::<io::Result<_>>()?, again))
     }
 
     /// Merges a few segments, see there.
@@ -495,6 +514,9 @@ pub struct Core {
     space: Space,
     watched: bool,
     refuses: bool,
+    /// The next check does not wait for its time. And the chunk at the last one.
+    again: bool,
+    checked: u64,
     waits: Map<u64, data::Wait>,
     /// The fetch that waits, by connection. There is one at most.
     fetching: Map<u64, u64>,
@@ -532,6 +554,8 @@ impl Core {
             space: Space::Enough,
             watched: false,
             refuses: false,
+            again: false,
+            checked: 0,
             waits: Map::with_hasher(seed),
             fetching: Map::with_hasher(seed),
             timers: BTreeMap::new(),
@@ -665,7 +689,10 @@ impl Core {
                     self.end_chunks(chunk + 1);
                 }
             }
-            Event::Expired(starts) => self.old.extend(starts),
+            Event::Expired(starts, again) => {
+                self.old.extend(starts);
+                self.again |= again;
+            }
             Event::Space => {
                 // Two threads can have looked, so this only asks for the newest answer.
                 let before = std::mem::replace(&mut self.space, self.hand.journal.signs.space());
@@ -713,7 +740,7 @@ impl Core {
                 }
                 Timer::Clean => {
                     self.loose = false;
-                    self.clean(Vec::new(), out);
+                    self.clean(Vec::new(), None, out);
                 }
                 Timer::Joining(group) => self.joining_ends(&group, out),
                 Timer::Assigning(group) => self.assigning_ends(&group, out),
@@ -732,10 +759,14 @@ impl Core {
                 self.loosen();
             }
         }
+        if self.old.is_empty() && std::mem::take(&mut self.again) {
+            self.check(out);
+        }
         self.take_turns(out);
         self.evict(out);
         self.busy = due(&self.timers)
             || !self.old.is_empty()
+            || self.again
             || !self.others.is_empty()
             || !self.records.is_empty() && !self.stuck()
             || self.log.recent.front().is_some_and(|r| r.0 <= self.hand.journal.forget());
@@ -914,7 +945,18 @@ impl Core {
         for (slot, offset) in gone {
             self.change(&Change::Start { slot, offset });
         }
-        self.clean(checks, out);
+        let most = self.settings.most.map(|most| {
+            let mut stays = Vec::new();
+            for (t, _) in self.topics.sorted() {
+                if !t.limits.delete || t.limits.retention_ms < 0 && t.limits.retention_bytes < 0 {
+                    stays.extend(t.slots());
+                }
+            }
+            stays.sort_unstable();
+            (most, stays)
+        });
+        self.checked = self.log.chunk;
+        self.clean(checks, most, out);
         // That can wait. An answer about a group may tell nothing that is not on the disk yet, so its consumers would wait for the space too.
         if self.space != Space::Nothing {
             self.check_groups();
@@ -922,13 +964,13 @@ impl Core {
     }
 
     /// Has somebody look at these partitions in the segments, and delete the segments that nobody needs.
-    fn clean(&mut self, checks: Vec<(u64, i64, i64)>, out: &mut Out) {
+    fn clean(&mut self, checks: Vec<(u64, i64, i64)>, most: Option<(u64, Vec<u64>)>, out: &mut Out) {
         let mut starts = Map::with_hasher(self.settings.hashes());
         starts.extend(self.parts.iter().map(|(slot, p)| (*slot, p.start)));
         // A partition can appear in a free slot before the segments are looked at.
         starts.extend(self.topics.free().map(|slot| (slot, 0)));
         // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
-        let clean = Clean { checks, starts, known: self.slots };
+        let clean = Clean { checks, starts, most, known: self.slots };
         if self.log.durable == self.log.added {
             out.clean = Some(clean)
         } else {
@@ -951,6 +993,8 @@ impl Core {
     /// The state is the one after all chunks before `next`.
     fn end_chunks(&mut self, next: u64) {
         let chunks = std::mem::replace(&mut self.log.chunk, next)..next;
+        // At full speed, a limit for all topics can be passed by far until the next check.
+        self.again |= self.settings.most.is_some_and(|most| next > self.checked + most / 32 / self.settings.chunk);
         if self.hand.journal.ends(chunks.clone()) {
             let state = Arc::new(self.snapshot());
             self.hand.journal.end(End { cell: 0, chunks, count: self.log.added, state });
