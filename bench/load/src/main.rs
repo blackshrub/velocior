@@ -9,7 +9,7 @@ use std::{
     process::exit,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        mpsc::sync_channel,
+        mpsc::{channel, sync_channel},
     },
     thread,
     time::{Duration, Instant},
@@ -293,11 +293,14 @@ fn main() -> io::Result<()> {
                             nats::producer(server, topic, n, partitions, count, speaks == "nats-fast")?;
                         (stream, Speaks::Nats(pipe), Ears::Nats(ears))
                     };
-                    let (tx, rx) = sync_channel::<u64>(window.max(1) - 1);
+                    // Every batch on its way has a place, and `tx` tells when it was due.
+                    let (place, places) = sync_channel::<()>(window.max(1));
+                    let (tx, rx) = channel::<u64>();
                     let answers = thread::spawn(move || -> io::Result<(Vec<(u64, u64)>, usize)> {
                         let (mut all, mut bad) = (Vec::new(), 0);
                         for (i, due) in rx.into_iter().enumerate() {
                             let (when, no) = ears.hear(i as u64)?;
+                            places.recv().unwrap();
                             bad += no;
                             all.push((due, when.duration_since(begin).as_micros() as u64));
                         }
@@ -316,6 +319,9 @@ fn main() -> io::Result<()> {
                     let (mut at, mut marked) = (0, vec![0; size]);
                     let first = gap * n as u64 / producers as u64;
                     for i in 0.. {
+                        if place.send(()).is_err() {
+                            break;
+                        }
                         let mut due = since(Instant::now());
                         if gap > 0 {
                             let planned = first + gap * i;
@@ -323,9 +329,6 @@ fn main() -> io::Result<()> {
                             due = planned;
                         }
                         if due >= to {
-                            break;
-                        }
-                        if gap > 0 && tx.send(due).is_err() {
                             break;
                         }
                         let time = wall();
@@ -344,7 +347,10 @@ fn main() -> io::Result<()> {
                         let index = (n as u64 + round * producers as u64) % partitions as u64;
                         let ask = how.batch(topic, index as usize, i, &all);
                         // At full speed the time a batch waits for its turn is the load's own doing, so it counts from when it is sent.
-                        if gap == 0 && tx.send(since(Instant::now())).is_err() {
+                        if gap == 0 {
+                            due = since(Instant::now());
+                        }
+                        if tx.send(due).is_err() {
                             break;
                         }
                         stream.write_all(&ask)?;
