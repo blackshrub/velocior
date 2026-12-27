@@ -2173,11 +2173,14 @@ mod tests {
                     let start = s.starts[*slot as usize];
                     if Batch::read(one).unwrap().base.max(*base) >= start { one.len() as u64 } else { 0 }
                 };
-                let fixed: u64 = s.all.iter().filter(|a| stays.contains(&a.0.0)).map(|a| needed(a.0, &a.1.2)).sum();
-                let size = s.size();
-                // The indexes and the last segments come on top.
+                let sum = |all: bool| -> u64 {
+                    s.all.iter().filter(|a| stays.contains(&a.0.0) == all).map(|a| needed(a.0, &a.1.2)).sum()
+                };
+                let (fixed, others, size) = (sum(true), sum(false), s.size());
+                // The indexes and the last segments come on top. If the others keep more than that, all of it is too new.
+                let new = most / 4 + s.archive.large + 12_000;
                 assert!(
-                    size <= most + 12_000 || fixed > most / 3,
+                    size <= most + 12_000 || others <= new,
                     "{size} bytes are left, {fixed} of them stay, {most} are allowed"
                 );
                 // Whoever has a limit keeps the newest records, and all of them lose what is older than the same moment.
@@ -2189,6 +2192,21 @@ mod tests {
             }
             assert!(gone > 3 || stays.len() == 5, "seed {seed}: the limit was passed {gone} times");
         }
+    }
+
+    #[test]
+    fn what_a_merge_frees_costs_nobody_any_records() {
+        let mut s = Story { calm: true, ..Story::new(5, 2, 1 << 16) };
+        (0..60).for_each(|_| s.add(&[&[0; 20][..], &[1; 4]].concat()));
+        s.clean();
+        let size = s.size();
+        assert!(s.archive.beyond(size / 2, &[]).unwrap().is_some());
+        // Most of it can go, but it is still there.
+        s.starts[0] = s.rows[0].end;
+        s.clean();
+        assert!(s.size() > size * 9 / 10);
+        assert_eq!(s.archive.beyond(size / 2, &[]).unwrap(), None);
+        assert!(s.merge() > 0 && s.size() < size / 2);
     }
 
     /// A server that runs for months writes many segments, and maybe nobody ever asks for one that it has to read again.

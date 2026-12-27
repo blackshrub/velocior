@@ -210,7 +210,7 @@ fn check(w: &mut World, s: &Source) -> u64 {
 }
 
 pub fn run(seed: u64) -> [u64; 4] {
-    let mut w = World::new(seed);
+    let mut w = World::new(seed).without_most();
     w.follow(WORD);
     let (s, mut sure) = (Source::new(&mut w), 0);
     trace!("the source begins with {:?}, its first record is at {:?}", s.batches[0].0, s.kept.first().map(|r| r.0));

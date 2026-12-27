@@ -19,7 +19,7 @@ use velocior::{
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
-    journal::{BATCH, Hand, Job, Journal, Kept, Next, Way},
+    journal::{BATCH, CHANGE, Hand, Job, Journal, Kept, Next, Way},
     protocol::{
         batch::Batch,
         request::{Frame, Refused, Request, ask},
@@ -146,6 +146,8 @@ pub struct World {
     moments: BTreeMap<(u64, i64), (u64, Option<i64>)>,
     /// From when on which moments were given.
     came: Vec<(i64, u64)>,
+    /// When each group was made, by the last moment in it.
+    made: BTreeMap<u64, i64>,
     turns: Arc<Turns>,
     /// Whether the server has the same options at every start.
     pub same: bool,
@@ -201,6 +203,7 @@ impl World {
             batches: Vec::new(),
             moments: BTreeMap::new(),
             came: Vec::new(),
+            made: BTreeMap::new(),
             turns,
             speeds,
             settings,
@@ -377,6 +380,15 @@ impl World {
         );
         // A time parts what was confirmed from what came later. What is lost gives back its moments.
         self.came.iter_mut().for_each(|(_, moment)| *moment = next.min(*moment));
+        self.made.split_off(&next);
+        // A group can be made before the one in front of it, but it does not count before that one.
+        let mut most = i64::MIN;
+        let made = |(moment, time): (&u64, &i64)| {
+            most = most.max(*time);
+            (*moment, most)
+        };
+        let made: BTreeMap<_, _> = self.made.iter().map(made).collect();
+        let front = |moment: u64| made.range(..moment).next_back().map_or(i64::MIN, |m| *m.1);
         let times: BTreeSet<_> =
             seen.values().filter_map(|(_, time)| *time).flat_map(|t| [t, t + 1, t + 200]).collect();
         let from = |time: &i64| (*time, archive.moment_at(*time).expect("the times can be read"));
@@ -384,7 +396,9 @@ impl World {
         for (time, from) in from.into_iter().filter_map(|(time, from)| Some((time, from?))) {
             let came = self.came.iter().find(|c| c.0 >= time).map_or(next, |c| c.1);
             assert!(from <= came, "the time {time} begins at {from}, but {came} came then");
-            let late = seen.iter().find(|(_, (at, made))| *at >= from && made.is_some_and(|t| t <= time - 100));
+            let is_late =
+                |(at, made): (u64, Option<i64>)| at >= from && made.is_some_and(|t| t.max(front(at)) <= time - 100);
+            let late = seen.iter().find(|s| is_late(*s.1));
             assert!(late.is_none(), "the time {time} begins at {from}, but {late:?} was made before it");
         }
         // What is lost comes back with another one.
@@ -774,6 +788,8 @@ impl World {
             assert!(safe, "a group counts, and then there may be no space for it");
             let batches = group.parts.iter().map(|p| p.0).filter(|e| e.kind == BATCH);
             self.moments.extend(batches.map(|e| ((e.slot, e.base), (e.moment, Some(group.time)))));
+            let changes = group.parts.iter().map(|p| p.0).filter(|e| matches!(e.kind, BATCH | CHANGE));
+            self.made.extend(changes.map(|e| e.moment).max().map(|last| (last, group.time)));
             Event::Written(s.journal.done(group))
         };
         let events = match done {

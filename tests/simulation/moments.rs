@@ -24,10 +24,15 @@ use velocior::{
     slice::Slice,
 };
 
+/// Records only go here because of the limits of their own topic.
+fn world(seed: u64) -> World {
+    World::new(seed).without_most()
+}
+
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.
 #[test]
 fn a_new_partition_is_not_taken_for_a_deleted_one() {
-    let mut worlds = (1..100).map(|seed| World::new(seed).without_most()).filter(World::durable);
+    let mut worlds = (1..100).map(world).filter(World::durable);
     for mut w in worlds.by_ref().take(5) {
         w.start(true);
         w.hold(Role::Cleaner, true);
@@ -112,7 +117,7 @@ fn records_on_their_way_outlast_their_file() {
     // How a file gets its next use depends on the promise and on the file system. How often each kind had its turn, and how often it was the file of
     // a chunk.
     let mut kinds: BTreeMap<_, (usize, usize)> = BTreeMap::new();
-    for mut w in (1..).map(|seed| World::new(seed).without_most()) {
+    for mut w in (1..).map(world) {
         let count = kinds.entry((w.durable(), w.model.direct)).or_default();
         if count.0 == 8 {
             if kinds.len() == 4 && kinds.values().all(|c| c.0 == 8) {
@@ -167,7 +172,7 @@ fn records_on_their_way_outlast_their_file() {
 #[test]
 fn nothing_counts_behind_a_segment_that_is_missing() {
     let mut count = 0;
-    for mut w in (1..60).map(World::new) {
+    for mut w in (1..60).map(world) {
         w.start(true);
         if w.durable() {
             // Nothing counts before it is on the disk, and that has the names as well.
@@ -232,7 +237,7 @@ struct Times(World);
 
 impl Times {
     fn new(seed: u64) -> Times {
-        let mut w = World::new(seed);
+        let mut w = world(seed);
         w.start(true);
         let topic = CreatableTopic { name: "old", num_partitions: 2, replication_factor: 1, ..Default::default() };
         w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
@@ -351,7 +356,7 @@ fn a_record_without_a_time_is_not_found_by_time() {
 /// A consumer that waits for many bytes gets them as soon as they are there, also if the server has already let go of them.
 #[test]
 fn long_batches_count_in_full_for_whoever_waits() {
-    for mut w in (1..=16).map(World::new) {
+    for mut w in (1..=16).map(world) {
         w.start(true);
         let topic = CreatableTopic { name: "wait", num_partitions: 1, replication_factor: 1, ..Default::default() };
         w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
@@ -394,7 +399,7 @@ fn rest(w: &mut World) {
 #[test]
 fn a_note_that_only_the_system_had_is_certain_after_a_start() {
     let mut count = 0;
-    for mut w in (1..80).map(World::new) {
+    for mut w in (1..80).map(world) {
         w.start(true);
         if w.durable() {
             continue;
@@ -449,7 +454,7 @@ fn a_note_that_only_the_system_had_is_certain_after_a_start() {
 #[test]
 fn a_name_that_only_the_system_had_is_certain_after_a_start() {
     let mut count = 0;
-    for mut w in (1..60).map(World::new) {
+    for mut w in (1..60).map(world) {
         w.change(true);
         w.start(true);
         // It may have drawn others by itself.
@@ -490,7 +495,7 @@ fn a_name_that_only_the_system_had_is_certain_after_a_start() {
 #[test]
 fn a_file_that_goes_does_not_take_the_next_one_with_it() {
     let mut count = 0;
-    for mut w in (1..80).map(World::new) {
+    for mut w in (1..80).map(world) {
         w.start(true);
         let topic = CreatableTopic { name: "room", num_partitions: 1, replication_factor: 1, ..Default::default() };
         w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
@@ -600,7 +605,7 @@ impl Group {
 
     /// Two members in a group where everything is decided. The first one is who decides.
     fn new(seed: u64, instances: [Option<&'static str>; 2], times: [i32; 2]) -> (Group, [Member; 2]) {
-        let mut g = Group { w: World::new(seed), generation: 0 };
+        let mut g = Group { w: world(seed), generation: 0 };
         g.w.start(true);
         let mut all = instances.map(|instance| Member { id: String::new(), instance, times });
         let numbers = [g.join(&all[0]), g.join(&all[1])];
@@ -724,7 +729,7 @@ fn long_names_are_work() {
     let beat = ask(&HeartbeatRequest { group_id: &long, member_id: "m", ..Default::default() }, 4, 7, "test");
     let mut hard = 0;
     for seed in 0..60 {
-        let mut w = World::new(seed);
+        let mut w = world(seed);
         w.start(true);
         while w.turn() {}
         let topics = (w.batch() / 2 / 33_000).min(300);
