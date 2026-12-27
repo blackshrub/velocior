@@ -10,7 +10,11 @@
 //! One claim must never break: a partition gets a new owner only after the old one has said that it gave it back, or is out of the group.
 //! `held` sees to that. A partition is in there from the moment somebody gets it until then, and only one that is not in there can be given out.
 //!
+//! What a member has, and with which epoch, is written down whenever it changes, before the member hears of it. The targets are not: a start of
+//! the server shares out the partitions again and begins with what everybody has.
+//!
 //! There is no network, no disk and no clock in here: the caller brings the time.
+use super::change;
 use crate::protocol::{error::Error, wire::Uuid};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,12 +22,29 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Partition = (Uuid, i32);
 pub type Partitions = BTreeSet<Partition>;
 
+/// The epoch of somebody who leaves, and of somebody who leaves and will be back soon with the same name of its own.
+pub const LEAVES: i32 = -1;
+pub const AWAY: i32 = -2;
+
+/// The same partitions, for each topic.
+pub fn by_topic(all: &Partitions) -> Vec<(Uuid, Vec<i32>)> {
+    let all: Vec<&Partition> = all.iter().collect();
+    all.chunk_by(|a, b| a.0 == b.0).map(|t| (t[0].0, t.iter().map(|p| p.1).collect())).collect()
+}
+
+fn from_topics(all: &[(Uuid, Vec<i32>)]) -> Partitions {
+    all.iter().flat_map(|(id, list)| list.iter().map(|n| (*id, *n))).collect()
+}
+
 /// What a member says. After its first heartbeat it leaves out what did not change, until an answer gets lost.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Heartbeat<'a> {
     pub member: &'a str,
     pub instance: Option<&'a str>,
-    /// 0 to join, -1 to leave, otherwise the epoch from the last answer that arrived.
+    /// Only for those who want to know who the members are.
+    pub client: &'a str,
+    pub host: &'a str,
+    /// 0 to join, `LEAVES`, `AWAY`, otherwise the epoch from the last answer that arrived.
     pub epoch: i32,
     pub topics: Option<Vec<&'a str>>,
     /// The partitions that it has in its hands.
@@ -41,10 +62,23 @@ pub struct Reply {
     pub assignment: Option<Partitions>,
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Stands {
+    #[default]
+    In,
+    /// It is not certain what it was told last. It keeps what it has until it joins again.
+    Doubtful,
+    /// It will be back soon. Its place waits for whoever comes with its name.
+    Away,
+}
+
 #[derive(Default)]
 struct Member {
     /// A name that it keeps when its program starts again. Only one member at a time can have it.
     instance: Option<String>,
+    client: String,
+    host: String,
+    stands: Stands,
     topics: BTreeSet<String>,
     /// The epoch in the last answer to it, and the one that it came with. The answer has arrived for certain once it comes with the new one.
     epoch: i32,
@@ -67,17 +101,19 @@ impl Member {
     /// a repeated one, so the caller must not bring messages from a connection that the client has given up.
     fn accepts(&self, beat: &Heartbeat<'_>) -> bool {
         let known = |p: &Partition| self.owned.contains(p) || self.returns.contains(p);
-        beat.epoch == self.epoch
-            || beat.epoch == self.previous && beat.owned.as_ref().is_some_and(|o| o.iter().all(known))
+        self.stands == Stands::In
+            && (beat.epoch == self.epoch
+                || beat.epoch == self.previous && beat.owned.as_ref().is_some_and(|o| o.iter().all(known)))
     }
 
-    fn is_over(&self, now: i64) -> bool {
-        let slow = !self.returns.is_empty() && now - self.told >= self.rebalance as i64;
-        slow || now - self.seen >= self.session as i64
+    /// When the group does without it, if it says nothing more.
+    fn end(&self) -> i64 {
+        let silent = self.seen + self.session as i64;
+        if self.returns.is_empty() { silent } else { silent.min(self.told + self.rebalance as i64) }
     }
 
     /// Brings it closer to its target, as far as the others let it. `has` is what it says that it has. True if it may read something else now.
-    fn settle(&mut self, has: Option<&Partitions>, held: &mut Partitions, epoch: i32, now: i64) -> bool {
+    fn settle(&mut self, has: Option<&Partitions>, held: &mut Partitions, epoch: i32, now: i64, calm: bool) -> bool {
         let surplus: Vec<Partition> = self.owned.difference(&self.target).copied().collect();
         if !surplus.is_empty() {
             self.told = now;
@@ -96,32 +132,63 @@ impl Member {
         if !self.returns.is_empty() {
             return !surplus.is_empty();
         }
-        let new: Vec<Partition> = self.target.difference(&self.owned).filter(|p| held.insert(**p)).copied().collect();
+        let new = self.target.difference(&self.owned).filter(|p| !calm && held.insert(**p));
+        let new: Vec<Partition> = new.copied().collect();
         self.owned.extend(&new);
         self.epoch = epoch;
         !surplus.is_empty() || !new.is_empty()
+    }
+
+    fn release(&self, held: &mut Partitions) {
+        for p in self.owned.iter().chain(&self.returns) {
+            held.remove(p);
+        }
+    }
+
+    /// What is written down about it, besides what it only says when it joins.
+    fn state(&self) -> (i32, usize, usize, i32) {
+        (self.epoch, self.owned.len(), self.returns.len(), self.rebalance)
     }
 }
 
 pub struct Members {
     epoch: i32,
     all: BTreeMap<String, Member>,
-    /// The id of each topic, and how many partitions it has.
+    /// The id of each topic that somebody reads, and how many partitions it has.
     topics: BTreeMap<String, (Uuid, i32)>,
     /// Every partition that a member has or still has to give back.
     held: Partitions,
     session: i32,
     interval: i32,
+    /// Until then nobody gets anything new. See `wake`.
+    calm: i64,
+    /// Members with something new to write down, also those that are gone.
+    news: Vec<String>,
+    /// Steps of work since the last look.
+    work: u64,
 }
 
 impl Members {
-    /// How long a member may be silent, and how often it should come, in milliseconds.
-    pub fn new(session: i32, interval: i32) -> Members {
-        let (all, topics, held) = Default::default();
-        Members { epoch: 0, all, topics, held, session, interval }
+    /// The epochs go on from this one. A member may be silent for so long and should come so often, in milliseconds.
+    pub fn new(epoch: i32, session: i32, interval: i32) -> Members {
+        let (all, topics, held, news) = Default::default();
+        Members { epoch, all, topics, held, session, interval, calm: i64::MIN, news, work: 0 }
     }
 
-    /// These are all topics there are now, with their ids and numbers of partitions.
+    pub fn epoch(&self) -> i32 {
+        self.epoch
+    }
+
+    pub fn len(&self) -> usize {
+        self.all.len()
+    }
+
+    /// The names of the topics that somebody reads.
+    pub fn topics(&self) -> BTreeSet<&str> {
+        self.all.values().flat_map(|m| &m.topics).map(|t| &t[..]).collect()
+    }
+
+    /// The topics that somebody reads or is about to read, as far as there are any with these names.
     pub fn set_topics(&mut self, topics: BTreeMap<String, (Uuid, i32)>) {
         let changed = self.all.values().flat_map(|m| &m.topics).any(|t| self.topics.get(t) != topics.get(t));
         self.topics = topics;
@@ -132,9 +199,24 @@ impl Members {
 
     pub fn heartbeat(&mut self, beat: &Heartbeat<'_>, now: i64) -> Result<Reply, Error> {
         let joins = beat.epoch == 0;
-        let other = |(id, m): (&String, &Member)| id != beat.member && m.instance.as_deref() == beat.instance;
-        if beat.instance.is_some() && self.all.iter().any(other) {
-            return Err(if joins { Error::UnreleasedInstanceId } else { Error::FencedInstanceId });
+        let other = |(id, m): &(&String, &Member)| *id != beat.member && m.instance.as_deref() == beat.instance;
+        if beat.instance.is_some()
+            && let Some((id, m)) = self.all.iter().find(other)
+        {
+            if !joins {
+                return Err(Error::FencedInstanceId);
+            }
+            if m.stands != Stands::Away {
+                return Err(Error::UnreleasedInstanceId);
+            }
+            // It comes back with another id, to the place that waited for it.
+            let id = id.clone();
+            if self.all.contains_key(beat.member) {
+                self.remove(&[beat.member.into()]);
+            }
+            let m = self.all.remove(&id).unwrap();
+            self.all.insert(beat.member.into(), m);
+            self.news.push(id);
         }
         let is_new = match self.all.get(beat.member) {
             None if joins => true,
@@ -142,30 +224,41 @@ impl Members {
             Some(m) if beat.epoch > 0 && !m.accepts(beat) => return Err(Error::FencedMemberEpoch),
             Some(_) => false,
         };
-        // With -2 a member says that it will be back soon. The group does not wait for it yet: it leaves like the others.
         if beat.epoch < 0 {
-            self.remove(&[beat.member.into()]);
+            let m = self.all.get_mut(beat.member).ok_or(Error::UnknownMember)?;
+            if beat.epoch == AWAY && m.instance.is_some() {
+                (m.stands, m.seen) = (Stands::Away, now);
+                self.news.push(beat.member.into());
+            } else {
+                self.remove(&[beat.member.into()]);
+            }
             return Ok(Reply { epoch: beat.epoch, interval: self.interval, assignment: None });
         }
         let m = self.all.entry(beat.member.into()).or_default();
+        let before = m.state();
         (m.previous, m.seen, m.session) = (beat.epoch, now, self.session);
         if joins {
-            m.instance = beat.instance.map(String::from);
+            (m.stands, m.instance) = (Stands::In, beat.instance.map(String::from));
+            (m.client, m.host) = (beat.client.into(), beat.host.into());
+            // Whoever joins has nothing, also if the group knows it from before.
+            m.release(&mut self.held);
+            (m.owned, m.returns) = Default::default();
         }
         if beat.rebalance >= 0 {
             m.rebalance = beat.rebalance;
         }
         let topics = beat.topics.iter().flatten().map(|t| t.to_string()).collect();
-        if is_new || beat.topics.is_some() && m.topics != topics {
+        let reads_others = is_new || beat.topics.is_some() && m.topics != topics;
+        if reads_others {
             m.topics = topics;
             self.share_out();
         }
-        // Whoever joins has nothing, also if the group knows it from before.
-        let nothing = Partitions::new();
-        let has = if joins { Some(&nothing) } else { beat.owned.as_ref() };
         let m = self.all.get_mut(beat.member).ok_or(Error::UnknownMember)?;
-        let changed = m.settle(has, &mut self.held, self.epoch, now);
-        let assignment = (changed || has.is_some()).then(|| m.owned.clone());
+        let changed = m.settle(beat.owned.as_ref(), &mut self.held, self.epoch, now, now < self.calm);
+        let assignment = (changed || joins || beat.owned.is_some()).then(|| m.owned.clone());
+        if joins || reads_others || changed || m.state() != before {
+            self.news.push(beat.member.into());
+        }
         Ok(Reply { epoch: m.epoch, interval: self.interval, assignment })
     }
 
@@ -173,24 +266,33 @@ impl Members {
     pub fn may_store(&self, member: &str, epoch: i32) -> Result<(), Error> {
         match self.all.get(member) {
             None => Err(Error::UnknownMember),
-            Some(m) if m.epoch != epoch => Err(Error::StaleMemberEpoch),
+            Some(m) if m.epoch != epoch || m.stands != Stands::In => Err(Error::StaleMemberEpoch),
             Some(_) => Ok(()),
         }
     }
 
-    /// Puts out the members that fell silent or did not give back their partitions in time, and names them.
-    pub fn put_out(&mut self, now: i64) -> Vec<String> {
-        let out: Vec<String> = self.all.iter().filter(|(_, m)| m.is_over(now)).map(|(id, _)| id.clone()).collect();
+    /// Puts out the members that fell silent or did not give back their partitions in time.
+    pub fn put_out(&mut self, now: i64) {
+        let out: Vec<String> = self.all.iter().filter(|(_, m)| m.end() <= now).map(|(id, _)| id.clone()).collect();
         if !out.is_empty() {
             self.remove(&out);
         }
-        out
+    }
+
+    /// When that can next happen to this member, or to any.
+    pub fn end(&self, member: &str) -> Option<i64> {
+        self.all.get(member).map(Member::end)
+    }
+
+    pub fn next_end(&self) -> Option<i64> {
+        self.all.values().map(Member::end).min()
     }
 
     fn remove(&mut self, members: &[String]) {
-        for m in members.iter().filter_map(|id| self.all.remove(id)).collect::<Vec<_>>() {
-            for p in m.owned.iter().chain(&m.returns) {
-                self.held.remove(p);
+        for id in members {
+            if let Some(m) = self.all.remove(id) {
+                m.release(&mut self.held);
+                self.news.push(id.clone());
             }
         }
         self.share_out();
@@ -201,6 +303,7 @@ impl Members {
         self.epoch += 1;
         let topics = &self.topics;
         let mut free: Partitions = topics.values().flat_map(|&(id, count)| (0..count).map(move |n| (id, n))).collect();
+        self.work += (free.len() + 4 * self.all.len()) as u64;
         let mut shares: Vec<(BTreeSet<Uuid>, &mut Partitions)> = Vec::new();
         for m in self.all.values_mut() {
             let reads: BTreeSet<Uuid> = m.topics.iter().filter_map(|t| topics.get(t)).map(|t| t.0).collect();
@@ -208,6 +311,7 @@ impl Members {
             shares.push((reads, &mut m.target));
         }
         for p in free {
+            self.work += shares.len() as u64;
             let readers = shares.iter_mut().filter(|s| s.0.contains(&p.0));
             if let Some(fewest) = readers.min_by_key(|s| s.1.len()) {
                 fewest.1.insert(p);
@@ -215,6 +319,7 @@ impl Members {
         }
         // Whoever has the fewest takes one from whoever has the most, until that makes nothing more even.
         loop {
+            self.work += shares.len() as u64;
             shares.sort_by_key(|s| s.1.len());
             let found = shares.iter().enumerate().find_map(|(to, (reads, has))| {
                 let fuller = shares.iter().enumerate().rev().take_while(|(_, s)| s.1.len() > has.len() + 1);
@@ -226,12 +331,114 @@ impl Members {
             shares[to].1.insert(p);
         }
     }
+
+    /// Steps of work since the last call.
+    pub fn take_work(&mut self) -> u64 {
+        std::mem::take(&mut self.work)
+    }
+
+    // ---- What is written down.
+
+    /// The members with something new to write down. Those that are not there any more are gone.
+    pub fn take_news(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// What a start of the server has to know about a member, if it is there.
+    pub fn kept(&self, id: &str) -> Option<change::Consumer<'_>> {
+        let (id, m) = self.all.get_key_value(id)?;
+        Some(change::Consumer {
+            id,
+            instance: m.instance.as_deref(),
+            client: &m.client,
+            host: &m.host,
+            rebalance: m.rebalance,
+            epoch: if m.stands == Stands::Away { AWAY } else { m.epoch },
+            topics: m.topics.iter().map(|t| &t[..]).collect(),
+            owned: by_topic(&m.owned),
+            returns: by_topic(&m.returns),
+        })
+    }
+
+    /// All members, and what each one shall have in the end.
+    pub fn each(&self) -> impl Iterator<Item = (change::Consumer<'_>, Vec<(Uuid, Vec<i32>)>)> {
+        self.all.iter().filter_map(|(id, m)| Some((self.kept(id)?, by_topic(&m.target))))
+    }
+
+    /// Puts a member back as it was written down.
+    pub fn put(&mut self, epoch: i32, c: &change::Consumer<'_>) {
+        self.take_out(epoch, None);
+        let old = self.all.remove(c.id).unwrap_or_default();
+        old.release(&mut self.held);
+        let (owned, returns) = (from_topics(&c.owned), from_topics(&c.returns));
+        self.held.extend(owned.iter().chain(&returns));
+        let m = Member {
+            instance: c.instance.map(String::from),
+            client: c.client.into(),
+            host: c.host.into(),
+            stands: if c.epoch == AWAY { Stands::Away } else { Stands::In },
+            topics: c.topics.iter().map(|t| t.to_string()).collect(),
+            epoch: c.epoch,
+            rebalance: c.rebalance,
+            owned,
+            returns,
+            ..old
+        };
+        self.all.insert(c.id.into(), m);
+    }
+
+    /// The group was at this epoch when this member was written down as gone.
+    pub fn take_out(&mut self, epoch: i32, gone: Option<&str>) {
+        self.epoch = self.epoch.max(epoch);
+        if let Some(m) = gone.and_then(|id| self.all.remove(id)) {
+            m.release(&mut self.held);
+        }
+    }
+
+    /// After a start of the server every member has a whole session to show that it is there.
+    ///
+    /// If the last changes may be missing, nobody knows what the members were told last. So each one has to join again, and until then nobody else
+    /// gets its partitions. Another one may still have some of them, or one that belongs to nobody here. It hears with its next heartbeat that it has
+    /// to join, and until everybody had the time for one, nobody gets anything.
+    pub fn wake(&mut self, now: i64, sure: bool) {
+        self.calm = if sure { i64::MIN } else { now + self.interval as i64 };
+        for m in self.all.values_mut() {
+            (m.seen, m.told, m.session, m.previous) = (now, now, self.session, m.epoch);
+            m.target = m.owned.clone();
+            if !sure && m.stands == Stands::In {
+                m.stands = Stands::Doubtful;
+            }
+        }
+    }
+
+    /// `Empty`, `Reconciling` or `Stable`, as in Kafka.
+    pub fn state(&self) -> &'static str {
+        let settled = |m: &Member| m.epoch == self.epoch && m.returns.is_empty() && m.owned == m.target;
+        match self.all.is_empty() {
+            true => "Empty",
+            false if self.all.values().all(settled) => "Stable",
+            false => "Reconciling",
+        }
+    }
+
+    /// Fails if what is held is not exactly what the members have.
+    pub fn audit(&self) {
+        let all: Vec<&Partition> = self.all.values().flat_map(|m| m.owned.iter().chain(&m.returns)).collect();
+        assert!(
+            all.iter().all(|p| self.held.contains(p)) && all.len() == self.held.len(),
+            "a partition has no owner, or two"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::Random;
+    use crate::{
+        core::change::Change,
+        hash::Random,
+        protocol::wire::{Reader, Writer},
+    };
 
     const TOPICS: [(&str, i32); 3] = [("orders", 20), ("payments", 12), ("visits", 8)];
     const CLIENTS: usize = 20;
@@ -247,9 +454,21 @@ mod tests {
         has: Partitions,
         wants: Partitions,
         said: Partitions,
-        /// It has joined, and neither left nor was put out.
+        /// It has joined, and neither left nor was put out. Or it is away for a short time, and its place waits for it.
         inside: bool,
+        away: bool,
         silent: bool,
+        /// The server has started since the last message that counted. Whether everything was there that it had written down.
+        started: Option<bool>,
+        /// It reads what may belong to somebody else by now, because it said nothing for too long.
+        lost: bool,
+        /// It says that it is there, but gives nothing back.
+        stubborn: bool,
+        /// What the group last let it read and still wants back from it, when it took something from it, and when it last heard from it.
+        given: Partitions,
+        back: Partitions,
+        told: i64,
+        seen: i64,
         /// Its next message says everything: the first one, and the one after a lost answer.
         full: bool,
         last: Option<Heartbeat<'static>>,
@@ -262,6 +481,8 @@ mod tests {
             Heartbeat {
                 member: self.id,
                 instance: self.instance.filter(|_| self.full),
+                client: "",
+                host: "",
                 epoch: self.epoch,
                 topics: self.full.then(|| self.topics.clone()),
                 owned: (self.full || self.has != self.said).then(|| self.has.clone()),
@@ -273,11 +494,22 @@ mod tests {
             self.has.retain(|p| self.wants.contains(p));
         }
 
+        /// It forgets everything, and the group does not know that yet.
         fn start_over(&mut self) {
-            let (topics, late) = (std::mem::take(&mut self.topics), self.late.take());
-            let Client { id, instance, inside, .. } = *self;
-            *self = Client { id, instance, topics, inside, full: true, late, ..Client::default() };
+            let old = std::mem::take(self);
+            let Client { id, instance, topics, inside, away, started, late, given, back, told, seen, .. } = old;
+            let group = Client { inside, away, started, given, back, told, seen, ..Client::default() };
+            *self = Client { id, instance, topics, late, full: true, ..group };
         }
+    }
+
+    fn apply(group: &mut Members, change: &[u8]) {
+        match Change::read(&mut Reader::new(change)).unwrap() {
+            Change::Consumer { epoch, member, .. } => group.put(epoch, &member),
+            Change::NoConsumer { epoch, id, .. } => group.take_out(epoch, id),
+            _ => unreachable!(),
+        }
+        group.audit();
     }
 
     struct Story {
@@ -285,6 +517,9 @@ mod tests {
         random: Random,
         now: i64,
         group: Members,
+        /// What the group has written down, and the part of its partitions that every topic has now.
+        log: Vec<Vec<u8>>,
+        part: i32,
         clients: Vec<Client>,
         errors: BTreeSet<i16>,
     }
@@ -313,8 +548,9 @@ mod tests {
                 let (instance, topics) = (names.get(n % 10).copied().flatten(), some_topics(&mut random));
                 clients.push(Client { id, instance, topics, full: true, ..Client::default() });
             }
-            let group = Members::new(45_000, 5_000);
-            let mut story = Story { seed, random, now: 0, group, clients, errors: BTreeSet::new() };
+            let group = Members::new(0, 45_000, 5_000);
+            let (log, errors) = Default::default();
+            let mut story = Story { seed, random, now: 0, group, log, part: 2, clients, errors };
             story.set_topics(2);
             story
         }
@@ -323,12 +559,92 @@ mod tests {
         fn set_topics(&mut self, part: i32) {
             let topics = TOPICS.iter().zip(1..).map(|(t, n)| (t.0.into(), (Uuid([n; 16]), t.1 / part)));
             self.group.set_topics(topics.collect());
+            self.part = part;
         }
 
+        /// Writes down what is new. Whoever is not in the group any more was put out, or somebody else has its place.
+        fn note(&mut self) {
+            for id in self.group.take_news() {
+                let (mut w, epoch) = (Writer::default(), self.group.epoch());
+                match self.group.kept(&id) {
+                    Some(member) => Change::Consumer { group: "g", epoch, member },
+                    None => Change::NoConsumer { group: "g", epoch, time: 0, id: Some(&id) },
+                }
+                .write(&mut w);
+                apply(&mut self.group, &w.buf);
+                self.log.push(w.buf);
+            }
+            self.look();
+        }
+
+        fn look(&mut self) {
+            for c in &mut self.clients {
+                let member = self.group.kept(c.id);
+                (c.inside, c.away) = (member.is_some(), member.is_some_and(|m| m.epoch == AWAY));
+            }
+        }
+
+        /// Whoever is silent for too long is put out, and whoever keeps for too long what the group wants back. Nobody else is.
         fn wait(&mut self, time: i64) {
             self.now += time;
-            for id in self.group.put_out(self.now) {
-                self.clients.iter_mut().filter(|c| c.id == id).for_each(|c| c.inside = false);
+            let before: Vec<bool> = self.clients.iter().map(|c| c.inside).collect();
+            self.group.put_out(self.now);
+            self.note();
+            for (c, _) in self.clients.iter().zip(before).filter(|c| c.1) {
+                let keeps = !c.back.is_empty() && self.now - c.told >= 90_000;
+                assert_eq!(!c.inside, keeps || self.now - c.seen >= 45_000, "whether {} is put out", c.id);
+            }
+        }
+
+        /// The server starts again, with what is left of the log.
+        fn start(&mut self, sure: bool, missing: usize) {
+            let read = |log: &[Vec<u8>]| {
+                let mut group = Members::new(0, 45_000, 5_000);
+                log.iter().for_each(|change| apply(&mut group, change));
+                group
+            };
+            let whole = read(&self.log);
+            for c in &self.clients {
+                assert_eq!(whole.kept(c.id), self.group.kept(c.id), "the log leads to something else");
+            }
+            self.log.truncate(self.log.len().saturating_sub(missing));
+            self.group = read(&self.log);
+            self.group.wake(self.now, sure);
+            for c in &mut self.clients {
+                // What was on its way got lost with its connection. Whoever is silent now does not hear in time that it has to join again, and somebody
+                // who was put out does not know it either.
+                (c.late, c.started) = (None, Some(sure));
+                c.lost |= !sure && (c.silent || !c.inside);
+                (c.seen, c.told) = (self.now, self.now);
+                if let Some(m) = self.group.kept(c.id) {
+                    (c.given, c.back) = (from_topics(&m.owned), from_topics(&m.returns));
+                }
+            }
+            self.look();
+            self.set_topics(self.part);
+        }
+
+        /// The server starts again. If it lost the last changes, everybody who is there says something before anybody gets anything new.
+        fn restart(&mut self) {
+            if self.random.below(2) == 0 {
+                // One message may have been too late for the log. Its sender got no answer.
+                let (n, before) = (self.random.below(CLIENTS as u64) as usize, self.log.len());
+                if self.random.below(2) == 0 && !self.clients[n].silent {
+                    let beat = self.clients[n].next();
+                    let _ = self.deliver(n, &beat);
+                    (self.clients[n].full, self.clients[n].last) = (true, Some(beat));
+                }
+                return self.start(true, self.log.len() - before);
+            }
+            let missing = self.random.below(8) as usize;
+            self.start(false, missing);
+            let first = self.random.below(CLIENTS as u64) as usize;
+            for n in (0..CLIENTS).map(|n| (first + n) % CLIENTS) {
+                if !self.clients[n].silent {
+                    self.wait(4_999 / CLIENTS as i64);
+                    self.send(n, false);
+                    self.check();
+                }
             }
         }
 
@@ -336,13 +652,19 @@ mod tests {
         fn deliver(&mut self, n: usize, beat: &Heartbeat<'static>) -> Result<Reply, Error> {
             let c = &self.clients[n];
             let twin = |o: &Client| o.inside && o.id != c.id && o.instance == beat.instance;
-            let twin = beat.instance.is_some() && self.clients.iter().any(twin);
-            let is_late = beat.epoch > 0 && c.last.as_ref().is_some_and(|l| beat.epoch < l.epoch);
+            let twin = self.clients.iter().find(|o| beat.instance.is_some() && twin(o));
+            let known = self.group.kept(c.id).map_or(0, |m| m.epoch);
+            // After a start the group only knows the epoch that it gave to the member last, and only if that is certain.
+            let is_late = match c.started {
+                None if beat.owned.is_none() => beat.epoch < c.epoch,
+                None => c.last.as_ref().is_some_and(|l| beat.epoch < l.epoch),
+                Some(sure) => !sure || beat.epoch != known,
+            };
             let error = match beat.epoch {
-                0 => twin.then_some(Error::UnreleasedInstanceId),
-                _ if twin => Some(Error::FencedInstanceId),
+                0 => twin.is_some_and(|t| !t.away).then_some(Error::UnreleasedInstanceId),
+                _ if twin.is_some() => Some(Error::FencedInstanceId),
                 _ if !c.inside => Some(Error::UnknownMember),
-                _ => is_late.then_some(Error::FencedMemberEpoch),
+                _ => (beat.epoch > 0 && is_late).then_some(Error::FencedMemberEpoch),
             };
             let answer = self.group.heartbeat(beat, self.now);
             assert_eq!(answer.as_ref().err(), error.as_ref(), "{beat:?}");
@@ -350,8 +672,22 @@ mod tests {
                 assert_eq!(self.group.may_store(c.id, beat.epoch), Err(Error::StaleMemberEpoch));
             }
             self.errors.extend(error.map(|e| e.code()));
+            self.note();
             if error.is_none() {
-                self.clients[n].inside = beat.epoch >= 0;
+                let c = &mut self.clients[n];
+                assert_eq!(c.away, beat.epoch == AWAY && c.instance.is_some());
+                assert_eq!(c.inside, beat.epoch >= 0 || c.away);
+                (c.started, c.seen) = (None, self.now);
+                if beat.epoch == 0 {
+                    c.given.clear();
+                }
+                if let Some(now) = answer.as_ref().ok().and_then(|a| a.assignment.as_ref()) {
+                    if !c.given.is_subset(now) {
+                        c.told = self.now;
+                    }
+                    c.back = beat.owned.as_ref().unwrap_or(&c.said).difference(now).copied().collect();
+                    c.given = now.clone();
+                }
             }
             answer
         }
@@ -398,7 +734,8 @@ mod tests {
                 _ if c.silent => c.silent = event >= 10,
                 0..5 => c.silent = true,
                 5..10 => {
-                    let beat = Heartbeat { epoch: -1, ..c.next() };
+                    let epoch = if event % 2 == 0 { AWAY } else { LEAVES };
+                    let beat = Heartbeat { epoch, ..c.next() };
                     c.start_over();
                     // Sometimes the group does not hear of it, and the member joins although it never left.
                     if event < 8 {
@@ -406,6 +743,14 @@ mod tests {
                     }
                 }
                 10..15 => (c.topics, c.full, c.last) = (topics, true, None),
+                98.. => self.restart(),
+                95..98 => c.stubborn = true,
+                // Whoever comes with the epoch before has to say what it reads.
+                90..95 => {
+                    if let Some(last) = c.last.clone().filter(|l| 0 < l.epoch && l.epoch < c.epoch) {
+                        let _ = self.deliver(n, &Heartbeat { topics: None, owned: None, ..last });
+                    }
+                }
                 15..25 => {
                     let is_old = |l: &mut Heartbeat<'_>| c.last.as_ref().is_some_and(|last| l.epoch < last.epoch);
                     if let Some(beat) = c.late.take_if(is_old) {
@@ -413,7 +758,7 @@ mod tests {
                     }
                 }
                 _ => {
-                    if event % 2 == 0 {
+                    if event % 2 == 0 && !c.stubborn {
                         c.give_back();
                     }
                     self.send(n, event < 45);
@@ -425,7 +770,8 @@ mod tests {
         /// Also a client that fell silent may still be reading, until it is put out.
         fn check(&self) {
             let mut all = Partitions::new();
-            for c in self.clients.iter().filter(|c| c.inside) {
+            self.group.audit();
+            for c in self.clients.iter().filter(|c| c.inside && !c.lost) {
                 assert!(c.has.iter().all(|p| all.insert(*p)), "{} reads what somebody else reads", c.id);
             }
         }

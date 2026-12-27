@@ -13,9 +13,12 @@
 //!
 //! Only the outcome goes to the journal: a group that is stable, or empty again. After a start of the server its members go on as if nothing had
 //! happened. A round that was not over begins again.
+mod consumers;
+
 use super::{
     Answer, Asked, At, Call, Core, Out, Peer, Timer, answer,
     change::{self, Change},
+    members,
     topics::Topics,
 };
 use crate::buf::Bytes;
@@ -265,6 +268,8 @@ pub struct Group {
     /// The entry in the journal that last changed it or its offsets.
     changed: u64,
     offsets: BTreeMap<(Uuid, i32), Offset>,
+    /// If the server shares out the partitions in this group: its members, and what belongs to them. Then `members` above is empty.
+    shared: consumers::Shared,
 }
 
 struct Offset {
@@ -278,7 +283,8 @@ impl Group {
     /// How many members it has, and its offsets behind this one, or all of them.
     pub(super) fn after(&self, told: Option<(Uuid, i32)>) -> (usize, impl Iterator<Item = ((Uuid, i32), i64)>) {
         let offsets = self.offsets.range((told.map_or(Unbounded, Excluded), Unbounded));
-        (self.members.len(), offsets.map(|(at, o)| (*at, o.offset)))
+        let members = self.consumers().map_or(self.members.len(), |c| c.len());
+        (members, offsets.map(|(at, o)| (*at, o.offset)))
     }
 
     fn with_instance(&self, instance: &str) -> Option<&Arc<str>> {
@@ -300,7 +306,9 @@ impl Group {
     /// Whether somebody with these protocols can take part: at least one of them has to be known to everybody.
     fn accepts(&self, r: &JoinGroupRequest<'_>) -> bool {
         if self.members.is_empty() {
-            return !r.protocol_type.is_empty() && !r.protocols.is_empty();
+            return self.consumers().is_none_or(|c| c.len() == 0)
+                && !r.protocol_type.is_empty()
+                && !r.protocols.is_empty();
         }
         self.kind == r.protocol_type && r.protocols.iter().any(|p| self.all_know(p.name))
     }
@@ -335,6 +343,9 @@ impl Group {
 
     /// The topics its members read, if that can be found out.
     fn topics(&self) -> Option<BTreeSet<&str>> {
+        if let Some(c) = self.consumers() {
+            return Some(c.topics());
+        }
         if self.kind != CONSUMER {
             return None;
         }
@@ -394,6 +405,7 @@ impl Group {
         let Change::Group { generation, kind, protocol, leader, time, members, .. } = change else { return };
         let mut w = Writer::default();
         change.write(&mut w);
+        self.unshare();
         self.stored = w.buf;
         (self.generation, self.since) = (*generation, *time);
         (self.kind, self.protocol, self.leader) = ((*kind).into(), protocol.map(String::from), (*leader).into());
@@ -476,6 +488,7 @@ impl Core {
         if !g.accepts(r) {
             return Err(no(Error::InconsistentGroupProtocol));
         }
+        g.unshare();
         if given.is_empty() {
             if let Some(old) = r.group_instance_id.and_then(|i| g.with_instance(i)).cloned() {
                 self.replace(&id, &old, new, call, r, out);
@@ -636,7 +649,22 @@ impl Core {
             assert!(known.into_iter().eq(g.members.known.iter().map(|k| (&k.0[..], *k.1))), "protocols of {id}");
             g.invited.iter().for_each(|(member, at)| has(at, Timer::Invited(id.clone(), member.clone())));
             if let Some(at) = &g.timer {
-                has(at, if g.phase == Phase::Joining { Timer::Joining } else { Timer::Assigning }(id.clone()));
+                let kind = match g.phase {
+                    _ if g.consumers().is_some() => Timer::Silent,
+                    Phase::Joining => Timer::Joining,
+                    _ => Timer::Assigning,
+                };
+                has(at, kind(id.clone()));
+            }
+            if let Some(c) = g.consumers() {
+                c.audit();
+                assert!(
+                    g.phase == Phase::Empty && g.members.is_empty() && g.invited.is_empty(),
+                    "{id} is of both kinds"
+                );
+                let end = c.next_end();
+                assert_eq!(g.timer.is_some(), end.is_some(), "whether somebody looks at {id}");
+                assert!(end.is_none_or(|end| g.timer.is_some_and(|at| at.0 <= end)), "nobody looks at {id} in time");
             }
             assert!(g.phase != Phase::Joining || g.timer.is_some(), "nobody ends the round of {id}");
             let ask = g.members.values().filter_map(Member::asks_until).min().filter(|_| g.phase != Phase::Joining);
@@ -973,6 +1001,7 @@ impl Core {
                     partitions.iter().for_each(|p| drop(g.offsets.remove(&(*topic, *p))));
                 }
             }
+            Change::Consumer { .. } | Change::NoConsumer { .. } => self.apply_consumers(change, entry),
             _ => {}
         }
     }
@@ -1012,6 +1041,7 @@ impl Core {
     pub(super) fn write_groups(&self, w: &mut Writer) {
         for (id, g) in &self.groups {
             w.buf.extend_from_slice(&g.stored);
+            Core::write_all_consumers(id, g, w);
             let all: Vec<_> = g.offsets.iter().collect();
             // One change has one time, so those with the same time go together.
             for same in all.chunk_by(|a, b| a.1.time == b.1.time).flat_map(|c| c.chunks(OFFSETS)) {
@@ -1038,13 +1068,17 @@ impl Core {
                 self.timers.insert(m.timer, Timer::Session(id.clone(), member.clone()));
             }
         }
+        let shared = self.groups.iter().filter(|g| g.1.consumers().is_some());
+        for id in shared.map(|g| g.0.clone()).collect::<Vec<_>>() {
+            self.wake_consumers(&id);
+        }
     }
 
     // ---- Offsets.
 
     pub(super) fn commit_offsets(&mut self, call: &Call, r: &OffsetCommitRequest<'_>, out: &mut Out) {
         use offset_commit_response::*;
-        let allowed = self.may_commit(r);
+        let allowed = self.may_commit(call.request.version, r);
         let (mut list, mut count, mut changes) = (Vec::new(), 0, Vec::new());
         let mut topics = Vec::new();
         for t in &r.topics {
@@ -1092,14 +1126,20 @@ impl Core {
         self.reply_after(after, call.from, answer, out);
     }
 
-    fn may_commit(&mut self, r: &OffsetCommitRequest<'_>) -> Result<(), Error> {
+    fn may_commit(&mut self, version: i16, r: &OffsetCommitRequest<'_>) -> Result<(), Error> {
         let (now, generation) = (self.now.steady, r.generation_id_or_member_epoch);
         let Some(g) = self.groups.get_mut(r.group_id) else {
             return if generation < 0 { Ok(()) } else { Err(Error::IllegalGeneration) };
         };
         // Tools, and consumers that choose their partitions themselves, belong to no generation.
-        if generation < 0 && g.phase == Phase::Empty {
+        if generation < 0 && g.is_empty() {
             return Ok(());
+        }
+        if let Some(c) = g.consumers() {
+            let allowed = c.may_store(r.member_id, generation);
+            // Older versions of the request have no word for an epoch that is over.
+            return allowed
+                .map_err(|e| if version < 9 && e == Error::StaleMemberEpoch { Error::UnsupportedVersion } else { e });
         }
         g.knows(r.member_id, r.group_instance_id)?;
         if generation != g.generation {
@@ -1117,6 +1157,14 @@ impl Core {
         let message = if call.request.version >= 8 {
             let groups = r.groups.iter().map(|asked| {
                 let g = self.groups.get(asked.group_id);
+                // Only a member of the new kind of group says who it is.
+                let known = |c: &members::Members| c.may_store(asked.member_id.unwrap_or(""), asked.member_epoch);
+                let names_itself = asked.member_id.is_some() || asked.member_epoch >= 0;
+                let refused = g.and_then(Group::consumers).filter(|_| names_itself).and_then(|c| known(c).err());
+                if let Some(e) = refused {
+                    let (group_id, error_code) = (asked.group_id, e.code());
+                    return OffsetFetchResponseGroup { group_id, error_code, ..Default::default() };
+                }
                 let topics = match &asked.topics {
                     None => g.map_or(Vec::new(), |g| all_offsets(topics, g)),
                     Some(list) => {
@@ -1187,7 +1235,7 @@ impl Core {
         };
         let (mut topics, mut list) = (Vec::new(), Vec::new());
         // The topics that members may still be reading.
-        let reads = group.filter(|g| g.phase != Phase::Empty).map(Group::topics);
+        let reads = group.filter(|g| !g.is_empty()).map(Group::topics);
         for t in r.topics.iter().filter(|_| error == Error::None) {
             let topic = self.topics.named(t.name);
             let read = topic.is_some() && reads.as_ref().is_some_and(|r| r.as_ref().is_none_or(|r| r.contains(t.name)));
@@ -1243,17 +1291,17 @@ impl Core {
 
     pub(super) fn list_groups(&mut self, call: &Call, r: &ListGroupsRequest<'_>, out: &mut Out) {
         use list_groups_response::*;
-        const TYPE: &str = "Classic";
+        let kind = |g: &Group| if g.consumers().is_some() { "Consumer" } else { "Classic" };
         let wanted = |list: &[&str], x: &str| list.is_empty() || list.iter().any(|l| l.eq_ignore_ascii_case(x));
         let mut groups: Vec<_> = self
             .groups
             .iter()
-            .filter(|(_, g)| wanted(&r.states_filter, g.phase.name()) && wanted(&r.types_filter, TYPE))
+            .filter(|(_, g)| wanted(&r.states_filter, g.state()) && wanted(&r.types_filter, kind(g)))
             .map(|(id, g)| ListedGroup {
                 group_id: id,
                 protocol_type: &g.kind,
-                group_state: g.phase.name(),
-                group_type: TYPE,
+                group_state: g.state(),
+                group_type: kind(g),
             })
             .collect();
         groups.sort_unstable_by_key(|g| g.group_id);
@@ -1266,7 +1314,7 @@ impl Core {
         use describe_groups_response::*;
         let mut groups = Vec::new();
         for id in &r.groups {
-            let Some(g) = self.groups.get(*id) else {
+            let Some(g) = self.groups.get(*id).filter(|g| g.consumers().is_none()) else {
                 // Before there was an error for it, a group that does not exist was called dead.
                 let error = if call.request.version >= 6 { Error::GroupIdNotFound } else { Error::None };
                 groups.push(DescribedGroup {
@@ -1311,7 +1359,7 @@ impl Core {
                     after = after.max(self.groups_gone);
                     Error::GroupIdNotFound
                 }
-                Some(g) if g.phase != Phase::Empty => Error::NonEmptyGroup,
+                Some(g) if !g.is_empty() => Error::NonEmptyGroup,
                 Some(_) => {
                     self.change(&Change::NoGroup { id });
                     after = self.log.added;
@@ -1337,9 +1385,9 @@ impl Core {
         let old = self.now.wall - FORGET;
         let (mut offsets, mut groups) = (Vec::new(), Vec::new());
         for (id, g) in &self.groups {
-            let empty = g.phase == Phase::Empty;
+            let empty = g.is_empty();
             // While its members join, nobody knows what they will read.
-            let read = if g.phase == Phase::Stable { g.topics() } else { None };
+            let read = if g.phase == Phase::Stable || g.consumers().is_some() { g.topics() } else { None };
             let useless = |&(topic, partition): &(Uuid, i32), o: &Offset| {
                 let Some(t) = self.topics.with_id(topic) else { return true };
                 let part = t.slot(partition).and_then(|s| self.parts.get(&s));
@@ -1354,7 +1402,8 @@ impl Core {
                 }
             }
             if empty && g.invited.is_empty() && gone.iter().map(|l| l.1.len()).sum::<usize>() == g.offsets.len() {
-                groups.push((id.clone(), g.stored.is_empty() && g.offsets.is_empty()));
+                let never_stored = g.stored.is_empty() && g.offsets.is_empty() && g.consumers().is_none();
+                groups.push((id.clone(), never_stored));
             } else if !gone.is_empty() {
                 offsets.push((id.clone(), gone));
             }

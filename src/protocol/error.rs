@@ -53,6 +53,7 @@ errors! {
     UnknownTopicId = 100, "This topic id does not exist.";
     FencedMemberEpoch = 110, "The group knows this member with another epoch. It has to give up its partitions and join again.";
     UnreleasedInstanceId = 111, "Another member still uses this group instance id.";
+    UnsupportedAssignor = 112, "The server shares out partitions in one way, called uniform.";
     StaleMemberEpoch = 113, "The member has a new epoch, which it learns with its next heartbeat.";
 }
 

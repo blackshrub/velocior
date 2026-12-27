@@ -160,6 +160,9 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Piece<Body<'static>>> {
         Body::DescribeGroups(mut r) => {
             parts!(DescribeGroups DescribeGroupsRequest r.groups: flat(groups, most, |g| 1 + steps(*g)))
         }
+        Body::ConsumerGroupDescribe(mut r) => {
+            parts!(ConsumerGroupDescribe ConsumerGroupDescribeRequest r.group_ids: flat(group_ids, most, |g| 1 + steps(*g)))
+        }
         Body::DeleteGroups(mut r) => {
             parts!(DeleteGroups DeleteGroupsRequest r.groups_names: flat(groups_names, most, |g| 1 + steps(*g)))
         }
@@ -238,6 +241,9 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
         }
         DeleteTopicsRequest::KEY => joined!(DeleteTopicsResponse, |a, b, _n| a.responses.append(&mut b.responses)),
         DescribeGroupsRequest::KEY => joined!(DescribeGroupsResponse, |a, b, _n| a.groups.append(&mut b.groups)),
+        ConsumerGroupDescribeRequest::KEY => {
+            joined!(ConsumerGroupDescribeResponse, |a, b, _n| a.groups.append(&mut b.groups))
+        }
         DeleteGroupsRequest::KEY => joined!(DeleteGroupsResponse, |a, b, _n| a.results.append(&mut b.results)),
         _ => unreachable!("no request of this kind is cut"),
     }
