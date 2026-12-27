@@ -22,6 +22,25 @@ velocior writes all topics and partitions into one journal. What that makes poss
 | The whole server as it was before a mistake, to look at or to go back to. Going back is an entry too, so it can be undone | WarpStream sets a cluster back, with all its servers stopped and no way forward again | Planned |
 | No number of partitions to plan. The readers divide the log among them, and unchanged Kafka clients follow | Kafka ["does not currently support reducing the number of partitions"](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md), and adding some moves keys to other places | Planned |
 
+## Moving here
+
+A better server helps nobody who cannot get to it. So the way here is part of the product, and so is the way out.
+
+| What you get | How | Here |
+| --- | --- | --- |
+| Programs for Kafka, Confluent, Redpanda, WarpStream and AutoMQ go on with another address | The same protocol, so the client library and the code stay | Works: `bench/lab.sh speed` |
+| Topics, settings and records come along while the old system goes on working | MirrorMaker 2, which comes with Kafka, and [a file for it](../bench/move.properties) | Works: `bench/lab.sh move` |
+| The way back stays open: the old system gets what is written here | The same file with the two addresses swapped | Works: `bench/lab.sh move` |
+| One command instead: `velocior --follow kafka-1:9092` | Every record keeps its offset, also in topics with gaps, and every group its exact position. After a restart it goes on where it was. First release | Planned |
+| No hour in which everything has to change at once | velocior stands in front of the old system and passes writes on. Then one command turns it round: velocior leads and writes everything back, until you switch the old one off | Planned |
+| Proof before you decide | The copy is compared batch by batch, and your own traffic runs through both, so you see your own numbers | Planned |
+| Programs for NATS go on with another address: core, JetStream, key-value | Its protocol leads into the same log. Streams keep their sequence numbers, consumers their positions. Second release | Planned |
+| Programs for Pulsar go on with another address | Third release | Planned |
+| The same for RabbitMQ, MQTT, ZeroMQ and Iggy | After that, in the order in which people ask for it | Planned |
+
+Two programs that talk through Aeron's shared memory on one machine need no server between them, and none would be faster. There velocior keeps what they
+send, and they stay as they are.
+
 ## First release: one server
 
 For everyone who runs one Kafka server today, or would like to.

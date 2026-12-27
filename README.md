@@ -12,8 +12,8 @@
 
 **velocior takes the place of Apache Kafka. All topics and partitions share one log, in one order, and a record is on disk before it is confirmed.**
 
-Your clients and tools stay as they are: change the address, and they go on. It is one program written in Rust, without Java. It answers 31 milliseconds
-after its first start and needs 4 MB of memory while it waits.
+Your clients and tools stay as they are: change the address, and they go on. [Moving here](#moving-here-is-one-line) takes one line. velocior is one program
+written in Rust, without Java. It answers 31 milliseconds after its first start and needs 4 MB of memory while it waits.
 
 > **State:** one server, tested with Kafka's own tools, not released yet. Do not put your only copy of anything in it.
 
@@ -35,6 +35,40 @@ batches. velocior used the least processor time in all seven, never more than 54
 
 The other seventeen are in the same list. In Redpanda half of the records are confirmed within 0.29 ms, here within 0.32, and at full speed that gap is wide.
 When the disk is the limit, Kafka and Confluent write 4 percent more, and with batches of 4 KB NATS writes 8 percent more. We work on all of it. [All numbers and every run](bench/results/2026-12-27.md), [the script to repeat it](bench/compare.sh). Pulsar, Iggy and AutoMQ are next.
+
+## Moving here is one line
+
+```diff
+- bootstrap.servers=kafka-1:9092,kafka-2:9092,kafka-3:9092
++ bootstrap.servers=velocior:9092
+```
+
+Kafka, Confluent, Redpanda, WarpStream and AutoMQ all speak Kafka's protocol, and so does velocior. Your programs keep their client library, their code,
+their topics and their groups.
+
+1. **Start velocior beside what you run.** Nothing there has to change for it.
+2. **Let it fill.** MirrorMaker 2 comes with Kafka, and [this file](bench/move.properties) tells it what to do. It copies topics, settings and records
+   while everything goes on, and it only reads from the old system. We copied a Kafka 4.4 and compared all 23,000 records: offset, time, key, header and
+   value were the same. `bench/lab.sh move` repeats it.
+3. **Change the address, one program at a time.** Readers first, then the writers. That tool rounds the positions of groups down, so a reader can get some
+   records twice.
+4. **Switch the old one off** when nobody uses it any more. Until then the same file, with the two addresses swapped, sends everything new back to it. In
+   the same test both held the same 24,000 records after 1,000 of them had been written here. So you can return.
+
+Programs that need transactions, compacted topics or encryption have to wait: they are [not in yet](#what-works-and-what-does-not-yet). Next comes a command of our own, `velocior --follow kafka-1:9092`. It does the first two steps by itself and brings the exact position of every group.
+
+**And from the others?** They have protocols of their own, so today their programs need a Kafka client. That will change: velocior learns their protocols,
+and each of them leads into the same log. What a NATS program writes, a Kafka program will read, so no team has to wait for another.
+
+| You run today | What changes in your programs | Here |
+| --- | --- | --- |
+| **Kafka, Confluent, Redpanda, WarpStream, AutoMQ** | The address, `velocior:9092` | Works |
+| **NATS**, with JetStream and key-value | The address, `nats://velocior:4222` | Planned |
+| **Pulsar** | The address, `pulsar://velocior:6650` | Planned |
+| **RabbitMQ, MQTT, ZeroMQ, Iggy** | The address, each with its own port | Planned |
+| **Aeron** | Nothing where two programs share the memory of one machine: no server is faster. velocior keeps what they send | Planned |
+
+[The whole plan](docs/ROADMAP.md#moving-here), with what each step still needs.
 
 ## Ten systems, and what each asks you to accept
 

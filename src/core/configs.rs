@@ -67,6 +67,7 @@ pub const TOPIC: &[Known] = known! {
     "compression.lz4.level" Int(1), "9", "";
     "compression.zstd.level" Int(-131072), "3", "";
     "delete.retention.ms" Long(0), "86400000", "How long the marker of a deleted key is kept in a compacted topic.";
+    "errors.deadletterqueue.group.enable" Bool, "false", "";
     "file.delete.delay.ms" Long(0), "60000", "";
     "flush.messages" Long(1), "9223372036854775807", "";
     "flush.ms" Long(0), "9223372036854775807", "";
@@ -76,6 +77,7 @@ pub const TOPIC: &[Known] = known! {
     "local.retention.bytes" Long(-2), "-2", "";
     "local.retention.ms" Long(-2), "-2", "";
     "max.compaction.lag.ms" Long(1), "9223372036854775807", "";
+    "max.decompressed.message.bytes" Int(1), "2147483639", "";
     "max.message.bytes" Int(0), "1048588", "The largest record batch the topic accepts, in bytes.";
     "message.timestamp.after.max.ms" Long(0), "3600000", "How far in the future the time of a record may be.";
     "message.timestamp.before.max.ms" Long(0), "9223372036854775807", "How far in the past the time of a record may be.";
@@ -84,6 +86,8 @@ pub const TOPIC: &[Known] = known! {
     "min.compaction.lag.ms" Long(0), "0", "";
     "min.insync.replicas" Int(1), "1", "";
     "preallocate" Bool, "false", "";
+    "remote.copy.lag.bytes" Long(-1), "-1", "";
+    "remote.copy.lag.ms" Long(-1), "0", "";
     "remote.log.copy.disable" Bool, "false", "";
     "remote.log.delete.on.disable" Bool, "false", "";
     "remote.storage.enable" Bool, "false", "";
