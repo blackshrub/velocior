@@ -208,13 +208,15 @@ pub struct Peer {
     /// The address of the client, and the one it reached the server at.
     address: String,
     pub reached_at: (String, i32),
+    /// Its connection is encrypted.
+    pub secure: bool,
     /// When the connection ended. From then on nobody waits for answers.
     end: AtomicI64,
 }
 
 impl Peer {
     pub fn new(address: String, reached_at: (String, i32)) -> Peer {
-        Peer { address, reached_at, end: AtomicI64::new(i64::MAX) }
+        Peer { address, reached_at, secure: false, end: AtomicI64::new(i64::MAX) }
     }
 
     /// The connection has ended. Has to be known here before the core hears of it.

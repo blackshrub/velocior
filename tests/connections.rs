@@ -118,9 +118,16 @@ fn now() -> i64 {
 fn server(name: &str, settings: Settings) -> SocketAddr {
     let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
-    let options =
-        Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 4, memory: 64 << 20, settings, metrics: None };
-    let address = start(options).unwrap();
+    let options = Options {
+        listen: ([127, 0, 0, 1], 0).into(),
+        tls: None,
+        data,
+        threads: 4,
+        memory: 64 << 20,
+        settings,
+        metrics: None,
+    };
+    let address = start(options).unwrap().0;
     let mut c = Client::new(address);
     c.create(TOPIC, CLIENTS, &[]);
     address
@@ -257,9 +264,16 @@ fn all_topics_together_stay_below_their_limit() {
     let _ = std::fs::remove_dir_all(&data);
     let settings = Settings { most: Some(MOST), chunk: 1 << 20, cache: 1 << 20, ..Default::default() };
     let log = data.join("log");
-    let options =
-        Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 4 << 20, settings, metrics: None };
-    let c = &mut Client::new(start(options).unwrap());
+    let options = Options {
+        listen: ([127, 0, 0, 1], 0).into(),
+        tls: None,
+        data,
+        threads: 2,
+        memory: 4 << 20,
+        settings,
+        metrics: None,
+    };
+    let c = &mut Client::new(start(options).unwrap().0);
     c.create("first", 1, &[]);
     c.create("second", 1, &[]);
     c.create("stays", 1, &[("retention.ms", "-1")]);

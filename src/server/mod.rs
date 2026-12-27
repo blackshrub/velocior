@@ -11,6 +11,7 @@ mod identity;
 mod net;
 mod pace;
 mod room;
+mod tls;
 mod watcher;
 
 use crate::{
@@ -42,9 +43,11 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+pub use tls::Tls;
 
 pub struct Options {
     pub listen: SocketAddr,
+    pub tls: Option<Tls>,
     pub data: PathBuf,
     pub threads: usize,
     /// Requests that are being worked on may use this much memory. Beyond it the server stops reading from sockets for a moment.
@@ -91,6 +94,8 @@ pub struct Shared {
     advertised: Option<String>,
     /// When it started, in seconds since 1970.
     begun: i64,
+    /// For the encrypted port, if there is one.
+    keys: Option<tls::Keys>,
 }
 
 /// Threads that get old records from segments.
@@ -623,9 +628,10 @@ pub fn left(disk: &Arc<Disk>, settings: &Settings) -> io::Result<Left> {
     Ok(Left { settled: archive.batches()?, moment: snapshot.moment, changes, archive })
 }
 
-/// Opens the data directory and starts all threads. Returns the address the server listens on.
-pub fn start(options: Options) -> io::Result<SocketAddr> {
-    let Options { listen, data, threads, memory, settings, metrics } = options;
+/// Opens the data directory and starts all threads. Returns the address the server listens on, and the one for encrypted connections.
+pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
+    let Options { listen, tls, data, threads, memory, settings, metrics } = options;
+    let keys = tls.map(tls::Keys::new).transpose().map_err(io::Error::other)?;
     // The system only says what went wrong, not where.
     let with = |what: String| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let folder = || with(format!("cannot use the folder {}", data.display()));
@@ -651,9 +657,12 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     // Before the journal is read, because that can take long.
     let watcher = metrics.map(|listener| watcher::start(listener, started.clone())).transpose()?;
     let Opened { disk, archive, journal, core } = open(files, &data, settings, now(clock))?;
-    let listener =
-        mio::net::TcpListener::bind(listen).map_err(with(format!("cannot listen on {listen} for --listen")))?;
-    let address = listener.local_addr()?;
+    let bind = |address: SocketAddr, option| {
+        mio::net::TcpListener::bind(address).map_err(with(format!("cannot listen on {address} for {option}")))
+    };
+    let listener = bind(listen, "--listen")?;
+    let secure = keys.as_ref().map(|k| bind(k.tls.listen, "--tls")).transpose()?;
+    let address = (listener.local_addr()?, secure.as_ref().map(|l| l.local_addr()).transpose()?);
     let (polls, mail): (Vec<_>, Vec<_>) =
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
     let fronts: Vec<_> = polls.into_iter().map(|poll| (core.front(PIECE), poll)).collect();
@@ -686,6 +695,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         node,
         advertised,
         begun,
+        keys,
     });
     let spawn = |name: String, work: fn(&Arc<Shared>)| {
         let shared = shared.clone();
@@ -722,12 +732,15 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     }
     spawn("cleaner".into(), |s| s.remove_old())?;
     spawn("later".into(), |s| s.write_later())?;
-    let mut listener = Some(listener);
+    if shared.keys.is_some() {
+        spawn("certificates".into(), |s| s.keys.iter().for_each(|k| k.watch()))?;
+    }
+    let mut listeners = [Some(listener), secure];
     for (i, (front, poll)) in fronts.into_iter().enumerate() {
-        let (shared, listener) = (shared.clone(), listener.take());
+        let (shared, listeners) = (shared.clone(), std::mem::take(&mut listeners));
         thread::Builder::new()
             .name(format!("net-{i}"))
-            .spawn(move || net::run(shared, front, i as u32, poll, listener))?;
+            .spawn(move || net::run(shared, front, i as u32, poll, listeners))?;
     }
     // Held until the process ends.
     std::mem::forget(lock);

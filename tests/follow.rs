@@ -155,9 +155,16 @@ fn a_copy_has_every_record_where_the_source_has_it() {
     std::fs::remove_file(copy.with_extension("out")).ok();
     // The secret word lets this test leave holes in the source and begin above 0, as a Kafka does after compaction and retention.
     let settings = Settings { follower: Some("word".into()), durable: false, ..Default::default() };
-    let options =
-        Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 64 << 20, settings, metrics: None };
-    let source = start(options).unwrap();
+    let options = Options {
+        listen: ([127, 0, 0, 1], 0).into(),
+        tls: None,
+        data,
+        threads: 2,
+        memory: 64 << 20,
+        settings,
+        metrics: None,
+    };
+    let source = start(options).unwrap().0;
     create(source);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     let mut c = TcpStream::connect(source).unwrap();
@@ -218,8 +225,17 @@ fn server(name: &str, settings: Settings) -> SocketAddr {
     let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
     let settings = Settings { durable: false, ..settings };
-    start(Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 64 << 20, settings, metrics: None })
-        .unwrap()
+    start(Options {
+        listen: ([127, 0, 0, 1], 0).into(),
+        tls: None,
+        data,
+        threads: 2,
+        memory: 64 << 20,
+        settings,
+        metrics: None,
+    })
+    .unwrap()
+    .0
 }
 
 fn new_topic(at: SocketAddr, name: &str, num_partitions: i32, set: &[(&str, &str)]) {

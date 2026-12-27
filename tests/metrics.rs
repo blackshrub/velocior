@@ -47,13 +47,14 @@ fn server(name: &str) -> (SocketAddr, SocketAddr) {
     let metrics = listener.local_addr().unwrap();
     let options = Options {
         listen: ([127, 0, 0, 1], 0).into(),
+        tls: None,
         data,
         threads: 2,
         memory: 64 << 20,
         settings: Settings { advertised: Some(("log.example.com".into(), 9092)), ..Default::default() },
         metrics: Some(listener),
     };
-    (start(options).unwrap(), metrics)
+    (start(options).unwrap().0, metrics)
 }
 
 /// Everything the server says to this, until it ends the connection.

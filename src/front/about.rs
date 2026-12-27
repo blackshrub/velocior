@@ -19,10 +19,10 @@ use std::sync::Arc;
 /// A topic, or the name and id of one that is not there.
 type Sought = Result<Arc<Topic>, (Box<str>, Uuid, Error)>;
 
-/// The address this client should use for the server.
+/// The address this client should use for the server. The encrypted port has the same name and a number of its own.
 fn address<'a>(settings: &'a Settings, peer: &'a Peer) -> (&'a str, i32) {
     let a = settings.advertised.as_ref().unwrap_or(&peer.reached_at);
-    (&a.0, a.1)
+    (&a.0, if peer.secure { peer.reached_at.1 } else { a.1 })
 }
 
 fn answer<'a, M: Message<'a>>(request: &Request, message: &M) -> Answer {

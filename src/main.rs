@@ -5,7 +5,12 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-use velocior::{core::Settings, follow, memory::Memory, server};
+use velocior::{
+    core::Settings,
+    follow,
+    memory::Memory,
+    server::{self, Tls},
+};
 
 #[global_allocator]
 static MEMORY: Memory = Memory;
@@ -27,6 +32,10 @@ Usage: velocior [options]
                         Until you start without this option, producers here are told to wait
   --partitions NUMBER   partitions of a topic when nobody says how many (1)
   --auto-create yes|no  whether a topic is made when a client asks for one that is not there (yes)
+  --tls ADDRESS         where to listen for encrypted connections, for example [::]:9093
+  --cert FILE           the certificate for them, followed by those that vouch for it (PEM)
+  --key FILE            the key of that certificate (PEM)
+  --client-ca FILE      clients there have to show a certificate that is signed by one of these (PEM)
   --threads NUMBER      threads for connections (as many as processors, at most 4)
   --metrics ADDRESS     where /live, /ready and /metrics for Prometheus answer over HTTP (nowhere)
   --version, --help";
@@ -36,6 +45,7 @@ fn main() {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let mut options = server::Options {
         listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9092)),
+        tls: None,
         data: PathBuf::from("data"),
         threads: cores.min(4),
         memory: 256 << 20,
@@ -43,6 +53,9 @@ fn main() {
         metrics: None,
     };
     let (mut source, mut chosen, mut most) = (None, false, None);
+    let (mut tls, mut cert, mut key, mut client_ca) = (None, None, None, None);
+    let address =
+        |value: &str| value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")));
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         if name == "--help" || name == "-h" {
@@ -54,11 +67,11 @@ fn main() {
         let value = args.next().unwrap_or_else(|| stop(&format!("{name} needs a value")));
         let wrong = || stop::<()>(&format!("{name} does not accept {value}"));
         match name.as_str() {
-            "--listen" => {
-                chosen = true;
-                options.listen =
-                    value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")))
-            }
+            "--listen" => (chosen, options.listen) = (true, address(&value)),
+            "--tls" => tls = Some(address(&value)),
+            "--cert" => cert = Some(PathBuf::from(value)),
+            "--key" => key = Some(PathBuf::from(value)),
+            "--client-ca" => client_ca = Some(PathBuf::from(value)),
             "--advertise" => match value.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse().ok()?))) {
                 Some(a) => options.settings.advertised = Some(a),
                 None => wrong(),
@@ -104,6 +117,13 @@ fn main() {
         Some(_) => stop("--max-log-size has to be 1GB or more"),
         None => stop(&format!("--max-log-size does not accept {text}, but for example 800GB, 1.5TiB or 80%")),
     });
+    let (look, patience) = (Duration::from_secs(60), Duration::from_secs(10));
+    options.tls = match (tls, cert, key) {
+        (Some(listen), Some(cert), Some(key)) => Some(Tls { listen, cert, key, client_ca, look, patience }),
+        (Some(_), ..) => stop("--tls needs --cert and --key"),
+        (None, None, None) if client_ca.is_none() => None,
+        _ => stop("--cert, --key and --client-ca need --tls"),
+    };
     if !chosen && !has_ipv6() {
         options.listen.set_ip(Ipv4Addr::UNSPECIFIED.into());
     }
@@ -111,9 +131,10 @@ fn main() {
     let word = options.settings.follower.clone();
     let ends = hold_signals();
     let ready = say_that_it_takes_long(begin, data.clone());
-    let address = server::start(options).unwrap_or_else(|e| fail(&e.to_string()));
+    let (address, secure) = server::start(options).unwrap_or_else(|e| fail(&e.to_string()));
     drop(ready);
-    println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis());
+    let secure = secure.map_or(String::new(), |a| format!(" and {a} (encrypted)"));
+    println!("Ready on {address}{secure} after {} ms, data in {data}", begin.elapsed().as_millis());
     let follower = source.zip(word).map(|(source, word)| {
         follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| fail(&e.to_string()))
     });

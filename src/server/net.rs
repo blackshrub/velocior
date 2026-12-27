@@ -1,6 +1,10 @@
 //! Threads that own sockets. Each one splits what arrives into requests, checks the records in them, and sends the answers in the order the
 //! requests came in.
-use super::{Shared, files::pass};
+use super::{
+    Shared,
+    files::pass,
+    tls::{EXTRA, RECORD, Session},
+};
 use crate::{
     buf::{Buf, Bytes},
     core::{Address, Answer, Event, Peer, REQUEST, Reply},
@@ -27,6 +31,8 @@ use std::{
 
 const WAKE: Token = Token(usize::MAX);
 const LISTEN: Token = Token(usize::MAX - 1);
+/// The port for encrypted connections.
+const SECURE: Token = Token(usize::MAX - 2);
 /// One read from a socket takes up to this much.
 const SCRATCH: usize = 256 << 10;
 /// Requests from this size on go straight from the socket to where they stay.
@@ -38,6 +44,8 @@ const TURN: usize = 4 << 20;
 const ROUND: usize = 4000;
 const CALL: usize = 8;
 const BYTES_PER_STEP: usize = 2048;
+/// To agree on keys takes about as long as to read so many bytes.
+const HANDSHAKE: usize = 1 << 20;
 /// A connection may have this many requests or bytes in work. After that the server reads no more from it until some are answered.
 const REQUESTS: usize = 1024;
 const BYTES: usize = 32 << 20;
@@ -65,7 +73,8 @@ pub struct Post {
     pub replies: Vec<Reply>,
     /// In the order they came. A request begins before there is any reply to it.
     pub helped: Vec<Helped>,
-    streams: Vec<TcpStream>,
+    /// New connections, and whether they are encrypted.
+    streams: Vec<(TcpStream, bool)>,
 }
 
 impl Mail {
@@ -115,6 +124,8 @@ enum Piece {
     Own(Rc<Vec<u8>>, usize, usize),
     Records(Bytes, usize),
     File(Part),
+    /// Encrypted already. Its place in the order is fixed, so it is always in front of everything that is not.
+    Sealed(Vec<u8>, usize),
     /// So many bytes that are not back from the disk yet.
     Away(usize),
 }
@@ -125,6 +136,7 @@ impl Piece {
         match self {
             Piece::Own(b, from, to) => Some(&b[*from..*to]),
             Piece::Records(s, from) => Some(&s[*from..]),
+            Piece::Sealed(b, from) => Some(&b[*from..]),
             Piece::File(_) | Piece::Away(_) => None,
         }
     }
@@ -139,7 +151,7 @@ impl Piece {
 
     fn skip(&mut self, n: usize) {
         match self {
-            Piece::Own(_, from, _) | Piece::Records(_, from) => *from += n,
+            Piece::Own(_, from, _) | Piece::Records(_, from) | Piece::Sealed(_, from) => *from += n,
             Piece::File(p) => p.skip(n),
             Piece::Away(_) => unreachable!("nobody has it yet"),
         }
@@ -180,6 +192,8 @@ fn send(to: &mut TcpStream, out: &mut VecDeque<Piece>) -> io::Result<usize> {
 
 struct Connection {
     stream: TcpStream,
+    /// Only if it is encrypted.
+    tls: Option<Box<Session>>,
     talk: Talk,
     /// Bytes that came with a request which has to wait. They wait too.
     behind: Vec<u8>,
@@ -220,14 +234,16 @@ struct Net {
     todo: Vec<usize>,
     /// Those that a round had no time for, first the ones that read and then the ones that write. The addresses they come from take turns.
     waiting: [Turns<usize>; 2],
+    /// Encrypted connections in the order they came: until when they need to have their keys, their places and their numbers.
+    young: VecDeque<(i64, usize, u64)>,
     front: Front,
     hand: Hand,
     scratch: Vec<u8>,
 }
 
-pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener: Option<TcpListener>) {
-    if let Some(l) = &mut listener {
-        poll.registry().register(l, LISTEN, Interest::READABLE).expect("the listening socket cannot be watched");
+pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners: [Option<TcpListener>; 2]) {
+    for (l, token) in listeners.iter_mut().zip([LISTEN, SECURE]).filter_map(|(l, t)| Some((l.as_mut()?, t))) {
+        poll.registry().register(l, token, Interest::READABLE).expect("the listening socket cannot be watched");
     }
     let mut net = Net {
         hand: Hand::new(shared.journal.clone()),
@@ -237,6 +253,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener:
         free: Vec::new(),
         todo: Vec::new(),
         waiting: [(); 2].map(|_| Turns::new(shared.seed, 0)),
+        young: VecDeque::new(),
         front,
         scratch: vec![0; SCRATCH],
         shared,
@@ -252,7 +269,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener:
             let empty = p.replies.is_empty() && p.helped.is_empty() && p.streams.is_empty();
             (!empty).then(|| std::mem::take(&mut *p))
         };
-        let alarm = if me == 0 { shared.alarm.load(SeqCst) } else { i64::MAX };
+        let alarm = if me == 0 { shared.alarm.load(SeqCst) } else { i64::MAX }.min(net.limit());
         let more = !net.todo.is_empty() || net.waiting.iter().any(|w| !w.is_empty());
         let wait = if called || post.is_some() || again || more {
             Some(Duration::ZERO)
@@ -269,13 +286,14 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener:
         for e in &events {
             match e.token() {
                 WAKE => {}
-                LISTEN => {
-                    while let Ok((stream, _)) = listener.as_ref().unwrap().accept() {
+                t @ (LISTEN | SECURE) => {
+                    let secure = t == SECURE;
+                    while let Ok((stream, _)) = listeners[secure as usize].as_ref().unwrap().accept() {
                         next = (next + 1) % shared.mail.len();
                         if next == me as usize {
-                            net.add(stream)
+                            net.add(stream, secure)
                         } else {
-                            shared.mail[next].post(|p| p.streams.push(stream))
+                            shared.mail[next].post(|p| p.streams.push((stream, secure)))
                         }
                     }
                 }
@@ -294,7 +312,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener:
             }
         }
         if let Some(post) = post {
-            post.streams.into_iter().for_each(|s| net.add(s));
+            post.streams.into_iter().for_each(|(s, secure)| net.add(s, secure));
             for h in post.helped {
                 match h {
                     Helped::Answer(r) => net.place(r),
@@ -336,9 +354,14 @@ impl Shared {
 }
 
 impl Net {
-    fn add(&mut self, mut stream: TcpStream) {
+    fn add(&mut self, mut stream: TcpStream, secure: bool) {
         let _ = stream.set_nodelay(true);
         let (Ok(there), Ok(local)) = (stream.peer_addr(), stream.local_addr()) else { return };
+        let keys = self.shared.keys.as_ref().filter(|_| secure);
+        let tls = keys.and_then(Session::new);
+        if tls.is_none() && secure {
+            return;
+        }
         let i = self.free.pop().unwrap_or(self.connections.len());
         if self.poll.registry().register(&mut stream, Token(i), Interest::READABLE | Interest::WRITABLE).is_err() {
             return self.free.push(i);
@@ -346,12 +369,17 @@ impl Net {
         // An IPv4 client of a socket for both comes as `::ffff:a.b.c.d`.
         let there = there.ip().to_canonical();
         let reached_at = (local.ip().to_canonical().to_string(), local.port() as i32);
-        let peer = Peer::new(format!("/{there}"), reached_at);
+        let mut peer = Peer::new(format!("/{there}"), reached_at);
+        peer.secure = secure;
         let connection = self.shared.connections.fetch_add(1, Relaxed);
+        if let Some(k) = keys {
+            self.young.push_back((self.shared.now().steady + k.tls.patience.as_millis() as i64, i, connection));
+        }
         let host = self.shared.host(there);
         let here = Address { thread: self.me, place: i as u32, connection, host, ..Default::default() };
         let connection = Connection {
             stream,
+            tls,
             talk: Talk::new(here, Arc::new(peer)),
             behind: Vec::new(),
             used: 0,
@@ -393,11 +421,33 @@ impl Net {
 
     fn remove(&mut self, i: usize) {
         if let Some(mut c) = self.connections[i].take() {
+            if let Some(t) = &mut c.tls
+                && !c.deaf
+                && c.out.is_empty()
+            {
+                let n = t.end(&mut self.scratch);
+                let _ = c.stream.write(&self.scratch[..n]);
+            }
             let _ = self.poll.registry().deregister(&mut c.stream);
             self.shared.load.fetch_sub(c.working, SeqCst);
             self.shared.open.fetch_sub(1, Relaxed);
             self.free.push(i);
         }
+    }
+
+    /// When the first client has taken too long to agree on keys. Those that already have go now.
+    fn limit(&mut self) -> i64 {
+        while let Some((end, i, id)) = self.young.front().copied() {
+            let c = self.connections[i].as_ref().filter(|c| c.talk.id() == id);
+            if c.and_then(|c| c.tls.as_ref()).is_some_and(|t| !t.is_ready()) {
+                if self.shared.now().steady < end {
+                    return end;
+                }
+                self.remove(i);
+            }
+            self.young.pop_front();
+        }
+        i64::MAX
     }
 
     /// Lets connections read or write, one after the other. Usually a round has time for all of them.
@@ -455,6 +505,10 @@ impl Net {
                 break;
             }
             calls += 1;
+            if c.tls.is_some() {
+                turn += c.read_sealed(&mut self.scratch, &self.shared, &mut self.front);
+                continue;
+            }
             let result = if c.missing > 0 {
                 // The rest of a large request goes where it belongs, without a detour.
                 let have = c.request.len() - c.missing;
@@ -523,9 +577,11 @@ impl Net {
     fn loaded(&mut self, to: Address, bytes: io::Result<Bytes>) {
         let i = to.place as usize;
         let c = self.connections.get_mut(i).and_then(|c| c.as_mut());
-        let Some(c) = c.filter(|c| c.talk.id() == to.connection && c.is_loading()) else { return };
+        let Some(c) = c.filter(|c| c.talk.id() == to.connection) else { return };
+        // Words of an encrypted session may have come in front of it.
+        let Some(away) = c.out.iter_mut().find(|p| matches!(p, Piece::Away(_))) else { return };
         match bytes {
-            Ok(b) => c.out[0] = Piece::Records(b, 0),
+            Ok(b) => *away = Piece::Records(b, 0),
             Err(e) => {
                 eprintln!("Old records cannot be read: {e}");
                 c.leave(&mut self.front);
@@ -553,7 +609,11 @@ impl Net {
                 self.shared.leave([Slow::Load(c.talk.here(), first)].into_iter());
                 break;
             }
-            match send(&mut c.stream, &mut c.out) {
+            let result = match c.tls {
+                None => send(&mut c.stream, &mut c.out),
+                Some(_) => c.send_sealed(&mut self.scratch, &mut turn),
+            };
+            match result {
                 Ok(mut n) => {
                     turn += n;
                     c.unsent -= n;
@@ -661,6 +721,116 @@ impl Connection {
         self.out.clear();
         self.unsent = 0;
         self.talk.hang_up(front);
+    }
+
+    /// Reads from an encrypted connection once. Returns how many bytes a plain one would have read in that time.
+    fn read_sealed(&mut self, scratch: &mut [u8], shared: &Shared, front: &mut Front) -> usize {
+        let mut t = self.tls.take().unwrap();
+        let (have, new, mut words) = (t.begin(scratch), !t.is_ready(), Vec::new());
+        let n = match self.stream.read(&mut scratch[have..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                (self.readable, self.tls) = (false, Some(t));
+                return 0;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                self.tls = Some(t);
+                return 0;
+            }
+            Err(_) => 0,
+        };
+        self.readable = have + n == scratch.len() || cfg!(windows);
+        if n > 0 && t.hear(&mut scratch[..have + n], &mut words, |b| self.take(b, shared, front)) {
+            if !words.is_empty() {
+                let sealed = self.out.iter().take_while(|p| matches!(p, Piece::Sealed(..))).count();
+                self.unsent += words.len();
+                self.out.insert(sealed, Piece::Sealed(words, 0));
+            }
+        } else {
+            // The client hears why, if the socket takes it now.
+            if self.out.is_empty() && !words.is_empty() {
+                let _ = self.stream.write(&words);
+            }
+            self.leave(front);
+        }
+        self.tls = Some(t);
+        2 * n + if new { HANDSHAKE } else { 0 }
+    }
+
+    /// Takes what was in a record: the rest of a request, and others after it.
+    fn take(&mut self, mut b: &[u8], shared: &Shared, front: &mut Front) {
+        if self.missing > 0 {
+            let (have, n) = (self.request.len() - self.missing, b.len().min(self.missing));
+            self.request[have..have + n].copy_from_slice(&b[..n]);
+            self.missing -= n;
+            b = &b[n..];
+            if self.missing == 0 {
+                self.accept(shared, front);
+            }
+        }
+        let used = match self.behind.is_empty() {
+            _ if self.ending => return,
+            true => self.split(b, shared, front),
+            false => 0,
+        };
+        self.behind.extend_from_slice(&b[used..]);
+    }
+
+    /// Sends the next bytes of an encrypted connection. Returns how many of those that were sealed before have gone, and adds the others to `turn`.
+    fn send_sealed(&mut self, scratch: &mut [u8], turn: &mut usize) -> io::Result<usize> {
+        if let Some(Piece::Sealed(b, from)) = self.out.front() {
+            return self.stream.write(&b[*from..]);
+        }
+        let sealed = self.seal(scratch);
+        // Without keys nothing can be said any more.
+        self.ending |= sealed.is_err();
+        let (len, taken) = sealed?;
+        let result = self.stream.write(&scratch[..len]);
+        let n = *result.as_ref().unwrap_or(&0);
+        if n < len {
+            self.out.push_front(Piece::Sealed(scratch[n..len].to_vec(), 0));
+        }
+        self.unsent = self.unsent - taken + len - n;
+        *turn += n;
+        result.map(|_| 0)
+    }
+
+    /// Seals as much as there is room for. Returns how long it is, and how long it was.
+    fn seal(&mut self, scratch: &mut [u8]) -> io::Result<(usize, usize)> {
+        let t = self.tls.as_mut().unwrap();
+        if let Piece::File(p) = &mut self.out[0] {
+            // It is near, so nobody waits for the disk here.
+            let first = p.split(LOAD);
+            if p.len() == 0 {
+                self.out.pop_front();
+            }
+            self.out.push_front(Piece::Records(first.read()?, 0));
+        }
+        let (mut len, mut taken, mut short) = (0, 0, Vec::new());
+        while scratch.len() - len >= 2 * (RECORD + EXTRA)
+            && let Some(b) = self.out.front().and_then(|p| p.bytes())
+        {
+            // A long piece is sealed where it is. Short ones share a record.
+            let n = b.len().min(RECORD - short.len());
+            if n == RECORD {
+                len += t.seal(&b[..n], &mut scratch[len..])?;
+            } else {
+                short.extend_from_slice(&b[..n]);
+            }
+            if short.len() == RECORD {
+                len += t.seal(&short, &mut scratch[len..])?;
+                short.clear();
+            }
+            taken += n;
+            self.out[0].skip(n);
+            if self.out[0].len() == 0 {
+                self.out.pop_front();
+            }
+        }
+        if !short.is_empty() {
+            len += t.seal(&short, &mut scratch[len..])?;
+        }
+        Ok((len, taken))
     }
 
     /// Finds the requests in what arrived, until one has to wait. Returns how many bytes that took.
