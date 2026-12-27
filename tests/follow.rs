@@ -365,7 +365,8 @@ fn it_goes_on_when_the_source_comes_back() {
 struct Door {
     error: AtomicI16,
     refused: AtomicUsize,
-    connections: AtomicUsize,
+    /// Connections that have ended.
+    ended: AtomicUsize,
 }
 
 impl Door {
@@ -379,8 +380,8 @@ impl Door {
         }
         for c in listen.incoming() {
             let (mut c, mut s, door) = (c.unwrap(), TcpStream::connect(source).unwrap(), self.clone());
-            door.connections.fetch_add(1, Relaxed);
-            spawn(move || -> Option<()> {
+            let end = self.clone();
+            let mut pass = move || -> Option<()> {
                 loop {
                     let ask = frame(&mut c)?;
                     s.write_all(&ask).ok()?;
@@ -393,6 +394,10 @@ impl Door {
                     }
                     c.write_all(&answer).ok()?;
                 }
+            };
+            spawn(move || {
+                pass();
+                end.ended.fetch_add(1, Relaxed);
             });
         }
     }
@@ -417,13 +422,7 @@ fn a_partition_that_cannot_be_read_stops_no_other() {
     }
     follow::start(copy, address.to_string(), "word".into(), Duration::from_millis(200)).unwrap();
     ["lonely", "busy"].iter().for_each(|name| same(source, copy, name, 0));
-    // Not all of them come before the first records.
-    let mut connections = 0;
-    until("all connections are open", || {
-        sleep(Duration::from_millis(500));
-        let now = door.connections.load(Relaxed);
-        std::mem::replace(&mut connections, now) == now
-    });
+    let ended = door.ended.load(Relaxed);
     // What it asks for was deleted, and: somebody else leads it now.
     for error in [1, 6] {
         let before = door.refused.load(Relaxed);
@@ -440,7 +439,7 @@ fn a_partition_that_cannot_be_read_stops_no_other() {
         door.error.store(0, Relaxed);
         same(source, copy, "lonely", 0);
     }
-    assert_eq!(door.connections.load(Relaxed), connections, "the copy of the others was not interrupted");
+    assert_eq!(door.ended.load(Relaxed), ended, "the copy of the others was interrupted");
 }
 
 fn commit(at: SocketAddr, group_id: &str, name: &str, index: i32, offset: i64) {
