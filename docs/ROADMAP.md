@@ -18,9 +18,9 @@ velocior writes all topics and partitions into one journal. What that makes poss
 | What you get | Elsewhere | Here |
 | --- | --- | --- |
 | Every change has its moment: a number that says how many records and changes came before it, over everything | No system we know of has an order across partitions | Building |
-| A copy of everything at one moment, beside the running server | Partition by partition, each at another moment | Building |
+| A copy of everything at one moment, beside the running server | Partition by partition, each at another moment | Planned |
 | The whole server as it was before a mistake, to look at or to go back to. Going back is an entry too, so it can be undone | WarpStream sets a cluster back, with all its servers stopped and no way forward again | Planned |
-| No number of partitions to plan. The readers divide the log among them, and unchanged Kafka clients follow | Kafka ["does not currently support reducing the number of partitions"](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md), and adding some moves keys to other places | Building |
+| No number of partitions to plan. The readers divide the log among them, and unchanged Kafka clients follow | Kafka ["does not currently support reducing the number of partitions"](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md), and adding some moves keys to other places | Planned |
 
 ## First release: one server
 
@@ -113,6 +113,23 @@ There is one edition of velocior. This is what others keep for a paid one, as th
 | Read-only servers beside the cluster | Redpanda | Whoever may read the files can serve them | Fourth |
 | MQTT, HTTP, more connectors | Confluent, Synadia | One more way into the same log | Later |
 | Builds for FIPS | Confluent, Redpanda, Synadia | | Later |
+
+## Made to last
+
+A log is kept for years. Someone who records a connection or copies a disk today can wait for the computer that opens it.
+
+| What you get | How | Release |
+| --- | --- | --- |
+| Connections that are safe from quantum computers | X25519MLKEM768 first, as in [RFC 10024](https://www.rfc-editor.org/info/rfc10024), and X25519 for clients that do not know it yet. [Java 27](https://openjdk.org/jeps/527), [Go 1.24](https://go.dev/doc/go1.24) and [OpenSSL 3.5](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md) offer it without a setting. The server says how many clients still connect without it | First |
+| Certificates signed with ML-DSA | For a company's own certificates. Public authorities do not issue them yet | First |
+| Records and copies that are safe from quantum computers | AES-256, with a key for each topic or customer. Each key is wrapped with X25519 and ML-KEM together. A new wrapping does not touch the records | Second |
+| Proof that nobody changed, removed or added a record | Each segment carries the hash of the one before it. Checkpoints are signed with Ed25519 and ML-DSA. One log needs one chain for all topics, groups and rights, and anyone with a copy can check it | Second |
+| Algorithms that can be replaced | Each part of a segment names its algorithm. A new one is a new number, and old segments stay readable | First |
+| A format you can read without velocior | Written down, with test files. A second small reader has to agree with the server in every test run | First |
+| Updates in both directions | A new version writes the old form until you tell it otherwise, so the way back stays open. A part it does not know stops it with a clear message, never with a guess | First |
+| Builds you can repeat | The same source gives the same bytes. Each release has a list of its parts and two signatures, one of them ML-DSA | First |
+| ARM as a build of the same rank | Tested and measured like the one for x86 | First |
+| AI agents as readers | A server for the Model Context Protocol in the same program, with rights, and an entry in the audit log for every question | Later |
 
 ## Not here yet
 

@@ -70,9 +70,10 @@ moved, flushed and paid for, and no two of them share an order. velocior writes 
 | **One flush for all partitions**, so waiting for the disk is the default. With both servers set to flush before they confirm, velocior wrote 473 MB a second and Kafka 43 (26 December, a shared server) | Works |
 | **Back at once.** After a crash under load it answers in 0.08 to 0.15 s. Kafka took 14.4 to 15.1 s in the same test | Works |
 | **More partitions without a gap.** A group that reads new records only missed 25 of 41 with Kafka when the topic grew, and none here | Works |
-| **A copy of everything at one moment:** topics, groups and settings, while the server runs | Building |
+| **One moment for everything.** Every change has a number that says what came before it, across all topics, groups and settings | Building |
+| **A copy of everything at one moment,** while the server runs | Planned |
 | **Undo.** Look at the whole server as it was before a mistake, take back what you need, and take the undo back too | Planned |
-| **No number of partitions to plan.** Add a reader, and the readers divide the log anew | Building |
+| **No number of partitions to plan.** Add a reader, and the readers divide the log anew | Planned |
 
 ## What others sell is part of the one edition here
 
@@ -91,6 +92,17 @@ There is no paid edition. We go through what others keep behind a licence key an
 | A console in the browser | Confluent, Redpanda, Synadia, AutoMQ | In the same program, without a database of its own | Planned |
 
 The [roadmap](docs/ROADMAP.md) has the whole list, the order of the work, and a test behind every line that says "Works".
+
+## Made to last
+
+A log is kept for years, so what protects it has to hold for years.
+
+| | Here |
+| --- | --- |
+| **Safe from quantum computers on the wire.** The key exchange of [RFC 10024](https://www.rfc-editor.org/info/rfc10024), X25519 and ML-KEM together, comes first. Java 27, Go 1.24 and OpenSSL 3.5 offer it without a setting, so your clients stay as they are | Planned |
+| **And on the disk.** Records are encrypted with AES-256, and each key is wrapped with X25519 and with ML-KEM. Whoever wants to read them has to break both | Planned |
+| **Proof that nobody changed a record.** Each segment carries the hash of the one before it, and a signature with ML-DSA closes the chain. One log needs one chain for all topics | Planned |
+| **Readable without us.** The format is written down, with test files and a second small reader that has to agree in every test run | Planned |
 
 ## Try it
 
