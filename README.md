@@ -10,8 +10,9 @@ All topics and partitions are written to one log, so one flush stores the record
 At the same constant load, velocior used less than half the CPU time of the next of four other systems. The server is one process without a Java runtime. It needs
 4 MB of memory without load and answers 31 milliseconds after its first start.
 
-**Status:** pre-release for one server. Not intended for production data yet. Transactions, encryption and access control are not available
-yet. See [project status](#project-status).
+**Status:** version 1.0, the first release, is in development and intended for production. Until then, velocior is suitable for evaluation, and not for production
+data: transactions, encryption, access control and copies on other servers are not available yet. See [project status](#project-status) and the
+[criteria for the release](docs/ROADMAP.md#criteria-for-the-release).
 
 [Website](https://velocior.io) · [Performance](#performance) · [Status](#project-status) · [Migration](#migration) · [Evaluation](#evaluation) ·
 [Comparison](#comparison-with-ten-systems) · [Architecture](#architecture) · [Roadmap](docs/ROADMAP.md)
@@ -46,7 +47,9 @@ velocior in five loads, and NATS in three. NATS also starts faster. With batches
 
 ## Project status
 
-There is no release yet. velocior is suitable for evaluation and tests, and not for production data.
+The first release is version 1.0, for production on one server and on several. It has to meet [nine criteria](docs/ROADMAP.md#criteria-for-the-release), among them 10,000 simulated runs without
+the loss of an acknowledged record and 72 hours of continuous operation under load. Until then, velocior is suitable for evaluation and tests, and not for
+production data.
 
 | Available | Not yet available |
 | --- | --- |
@@ -66,7 +69,7 @@ of the server changes, and the data is copied while the existing system remains 
 
 ### Suitability today
 
-| Requirement | Test migration possible today | Wait for a later release |
+| Requirement | Test migration possible today | Wait for version 1.0 |
 | --- | --- | --- |
 | Servers | One server | Several brokers |
 | Network | Isolated network | TLS, SASL or access control lists |
@@ -131,8 +134,8 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | kafka_exporter 1.12, kcat 1.7, Kafbat UI 1.5 | Show brokers, topics, consumer groups and records. kafka_exporter reports the lag of each group | Available |
 | Compacted topics | Accepted, and every version of a key is kept. Applications work, and the topic only grows. Removing old versions is planned | Planned |
 | Transactions, exactly-once processing | Not supported. Applications that use them cannot move yet | Planned |
-| TLS | Not supported. The first release will contain it | In development |
-| SASL, client certificates, access control lists | Not supported. The second release will contain them | Planned |
+| TLS | Not supported yet. Part of version 1.0 | In development |
+| SASL, client certificates, access control lists | Not supported yet. Part of version 1.0 | Planned |
 | Clusters of several brokers | One velocior server takes the place of the cluster | Planned |
 
 ### Tested client libraries
@@ -211,19 +214,19 @@ Sources accessed on 27 December 2026.
 velocior has one edition. The following features belong to commercial editions of other vendors. They are planned for velocior under the Apache License 2.0. None
 is available yet.
 
-| Feature | Commercial edition | Approach in velocior | Release |
+| Feature | Commercial edition | Approach in velocior | Planned for |
 | --- | --- | --- | --- |
-| Audit log | Confluent, Redpanda, Synadia, AutoMQ | Every change is an entry in the log, with its position and its author | First |
-| Point-in-time recovery | Redpanda, WarpStream | One order for all topics, so any position can be restored | First |
-| Role-based access and OpenID Connect | Confluent, Redpanda, Synadia, AutoMQ | Permissions are entries in the log and take effect everywhere at the same position | Second |
-| Field encryption and erasure of personal data | Confluent | One key per customer. When the key is deleted, the records are unreadable in every copy | Second |
-| Web console | Confluent, Redpanda, Synadia, AutoMQ | Part of the server, without a separate database | Second |
-| Second cluster with identical offsets | Confluent, Redpanda, AutoMQ | The copy is the same log, so offsets are not translated | Third |
-| Automatic load balancing | Confluent, Redpanda, AutoMQ | Partition leadership moves without copying data | Third |
-| Object storage for older records | Confluent, Redpanda | A few large files instead of several per partition, including compacted topics | Fourth |
-| Topics as Iceberg tables | Confluent, Redpanda | Records are sorted once, and the sorted file is the table | Fourth |
+| Audit log | Confluent, Redpanda, Synadia, AutoMQ | Every change is an entry in the log, with its position and its author | Version 1.0 |
+| Point-in-time recovery | Redpanda, WarpStream | One order for all topics, so any position can be restored | Version 1.0 |
+| Role-based access and OpenID Connect | Confluent, Redpanda, Synadia, AutoMQ | Permissions are entries in the log and take effect everywhere at the same position | Version 1.0 |
+| Field encryption and erasure of personal data | Confluent | One key per customer. When the key is deleted, the records are unreadable in every copy | After version 1.0 |
+| Web console | Confluent, Redpanda, Synadia, AutoMQ | Part of the server, without a separate database | After version 1.0 |
+| Second cluster with identical offsets | Confluent, Redpanda, AutoMQ | The copy is the same log, so offsets are not translated | After version 1.0 |
+| Automatic load balancing | Confluent, Redpanda, AutoMQ | Partition leadership moves without copying data | Version 1.0 |
+| Object storage for older records | Confluent, Redpanda | A few large files instead of several per partition, including compacted topics | After version 1.0 |
+| Topics as Iceberg tables | Confluent, Redpanda | Records are sorted once, and the sorted file is the table | After version 1.0 |
 
-The [roadmap](docs/ROADMAP.md) contains the complete list with sources and the content of each release.
+The [roadmap](docs/ROADMAP.md) contains the complete list with sources.
 
 ## Architecture
 
@@ -253,7 +256,7 @@ clients still receive consecutive offsets for each partition.
 ## Reliability
 
 velocior runs on one server today. If the server fails, the service stops until it is restarted. If its drive fails, the data is lost. Copies on several servers
-are planned for the third release. The following tests verify that an acknowledged record is still present after a crash or a power failure.
+are part of version 1.0 and not available yet. The following tests verify that an acknowledged record is still present after a crash or a power failure.
 
 - **Fault simulation.** Before every change, the server code runs on a simulated disk. The seed of a run determines when the power fails, which sectors of a
   write survive and in which order threads continue. Afterwards every acknowledged record must be present once and in order. The 200 runs of 27 December 2026
@@ -269,12 +272,12 @@ planned. Logs are stored for years, so the encryption also has to remain secure 
 
 | Feature | Status |
 | --- | --- |
-| **Encryption of connections.** TLS as in Kafka, in the first release | In development |
-| **Post-quantum key exchange.** X25519 combined with ML-KEM according to [RFC 10024](https://www.rfc-editor.org/info/rfc10024). Java 27, Go 1.24 and OpenSSL 3.5 support it by default, so clients need no change. First release | In development |
-| **Authentication and access control.** SASL, client certificates and access by role, in the second release | Planned |
-| **Encryption at rest.** AES-256 for records. Each key is protected with X25519 and with ML-KEM. Second release | Planned |
-| **Proof of integrity.** Each segment contains the hash of the previous one, and an ML-DSA signature closes the chain. One log needs one chain for all topics. Second release | Planned |
-| **Documented storage format.** Published specification and test files, and a second independent reader that is checked in every test run. First release | Planned |
+| **Encryption of connections.** TLS as in Kafka. Part of version 1.0 | In development |
+| **Post-quantum key exchange.** X25519 combined with ML-KEM according to [RFC 10024](https://www.rfc-editor.org/info/rfc10024). Java 27, Go 1.24 and OpenSSL 3.5 support it by default, so clients need no change. Part of version 1.0 | In development |
+| **Authentication and access control.** SASL, client certificates and access by role. Part of version 1.0 | Planned |
+| **Encryption at rest.** AES-256 for records. Each key is protected with X25519 and with ML-KEM. After version 1.0 | Planned |
+| **Proof of integrity.** Each segment contains the hash of the previous one, and an ML-DSA signature closes the chain. One log needs one chain for all topics. After version 1.0 | Planned |
+| **Documented storage format.** Published specification and test files, and a second independent reader that is checked in every test run. Part of version 1.0 | Planned |
 
 ## Documentation
 

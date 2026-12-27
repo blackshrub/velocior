@@ -11,7 +11,7 @@ homepage = "https://velocior.io"
 
 [package]
 name = "velocior"
-version = "0.1.0"
+version = "1.0.0-dev"
 description = "An event streaming server that speaks the Kafka protocol"
 keywords = ["kafka", "streaming", "broker", "log", "queue"]
 categories = ["database-implementations", "network-programming"]
