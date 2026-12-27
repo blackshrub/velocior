@@ -1,5 +1,5 @@
 use std::{net::SocketAddr, path::PathBuf, process::exit, time::Instant};
-use velocior::{core::Settings, memory::Memory, server};
+use velocior::{core::Settings, follow, memory::Memory, server};
 
 #[global_allocator]
 static MEMORY: Memory = Memory;
@@ -15,6 +15,8 @@ Usage: velocior [options]
                         disk: once it is on disk, so that it survives a power cut
                         system: once the system has it, as in Kafka. The disk has it a moment later,
                         or some seconds later while it cannot keep up
+  --follow ADDRESS      copy all topics of the Kafka at this address, with their offsets, while it runs.
+                        Until you start without this option, producers here are told to wait
   --threads NUMBER      threads for connections (as many as processors, at most 8)
   --version, --help";
 
@@ -28,6 +30,7 @@ fn main() {
         memory: 256 << 20,
         settings: Settings { seed: random(), run: random(), ..Default::default() },
     };
+    let mut source = None;
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         if name == "--help" || name == "-h" {
@@ -53,6 +56,13 @@ fn main() {
                 "system" => options.settings.durable = false,
                 _ => wrong(),
             },
+            "--follow" => match value.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
+                Some((host, _)) if !host.is_empty() => {
+                    options.settings.follower = Some(format!("{:016x}{:016x}", random(), random()));
+                    source = Some(value);
+                }
+                _ => wrong(),
+            },
             "--threads" => {
                 options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number")))
             }
@@ -60,9 +70,11 @@ fn main() {
         }
     }
     let data = options.data.display().to_string();
-    match server::start(options) {
-        Ok(address) => println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis()),
-        Err(e) => stop(&e.to_string()),
+    let word = options.settings.follower.clone();
+    let address = server::start(options).unwrap_or_else(|e| stop(&e.to_string()));
+    println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis());
+    if let (Some(source), Some(word)) = (source, word) {
+        follow::start(address, source, word).unwrap_or_else(|e| stop(&e.to_string()));
     }
     loop {
         std::thread::park();
