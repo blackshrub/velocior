@@ -1,0 +1,74 @@
+#!/bin/bash
+# Do the programs that come with Apache Kafka work with velocior as they are? Kafka Connect and Kafka Streams, side by side on one server.
+#
+#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [streams]
+#
+# connect  A worker in distributed mode makes its three topics. A source reads 1,000 lines of a file into a topic, a sink writes them into another file. The worker
+#          is killed (kill -9) while lines are on their way and started again. Every line has to arrive, and those from before the last commit only once.
+# streams  The word count example counts, is stopped, loses its state on the disk and is started again with more words. The counts have to go on where they were,
+#          which they can only do from the topic that keeps them.
+#
+# KAFKA is an unpacked release of Apache Kafka 4 (needs Java and curl). Nothing is set for the sake of velocior: the shorter times only keep the test short.
+# Everything runs in a network of its own. One line for each program, the logs in $WORK/logs. Ends with 1 if one did not pass.
+set -u
+here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092
+export KAFKA=$(realpath "${KAFKA:?the folder of Apache Kafka}") VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-tools}
+[ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net "$0" "$@"
+[ $# = 0 ] && set -- connect streams
+ip link set lo up; rm -rf "$WORK"; mkdir -p "$WORK/logs"
+export LOG_DIR=$WORK/logs/java
+version=$(basename "$KAFKA"/libs/kafka-clients-*.jar .jar); version=${version##*-}
+
+# Asks again until it is so, or gives up: until_ SECONDS WHAT COMMAND...
+until_() { local last=$((SECONDS + $1)) what=$2; shift 2; until "$@"; do [ $SECONDS -lt $last ] || { echo "$what"; return 1; }; sleep 0.2; done; }
+kill_() { kill "$1" "$2"; wait "$2" 2> /dev/null; }
+tool() { local name=$1; shift; "$KAFKA/bin/$name.sh" --bootstrap-server $S "$@"; }
+
+connect() {
+  local d=$WORK/connect end=127.0.0.1:8083/connectors; mkdir -p "$d"
+  { sed 's/^offset.flush.interval.ms=.*/offset.flush.interval.ms=1000/' "$KAFKA/config/connect-distributed.properties"
+    printf '%s\n' listeners=http://127.0.0.1:8083 "plugin.path=$(echo "$KAFKA"/libs/connect-file-*.jar)" {,consumer.}session.timeout.ms=6000 {,consumer.}heartbeat.interval.ms=2000; } > "$d/worker"
+  start() { "$KAFKA/bin/connect-distributed.sh" "$d/worker" >> "$WORK/logs/connect" 2>&1 & worker=$!; until_ 40 "the worker does not answer" curl -sf -o /dev/null $end; }
+  add() { curl -sf -o /dev/null -X PUT -H 'Content-Type: application/json' "$end/$1/config" -d "{\"connector.class\":\"$2\",\"file\":\"$d/$3\",\"$4\":\"lines\"}"; }
+  arrived() { [ "$(sort -u "$d/out" 2> /dev/null | wc -l)" = "$1" ]; }
+  committed() { [[ $(curl -s $end/source/offsets) == *"\"position\":$(stat -c %s "$d/in")"[,}]* && $(curl -s $end/sink/offsets) == *'"kafka_offset":300'[,}]* ]]; }
+  trap 'kill -9 $worker 2> /dev/null' EXIT  # not local: this runs after the function has ended
+  seq -f 'line %g' 300 > "$d/in"
+  start && add source FileStreamSource in topic && add sink FileStreamSink out topics || { echo "the worker takes no connector"; return 1; }
+  until_ 40 "the first 300 lines did not arrive" arrived 300 && until_ 20 "the first 300 lines were not committed" committed || return 1
+  for i in $(seq 301 1000); do echo "line $i"; sleep 0.005; done >> "$d/in" & local writer=$!
+  sleep 2; kill_ -9 $worker; local before=$(sort -u "$d/out" | wc -l); wait $writer
+  start && until_ 60 "$(sort -u "$d/out" | wc -l) of 1000 lines arrived after the kill" arrived 1000 || return 1
+  sleep 2; [ "$(sort -u "$d/out")" = "$(sort "$d/in")" ] || { echo "other lines arrived than were written"; return 1; }
+  [ -z "$(sort "$d/out" | uniq -d | awk '$2 <= 300')" ] || { echo "committed lines came again after the kill"; return 1; }
+  echo "passed: 1000 of 1000 lines, killed after $before, $(sort "$d/out" | uniq -d | wc -l) came twice"
+}
+
+streams() {
+  local d=$WORK/streams; mkdir -p "$d"
+  printf '%s\n' "state.dir=$d/state" session.timeout.ms=6000 heartbeat.interval.ms=2000 > "$d/settings"
+  start() { "$KAFKA/bin/kafka-run-class.sh" org.apache.kafka.streams.examples.wordcount.WordCountDemo "$d/settings" >> "$WORK/logs/streams" 2>&1 & demo=$!; }
+  words() { seq "$1" "$2" | awk '{print "all w" $1 % 7, "n" $1 % 11}' | tee -a "$d/in" | tool kafka-console-producer --topic streams-plaintext-input > /dev/null 2>&1; }
+  right() { [ "$(awk '{n[$1] = $2} END {for (w in n) print w, n[w]}' "$d/out" | sort)" = "$(tr ' ' '\n' < "$d/in" | sort | uniq -c | awk '{print $2, $1}' | sort)" ]; }
+  trap 'kill -9 $demo $reader 2> /dev/null' EXIT
+  tool kafka-topics --create --topic streams-plaintext-input --partitions 2 > /dev/null && tool kafka-topics --create --topic streams-wordcount-output --partitions 2 --config cleanup.policy=compact > /dev/null || { echo "the topics could not be made"; return 1; }
+  "$KAFKA/bin/kafka-console-consumer.sh" --bootstrap-server $S --topic streams-wordcount-output --from-beginning --formatter-property print.key=true \
+    --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer > "$d/out" 2> "$WORK/logs/streams.reader" & reader=$!
+  start; words 1 2000; until_ 60 "wrong counts at the first start" right || return 1
+  kill_ -15 $demo; rm -rf "$d/state"
+  start; words 2001 3000; until_ 60 "wrong counts after the second start" right || return 1
+  sleep 2; right || { echo "the counts went on after the last word"; return 1; }
+  echo "passed: $(tr ' ' '\n' < "$d/in" | wc -l) words counted, the last 3000 after a start without its own state"
+}
+
+data=$(mktemp -d -p /dev/shm velocior-tools.XXXXXX)
+"$VELOCIOR" --listen $S --data "$data" > "$WORK/logs/velocior" 2>&1 & server=$!
+trap 'kill $server; wait $server 2> /dev/null; rm -rf "$data"' EXIT
+until (: < /dev/tcp/127.0.0.1/9092) 2> /dev/null; do kill -0 $server || exit 1; sleep 0.05; done
+for program in "$@"; do ("$program" > "$WORK/logs/$program.result" 2>&1) & running[$!]=$program; done
+failed=0
+for process in "${!running[@]}"; do
+  program=${running[$process]}; wait "$process" || failed=1
+  printf '%-8s %-6s %s\n' "$program" "$version" "$(tail -1 "$WORK/logs/$program.result" | sed '/^passed/!s/^/failed: /')"
+done
+exit $failed
