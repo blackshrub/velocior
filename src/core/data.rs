@@ -153,7 +153,7 @@ impl Core {
         self.make_room(b.len as usize);
         let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
-        part.took(&b);
+        part.took(&b, now);
         self.producers.took(slot, &b, now, &mut self.random);
         self.push(BATCH, slot, b.base, b.crc, a.bytes);
         Ok(Stored { base: b.base, time, start })

@@ -135,6 +135,8 @@ pub struct Span {
     pub base: i64,
     pub end: i64,
     pub max_time: i64,
+    /// When its age begins to count. A search by time must not see it: a batch without a time has none to find.
+    pub since: i64,
     pub bytes: Bytes,
 }
 
@@ -166,11 +168,11 @@ impl Part {
         from.next().map_or(0, |s| s.base)
     }
 
-    /// Counts a batch in. Its first offset has to be set.
-    pub fn took(&mut self, b: &Batch) {
+    /// Counts a batch in that was stored at this time. Its first offset has to be set.
+    pub fn took(&mut self, b: &Batch, stored: i64) {
         self.end = b.end();
         self.bytes += b.len as i64;
-        self.max_time = self.max_time.max(b.max_time);
+        self.max_time = self.max_time.max(b.since(stored));
     }
 }
 

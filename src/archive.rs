@@ -77,7 +77,7 @@ pub struct Row {
     pub slot: u64,
     pub start: i64,
     pub end: i64,
-    /// Bytes ever stored and the latest time of any record so far: both never go down.
+    /// Bytes ever stored and the latest time of any record so far: both never go down. Records without a time count from when they were stored.
     pub bytes: i64,
     pub max_time: i64,
 }
@@ -577,8 +577,12 @@ impl Archive {
         }
         let Some((i, segments)) = self.first(slot, |r| r.end > start)? else { return Ok(None) };
         let mut latest = None;
-        for &id in &segments[i..] {
+        // From the newest on: nothing up to the end of a segment is later than its table says.
+        for &id in segments[i..].iter().rev() {
             let index = self.index(id)?;
+            if index.row(slot).is_some_and(|r| latest >= Some(r.max_time)) {
+                break;
+            }
             for piece in index.pieces(slot, start) {
                 let time = if piece.0.first >= start {
                     Some(piece.0.max_time)

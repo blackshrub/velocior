@@ -3,8 +3,8 @@ use crate::world::World;
 use velocior::protocol::{
     batch,
     messages::{
-        create_partitions_request::*, create_topics_request::*, fetch_request::*, join_group_request::*,
-        produce_request::*, sync_group_request::*, *,
+        create_partitions_request::*, create_topics_request::*, delete_records_request::*, fetch_request::*,
+        join_group_request::*, list_offsets_request::*, produce_request::*, sync_group_request::*, *,
     },
     request::hear,
     wire::Records,
@@ -52,6 +52,127 @@ fn a_new_partition_is_not_taken_for_a_deleted_one() {
         assert_eq!(batch::split(records).next().unwrap().0.base, 0);
     }
     assert!(worlds.next().is_some(), "too few of them keep everything on the disk");
+}
+
+const HOUR: i64 = 60 * 60 * 1000;
+const NONE: i64 = -1;
+
+/// A topic with two partitions whose records come with times of their own, or without one. The second only fills segments.
+struct Times(World);
+
+impl Times {
+    fn new(seed: u64) -> Times {
+        let mut w = World::new(seed);
+        w.start(true);
+        let topic = CreatableTopic { name: "old", num_partitions: 2, replication_factor: 1, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        Times(w)
+    }
+
+    /// Stores one batch with a record for each of these times.
+    fn store(&mut self, index: i32, times: &[i64]) {
+        let records: Vec<_> = times.iter().map(|t| (*t, &b""[..], &[1; 5000][..])).collect();
+        let all = batch::build(&records, -1, -1, -1);
+        let partition_data = vec![PartitionProduceData { index, records: Records::Here(&all) }];
+        let topic_data = vec![TopicProduceData { name: "old", partition_data, ..Default::default() }];
+        let bytes = self.0.ask(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 7);
+        let r: ProduceResponse<'_> = hear(&bytes, 7).unwrap().1;
+        assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+    }
+
+    /// Everything that is stored so far goes to segments.
+    fn settle(&mut self) {
+        let before = self.0.segments();
+        while self.0.segments() < before + 2 {
+            self.store(1, &[self.0.now.wall]);
+        }
+    }
+
+    fn restart(&mut self) {
+        self.0.end();
+        self.0.start(true);
+    }
+
+    fn days(&mut self, count: i64) {
+        for _ in 0..2 * count {
+            self.0.pass(12 * HOUR);
+            while self.0.turn() {}
+        }
+    }
+
+    /// The offset and the time that a search in the first partition finds.
+    fn find(&mut self, timestamp: i64) -> (i64, i64) {
+        let partitions = vec![ListOffsetsPartition { timestamp, ..Default::default() }];
+        let topics = vec![ListOffsetsTopic { name: "old", partitions }];
+        let bytes = self.0.ask(&ListOffsetsRequest { replica_id: -1, topics, ..Default::default() }, 7);
+        let r: ListOffsetsResponse<'_> = hear(&bytes, 7).unwrap().1;
+        let p = &r.topics[0].partitions[0];
+        assert_eq!(p.error_code, 0);
+        (p.offset, p.timestamp)
+    }
+
+    /// The first offset that is left, and the next one to give out.
+    fn ends(&mut self) -> (i64, i64) {
+        (self.find(-2).0, self.find(-1).0)
+    }
+}
+
+/// Records without a time are kept for as long as all others, counted from when they were stored.
+#[test]
+fn a_record_without_a_time_is_not_old() {
+    for old in [0, 1] {
+        for (settled, before, after) in
+            [(false, false, false), (false, true, false), (true, false, false), (true, false, true), (true, true, true)]
+        {
+            let story = (old, settled, before, after);
+            let mut t = Times::new(7);
+            if old == 1 {
+                t.store(0, &[t.0.now.wall - 6 * 24 * HOUR]);
+            }
+            (0..5).for_each(|_| t.store(0, &[NONE]));
+            if before {
+                t.restart();
+            }
+            if settled {
+                t.settle();
+            }
+            if after {
+                t.restart();
+            }
+            t.days(6);
+            let (first, end) = t.ends();
+            assert!(first <= old && end == old + 5, "{story:?}: {first} to {end} are left after six days");
+            t.days(2);
+            assert_eq!(t.ends(), (end, end), "{story:?}, after eight days");
+        }
+    }
+}
+
+/// A search by time passes over them, wherever they are.
+#[test]
+fn a_record_without_a_time_is_not_found_by_time() {
+    for settled in [false, true] {
+        let mut t = Times::new(7);
+        let begin = t.0.now.wall;
+        for time in [begin, NONE, begin + 50, NONE, begin + 40, NONE] {
+            t.store(0, &[time]);
+            if settled {
+                t.settle();
+            }
+            t.0.pass(HOUR);
+        }
+        if settled {
+            t.restart();
+        }
+        assert_eq!(t.find(begin), (0, begin));
+        assert_eq!(t.find(begin + 1), (2, begin + 50));
+        assert_eq!(t.find(begin + 51), (-1, -1));
+        assert_eq!(t.find(-3), (2, begin + 50));
+        let partitions = vec![DeleteRecordsPartition { partition_index: 0, offset: 3 }];
+        let topics = vec![DeleteRecordsTopic { name: "old", partitions }];
+        t.0.ask(&DeleteRecordsRequest { topics, timeout_ms: 1000 }, 1);
+        assert_eq!(t.find(-3), (4, begin + 40));
+    }
 }
 
 /// Somebody in a group: the id it got, and the name it gave itself.
