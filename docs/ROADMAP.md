@@ -98,8 +98,10 @@ quantum computers. The encryption of connections and the post-quantum key exchan
 
 | Feature | Method | Status |
 | --- | --- | --- |
+| Version and controller for the tools of Kafka | `kafka-features.sh` and `kafka-metadata-quorum.sh` receive the same kind of answer as from Kafka 4.4. Verified by `tests/connections.rs` | Available |
 | Metrics, health, connected clients and alerts | Reported by the server for Prometheus, with a file of alert rules | Planned |
 | Audit log | Every change is an entry in the log, with its position and its author | Planned |
+| Identity of each cluster | Created at the first start and stored with the data. At present every server reports the same identity, `local` | Planned |
 | Documented storage format | Published with test files. A second, independent reader has to agree with the server in every test run | Planned |
 | Updates in both directions | A new version writes the previous format until the administrator changes this setting, so a return remains possible. If a file contains an unknown part, the server stops with a clear message | Planned |
 | Reproducible builds | The same source produces identical files. Each release has a list of its components and two signatures, one of them with ML-DSA | Planned |

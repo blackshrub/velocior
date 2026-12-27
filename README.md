@@ -131,6 +131,7 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | Kafka Connect 4.4 | All 1,000 lines arrived although the worker was stopped with `kill -9`. About 100 lines arrived twice, because Connect delivers at least once: `tests/tools/run.sh connect` | Available |
 | Kafka Streams 4.4 | Counts were correct after the local state had been deleted. Exactly-once processing needs transactions: `tests/tools/run.sh streams` | Available |
 | Confluent Schema Registry 8.4, Karapace 6.2 | Schemas were present after a restart with `kill -9`, and an incompatible version was refused | Available |
+| Command-line tools of Kafka 4.4 | Manage topics, configurations and consumer groups. `kafka-features.sh` and `kafka-metadata-quorum.sh` show the version 4.4 and the state of the controller | Available |
 | kafka_exporter 1.12, kcat 1.7, Kafbat UI 1.5 | Show brokers, topics, consumer groups and records. kafka_exporter reports the lag of each group | Available |
 | Compacted topics | Accepted, and every version of a key is kept. Applications work, and the topic only grows. Removing old versions is planned | Planned |
 | Transactions, exactly-once processing | Not supported. Applications that use them cannot move yet | Planned |
