@@ -74,7 +74,7 @@ fn main() {
     let address = server::start(options).unwrap_or_else(|e| stop(&e.to_string()));
     println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis());
     if let (Some(source), Some(word)) = (source, word) {
-        follow::start(address, source, word).unwrap_or_else(|e| stop(&e.to_string()));
+        follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| stop(&e.to_string()));
     }
     loop {
         std::thread::park();

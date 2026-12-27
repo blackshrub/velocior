@@ -10,7 +10,15 @@ use crate::protocol::{
     messages::*,
     wire::Records,
 };
-use std::{borrow::Cow, collections::HashMap, io, sync::atomic::Ordering::Relaxed};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    io,
+    sync::{
+        atomic::Ordering::Relaxed,
+        mpsc::{Receiver, Sender},
+    },
+};
 
 /// The most that one fetch brings, unless a single batch is larger.
 const MOST: i32 = 8 << 20;
@@ -28,6 +36,10 @@ pub struct Part {
     asked: i64,
     /// Where the source begins.
     start: i64,
+    /// Nobody has looked yet where it goes on, or that has changed.
+    new: bool,
+    /// The source has just said that what comes next is not there any more.
+    deleted: bool,
     /// Nothing is here yet.
     first: bool,
     over: bool,
@@ -36,7 +48,8 @@ pub struct Part {
 
 impl Part {
     pub fn new(topic: String, index: i32) -> Part {
-        Part { topic, index, next: 0, from: 0, asked: -1, start: 0, first: false, over: false, behind: true }
+        let (new, deleted, first, over, behind) = (true, false, false, false, true);
+        Part { topic, index, next: 0, from: 0, asked: -1, start: 0, new, deleted, first, over, behind }
     }
 
     fn go_on(&mut self, end: i64) {
@@ -50,33 +63,33 @@ struct Copy<'a> {
     all: &'a Following,
     here: Link,
     there: Link,
+    /// Partitions that are to be copied as well, and where to say that one cannot be read here.
+    inbox: Receiver<Vec<Part>>,
+    news: &'a Sender<News>,
     parts: Vec<Part>,
     /// In which order the source is asked. Who got something goes to the end: only the first one is sure to get a batch of any size.
     order: Vec<usize>,
     find: HashMap<String, HashMap<i32, usize>>,
 }
 
-pub fn run(all: &Following, address: &str, parts: Vec<Part>) -> io::Result<()> {
-    let mut find: HashMap<String, HashMap<i32, usize>> = HashMap::new();
-    for (i, p) in parts.iter().enumerate() {
-        find.entry(p.topic.clone()).or_default().insert(p.index, i);
-    }
+/// Copies the partitions that come in, until the round is over or none of them is left.
+pub fn run(all: &Following, address: &str, inbox: Receiver<Vec<Part>>, news: &Sender<News>) -> io::Result<()> {
     let (here, there) = (Link::new(&all.here)?, Link::new(address)?);
-    let mut c = Copy { all, here, there, order: (0..parts.len()).collect(), parts, find };
-    c.begin()?;
+    let mut c = Copy { all, here, there, inbox, news, order: vec![], parts: vec![], find: HashMap::new() };
     let mut buf = Vec::new();
+    c.begin()?;
     c.ask()?;
-    while !all.again.load(Relaxed) {
+    while !all.again.load(Relaxed) && !c.order.is_empty() {
         c.turn(&mut buf)?;
     }
     Ok(())
 }
 
 /// The offsets at a time (-1: the end, -2: the start) of the partitions, each as its error if it has one.
-fn offsets(link: &mut Link, parts: &[Part], time: i64) -> io::Result<Vec<Result<i64, i16>>> {
+fn offsets(link: &mut Link, parts: &[&Part], time: i64) -> io::Result<Vec<Result<i64, i16>>> {
     use list_offsets_request::*;
     let partition =
-        |p: &Part| ListOffsetsPartition { partition_index: p.index, current_leader_epoch: -1, timestamp: time };
+        |p: &&Part| ListOffsetsPartition { partition_index: p.index, current_leader_epoch: -1, timestamp: time };
     let topics = parts.chunk_by(|a, b| a.topic == b.topic);
     let topics =
         topics.map(|t| ListOffsetsTopic { name: &t[0].topic, partitions: t.iter().map(partition).collect() }).collect();
@@ -87,7 +100,7 @@ fn offsets(link: &mut Link, parts: &[Part], time: i64) -> io::Result<Vec<Result<
     for t in &r.topics {
         found.extend(t.partitions.iter().map(|p| ((t.name, p.partition_index), p)));
     }
-    let of = |p: &Part| match found.get(&(p.topic.as_str(), p.index)) {
+    let of = |p: &&Part| match found.get(&(p.topic.as_str(), p.index)) {
         Some(o) if o.error_code == 0 && o.offset >= 0 => Ok(o.offset),
         o => Err(o.map_or(-1, |o| o.error_code)),
     };
@@ -143,23 +156,42 @@ fn question<'a>(parts: impl Iterator<Item = (&'a Part, i64, i32)>, most: i32, is
 }
 
 impl Copy<'_> {
-    /// Goes on from what is here, if that is a copy of what the source has.
+    /// Takes in what has come, and looks where new partitions go on: from what is here, if that is a copy of what the source has.
     fn begin(&mut self) -> io::Result<()> {
-        let [start, end] = [-2, -1].map(|time| offsets(&mut self.there, &self.parts, time));
-        let [mine, from] = [-1, -2].map(|time| offsets(&mut self.here, &self.parts, time));
+        for p in self.inbox.try_iter().flatten() {
+            self.find.entry(p.topic.clone()).or_default().insert(p.index, self.parts.len());
+            self.order.push(self.parts.len());
+            self.parts.push(p);
+        }
+        let mut new: Vec<usize> =
+            (0..self.parts.len()).filter(|i| self.parts[*i].new && !self.parts[*i].over).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        new.sort_by_key(|i| (&self.parts[*i].topic, self.parts[*i].index));
+        let parts: Vec<&Part> = new.iter().map(|i| &self.parts[*i]).collect();
+        let [start, end] = [-2, -1].map(|time| offsets(&mut self.there, &parts, time));
+        let [mine, from] = [-1, -2].map(|time| offsets(&mut self.here, &parts, time));
         let all = start?.into_iter().zip(end?).zip(mine?.into_iter().zip(from?));
-        for (i, one) in all.enumerate() {
-            let ((Ok(start), Ok(end)), (Ok(mine), Ok(from))) = one else {
-                return Err(wrong(format!("{} {} has no leader now", self.parts[i].topic, self.parts[i].index)));
+        for (i, one) in new.into_iter().zip(all) {
+            let (start, end, mine, from) = match one {
+                ((Ok(start), Ok(end)), (Ok(mine), Ok(from))) => (start, end, mine, from),
+                (_, (Err(3), _)) => {
+                    self.end(i, "the topic was deleted here");
+                    continue;
+                }
+                ((Err(e), _) | (_, Err(e)), _) | (_, (Err(e), _) | (_, Err(e))) => {
+                    self.lose(i, &format!("cannot be read (error {e})"));
+                    continue;
+                }
             };
+            self.parts[i].new = false;
             self.parts[i].start = start;
             self.parts[i].go_on(mine);
-            if self.all.is_left_out(&self.parts[i]) {
-                self.end(i, None);
-            } else if mine > end {
-                self.end(i, Some("there is more in it here than in the source"));
+            if mine > end {
+                self.end(i, "there is more in it here than in the source");
             } else if mine > 0 && !self.is_copy(i, from, mine)? {
-                self.end(i, Some("what is in it here did not come from this source"));
+                self.end(i, "what is in it here did not come from this source");
             } else if from < start && mine > start {
                 self.trim(i)?;
             }
@@ -213,15 +245,18 @@ impl Copy<'_> {
     }
 
     /// This partition is not copied any further.
-    fn end(&mut self, i: usize, why: Option<&str>) {
+    fn end(&mut self, i: usize, why: &str) {
         let p = &mut self.parts[i];
-        if let Some(why) = why {
-            self.all.leave_out(p, why);
-        }
+        self.all.leave_out(p, why);
         p.over = true;
-        if std::mem::take(&mut p.behind) {
-            self.all.caught_up();
-        }
+        self.all.caught_up(p);
+    }
+
+    /// Perhaps somebody else leads it now. The others go on.
+    fn lose(&mut self, i: usize, why: &str) {
+        let p = &mut self.parts[i];
+        p.over = true;
+        self.news.send(News::Lost(p.topic.clone(), p.index, wrong(format!("{} {} {why}", p.topic, p.index)))).ok();
     }
 
     fn ask(&mut self) -> io::Result<()> {
@@ -244,19 +279,26 @@ impl Copy<'_> {
         for (topic, a) in answers {
             let Some(&i) = self.find.get(topic).and_then(|t| t.get(&a.partition_index)) else { continue };
             let p = &mut self.parts[i];
-            if p.over || p.asked != p.from {
+            if p.over || p.new || p.asked != p.from {
                 continue;
             }
             match a.error_code {
                 0 => {}
-                // It has deleted what comes next here. Everybody looks again where it begins.
-                1 => return Err(wrong(format!("{topic} {} begins later now", p.index))),
-                29 => {
-                    self.end(i, Some("reading it is not allowed"));
+                // It has deleted what comes next here. Where does it begin now?
+                1 if !p.deleted => {
+                    (p.new, p.deleted) = (true, true);
                     continue;
                 }
-                e => return Err(wrong(format!("{topic} {} cannot be read (error {e})", p.index))),
+                29 => {
+                    self.end(i, "reading it is not allowed");
+                    continue;
+                }
+                e => {
+                    self.lose(i, &format!("cannot be read (error {e})"));
+                    continue;
+                }
             }
+            p.deleted = false;
             let Records::Here(bytes) = a.records else { continue };
             let aborted: Vec<_> =
                 a.aborted_transactions.iter().flatten().map(|t| (t.producer_id, t.first_offset)).collect();
@@ -268,17 +310,18 @@ impl Copy<'_> {
                     self.order.retain(|o| *o != i);
                     self.order.push(i);
                 }
-                Err(why) => self.end(i, Some(why)),
+                Err(why) => self.end(i, why),
             }
             if self.parts[i].behind && (quiet || self.parts[i].from >= a.last_stable_offset) {
                 there.push(i);
             }
         }
+        self.begin()?;
         self.ask()?;
         self.store(ready)?;
         for i in there {
             if std::mem::take(&mut self.parts[i].behind) {
-                self.all.caught_up();
+                self.all.caught_up(&self.parts[i]);
             }
         }
         Ok(())
@@ -293,11 +336,15 @@ impl Copy<'_> {
             }
         }
         self.send(&begin)?;
-        for (i, _) in begin {
+        for (i, _) in begin.into_iter().filter(|b| !self.parts[b.0].over).collect::<Vec<_>>() {
             self.parts[i].first = false;
             self.trim(i)?;
         }
-        while !rest.is_empty() {
+        loop {
+            rest.retain(|(i, _)| !self.parts[*i].over);
+            if rest.is_empty() {
+                return Ok(());
+            }
             let (mut size, mut fit) = (0, 0);
             while fit < rest.len().min(BATCHES) && size < MOST as usize {
                 size += rest[fit].1.len();
@@ -306,7 +353,6 @@ impl Copy<'_> {
             let after = rest.split_off(fit);
             self.send(&std::mem::replace(&mut rest, after))?;
         }
-        Ok(())
     }
 
     fn send(&mut self, batches: &[(usize, &[u8])]) -> io::Result<()> {
@@ -331,19 +377,18 @@ impl Copy<'_> {
         if results.len() != batches.len() {
             return Err(wrong("the server here has not answered for every batch"));
         }
-        let mut again = false;
         for ((i, b), result) in batches.iter().zip(results) {
             match result {
                 0 => _ = self.all.records.fetch_add(Batch::read(b).map_or(0, |b| b.records as u64), Relaxed),
                 _ if self.parts[*i].over => {}
-                1 => again = true,
-                2 | 87 => self.end(*i, Some("the source sends a batch that is damaged")),
-                10 => self.end(*i, Some("a batch in it is larger than this server takes")),
-                3 => self.end(*i, Some("the topic was deleted here")),
+                // Somebody else was faster, or a part is missing: it is asked again where the copy ends.
+                1 => self.lose(*i, "does not end here where the copy should"),
+                2 | 87 => self.end(*i, "the source sends a batch that is damaged"),
+                10 => self.end(*i, "a batch in it is larger than this server takes"),
+                3 => self.end(*i, "the topic was deleted here"),
                 e => return Err(wrong(format!("the server here cannot store it (error {e})"))),
             }
         }
-        // Somebody else was faster, or a part is missing. Everybody asks again where the copy ends.
-        if again { Err(wrong("the copy does not end where it should")) } else { Ok(()) }
+        Ok(())
     }
 }

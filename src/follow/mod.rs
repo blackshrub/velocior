@@ -3,10 +3,12 @@
 mod copy;
 mod cut;
 mod link;
+mod settings;
 
 use crate::protocol::{messages::*, wire::Message};
 use copy::Part;
 use link::{Link, wrong};
+use settings::Set;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
@@ -14,6 +16,7 @@ use std::{
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
+        mpsc::{self, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -26,181 +29,308 @@ const OFFSETS: i16 = 5;
 const FETCH: i16 = 11;
 const PRODUCE: i16 = 7;
 const CREATE: i16 = 5;
+const GROW: i16 = 1;
+const DESCRIBE: i16 = 1;
+const ALTER: i16 = 0;
+/// How often it looks for new topics, new partitions and other settings.
+pub const LOOK: Duration = Duration::from_secs(10);
 const PAUSE: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
 
 struct Following {
+    source: String,
     here: String,
     word: String,
-    /// Something is not as it was: every thread ends, and the next round goes on from what is here.
+    look: Duration,
+    /// The round is over: every thread ends, and the next round goes on from what is here.
     again: AtomicBool,
     /// Partitions that were compared with the source, and those that are left out.
     compared: Mutex<HashSet<(String, i32)>>,
     left_out: Mutex<HashSet<(String, i32)>>,
+    topics: AtomicUsize,
     records: AtomicU64,
-    /// Partitions that have not caught up yet in this round, and what to say when none is left.
-    behind: AtomicUsize,
-    ready: Mutex<Option<String>>,
+    /// Partitions that have not caught up yet, and whether it was said that there are none any more.
+    behind: Mutex<HashSet<(String, i32)>>,
+    ready: AtomicBool,
+    /// When it last said what is wrong.
+    told: Mutex<Option<Instant>>,
 }
 
-/// `word` is the one in the settings of the server at `here`.
-pub fn start(here: SocketAddr, source: String, word: String) -> io::Result<()> {
+/// What a thread that copies says to the one that gives out the partitions.
+enum News {
+    /// The partition cannot be read where it was.
+    Lost(String, i32, io::Error),
+    /// The thread for this address has ended, and all its partitions are free.
+    Ended(String, io::Result<()>),
+}
+
+/// What the looks have found.
+#[derive(Default)]
+struct Known {
+    /// What was said once and is not said again.
+    said: HashSet<String>,
+    /// Topics that were brought here with their settings, and when all settings were compared.
+    topics: HashSet<String>,
+    compared: Option<Instant>,
+}
+
+/// `word` is the one in the settings of the server at `here`, `look` how often it asks for new topics and settings.
+pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> io::Result<()> {
     let ip = match here.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
         IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
         ip => ip,
     };
+    println!("Following {source}: all its topics are copied. Writing to them here has to wait until --follow is gone");
     let f = Following {
+        source,
         here: SocketAddr::new(ip, here.port()).to_string(),
         word,
+        look,
         again: AtomicBool::new(false),
         compared: Default::default(),
         left_out: Default::default(),
+        topics: AtomicUsize::new(0),
         records: AtomicU64::new(0),
-        behind: AtomicUsize::new(0),
-        ready: Default::default(),
+        behind: Default::default(),
+        ready: AtomicBool::new(false),
+        told: Default::default(),
     };
-    println!("Following {source}: all its topics are copied. Writing to them here has to wait until --follow is gone");
-    thread::Builder::new().name("follow".into()).spawn(move || f.go_on(&source)).map(|_| ())
+    thread::Builder::new().name("follow".into()).spawn(move || f.go_on()).map(|_| ())
 }
 
 impl Following {
-    fn go_on(&self, source: &str) {
-        let (mut pause, mut told, mut said) = (PAUSE.0, None, HashSet::new());
+    fn go_on(&self) {
+        let (mut pause, mut known) = (PAUSE.0, Known::default());
         loop {
             let before = self.records.load(Relaxed);
-            let result = self.round(source, &mut said);
+            let result = self.round(&mut known);
             if self.records.load(Relaxed) != before {
                 pause = PAUSE.0;
             }
-            if let Err(e) = result
-                && told.is_none_or(|t: Instant| t.elapsed() > 6 * PAUSE.1)
-            {
-                println!("Following {source}: {e}. It tries again until it works");
-                told = Some(Instant::now());
+            if let Err(e) = result {
+                self.tell(&e);
             }
             thread::sleep(pause);
             pause = (pause * 2).min(PAUSE.1);
         }
     }
 
-    /// Looks which topics there are and who leads them, and copies until something is not as it was.
-    fn round(&self, source: &str, said: &mut HashSet<String>) -> io::Result<()> {
-        let (mut there, mut here, mut buf) = (Link::new(source)?, Link::new(&self.here)?, Vec::new());
+    /// Says what is wrong, at most once a minute.
+    fn tell(&self, e: &io::Error) {
+        let mut told = self.told.lock().unwrap();
+        if told.is_none_or(|t| t.elapsed() > 6 * PAUSE.1) {
+            println!("Following {}: {e}. It tries again until it works", self.source);
+            *told = Some(Instant::now());
+        }
+    }
+
+    /// Copies as long as the source answers: gives every partition to the thread of the server that leads it, and looks again and again
+    /// whether something is new.
+    fn round(&self, known: &mut Known) -> io::Result<()> {
+        let (mut there, mut here, mut buf) = (Link::new(&self.source)?, Link::new(&self.here)?, Vec::new());
         there.say(&ApiVersionsRequest::default(), 0)?;
         let r: ApiVersionsResponse<'_> = there.hear(&mut buf, 0)?;
         let speaks =
             |key, v| r.api_keys.iter().any(|k| k.api_key == key && (k.min_version..=k.max_version).contains(&v));
-        if ![(MetadataRequest::KEY, METADATA), (ListOffsetsRequest::KEY, OFFSETS), (FetchRequest::KEY, FETCH)]
-            .iter()
-            .all(|k| speaks(k.0, k.1))
-        {
+        let needs = [
+            (MetadataRequest::KEY, METADATA),
+            (ListOffsetsRequest::KEY, OFFSETS),
+            (FetchRequest::KEY, FETCH),
+            (DescribeConfigsRequest::KEY, DESCRIBE),
+        ];
+        if !needs.iter().all(|k| speaks(k.0, k.1)) {
             return Err(wrong("it is older than Kafka 2.3, and only later ones can be followed"));
         }
-        let all = MetadataRequest { topics: None, ..Default::default() };
-        there.say(&all, METADATA)?;
-        let r: MetadataResponse<'_> = there.hear(&mut buf, METADATA)?;
-        let mut buf = Vec::new();
-        here.say(&all, METADATA)?;
-        let mine: MetadataResponse<'_> = here.hear(&mut buf, METADATA)?;
-        let mine: HashMap<_, _> = mine.topics.iter().filter_map(|t| Some((t.name?, t.partitions.len()))).collect();
-
-        let mut leave_out = |name: &str, why: String| {
-            if said.insert(name.to_string()) {
-                println!("Following {source}: topic {name} is left out: {why}");
+        /// However the round ends, its threads end too.
+        struct End<'a>(&'a AtomicBool);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
             }
-        };
-        let mut leaders: BTreeMap<String, Vec<Part>> = BTreeMap::new();
-        let (mut topics, mut missing) = (0, false);
-        for t in &r.topics {
-            let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
-            let count = t.partitions.len();
-            if t.error_code != 0 || count == 0 {
-                missing = true;
-                continue;
-            }
-            match mine.get(name) {
-                Some(n) if *n == count => {}
-                Some(n) => {
-                    leave_out(name, format!("it has {n} partitions here and {count} there"));
-                    continue;
-                }
-                None => {
-                    if let Err(e) = create(&mut here, name, count as i32)? {
-                        leave_out(name, format!("it cannot be created here (error {e})"));
-                        continue;
-                    }
-                }
-            }
-            topics += 1;
-            for p in &t.partitions {
-                match r.brokers.iter().find(|b| b.node_id == p.leader_id && (0..=65535).contains(&b.port)) {
-                    Some(b) => {
-                        let host = if b.host.contains(':') { format!("[{}]", b.host) } else { b.host.to_string() };
-                        leaders
-                            .entry(format!("{host}:{}", b.port))
-                            .or_default()
-                            .push(Part::new(name.into(), p.partition_index));
-                    }
-                    None => missing = true,
-                }
-            }
-        }
-        let count = leaders.values().map(Vec::len).sum::<usize>();
-        if count == 0 {
-            return Ok(());
         }
         self.again.store(false, Relaxed);
-        self.behind.store(count, Relaxed);
-        if let Some(line) = &mut *self.ready.lock().unwrap() {
-            line.clear();
-        } else {
-            *self.ready.lock().unwrap() = Some(format!("Following {source}: caught up with {topics} topics"));
-        }
-        let begun = Instant::now();
+        known.compared = None;
+        let mut taken: HashMap<(String, i32), String> = HashMap::new();
+        let mut threads: HashMap<String, Sender<Vec<Part>>> = HashMap::new();
+        let (news, heard) = mpsc::channel();
+        let mut pause = PAUSE.0;
         thread::scope(|s| {
-            let threads: Vec<_> = leaders
-                .into_iter()
-                .map(|(address, parts)| {
-                    s.spawn(move || {
-                        // It counts as an end also when the thread panics.
-                        struct End<'a>(&'a AtomicBool);
-                        impl Drop for End<'_> {
-                            fn drop(&mut self) {
-                                self.0.store(true, Relaxed);
-                            }
-                        }
-                        let _end = End(&self.again);
-                        copy::run(self, &address, parts)
-                    })
-                })
-                .collect();
-            while missing && !self.again.load(Relaxed) {
-                thread::sleep(PAUSE.0);
-                // A partition had no leader. Perhaps it has one now.
-                if begun.elapsed() > PAUSE.1 {
-                    self.again.store(true, Relaxed);
+            let _end = End(&self.again);
+            loop {
+                let (free, missing) = self.look(&mut there, &mut here, known, &taken)?;
+                for (address, parts) in free {
+                    taken.extend(parts.iter().map(|p| ((p.topic.clone(), p.index), address.clone())));
+                    let to = threads.entry(address.clone()).or_insert_with(|| {
+                        let ((to, inbox), news) = (mpsc::channel(), news.clone());
+                        s.spawn(move || {
+                            let run = std::panic::AssertUnwindSafe(|| copy::run(self, &address, inbox, &news));
+                            let result = std::panic::catch_unwind(run);
+                            let result = result.unwrap_or_else(|_| Err(wrong("a thread has failed")));
+                            news.send(News::Ended(address, result)).ok();
+                        });
+                        to
+                    });
+                    to.send(parts).ok();
                 }
+                let regular = Instant::now() + self.look;
+                let mut next = if missing { regular.min(Instant::now() + pause) } else { regular };
+                while let Ok(news) = heard.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                    let result = match news {
+                        News::Lost(topic, index, e) => {
+                            taken.remove(&(topic, index));
+                            Err(e)
+                        }
+                        News::Ended(address, result) => {
+                            threads.remove(&address);
+                            taken.retain(|_, a| *a != address);
+                            result
+                        }
+                    };
+                    result.unwrap_or_else(|e| self.tell(&e));
+                    next = next.min(Instant::now() + pause);
+                }
+                pause = if next == regular { PAUSE.0 } else { (pause * 2).min(PAUSE.1) };
             }
-            // All of them are heard first: one that nobody asks would end this thread too.
-            let ends = threads.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(wrong("a thread has failed"))));
-            ends.collect::<Vec<_>>().into_iter().collect()
         })
     }
 
-    fn caught_up(&self) {
-        if self.behind.fetch_sub(1, Relaxed) == 1
-            && let Some(line) = &mut *self.ready.lock().unwrap()
-            && !line.is_empty()
-        {
-            let out = self.left_out.lock().unwrap().len();
-            let left = if out > 0 { format!(", {out} partitions are left out") } else { String::new() };
-            println!("{line}, {} records copied{left}. New ones follow as they come", self.records.load(Relaxed));
-            line.clear();
+    /// Asks which topics the source has. New ones, new partitions and other settings are brought here. Returns the partitions that nobody
+    /// copies yet, by who leads them, and whether there are others that nobody can read now.
+    fn look(
+        &self,
+        there: &mut Link,
+        here: &mut Link,
+        known: &mut Known,
+        taken: &HashMap<(String, i32), String>,
+    ) -> io::Result<(BTreeMap<String, Vec<Part>>, bool)> {
+        let all = MetadataRequest { topics: None, ..Default::default() };
+        let (mut buf, mut other) = (Vec::new(), Vec::new());
+        there.say(&all, METADATA)?;
+        let r: MetadataResponse<'_> = there.hear(&mut buf, METADATA)?;
+        here.say(&all, METADATA)?;
+        let mine: MetadataResponse<'_> = here.hear(&mut other, METADATA)?;
+        let mine: HashMap<_, _> = mine.topics.iter().filter_map(|t| Some((t.name?, t.partitions.len()))).collect();
+
+        let mut missing = false;
+        let mut topics = Vec::new();
+        for t in &r.topics {
+            let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
+            if t.error_code == 0 && !t.partitions.is_empty() { topics.push((name, t)) } else { missing = true }
+        }
+        self.topics.store(topics.len(), Relaxed);
+        let every = known.compared.is_none_or(|t| t.elapsed() >= self.look);
+        let ask: Vec<&str> = topics.iter().map(|t| t.0).filter(|n| every || !known.topics.contains(*n)).collect();
+        let mut should = settings::read(there, &ask)?;
+        let ask: Vec<&str> = ask.into_iter().filter(|n| mine.contains_key(n)).collect();
+        let is = settings::read(here, &ask)?;
+        if every {
+            known.compared = Some(Instant::now());
+        }
+
+        let mut free: BTreeMap<String, Vec<Part>> = BTreeMap::new();
+        for (name, t) in topics {
+            let old = known.topics.contains(name);
+            let set = match should.remove(name) {
+                Some(Ok(set)) => Some(self.fit(&mut known.said, name, set)),
+                _ if old => None,
+                // It was deleted while it was asked for.
+                None | Some(Err(3)) => {
+                    missing = true;
+                    continue;
+                }
+                Some(Err(e)) => {
+                    self.once(&mut known.said, name, || {
+                        format!("topic {name} waits: its settings cannot be read (error {e})")
+                    });
+                    continue;
+                }
+            };
+            if let Err(why) =
+                self.bring(here, name, t.partitions.len(), mine.get(name).copied(), old, set, is.get(name))?
+            {
+                self.once(&mut known.said, name, || format!("topic {name} is left out: {why}"));
+                continue;
+            }
+            if !old {
+                known.topics.insert(name.into());
+            }
+            for p in &t.partitions {
+                let key = (name.to_string(), p.partition_index);
+                if taken.contains_key(&key) || self.left_out.lock().unwrap().contains(&key) {
+                    continue;
+                }
+                match r.brokers.iter().find(|b| b.node_id == p.leader_id && (0..=65535).contains(&b.port)) {
+                    Some(b) => {
+                        let host = if b.host.contains(':') { format!("[{}]", b.host) } else { b.host.to_string() };
+                        let part = Part::new(name.into(), p.partition_index);
+                        free.entry(format!("{host}:{}", b.port)).or_default().push(part);
+                    }
+                    None => missing = true,
+                }
+                self.behind.lock().unwrap().insert(key);
+            }
+        }
+        Ok((free, missing))
+    }
+
+    /// Makes a topic here what it is there, before anything is copied into it. Says why, if that is not possible.
+    #[allow(clippy::too_many_arguments)]
+    fn bring(
+        &self,
+        here: &mut Link,
+        name: &str,
+        count: usize,
+        mine: Option<usize>,
+        old: bool,
+        should: Option<Set>,
+        is: Option<&Result<Set, i16>>,
+    ) -> io::Result<Result<(), String>> {
+        let Some(mine) = mine else {
+            if old {
+                return Ok(Err("it was deleted here".into()));
+            }
+            let e = create(here, name, count as i32, &should.unwrap_or_default())?;
+            return Ok(if e == 0 { Ok(()) } else { Err(format!("it cannot be created here (error {e})")) });
+        };
+        if mine > count {
+            return Ok(Err(format!("it has {mine} partitions here and {count} there")));
+        }
+        if let (Some(should), Some(Ok(is))) = (&should, is) {
+            let e = settings::change(here, name, is, should)?;
+            if e != 0 {
+                return Ok(Err(format!("its settings cannot be changed here (error {e})")));
+            }
+        }
+        let e = if mine < count { grow(here, name, count as i32)? } else { 0 };
+        Ok(if e == 0 { Ok(()) } else { Err(format!("it cannot get {count} partitions here (error {e})")) })
+    }
+
+    /// What of these settings can be set here.
+    fn fit(&self, said: &mut HashSet<String>, topic: &str, set: Set) -> Set {
+        let (fit, wrong) = settings::fit(set);
+        for (name, why) in wrong {
+            self.once(said, &format!("setting {name}"), || format!("a setting of topic {topic} is left out: {why}"));
+        }
+        fit
+    }
+
+    fn once(&self, said: &mut HashSet<String>, about: &str, text: impl FnOnce() -> String) {
+        if said.insert(about.to_string()) {
+            println!("Following {}: {}", self.source, text());
         }
     }
 
-    fn is_left_out(&self, p: &Part) -> bool {
-        self.left_out.lock().unwrap().contains(&(p.topic.clone(), p.index))
+    fn caught_up(&self, p: &Part) {
+        let mut behind = self.behind.lock().unwrap();
+        if behind.remove(&(p.topic.clone(), p.index)) && behind.is_empty() && !self.ready.swap(true, Relaxed) {
+            let out = self.left_out.lock().unwrap().len();
+            let left = if out > 0 { format!(", {out} partitions are left out") } else { String::new() };
+            let (topics, records) = (self.topics.load(Relaxed), self.records.load(Relaxed));
+            println!(
+                "Following {}: caught up with {topics} topics, {records} records copied{left}. New ones follow as they come",
+                self.source
+            );
+        }
     }
 
     /// Whether it still has to be compared. That is asked once, and after that it counts as compared.
@@ -214,15 +344,21 @@ impl Following {
     }
 }
 
-fn create(here: &mut Link, name: &str, num_partitions: i32) -> io::Result<Result<(), i16>> {
+fn create(here: &mut Link, name: &str, num_partitions: i32, set: &Set) -> io::Result<i16> {
     use create_topics_request::*;
-    let topic = CreatableTopic { name, num_partitions, replication_factor: 1, ..Default::default() };
+    let configs = set.iter().map(|(name, value)| CreatableTopicConfig { name, value: Some(value) }).collect();
+    let topic = CreatableTopic { name, num_partitions, replication_factor: 1, configs, ..Default::default() };
     here.say(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 30_000, ..Default::default() }, CREATE)?;
     let mut buf = Vec::new();
     let r: CreateTopicsResponse<'_> = here.hear(&mut buf, CREATE)?;
-    Ok(match r.topics.first().map_or(-1, |t| t.error_code) {
-        // Somebody else has created it in the meantime: the next round looks how.
-        0 => Ok(()),
-        e => Err(e),
-    })
+    Ok(r.topics.first().map_or(-1, |t| t.error_code))
+}
+
+fn grow(here: &mut Link, name: &str, count: i32) -> io::Result<i16> {
+    use create_partitions_request::*;
+    let topics = vec![CreatePartitionsTopic { name, count, assignments: None }];
+    here.say(&CreatePartitionsRequest { topics, timeout_ms: 30_000, ..Default::default() }, GROW)?;
+    let mut buf = Vec::new();
+    let r: CreatePartitionsResponse<'_> = here.hear(&mut buf, GROW)?;
+    Ok(r.results.first().map_or(-1, |t| t.error_code))
 }

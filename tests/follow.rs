@@ -10,6 +10,7 @@ use std::{
 };
 use velocior::{
     core::Settings,
+    follow,
     protocol::{
         batch,
         messages::*,
@@ -89,7 +90,10 @@ struct Program(Child, SocketAddr, PathBuf);
 
 impl Program {
     fn start(data: &Path, source: Option<SocketAddr>) -> Program {
-        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        Program::start_at(TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(), data, source)
+    }
+
+    fn start_at(address: SocketAddr, data: &Path, source: Option<SocketAddr>) -> Program {
         let out = data.with_extension("out");
         let file = std::fs::File::options().create(true).append(true).open(&out).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_velocior"));
@@ -188,4 +192,139 @@ fn a_copy_has_every_record_where_the_source_has_it() {
     until("it says so", || std::fs::read_to_string(&p.2).unwrap().contains("caught up with 3 topics"));
     let said = std::fs::read_to_string(&p.2).unwrap();
     assert!(said.contains("Topic a.b partition 1 is not copied any further"), "{said}");
+}
+
+fn server(name: &str, settings: Settings) -> SocketAddr {
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&data);
+    let settings = Settings { durable: false, ..settings };
+    start(Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 2, memory: 64 << 20, settings }).unwrap()
+}
+
+fn new_topic(at: SocketAddr, name: &str, num_partitions: i32, set: &[(&str, &str)]) {
+    use create_topics_request::*;
+    let configs = set.iter().map(|(name, value)| CreatableTopicConfig { name, value: Some(value) }).collect();
+    let topic = CreatableTopic { name, num_partitions, replication_factor: 1, configs, ..Default::default() };
+    let ask = CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() };
+    let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
+    assert_eq!(call::<CreateTopicsResponse<'_>>(&mut c, &mut buf, &ask, 5).topics[0].error_code, 0);
+}
+
+/// What is set on a topic, without the defaults.
+fn set_on(at: SocketAddr, resource_name: &str) -> Option<BTreeMap<String, String>> {
+    use describe_configs_request::*;
+    let resources = vec![DescribeConfigsResource { resource_type: 2, resource_name, ..Default::default() }];
+    let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
+    let ask = DescribeConfigsRequest { resources, ..Default::default() };
+    let r: DescribeConfigsResponse<'_> = call(&mut c, &mut buf, &ask, 1);
+    let set = r.results[0].configs.iter().filter(|c| c.config_source == 1);
+    (r.results[0].error_code == 0).then(|| set.map(|c| (c.name.into(), c.value.unwrap().into())).collect())
+}
+
+fn alter(at: SocketAddr, resource_name: &str, name: &str, value: Option<&str>) {
+    use incremental_alter_configs_request::*;
+    let configs = vec![AlterableConfig { name, config_operation: value.is_none() as i8, value }];
+    let resources = vec![AlterConfigsResource { resource_type: 2, resource_name, configs }];
+    let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
+    let ask = IncrementalAlterConfigsRequest { resources, ..Default::default() };
+    assert_eq!(call::<IncrementalAlterConfigsResponse<'_>>(&mut c, &mut buf, &ask, 0).responses[0].error_code, 0);
+}
+
+fn grow(at: SocketAddr, name: &str, count: i32) {
+    use create_partitions_request::*;
+    let topics = vec![CreatePartitionsTopic { name, count, assignments: None }];
+    let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
+    let ask = CreatePartitionsRequest { topics, timeout_ms: 1000, ..Default::default() };
+    assert_eq!(call::<CreatePartitionsResponse<'_>>(&mut c, &mut buf, &ask, 1).results[0].error_code, 0);
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// Three records of 30 days ago.
+fn put_old(at: SocketAddr, name: &str, index: i32) {
+    let b = batch::build(&[(now() - 30 * 86_400_000, b"key".as_slice(), b"old".as_slice()); 3], -1, -1, -1);
+    put(&mut TcpStream::connect(at).unwrap(), None, name, index, &b);
+}
+
+fn same(a: SocketAddr, b: SocketAddr, name: &str, index: i32) {
+    let all = read(a, name, index).unwrap();
+    until(&format!("{name} {index} is here"), || read(b, name, index).is_some_and(|m| m.1 >= all.1));
+    assert!(read(b, name, index).unwrap() == all, "{name} {index} is not the same");
+}
+
+#[test]
+fn settings_come_before_the_records_and_what_is_new_comes_while_it_runs() {
+    let source = server("settings-source", Settings::default());
+    let copy = server("settings-copy", Settings { follower: Some("word".into()), check: 50, ..Default::default() });
+    new_topic(source, "forever", 1, &[("retention.ms", "-1"), ("label.team", "sales")]);
+    new_topic(source, "latest", 1, &[("cleanup.policy", "compact"), ("label.team", "stock")]);
+    new_topic(source, "known", 2, &[("retention.ms", "-1")]);
+    // This one is here already, with other settings and fewer partitions.
+    new_topic(copy, "known", 1, &[("retention.ms", "1000"), ("delete.retention.ms", "5")]);
+    new_topic(copy, "control", 1, &[]);
+    // Only a check that deletes old records says anything about those that stay.
+    let checked = || {
+        let end = read(copy, "control", 0).unwrap().1 + 3;
+        put_old(copy, "control", 0);
+        until("a check has deleted old records", || read(copy, "control", 0).unwrap().0 >= end);
+    };
+    checked();
+    let topics = [("forever", 0), ("latest", 0), ("known", 0), ("known", 1)];
+    topics.iter().for_each(|(name, index)| put_old(source, name, *index));
+    follow::start(copy, source.to_string(), "word".into(), Duration::from_millis(200)).unwrap();
+    let all_same = |topics: &[(&str, i32)]| {
+        topics.iter().for_each(|(name, index)| same(source, copy, name, *index));
+        checked();
+        for (name, index) in topics {
+            let found = read(copy, name, *index).unwrap();
+            assert_eq!((found.0, found.1), (0, read(source, name, *index).unwrap().1), "{name} {index} lost records");
+            assert_eq!(set_on(copy, name), set_on(source, name), "{name}");
+        }
+    };
+    all_same(&topics);
+
+    new_topic(source, "new", 1, &[("retention.ms", "-1")]);
+    put_old(source, "new", 0);
+    grow(source, "forever", 2);
+    put_old(source, "forever", 1);
+    alter(source, "latest", "label.team", Some("other"));
+    alter(source, "forever", "label.team", None);
+    put_old(source, "latest", 0);
+    for name in ["latest", "forever"] {
+        until("the settings have changed", || set_on(copy, name) == set_on(source, name));
+    }
+    all_same(&[("new", 0), ("forever", 0), ("forever", 1), ("latest", 0), ("known", 0), ("known", 1)]);
+}
+
+#[test]
+fn it_goes_on_when_the_source_comes_back() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let (data, copy) = (tmp.join("gone-source"), tmp.join("gone-copy"));
+    for d in [&data, &copy] {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::remove_file(d.with_extension("out")).ok();
+    }
+    let source = Program::start(&data, None);
+    let address = source.1;
+    create(address);
+    let write = || {
+        for n in 0..90 {
+            let b = batch::build(&[(now(), b"key".as_slice(), format!("{n}").as_bytes())], -1, -1, -1);
+            put(&mut TcpStream::connect(address).unwrap(), None, TOPICS[n % 3], (n / 3 % 3) as i32, &b);
+        }
+    };
+    write();
+    let p = Program::start(&copy, Some(address));
+    let all_same = || TOPICS.iter().for_each(|name| (0..PARTS).for_each(|index| same(address, p.1, name, index)));
+    all_same();
+    drop(source);
+    sleep(Duration::from_secs(3));
+    let _source = Program::start_at(address, &data, None);
+    write();
+    all_same();
+    let said = std::fs::read_to_string(&p.2).unwrap();
+    assert_eq!(said.matches("It tries again until it works").count(), 1, "{said}");
+    assert!(said.lines().count() < 6, "{said}");
 }
