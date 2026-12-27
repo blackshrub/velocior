@@ -1,10 +1,12 @@
 //! Signing in with real sockets: what a server with a users file answers, what it does not answer, and when.
 use aws_lc_rs::{digest, hmac, pbkdf2};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, crypto::aws_lc_rs::default_provider};
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use velocior::{
@@ -14,11 +16,15 @@ use velocior::{
         users::new_line,
     },
     protocol::{messages::*, request, wire::Message},
-    server::{Options, start},
+    server::{Options, Tls, start},
 };
 
 const BOTH: [&str; 2] = ["SCRAM-SHA-256", "SCRAM-SHA-512"];
+/// What an encrypted port offers.
+const ALL: [&str; 3] = [BOTH[0], BOTH[1], "PLAIN"];
 const WRONG: i16 = 58;
+/// The largest frame before the sign-in.
+const MOST: usize = 8 << 10;
 
 /// It runs until the test program ends, so its folder stays there until the next time.
 fn options(name: &str, users: Option<String>) -> Options {
@@ -44,12 +50,56 @@ fn options(name: &str, users: Option<String>) -> Options {
     }
 }
 
-/// Knows one user with both mechanisms.
+/// Anna can use both mechanisms, bo only the second one.
+fn users() -> String {
+    let all =
+        [("anna", Mechanism::Sha256, "right"), ("anna", Mechanism::Sha512, "right"), ("bo", Mechanism::Sha512, "no")];
+    all.map(|(name, m, password)| new_line(name, m, password).trim_end().to_string() + "\n").concat()
+}
+
 fn server(name: &str) -> (SocketAddr, PathBuf) {
-    let lines = Mechanism::ALL.map(|m| new_line("anna", m, "right").trim_end().to_string() + "\n");
-    let options = options(name, Some(lines.concat()));
+    let options = options(name, Some(users()));
     let data = options.data.clone();
     (start(options).unwrap().0, data)
+}
+
+/// A server with an encrypted port beside the open one.
+struct Secure {
+    open: SocketAddr,
+    secure: SocketAddr,
+    config: Arc<ClientConfig>,
+}
+
+impl Secure {
+    fn new(name: &str) -> Secure {
+        let mut options = options(name, Some(users()));
+        let own = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let (cert, key) = (options.data.with_file_name("cert"), options.data.with_file_name("key"));
+        fs::write(&cert, own.cert.pem()).unwrap();
+        fs::write(&key, own.signing_key.serialize_pem()).unwrap();
+        options.tls = Some(Tls {
+            listen: options.listen,
+            cert,
+            key,
+            client_ca: None,
+            patience: Duration::from_secs(10),
+            look: Duration::from_secs(60),
+        });
+        let mut roots = RootCertStore::empty();
+        roots.add(own.cert.der().clone()).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let (open, secure) = start(options).unwrap();
+        Secure { open, secure: secure.unwrap(), config: Arc::new(config) }
+    }
+
+    fn client(&self, version: i16) -> Client {
+        let session = ClientConnection::new(self.config.clone(), "localhost".try_into().unwrap()).unwrap();
+        Client::over(StreamOwned::new(session, connect(self.secure)), &ALL, version)
+    }
 }
 
 /// What a client says last if it has this password, and what only a server that knows its keys can say then.
@@ -72,17 +122,31 @@ fn proof(mechanism: Mechanism, password: &str, bare: &str, challenge: &str) -> (
     (format!("{last},p={}", to_base64(&proof)), format!("v={}", to_base64(&server)))
 }
 
+trait Wire: Read + Write {}
+impl<S: Read + Write> Wire for S {}
+
+fn connect(server: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(server).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream
+}
+
 struct Client {
-    stream: TcpStream,
+    stream: Box<dyn Wire>,
+    offered: &'static [&'static str],
+    /// Of the request with which it chooses a mechanism. After version 0 the messages have no header.
+    version: i16,
     said: i32,
     heard: i32,
 }
 
 impl Client {
     fn new(server: SocketAddr) -> Client {
-        let stream = TcpStream::connect(server).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        Client { stream, said: 0, heard: 0 }
+        Client::over(connect(server), &BOTH, 1)
+    }
+
+    fn over(stream: impl Wire + 'static, offered: &'static [&'static str], version: i16) -> Client {
+        Client { stream: Box::new(stream), offered, version, said: 0, heard: 0 }
     }
 
     fn frame<'a>(&mut self, message: &impl Message<'a>, version: i16) -> Vec<u8> {
@@ -95,8 +159,8 @@ impl Client {
         self.stream.write_all(&frame).unwrap();
     }
 
-    /// The next answer without its header, or nothing if the connection has ended. Answers come in the order of the requests.
-    fn answer(&mut self) -> Option<Vec<u8>> {
+    /// The next frame, or nothing if the connection has ended.
+    fn hear(&mut self) -> Option<Vec<u8>> {
         let mut len = [0; 4];
         match self.stream.read_exact(&mut len) {
             Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => return None,
@@ -104,30 +168,44 @@ impl Client {
         }
         let mut b = vec![0; u32::from_be_bytes(len) as usize];
         self.stream.read_exact(&mut b).unwrap();
+        Some(b)
+    }
+
+    /// The next answer without its header, or nothing if the connection has ended. Answers come in the order of the requests.
+    fn answer(&mut self) -> Option<Vec<u8>> {
+        let mut b = self.hear()?;
         self.heard += 1;
         assert_eq!(b[..4], self.heard.to_be_bytes());
         Some(b.split_off(4))
     }
 
     fn choose(&mut self, mechanism: &str) -> Vec<u8> {
-        self.ask(&SaslHandshakeRequest { mechanism }, 1);
+        self.ask(&SaslHandshakeRequest { mechanism }, self.version);
         self.answer().unwrap()
+    }
+
+    /// Sends a message of the mechanism. Returns the error and the words of the answer, or nothing if the connection has ended.
+    fn say(&mut self, message: &str) -> Option<(i16, String)> {
+        if self.version > 0 {
+            self.ask(&SaslAuthenticateRequest { auth_bytes: message.as_bytes() }, 1);
+            return self.answer().map(|b| outcome(&b));
+        }
+        self.stream.write_all(&[&(message.len() as i32).to_be_bytes()[..], message.as_bytes()].concat()).unwrap();
+        self.hear().map(|b| (0, String::from_utf8(b).unwrap()))
     }
 
     /// Goes as far as the last message and returns it, with the answer that a real server gives to it.
     fn begin(&mut self, mechanism: Mechanism, name: &str, password: &str) -> (String, String) {
-        assert_eq!(self.choose(mechanism.name()), offer(0, &BOTH));
+        assert_eq!(self.choose(mechanism.name()), offer(0, self.offered));
         let bare = format!("n={name},r=abcdefgh");
-        self.ask(&SaslAuthenticateRequest { auth_bytes: format!("n,,{bare}").as_bytes() }, 1);
-        let (error, challenge) = outcome(&self.answer().unwrap());
+        let (error, challenge) = self.say(&format!("n,,{bare}")).unwrap();
         assert_eq!(error, 0);
         proof(mechanism, password, &bare, &challenge)
     }
 
     fn sign_in(&mut self) {
         let (last, welcome) = self.begin(Mechanism::Sha256, "anna", "right");
-        self.ask(&SaslAuthenticateRequest { auth_bytes: last.as_bytes() }, 1);
-        assert_eq!(outcome(&self.answer().unwrap()), (0, welcome));
+        assert_eq!(self.say(&last), Some((0, welcome)));
     }
 
     /// Something that has nothing to do with the sign-in.
@@ -231,7 +309,6 @@ fn nothing_else_before_the_sign_in() {
 
 #[test]
 fn large_frames() {
-    const MOST: usize = 8 << 10;
     let (server, _) = server("large");
     let mut c = Client::new(server);
     let around = request::ask(&SaslHandshakeRequest { mechanism: "" }, 1, 1, "test").len() - 4;
@@ -257,6 +334,54 @@ fn what_comes_behind_waits_for_the_outcome() {
         let right = password == "right";
         assert_eq!(outcome(&c.answer().unwrap()).0, if right { 0 } else { WRONG });
         assert_eq!(c.answer().is_some(), right);
+    }
+}
+
+/// The way of clients that are older than SaslAuthenticate.
+#[test]
+fn messages_without_a_header() {
+    let server = Secure::new("bare");
+    let open = || Client::over(connect(server.open), &BOTH, 0);
+    for mut c in [open(), server.client(0)] {
+        c.sign_in();
+        c.ask(&MetadataRequest::default(), 4);
+        assert!(c.answer().is_some());
+    }
+    // Whoever fails hears nothing.
+    let mut c = open();
+    let (last, _) = c.begin(Mechanism::Sha512, "anna", "wrong");
+    assert_eq!(c.say(&last), None);
+    // Here too the length alone is enough.
+    let mut c = open();
+    c.choose(BOTH[0]);
+    c.stream.write_all(&(MOST as i32 + 1).to_be_bytes()).unwrap();
+    assert_eq!(c.hear(), None);
+}
+
+#[test]
+fn passwords_as_they_are() {
+    let server = Secure::new("plain");
+    for version in [0, 1] {
+        // Not where others can read them.
+        assert_eq!(Client::over(connect(server.open), &BOTH, version).choose("PLAIN"), offer(33, &BOTH));
+        let choose = || {
+            let mut c = server.client(version);
+            assert_eq!(c.choose("PLAIN"), offer(0, &ALL));
+            c
+        };
+        for right in ["\0anna\0right", "anna\0anna\0right", "\0bo\0no"] {
+            let mut c = choose();
+            assert_eq!(c.say(right), Some((0, String::new())), "{right:?}");
+            c.ask(&MetadataRequest::default(), 4);
+            assert!(c.answer().is_some());
+        }
+        for wrong in ["\0anna\0wrong", "\0nobody\0right", "bo\0anna\0right", "anna\0right"] {
+            let mut c = choose();
+            let begin = Instant::now();
+            assert_eq!(c.say(wrong), (version > 0).then(|| (WRONG, String::new())), "{wrong:?}");
+            assert!(begin.elapsed() >= Duration::from_millis(95), "{wrong:?}: {:?}", begin.elapsed());
+            assert_eq!(c.hear(), None);
+        }
     }
 }
 

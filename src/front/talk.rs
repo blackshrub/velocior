@@ -1,8 +1,16 @@
 //! What is said on one connection, without the socket: which request can start, and which answer is the next one to send.
-use super::{Front, Slow, State, sign_in, sign_in::SignIn};
+use super::{
+    Front, Slow, State, sign_in,
+    sign_in::{Outcome, SignIn},
+};
 use crate::{
     core::{Address, Answer, Event, Peer, Reply},
-    protocol::request::{Body, Frame, Refused, Request, overlaps},
+    protocol::{
+        error::Error,
+        messages::SaslAuthenticateRequest,
+        request::{Body, Frame, Refused, Request, overlaps},
+        wire::Message,
+    },
 };
 use std::{collections::VecDeque, sync::Arc};
 
@@ -26,6 +34,8 @@ enum Next {
     Request(Request),
     /// A large one, for a helper to read.
     Large(Frame),
+    /// A message of the sign-in without a header.
+    Bare(Frame),
 }
 
 struct Waiting {
@@ -35,8 +45,9 @@ struct Waiting {
 }
 
 impl Talk {
-    pub fn new(here: Address, peer: Arc<Peer>) -> Talk {
-        Talk { here, peer, asked: 0, answers: VecDeque::new(), kind: -1, next: None, sign_in: SignIn::New }
+    pub fn new(here: Address, peer: Arc<Peer>, encrypted: bool) -> Talk {
+        let sign_in = SignIn::new(encrypted);
+        Talk { here, peer, asked: 0, answers: VecDeque::new(), kind: -1, next: None, sign_in }
     }
 
     pub fn id(&self) -> u64 {
@@ -66,6 +77,16 @@ impl Talk {
         front.users.is_some() && self.peer.user.get().is_none()
     }
 
+    /// Its next frame is a message of the sign-in without a header.
+    pub fn is_bare(&self, front: &Front) -> bool {
+        self.sign_in.is_bare() && self.is_shut(front)
+    }
+
+    /// The client has the right password.
+    pub fn signed_in(&mut self, name: String) {
+        let _ = self.peer.user.set(name);
+    }
+
     /// Whether the last request can begin or go on. `quiet` says that all answers until now are sent.
     ///
     /// Those of one kind may overlap if their answers are short. So a producer sends the next batch before it has heard about the last one. All
@@ -76,6 +97,7 @@ impl Talk {
         let key = match next {
             Next::Request(r) => r.key,
             Next::Large(frame) => i16::from_be_bytes([frame[0], frame[1]]),
+            Next::Bare(_) => SaslAuthenticateRequest::KEY,
         };
         if self.answers.is_empty() { quiet || overlaps(key) } else { overlaps(key) && key == self.kind }
     }
@@ -83,9 +105,14 @@ impl Talk {
     /// A request has arrived.
     pub fn hear(&mut self, frame: Frame, quiet: bool, front: &mut Front) -> Result<(), Refused> {
         debug_assert!(!self.waits());
-        // A helper cannot take part in a sign-in.
-        let large = !self.is_shut(front) && front.is_large(&frame);
-        self.next = Some(if large { Next::Large(frame) } else { Next::Request(Request::read(frame)?) });
+        self.next = Some(if self.is_bare(front) {
+            Next::Bare(frame)
+        } else if !self.is_shut(front) && front.is_large(&frame) {
+            // Not during a sign-in: a helper cannot take part in it.
+            Next::Large(frame)
+        } else {
+            Next::Request(Request::read(frame)?)
+        });
         self.go_on(quiet, front);
         Ok(())
     }
@@ -102,6 +129,10 @@ impl Talk {
         let to = Address { order: self.asked, ..self.here };
         let (kind, bytes, state) = match next {
             Next::Request(r) => (r.key, r.len(), self.begin(to, r, front)),
+            Next::Bare(frame) => {
+                let state = self.take(to, &frame, sign_in::bare_answer, front);
+                (SaslAuthenticateRequest::KEY, frame.len(), state)
+            }
             Next::Large(frame) => {
                 let (kind, bytes) = (i16::from_be_bytes([frame[0], frame[1]]), frame.len());
                 front.slow.push(Slow::Request(to, self.peer.clone(), frame));
@@ -115,30 +146,49 @@ impl Talk {
 
     /// Everything that is not large begins here. Before the sign-in only what belongs to it is answered, and anything else ends the connection.
     fn begin(&mut self, to: Address, r: Request, front: &mut Front) -> State {
-        let users = match &front.users {
-            Some(users) if self.peer.user.get().is_none() => users,
-            _ => return front.begin(to, &self.peer, r),
-        };
+        if !self.is_shut(front) {
+            return front.begin(to, &self.peer, r);
+        }
         match r.body() {
             Body::ApiVersions(_) => front.begin(to, &self.peer, r),
             Body::SaslHandshake(h) => {
                 let result = self.sign_in.choose(r.version, h.mechanism);
-                State::Ready(sign_in::answer(&r, result.map(|()| "")))
+                State::Ready(sign_in::answer(&r, result.map(|()| ""), self.sign_in.offer()))
             }
-            Body::SaslAuthenticate(a) => match self.sign_in.go_on(a.auth_bytes, users) {
-                Ok((text, name)) => {
-                    if let Some(name) = name {
-                        let _ = self.peer.user.set(name);
-                    }
-                    State::Ready(sign_in::answer(&r, Ok(&text)))
-                }
-                Err(e) => {
-                    // Until its answer is there, nothing that came after it can start.
-                    front.late.push(Reply { to, answer: sign_in::answer(&r, Err(e)) });
-                    State::Away
-                }
-            },
+            Body::SaslAuthenticate(a) => {
+                self.take(to, a.auth_bytes, |result| sign_in::answer(&r, result, Vec::new()), front)
+            }
             _ => State::Ready(Answer::Close),
+        }
+    }
+
+    /// Takes a message of the sign-in. Whether it came with a header is known only to `answer`.
+    fn take(
+        &mut self,
+        to: Address,
+        message: &[u8],
+        answer: impl Fn(Result<&str, Error>) -> Answer,
+        front: &mut Front,
+    ) -> State {
+        let users = front.users.as_ref().expect("without users nobody signs in");
+        match self.sign_in.go_on(message, users) {
+            Ok(Outcome::More(text)) => State::Ready(answer(Ok(&text))),
+            Ok(Outcome::Welcome(w)) => {
+                self.signed_in(w.name);
+                State::Ready(answer(Ok(&w.message)))
+            }
+            // Until there is an answer, nothing that came after it is even looked at: nobody knows yet what it means.
+            Ok(Outcome::Check(password)) => {
+                let (users, right, wrong) =
+                    (users.clone(), answer(Ok("")), answer(Err(Error::SaslAuthenticationFailed)));
+                let check = move || password.check(&users).map_or((wrong, None), |name| (right, Some(name)));
+                front.slow.push(Slow::Check(to, Box::new(check)));
+                State::Away
+            }
+            Err(e) => {
+                front.late.push(Reply { to, answer: answer(Err(e)) });
+                State::Away
+            }
         }
     }
 

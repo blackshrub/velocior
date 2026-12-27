@@ -65,13 +65,15 @@ pub enum Slow {
     Request(Address, Arc<Peer>, Frame),
     /// A client was so slow to take these records that the system does not have them in its memory any more.
     Load(Address, Part),
+    /// A client has sent its password as it is. This finds out what the client hears, and the name of the user if the password is right.
+    Check(Address, Box<dyn FnOnce() -> (Answer, Option<String>) + Send>),
 }
 
 impl Slow {
     pub fn to(&self) -> Address {
         match self {
             Slow::Read(r) | Slow::Write(r) => r.to,
-            Slow::Request(to, ..) | Slow::Load(to, _) => *to,
+            Slow::Request(to, ..) | Slow::Load(to, _) | Slow::Check(to, _) => *to,
         }
     }
 }
@@ -82,6 +84,8 @@ pub enum Helped {
     /// A request has begun, and the core has to do this for it.
     Begun(Address, Box<State>, Vec<Event>),
     Loaded(Address, io::Result<Bytes>),
+    /// With the name of the user if the password was right.
+    Checked(Reply, Option<String>),
 }
 
 /// How far the answer to a request is.
@@ -177,6 +181,10 @@ impl Front {
                 Helped::Begun(to, Box::new(state), std::mem::take(&mut self.events))
             }
             Slow::Load(to, part) => Helped::Loaded(to, part.read()),
+            Slow::Check(to, check) => {
+                let (answer, name) = check();
+                Helped::Checked(Reply { to, answer }, name)
+            }
         })
     }
 
@@ -236,7 +244,7 @@ impl Front {
             | Body::DescribeConfigs(_) => self.about(from, peer, request),
             // Nobody has to sign in, or this client has done it.
             Body::SaslHandshake(_) | Body::SaslAuthenticate(_) => {
-                State::Ready(sign_in::answer(&request, Err(Error::IllegalSaslState)))
+                State::Ready(sign_in::answer(&request, Err(Error::IllegalSaslState), Vec::new()))
             }
             _ => self.call(from, peer, request),
         }

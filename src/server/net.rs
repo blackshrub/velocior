@@ -326,6 +326,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
                     Helped::Answer(r) => net.place(r),
                     Helped::Begun(to, state, events) => net.begun(to, *state, events),
                     Helped::Loaded(to, bytes) => net.loaded(to, bytes),
+                    Helped::Checked(r, name) => net.checked(r, name),
                 }
             }
             replies = post.replies;
@@ -387,8 +388,8 @@ impl Net {
         let here = Address { thread: self.me, place: i as u32, connection, host, ..Default::default() };
         let connection = Connection {
             stream,
+            talk: Talk::new(here, Arc::new(peer), tls.is_some()),
             tls,
-            talk: Talk::new(here, Arc::new(peer)),
             behind: Vec::new(),
             used: 0,
             length: Vec::with_capacity(4),
@@ -588,6 +589,17 @@ impl Net {
     /// Puts an answer in its place in the order of the connection.
     fn place(&mut self, r: Reply) {
         self.with(r.to, |talk, front| talk.answer(r.to, r.answer, front));
+    }
+
+    /// A helper knows whether a password is right.
+    fn checked(&mut self, r: Reply, name: Option<String>) {
+        match name {
+            Some(name) => self.with(r.to, |talk, front| {
+                talk.signed_in(name);
+                talk.answer(r.to, r.answer, front);
+            }),
+            None => self.front.late.push(r),
+        }
     }
 
     /// A helper has begun with a large request.
@@ -882,7 +894,8 @@ impl Connection {
             };
             // Something else than a Kafka client, or a request beyond the limit.
             let most = if self.talk.is_shut(front) { STRANGER } else { REQUEST };
-            if len < 8 || len as usize > most {
+            let least = if self.talk.is_bare(front) { 0 } else { 8 };
+            if len < least || len as usize > most {
                 self.stop(front);
                 return all;
             }

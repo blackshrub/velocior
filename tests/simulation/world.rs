@@ -467,7 +467,7 @@ impl World {
         self.number += 1;
         let peer = Peer::new("/test".into(), Default::default());
         let here = Address { connection: self.number, host: host as u64, ..Default::default() };
-        let talk = Talk::new(here, Arc::new(peer));
+        let talk = Talk::new(here, Arc::new(peer), false);
         let line = Line { talk, started: VecDeque::new(), behind: VecDeque::new(), over: 0, once: false, gone: false };
         if let Some(s) = &mut self.server {
             s.lines.insert(self.number, line);
@@ -833,7 +833,7 @@ impl World {
                 s.helpers.push(front);
                 match helped {
                     Helped::Answer(reply) => self.arrive(reply),
-                    Helped::Loaded(..) => unreachable!("only sockets ask for that"),
+                    Helped::Loaded(..) | Helped::Checked(..) => unreachable!("only sockets ask for that"),
                     Helped::Begun(to, state, events) => {
                         s.lines
                             .get_mut(&to.connection)

@@ -82,6 +82,18 @@ impl Users {
         User { keys: near.filter(|_| known).unwrap_or(made_up), known }
     }
 
+    /// Whether this is the password of the user, for a client that sends it as it is. One of the lines with the name has to fit.
+    ///
+    /// All mechanisms in the file have their turn, whatever the name is. So the time does not tell which names there are, or what they have.
+    pub fn fit(&self, name: &str, password: &[u8]) -> bool {
+        let mut fits = false;
+        for mechanism in Mechanism::ALL.into_iter().filter(|m| !self.all[*m as usize].is_empty()) {
+            let user = self.look_up(mechanism, name);
+            fits |= user.keys.fit(password) & user.known;
+        }
+        fits
+    }
+
     fn digest(&self, mechanism: Mechanism, name: &str) -> [u8; 32] {
         let tag = hmac::sign(&self.secret, format!("{}:{name}", mechanism.name()).as_bytes());
         tag.as_ref().try_into().unwrap()
