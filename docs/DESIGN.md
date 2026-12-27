@@ -157,6 +157,14 @@ A full chunk turns into a segment, and there are two ways:
 Finding a piece costs a disk about as much time as reading 32 KB, so reading stays fast both ways, and large streams do not pay for a second
 write.
 
+Behind its records a segment has *parts*: where the records of each partition lie, a row for each partition, the state after it, and a few numbers
+about the segment itself. A list at the end says what each part is, where it lies and which checksum it has. One read of the last 512 bytes gets
+this list, and one more gets the index or the state.
+
+A later version can add a part, and the segments that are there already stay as they are. The list also says which parts a server has to understand.
+An older server skips the others. If it does not know one that it has to understand, it says that a later version wrote this segment, and leaves the
+segment as it is.
+
 *Planned:* with a hundred thousand partitions even a sorted segment has only short pieces. Such segments are merged into longer ones, several at a
 time, until the pieces are long enough. This is also the moment to keep only the newest record of each key, for topics that ask for it.
 

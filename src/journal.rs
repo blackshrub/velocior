@@ -188,7 +188,7 @@ pub struct Kept {
 
 impl Kept {
     /// `order` has all parts, probably by cell and number already.
-    fn new(
+    pub(crate) fn new(
         place: Place,
         len: usize,
         time: i64,

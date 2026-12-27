@@ -3,7 +3,7 @@
 //! One chunk of the journal or several that follow each other become a segment. It has the number of the last one, and it never changes. Its layout:
 //!
 //! ```text
-//! records | runs | marks | table | counts | changes | foot
+//! records | runs | marks | table | counts | changes | about | list | tail
 //! ```
 //!
 //! If the records of each partition already lie together in long pieces, they stay as they are, and only what is missing is made: a sorted copy of
@@ -16,9 +16,16 @@
 //! any offset, any time and any amount of bytes. Nothing about old segments has to be read at the start or kept in memory. The *changes* rebuild
 //! the rest of the state: topics, groups, producers. The *counts* say how far each cell has come in the journal. The last segment together with
 //! the journal after it is all that a start needs.
+//!
+//! Everything behind the records is a *part*. The *list* has a row for each of them: what it is, where it lies, its checksum, and whether one has to
+//! understand it. So a later version can add parts. *About* holds a few numbers on the segment itself. Whoever reads begins with the *tail*:
+//!
+//! ```text
+//! place of the list (8 bytes) | number of parts (4) | checksum of the list and these 12 bytes (4) | zero (8) | MAGIC (8)
+//! ```
 use crate::{
     buf::{Buf, Bytes},
-    journal::{BATCH, Kept, Mark as Position},
+    journal::{BATCH, CHANGE, Kept, Mark as Position},
     protocol::batch::{self, Batch},
     slice::{Part, Slice, Source},
 };
@@ -32,8 +39,19 @@ use std::{
     },
 };
 
-const MAGIC: u64 = 0x3454_4e45_4d47_4553;
-const FOOT: usize = 88;
+const MAGIC: u64 = 0x3554_4e45_4d47_4553;
+const TAIL: usize = 32;
+/// One read of so many bytes gets everything from `about` on. No version may need more for that.
+const END: u64 = 512;
+/// What a part is. No number ever gets another meaning.
+const ABOUT: u32 = 1;
+const RUNS: u32 = 2;
+const MARKS: u32 = 3;
+const TABLE: u32 = 4;
+const COUNTS: u32 = 5;
+const CHANGES: u32 = 6;
+/// The flag of a part that one has to understand. Whoever does not know another one skips it.
+const MUST: u32 = 1;
 /// One read of old records gives up after this many segments, once it has something.
 const SPAN: usize = 8;
 /// Memory for the runs, marks and tables of segments that are read from.
@@ -142,7 +160,10 @@ trait Plain: Copy + Default {}
 impl Plain for Run {}
 impl Plain for Mark {}
 impl Plain for Row {}
+impl Plain for About {}
+impl Plain for Listed {}
 impl Plain for u64 {}
+impl Plain for u8 {}
 const _: () = assert!(cfg!(target_endian = "little"));
 
 fn raw<T: Plain>(x: &[T]) -> &[u8] {
@@ -152,7 +173,7 @@ fn raw<T: Plain>(x: &[T]) -> &[u8] {
 
 fn cooked<T: Plain>(b: &[u8]) -> Vec<T> {
     let mut out = vec![T::default(); b.len() / size_of::<T>()];
-    // SAFETY: as above, every pattern of bits is a valid value, and the lengths are equal.
+    // SAFETY: as above, every pattern of bits is a valid value, and `b` is at least as long as `out`.
     unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out.as_mut_ptr().cast(), size_of_val(&out[..])) };
     out
 }
@@ -218,55 +239,95 @@ impl Cache {
     }
 }
 
-struct Foot {
-    /// How many chunks it was made of.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+struct About {
+    /// How many chunks the segment was made of.
     chunks: u32,
+    zero: u32,
     run: u64,
     span: u64,
-    index: u64,
-    /// Runs, marks, rows and cells.
-    counts: [u32; 4],
-    index_crc: u32,
-    changes: u64,
-    len: u64,
-    changes_crc: u32,
+    /// The first moment in it.
+    first: u64,
     /// The one of the snapshot.
-    moment: u64,
+    next: u64,
+}
+
+/// Where a part lies.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
+struct Listed {
+    kind: u32,
+    flags: u32,
+    at: u64,
+    len: u64,
+    crc: u32,
+    zero: u32,
+}
+
+impl Listed {
+    /// Its content, out of a longer piece that begins at `from`. Nothing if that is not whole.
+    fn take<T: Plain>(&self, from: u64, b: &[u8]) -> Option<Vec<T>> {
+        let b = b.get(self.at.checked_sub(from)? as usize..)?.get(..self.len as usize)?;
+        (crc32c::crc32c(b) == self.crc && b.len().is_multiple_of(size_of::<T>())).then(|| cooked(b))
+    }
+}
+
+struct Foot {
+    about: About,
+    /// By their kinds, also those that this version does not know. None up to `CHANGES` is missing.
+    parts: Vec<Listed>,
 }
 
 impl Foot {
-    fn write(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(FOOT);
-        [MAGIC, self.run, self.span, self.index, self.changes, self.len, self.moment]
-            .iter()
-            .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
-        let [runs, marks, rows, cells] = self.counts;
-        // Earlier versions had a zero there, and always one chunk.
-        [runs, marks, rows, cells, self.index_crc, self.changes_crc, self.chunks - 1]
-            .iter()
-            .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+    /// The list and the tail. They begin at the byte `at` of the segment.
+    fn write(at: u64, parts: &[Listed]) -> Vec<u8> {
+        let mut b = [raw(parts), &at.to_le_bytes(), &(parts.len() as u32).to_le_bytes()].concat();
         b.extend_from_slice(&crc32c::crc32c(&b).to_le_bytes());
+        b.extend_from_slice(raw(&[0, MAGIC]));
         b
     }
 
-    fn read(b: &[u8]) -> Option<Foot> {
-        let (long, int) = (
-            |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap()),
-            |i: usize| u32::from_le_bytes(b[56 + i * 4..][..4].try_into().unwrap()),
-        );
-        (b.len() == FOOT && long(0) == MAGIC && int(7) == crc32c::crc32c(&b[..FOOT - 4])).then(|| Foot {
-            chunks: int(6).saturating_add(1),
-            run: long(1),
-            span: long(2),
-            index: long(3),
-            counts: [int(0), int(1), int(2), int(3)],
-            index_crc: int(4),
-            changes: long(4),
-            len: long(5),
-            changes_crc: int(5),
-            moment: long(6),
-        })
+    /// `b` is everything from the byte `from` of the segment on.
+    fn read(id: u64, from: u64, b: &[u8]) -> io::Result<Foot> {
+        let bad = |what| Err(damaged(id, what));
+        let Some((body, tail)) = b.split_last_chunk::<TAIL>() else { return bad("it is too short") };
+        let [list, more, 0, MAGIC] = cooked::<u64>(tail)[..] else { return bad("it has no valid end") };
+        let (count, crc) = (more as u32 as u64, (more >> 32) as u32);
+        let fits = (from + body.len() as u64).checked_sub(count * size_of::<Listed>() as u64) == Some(list);
+        if fits && list < from {
+            return Err(later(id));
+        }
+        if !fits || crc32c::crc32c(&b[(list - from) as usize..body.len() + 12]) != crc {
+            return bad("it has no valid end");
+        }
+        let mut parts = cooked::<Listed>(&body[(list - from) as usize..]);
+        if parts.iter().any(|p| !(ABOUT..=CHANGES).contains(&p.kind) && p.flags & MUST != 0) {
+            return Err(later(id));
+        }
+        // They are listed as they lie there, so it is enough to look at the one before.
+        let end = parts.iter().try_fold(0, |end, p| p.at.checked_add(p.len).filter(|_| p.at >= end));
+        if end.is_none_or(|end| end > list) {
+            return bad("its parts overlap or lie outside of it");
+        }
+        parts.sort_unstable_by_key(|p| p.kind);
+        let known = parts.iter().map(|p| p.kind).take(CHANGES as usize).eq(ABOUT..=CHANGES);
+        if !known || !parts.is_sorted_by(|a, b| a.kind < b.kind) {
+            return bad("a part is missing or there twice");
+        }
+        if parts[0].at < from {
+            return Err(later(id));
+        }
+        // A later version may have made it longer.
+        let about = parts[0].take::<u8>(from, body).and_then(|b| cooked::<About>(&b).first().copied());
+        let Some(about) = about else { return bad("what it is about cannot be read") };
+        Ok(Foot { about, parts })
     }
+}
+
+/// Nothing is wrong with the segment, only this version is too old for it.
+fn later(id: u64) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, format!("segment {id} was written by a later version"))
 }
 
 fn damaged(id: u64, what: &str) -> io::Error {
@@ -341,11 +402,15 @@ impl Archive {
             // One whose chunks do not follow those of the segment before it says that something is missing.
             let follows = |i: usize| {
                 let before = if i == 0 { flushed } else { late[i - 1] };
-                checked.foot(late[i]).is_ok_and(|f| before + f.chunks as u64 == late[i])
+                match checked.foot(late[i]) {
+                    // This one is not lost, so it must not go.
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => Err(e),
+                    foot => Ok(foot.is_ok_and(|f| before + f.about.chunks as u64 == late[i])),
+                }
             };
             store.all(late.len(), &|i| {
                 // Whatever comes after a bad one does not matter.
-                if i < good.load(Relaxed) && !(follows(i) && (store.kept(late[i]) || checked.sound(late[i]))) {
+                if i < good.load(Relaxed) && !(follows(i)? && (store.kept(late[i]) || checked.sound(late[i]))) {
                     good.fetch_min(i, Relaxed);
                 }
                 Ok(())
@@ -359,14 +424,10 @@ impl Archive {
         let archive = Archive::new(store, list, long);
         let Some(id) = last else { return Ok((archive, None)) };
         let foot = archive.foot(id)?;
-        let mut changes = vec![0; foot.len as usize];
-        archive.store.read(id, foot.changes, &mut changes)?;
-        if crc32c::crc32c(&changes) != foot.changes_crc {
-            return Err(damaged(id, "the state does not match its checksum"));
-        }
+        let changes = archive.part(id, &foot.parts[CHANGES as usize - 1])?;
         let (index, counts) = archive.load(id, &foot)?;
-        let mark = Position { run: foot.run, span: foot.span, counts };
-        Ok((archive, Some((Snapshot { table: index.table, changes, moment: foot.moment }, id, mark))))
+        let mark = Position { run: foot.about.run, span: foot.about.span, counts };
+        Ok((archive, Some((Snapshot { table: index.table, changes, moment: foot.about.next }, id, mark))))
     }
 
     /// Reads a whole segment and compares it with its checksums.
@@ -398,10 +459,9 @@ impl Archive {
         };
         let all = || -> io::Result<bool> {
             let (foot, index) = (self.foot(id)?, self.index(id)?);
-            let mut changes = vec![0; foot.len as usize];
-            self.store.read(id, foot.changes, &mut changes)?;
-            if crc32c::crc32c(&changes) != foot.changes_crc {
-                return Ok(false);
+            // The index is whole. So has to be the rest, also what only a later version knows.
+            for part in &foot.parts[CHANGES as usize - 1..] {
+                self.part(id, part)?;
             }
             for run in &index.runs {
                 if !batches(run)? {
@@ -414,10 +474,20 @@ impl Archive {
     }
 
     fn foot(&self, id: u64) -> io::Result<Foot> {
-        let mut b = [0; FOOT];
         let size = self.store.size(id)?;
-        self.store.read(id, size.checked_sub(FOOT as u64).ok_or_else(|| damaged(id, "it is too short"))?, &mut b)?;
-        Foot::read(&b).ok_or_else(|| damaged(id, "it has no valid end"))
+        let from = size.saturating_sub(END);
+        let mut b = vec![0; (size - from) as usize];
+        self.store.read(id, from, &mut b)?;
+        Foot::read(id, from, &b)
+    }
+
+    fn part(&self, id: u64, part: &Listed) -> io::Result<Vec<u8>> {
+        let mut b = vec![0; part.len as usize];
+        self.store.read(id, part.at, &mut b)?;
+        if crc32c::crc32c(&b) != part.crc {
+            return Err(damaged(id, &format!("part {} does not match its checksum", part.kind)));
+        }
+        Ok(b)
     }
 
     fn index(&self, id: u64) -> io::Result<Arc<Index>> {
@@ -431,17 +501,16 @@ impl Archive {
 
     /// Reads the index of a segment, and how far each cell had come.
     fn load(&self, id: u64, foot: &Foot) -> io::Result<(Index, Vec<u64>)> {
-        let [runs, marks, rows, cells] = foot.counts.map(|n| n as usize);
-        let sizes = [runs * size_of::<Run>(), marks * size_of::<Mark>(), rows * size_of::<Row>(), cells * 8];
-        let mut all = vec![0; sizes.iter().sum()];
-        self.store.read(id, foot.index, &mut all)?;
-        if crc32c::crc32c(&all) != foot.index_crc {
-            return Err(damaged(id, "the index does not match its checksum"));
-        }
-        let (runs, all) = all.split_at(sizes[0]);
-        let (marks, all) = all.split_at(sizes[1]);
-        let (table, counts) = all.split_at(sizes[2]);
-        Ok((Index { runs: cooked(runs), marks: cooked(marks), table: cooked(table) }, cooked(counts)))
+        let parts = &foot.parts[RUNS as usize - 1..COUNTS as usize];
+        // They lie next to each other, so one read gets all of them.
+        let (from, to) = parts.iter().fold((u64::MAX, 0), |(a, b), p| (a.min(p.at), b.max(p.at + p.len)));
+        let mut all = vec![0; (to - from) as usize];
+        self.store.read(id, from, &mut all)?;
+        let whole = || {
+            let (runs, marks) = (parts[0].take(from, &all)?, parts[1].take(from, &all)?);
+            Some((Index { runs, marks, table: parts[2].take(from, &all)? }, parts[3].take(from, &all)?))
+        };
+        whole().ok_or_else(|| damaged(id, "the index does not match its checksum"))
     }
 
     // ---- Writing.
@@ -551,23 +620,32 @@ impl Archive {
             mark.max_time = mark.max_time.max(b.max_time);
             (run.end, run.len, run.max_time) = (b.end(), run.len + len, run.max_time.max(b.max_time));
         }
-        let counts = &job.mark.counts;
-        let parts = [raw(&index.runs), raw(&index.marks), raw(&index.table), raw(counts)];
-        let foot = Foot {
+        // How a run begins is an entry, too, but it has no moment.
+        let entries = job.groups.iter().flat_map(|g| &g.parts).map(|p| p.0);
+        let moments = entries.filter(|e| matches!(e.kind, BATCH | CHANGE)).map(|e| e.moment);
+        let about = [About {
             chunks: (id - first + 1) as u32,
+            zero: 0,
             run: job.mark.run,
             span: job.mark.span,
-            index: pos,
-            counts: [index.runs.len(), index.marks.len(), index.table.len(), counts.len()].map(|n| n as u32),
-            index_crc: parts.iter().fold(0, |c, p| crc32c::crc32c_append(c, p)),
-            changes: pos + parts.iter().map(|p| p.len() as u64).sum::<u64>(),
-            len: job.snapshot.changes.len() as u64,
-            changes_crc: crc32c::crc32c(&job.snapshot.changes),
-            moment: job.snapshot.moment,
-        };
-        for p in parts.into_iter().chain([&job.snapshot.changes[..], &foot.write()]) {
-            sink.write(p)?;
+            first: moments.chain([job.snapshot.moment]).min().unwrap(),
+            next: job.snapshot.moment,
+        }];
+        let parts = [
+            (RUNS, raw(&index.runs)),
+            (MARKS, raw(&index.marks)),
+            (TABLE, raw(&index.table)),
+            (COUNTS, raw(&job.mark.counts)),
+            (CHANGES, &job.snapshot.changes[..]),
+            (ABOUT, raw(&about)),
+        ];
+        let mut list = Vec::new();
+        for (kind, b) in parts {
+            sink.write(b)?;
+            list.push(Listed { kind, flags: MUST, at: pos, len: b.len() as u64, crc: crc32c::crc32c(b), zero: 0 });
+            pos += b.len() as u64;
         }
+        sink.write(&Foot::write(pos, &list))?;
         sink.close()?;
         Ok(index)
     }
@@ -786,6 +864,238 @@ pub fn unless_gone<T: Default>(found: io::Result<T>) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::journal::{Entry, Place};
+
+    /// One segment, and the file of its chunk, where the records stay.
+    #[derive(Default)]
+    struct Memory {
+        segment: Mutex<Option<Vec<u8>>>,
+        chunk: Vec<u8>,
+        flushed: u64,
+        /// Where somebody read, and how much.
+        reads: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl Store for Memory {
+        fn list(&self) -> io::Result<Vec<u64>> {
+            Ok(self.segment.lock().unwrap().iter().map(|_| 1).collect())
+        }
+
+        fn create(&self, _: RangeInclusive<u64>, _: bool, _: u64) -> io::Result<Box<dyn Sink + '_>> {
+            Ok(Box::new(self))
+        }
+
+        fn commit(&self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn whole(&self, _: u64) -> Option<Bytes> {
+            None
+        }
+
+        fn wait(&self) {}
+
+        fn all(&self, count: usize, work: &(dyn Fn(usize) -> io::Result<()> + Sync)) -> io::Result<()> {
+            (0..count).try_for_each(work)
+        }
+
+        fn flushed(&self) -> u64 {
+            self.flushed
+        }
+
+        fn kept(&self, _: u64) -> bool {
+            false
+        }
+
+        fn revert(&self, id: u64) -> io::Result<()> {
+            self.remove(id)
+        }
+
+        fn stays(&self, _: &RangeInclusive<u64>, _: u64) -> bool {
+            true
+        }
+
+        fn size(&self, _: u64) -> io::Result<u64> {
+            Ok(self.segment.lock().unwrap().as_ref().unwrap().len() as u64)
+        }
+
+        fn read(&self, _: u64, pos: u64, out: &mut [u8]) -> io::Result<()> {
+            self.reads.lock().unwrap().push((pos, out.len()));
+            let segment = self.segment.lock().unwrap();
+            let file = if pos < IN_CHUNK { segment.as_ref().unwrap() } else { &self.chunk };
+            // Nobody may read behind the end.
+            out.copy_from_slice(&file[(pos % IN_CHUNK) as usize..][..out.len()]);
+            Ok(())
+        }
+
+        fn near(&self, _: u64, _: u64, _: u64) -> io::Result<Option<Arc<dyn Source>>> {
+            Ok(None)
+        }
+
+        fn remove(&self, _: u64) -> io::Result<()> {
+            *self.segment.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    impl Sink for &Memory {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.segment.lock().unwrap().get_or_insert_default().extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn blocks(&mut self, _: &[Bytes]) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn close(self: Box<Self>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const ROW: Row = Row { slot: 3, start: 0, end: 2, bytes: 90, max_time: 7 };
+    /// Where `about` begins in the segment that `made` makes.
+    const HERE: usize = 436;
+
+    /// A segment with one batch, and the file of its chunk.
+    fn made() -> (Vec<u8>, Vec<u8>) {
+        let chunk = batch::build(&[(5, b"a", b"one"), (7, b"b", b"two")], -1, -1, -1);
+        let mut buf = Buf::new(chunk.len());
+        buf.copy_from_slice(&chunk);
+        let entry = Entry { kind: BATCH, slot: 3, number: 0, moment: 40, base: 0, len: chunk.len() as u32, crc: 0 };
+        // How a run begins is an entry, too. It has no moment.
+        let (start, buf) = (Entry { kind: 3, moment: 0, ..entry }, Arc::new(buf));
+        let parts = vec![(start, 0, Bytes::new(&buf, 0, 0)), (entry, 0, Bytes::new(&buf, 0, chunk.len()))];
+        let group = Arc::new(Kept::new(Place { chunk: 1, pos: 0 }, chunk.len(), 0, 1, parts, vec![1], 1));
+        let snapshot = Snapshot { table: vec![ROW], changes: vec![5; 300], moment: 42 };
+        let mark = Position { run: 9, span: 8, counts: vec![6, 7] };
+        let store = Arc::new(Memory::default());
+        let archive = Archive::new(store.clone(), List::default(), 1);
+        archive.settle(&Settle { chunks: 1..=1, groups: vec![group], snapshot, mark }).unwrap();
+        (store.segment.lock().unwrap().take().unwrap(), chunk)
+    }
+
+    /// Starts with this segment.
+    fn open(segment: &[u8], chunk: &[u8], flushed: u64) -> (io::Result<(Archive, Option<Last>)>, Arc<Memory>) {
+        let segment = Mutex::new(Some(segment.to_vec()));
+        let store = Arc::new(Memory { segment, chunk: chunk.to_vec(), flushed, ..Default::default() });
+        (Archive::open(store.clone(), 1), store)
+    }
+
+    /// The segment as another program could have written it.
+    fn other(segment: &[u8], change: &dyn Fn(&mut Vec<u8>, &mut Vec<Listed>)) -> Vec<u8> {
+        let (body, end) = segment.split_at(HERE + size_of::<About>());
+        let (mut body, mut parts) = (body.to_vec(), cooked(&end[..end.len() - TAIL]));
+        change(&mut body, &mut parts);
+        let end = Foot::write(body.len() as u64, &parts);
+        [body, end].concat()
+    }
+
+    fn add(body: &mut Vec<u8>, parts: &mut Vec<Listed>, kind: u32, flags: u32, b: &[u8]) {
+        let (at, len) = (body.len() as u64, b.len() as u64);
+        parts.push(Listed { kind, flags, at, len, crc: crc32c::crc32c(b), zero: 0 });
+        body.extend_from_slice(b);
+    }
+
+    #[test]
+    fn a_start_finds_what_was_written() {
+        let (segment, chunk) = made();
+        assert!(segment.ends_with(b"SEGMENT5"));
+        let (found, store) = open(&segment, &chunk, 1);
+        let (archive, last) = found.unwrap();
+        // The end, the state, the index.
+        assert_eq!(store.reads.lock().unwrap()[..], [(segment.len() as u64 - END, 512), (136, 300), (0, 136)]);
+        let (snapshot, id, mark) = last.unwrap();
+        assert_eq!((id, &snapshot.table[..], snapshot.moment), (1, &[ROW][..], 42));
+        assert_eq!((snapshot.changes, mark.run, mark.span, mark.counts), (vec![5; 300], 9, 8, vec![6, 7]));
+        let about = About { chunks: 1, zero: 0, run: 9, span: 8, first: 40, next: 42 };
+        assert_eq!(archive.foot(1).unwrap().about, about);
+        let read = archive.read(3, 0..2, 1 << 20).unwrap();
+        assert!(matches!(&read[..], [Slice::Here(b)] if b[..] == chunk[..]));
+        assert!(open(&segment, &chunk, 0).0.unwrap().1.is_some());
+    }
+
+    #[test]
+    fn whatever_is_damaged_is_found() {
+        let (segment, chunk) = made();
+        // The records are in the other file, so each byte of this one belongs to a part, to the list or to the tail.
+        for i in 0..segment.len() {
+            let mut bad = segment.clone();
+            bad[i] ^= 1 << (i % 8);
+            for bad in [&bad[..], &segment[..i]] {
+                let e = open(bad, &chunk, 1).0.err().unwrap();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "byte {i}: {e}");
+                // If nobody has waited for the disk, the journal goes on from there.
+                let (found, store) = open(bad, &chunk, 0);
+                assert!(found.unwrap().1.is_none() && store.list().unwrap().is_empty(), "byte {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_version_can_add_parts() {
+        let (segment, chunk) = made();
+        let mut more = other(&segment, &|b, p| {
+            let longer = [&b[HERE..], &[1; 8]].concat();
+            p.pop();
+            add(b, p, 9, 0, b"new");
+            add(b, p, ABOUT, MUST, &longer);
+        });
+        // So many parts that one read is just enough, or not any more.
+        let empty = |end| other(&segment, &|b, p| (20..end).for_each(|kind| add(b, p, kind, 0, b"")));
+        for (segment, flushed) in [(&more, 0), (&more, 1), (&empty(27), 0), (&empty(27), 1)] {
+            let last = open(segment, &chunk, flushed).0.unwrap().1.unwrap();
+            assert_eq!((last.0.moment, last.2.run), (42, 9));
+        }
+        // Nobody here reads the new part, but a segment that may have been lost has to be whole.
+        more[HERE + size_of::<About>()] ^= 1;
+        assert!(open(&more, &chunk, 1).0.unwrap().1.is_some());
+        assert!(open(&more, &chunk, 0).0.unwrap().1.is_none());
+        let must = other(&segment, &|b, p| add(b, p, 9, MUST, b"new"));
+        for segment in [must, empty(28), empty(40)] {
+            for flushed in [0, 1] {
+                let (found, store) = open(&segment, &chunk, flushed);
+                assert_eq!(found.err().unwrap().to_string(), "segment 1 was written by a later version");
+                assert_eq!(store.list().unwrap(), [1], "it is still there");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_list_is_an_error() {
+        let (segment, chunk) = made();
+        let fails = |what: &str, segment: &[u8]| {
+            let e = open(segment, &chunk, 1).0.err().unwrap();
+            assert!(e.kind() == io::ErrorKind::InvalidData && e.to_string().contains(what), "{what}, but: {e}");
+        };
+        let check = |what: &str, change: &dyn Fn(&mut Vec<u8>, &mut Vec<Listed>)| fails(what, &other(&segment, change));
+        for i in 0..CHANGES as usize {
+            check("missing", &|_, p| _ = p.remove(i));
+            check("twice", &|b, p| {
+                let kind = p[i].kind;
+                add(b, p, kind, MUST, b"");
+            });
+            check("overlap", &|_, p| p[i].len += 1);
+            for far in [1 << 63, u64::MAX - 1, u64::MAX] {
+                check("overlap", &|_, p| p[i].at = far);
+                check("overlap", &|_, p| p[i].len = far);
+            }
+        }
+        check("twice", &|b, p| (0..2).for_each(|_| add(b, p, 9, 0, b"")));
+        check("overlap", &|_, p| p.swap(0, 1));
+        check("about", &|b, p| {
+            let short = b[HERE..].split_last().unwrap().1.to_vec();
+            p.pop();
+            add(b, p, ABOUT, MUST, &short);
+        });
+        // A part of a mark, although the checksum is right.
+        check("index", &|b, p| (p[1].len, p[1].crc) = (23, crc32c::crc32c(&b[56..79])));
+        for part in [0..8, 8..12, 0..12] {
+            let (mut bad, tail) = (segment.clone(), segment.len() - TAIL);
+            bad[tail..][part].fill(0xff);
+            fails("no valid end", &bad);
+        }
+    }
 
     /// A server that runs for months writes many segments, and maybe nobody ever asks for one that it has to read again.
     #[test]
