@@ -42,7 +42,7 @@ fi
 
 cd "$out"
 cat SHA256SUMS
-while read -r _ archive; do
+for archive in *.tar.gz; do
   glibc=$(tar -xzOf "$archive" "${archive%.tar.gz}/velocior" | grep -aoE 'GLIBC_[0-9.]+' | sort -uV | tail -n 1)
   echo "$archive needs $glibc or later"
-done < SHA256SUMS
+done

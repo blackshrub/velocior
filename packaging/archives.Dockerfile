@@ -34,7 +34,8 @@ done
 cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu --filter-platform aarch64-unknown-linux-gnu \
   | packaging/components.py > "/out/velocior-$version-components.json"
 cd /out
-sha256sum -- *.tar.gz > SHA256SUMS
+sha256sum -- * > /tmp/sums
+mv /tmp/sums SHA256SUMS
 END
 
 # The container image, with the program of the archive. The rest is as in packaging/Dockerfile.
