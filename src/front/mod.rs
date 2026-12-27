@@ -204,9 +204,11 @@ impl Front {
             Body::ListOffsets(_) => self.list_offsets(from, request),
             Body::DeleteRecords(_) => self.delete_records(from, request),
             Body::Metadata(_) => self.metadata(from, peer, request, true),
-            Body::ApiVersions(_) | Body::DescribeCluster(_) | Body::FindCoordinator(_) | Body::DescribeConfigs(_) => {
-                self.about(from, peer, request)
-            }
+            Body::ApiVersions(_)
+            | Body::DescribeCluster(_)
+            | Body::DescribeQuorum(_)
+            | Body::FindCoordinator(_)
+            | Body::DescribeConfigs(_) => self.about(from, peer, request),
             _ => self.call(from, peer, request),
         }
     }

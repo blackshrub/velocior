@@ -17,6 +17,8 @@ Usage: velocior [options]
                         or some seconds later while it cannot keep up
   --follow ADDRESS      copy all topics and groups of the Kafka at this address, with their offsets, while it runs.
                         Until you start without this option, producers here are told to wait
+  --partitions NUMBER   partitions of a topic when nobody says how many (1)
+  --auto-create yes|no  whether a topic is made when a client asks for one that is not there (yes)
   --threads NUMBER      threads for connections (as many as processors, at most 8)
   --version, --help";
 
@@ -61,6 +63,15 @@ fn main() {
                     options.settings.follower = Some(format!("{:016x}{:016x}", random(), random()));
                     source = Some(value);
                 }
+                _ => wrong(),
+            },
+            "--partitions" => match value.parse() {
+                Ok(n) if (1..=options.settings.most_partitions).contains(&n) => options.settings.partitions = n,
+                _ => wrong(),
+            },
+            "--auto-create" => match value.as_str() {
+                "yes" => options.settings.auto_create = true,
+                "no" => options.settings.auto_create = false,
                 _ => wrong(),
             },
             "--threads" => {

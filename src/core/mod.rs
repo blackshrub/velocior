@@ -744,6 +744,7 @@ impl Core {
             | Body::ApiVersions(_)
             | Body::FindCoordinator(_)
             | Body::DescribeCluster(_)
+            | Body::DescribeQuorum(_)
             | Body::DescribeConfigs(_) => unreachable!("the front takes care of these"),
         }
     }
@@ -932,6 +933,7 @@ impl Core {
         }
         // Before anybody hears that a topic exists, everybody can know it.
         self.topics.publish(self.log.durable, &self.directory);
+        self.directory.set_safe(self.log.durable);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {
             out.replies.push(Reply { to, answer: Answer::Stored(Ok(stored)) });
@@ -977,12 +979,23 @@ fn answer<'a, M: Message<'a>>(call: &Call, message: &M) -> Answer {
     call.asked().answer(message)
 }
 
+/// The version of Kafka that its tools show for this server: 4.4-IV2.
+///
+/// Kafka names more features here, for transactions, queues and the new group protocol. A client uses such a feature as
+/// soon as it is named, so each one is added together with what it stands for.
+const METADATA_VERSION: (&str, i16) = ("metadata.version", 33);
+
 /// Which requests the server understands.
 pub fn api_versions(error: i16) -> ApiVersionsResponse<'static> {
-    let one = |a: &(i16, &str, i16, i16, i16)| api_versions_response::ApiVersion {
-        api_key: a.0,
-        min_version: a.2,
-        max_version: a.3,
-    };
-    ApiVersionsResponse { error_code: error, api_keys: APIS.iter().map(one).collect(), ..Default::default() }
+    use api_versions_response::*;
+    let one = |a: &(i16, &str, i16, i16, i16)| ApiVersion { api_key: a.0, min_version: a.2, max_version: a.3 };
+    let (name, level) = METADATA_VERSION;
+    ApiVersionsResponse {
+        error_code: error,
+        api_keys: APIS.iter().map(one).collect(),
+        supported_features: vec![SupportedFeatureKey { name, min_version: level, max_version: level }],
+        finalized_features_epoch: 0,
+        finalized_features: vec![FinalizedFeatureKey { name, max_version_level: level, min_version_level: level }],
+        ..Default::default()
+    }
 }

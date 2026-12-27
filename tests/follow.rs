@@ -70,8 +70,10 @@ fn read(from: SocketAddr, topic: &str, partition: i32) -> Option<Found> {
         if p.error_code == 3 {
             return None;
         }
-        if start.is_none() && at < p.log_start_offset {
+        if at < p.log_start_offset {
+            // Also in the middle: what is deleted while this reads does not count any more.
             (at, start) = (p.log_start_offset, Some(p.log_start_offset));
+            all.clear();
             continue;
         }
         assert_eq!(p.error_code, 0, "{topic} {partition} at {at}");
@@ -581,7 +583,8 @@ fn it_says_what_is_missing_when_it_stops() {
     until("the other topic is here", || end_of(p.1, "whole") == 7);
     let (all, said) = p.end();
     assert!(
-        !all && said.contains("records missing here: 7 (in 1 of 2 partitions, for example wide partition 0)"),
+        !all && said.contains("caught up with 1 topics")
+            && said.contains("records missing here: 7 (in 1 of 2 partitions, for example wide partition 0)"),
         "{said}"
     );
 }

@@ -9,7 +9,7 @@ use velocior::{
     core::Settings,
     protocol::{
         batch,
-        messages::{join_group_request::*, sync_group_request::*, *},
+        messages::{join_group_request::*, offset_commit_request::*, sync_group_request::*, *},
         request,
         wire::{Message, Records},
     },
@@ -318,6 +318,46 @@ fn only_a_copy_decides_where_its_batches_go() {
 }
 
 /// Kafka's older clients get their id with the first answer. Whoever hangs up before that cannot come back, so nobody has to wait for them.
+/// Kafka's tools show the version of a cluster and who leads its controllers.
+#[test]
+fn the_tools_of_kafka_see_a_version_and_a_leader() {
+    let mut c = Client::new(server("tools", Settings::default()));
+    c.say(&ApiVersionsRequest { client_software_name: "test", client_software_version: "1", ..Default::default() }, 4);
+    let about: ApiVersionsResponse = c.hear(4);
+    let can: Vec<_> = about.supported_features.iter().map(|f| (f.name, f.min_version, f.max_version)).collect();
+    let does: Vec<_> =
+        about.finalized_features.iter().map(|f| (f.name, f.min_version_level, f.max_version_level)).collect();
+    assert_eq!((can, does), (vec![("metadata.version", 33, 33)], vec![("metadata.version", 33, 33)]));
+    assert_eq!((about.error_code, about.finalized_features_epoch), (0, 0));
+
+    // How far the decisions have come on the disk, or the error for a question about anything else.
+    let quorum = |c: &mut Client, topic_name: &str, partitions: &[i32]| -> Result<i64, Vec<i16>> {
+        use describe_quorum_request::*;
+        let partitions = partitions.iter().map(|&partition_index| PartitionData { partition_index }).collect();
+        c.say(&DescribeQuorumRequest { topics: vec![TopicData { topic_name, partitions }] }, 2);
+        let r: DescribeQuorumResponse = c.hear(2);
+        let all = &r.topics[0].partitions;
+        if all.iter().any(|p| p.error_code != 0) {
+            assert!(r.nodes.is_empty() && all.iter().all(|p| p.current_voters.is_empty() && p.leader_id == 0));
+            return Err(all.iter().map(|p| p.error_code).collect());
+        }
+        let ([p], [node]) = (&all[..], &r.nodes[..]) else { panic!("one partition on one server: {r:?}") };
+        let [voter] = &p.current_voters[..] else { panic!("one vote: {p:?}") };
+        assert_eq!(
+            (p.leader_id, voter.replica_id, voter.log_end_offset),
+            (node.node_id, node.node_id, p.high_watermark)
+        );
+        assert!((now() - voter.last_fetch_timestamp).abs() < 60_000, "{voter:?}");
+        Ok(p.high_watermark)
+    };
+    let before = quorum(&mut c, "__cluster_metadata", &[0]).unwrap();
+    c.create("orders", 1, &[]);
+    assert!(quorum(&mut c, "__cluster_metadata", &[0]).unwrap() > before);
+    assert_eq!(quorum(&mut c, "__cluster_metadata", &[1]), Err(vec![3]));
+    assert_eq!(quorum(&mut c, "__cluster_metadata", &[0, 1]), Err(vec![3, 3]));
+    assert_eq!(quorum(&mut c, "orders", &[0]), Err(vec![3]));
+}
+
 #[test]
 fn whoever_hangs_up_while_joining_is_not_waited_for() {
     let address = server("members", Settings { durable: false, ..Default::default() });
@@ -353,5 +393,94 @@ fn whoever_hangs_up_while_joining_is_not_waited_for() {
         thread::sleep(Duration::from_millis(50));
         c.say(&HeartbeatRequest { group_id: "g", generation_id, member_id: &member_id, ..Default::default() }, 0);
         assert_eq!(c.hear::<HeartbeatResponse>(0).error_code, 0, "somebody disturbs the group");
+    }
+}
+
+/// The program with these options, asked for a topic that is not there: how many partitions it has a moment later, and what the last answer says.
+fn asked_for_a_new_topic(name: &str, options: &[&str]) -> (usize, i16) {
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&data);
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
+        .args(["--listen", "127.0.0.1:0", "--data"])
+        .arg(&data)
+        .args(options)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut line).unwrap();
+    let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
+    let mut seen = (0, 0);
+    for _ in 0..50 {
+        let topics = Some(vec![topic("new")]);
+        c.say(&MetadataRequest { topics, allow_auto_topic_creation: true, ..Default::default() }, 9);
+        let answer = c.hear::<MetadataResponse<'_>>(9);
+        seen = (answer.topics[0].partitions.len(), answer.topics[0].error_code);
+        if seen.0 > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+    seen
+}
+
+/// A topic that is made because somebody asks for it has as many partitions as the option says.
+#[test]
+fn the_option_says_how_many_partitions_a_new_topic_has() {
+    assert_eq!(asked_for_a_new_topic("partitions", &["--partitions", "3"]), (3, 0));
+}
+
+/// Without topics on demand, a client that asks for a topic with a typing error in its name is told that it is not there.
+#[test]
+fn a_topic_is_only_made_on_demand_if_the_server_may() {
+    assert_eq!(asked_for_a_new_topic("on-demand", &["--auto-create", "yes"]), (1, 0));
+    assert_eq!(asked_for_a_new_topic("not-on-demand", &["--auto-create", "no"]), (0, 3));
+}
+
+#[test]
+fn options_with_a_wrong_value_stop_the_start() {
+    for wrong in [
+        ["--partitions", "0"],
+        ["--partitions", "-1"],
+        ["--partitions", "many"],
+        ["--partitions", "4000000000"],
+        ["--auto-create", "maybe"],
+    ] {
+        let end =
+            std::process::Command::new(env!("CARGO_BIN_EXE_velocior")).args(wrong).arg("--help").output().unwrap();
+        assert_eq!(end.status.code(), Some(2), "{wrong:?}");
+    }
+}
+
+/// Whoever asks what they may do hears the same as from Kafka without access lists.
+#[test]
+fn everybody_may_do_everything() {
+    let mut c = Client::new(server("operations", Settings { durable: false, ..Default::default() }));
+    c.create("orders", 1, &[]);
+    let offset = OffsetCommitRequestTopic {
+        name: "orders",
+        partitions: vec![OffsetCommitRequestPartition::default()],
+        ..Default::default()
+    };
+    c.say(&OffsetCommitRequest { group_id: "g", topics: vec![offset], ..Default::default() }, 8);
+    assert_eq!(c.hear::<OffsetCommitResponse<'_>>(8).topics[0].partitions[0].error_code, 0);
+    // Kafka 4.4 says so to its own client library. Whoever does not ask gets the lowest number.
+    for (asks, on_topic, on_cluster, on_group) in [(true, 3576, 8096, 3400), (false, i32::MIN, i32::MIN, i32::MIN)] {
+        let r = MetadataRequest {
+            topics: Some(vec![topic("orders")]),
+            include_topic_authorized_operations: asks,
+            include_cluster_authorized_operations: asks,
+            ..Default::default()
+        };
+        c.say(&r, 8);
+        let r: MetadataResponse<'_> = c.hear(8);
+        assert_eq!((r.topics[0].topic_authorized_operations, r.cluster_authorized_operations), (on_topic, on_cluster));
+        c.say(&DescribeClusterRequest { include_cluster_authorized_operations: asks, ..Default::default() }, 0);
+        assert_eq!(c.hear::<DescribeClusterResponse<'_>>(0).cluster_authorized_operations, on_cluster);
+        let r = DescribeGroupsRequest { groups: vec!["g"], include_authorized_operations: asks };
+        c.say(&r, 5);
+        assert_eq!(c.hear::<DescribeGroupsResponse<'_>>(5).groups[0].authorized_operations, on_group);
     }
 }

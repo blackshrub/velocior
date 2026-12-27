@@ -229,7 +229,6 @@ impl Following {
             let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
             if t.error_code == 0 && !t.partitions.is_empty() { topics.push((name, t)) } else { missing = true }
         }
-        self.topics.store(topics.len(), Relaxed);
         let every = known.compared.is_none_or(|t| t.elapsed() >= self.look);
         let ask: Vec<&str> = topics.iter().map(|t| t.0).filter(|n| every || !known.topics.contains(*n)).collect();
         let mut should = settings::read(there, &ask)?;
@@ -239,7 +238,7 @@ impl Following {
             known.compared = Some(Instant::now());
         }
 
-        let mut free: BTreeMap<String, Vec<Part>> = BTreeMap::new();
+        let (mut free, mut good) = (BTreeMap::<String, Vec<Part>>::new(), 0);
         for (name, t) in topics {
             let old = known.topics.contains(name);
             let set = match should.remove(name) {
@@ -266,6 +265,7 @@ impl Following {
             if !old {
                 known.topics.insert(name.into());
             }
+            good += 1;
             for p in &t.partitions {
                 let key = (name.to_string(), p.partition_index);
                 if taken.contains_key(&key) || self.left_out.lock().unwrap().contains(&key) {
@@ -283,6 +283,7 @@ impl Following {
                 self.behind.lock().unwrap().insert(key);
             }
         }
+        self.topics.store(good, Relaxed);
         Ok((free, missing))
     }
 
@@ -357,7 +358,7 @@ impl Following {
         let missing = self.missing();
         match &missing {
             Ok((0, ..)) => println!("Following {}: all records are here", self.source),
-            Ok((parts, records, one)) => println!(
+            Ok((records, parts, one)) => println!(
                 "Following {}: records missing here: {records} ({parts}, for example {one}). Before programs write here, start it with --follow again",
                 self.source
             ),

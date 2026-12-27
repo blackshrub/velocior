@@ -1,12 +1,13 @@
 //! Moments that chance hardly ever finds. Each is told from beginning to end here, in worlds that differ in everything else.
-use crate::world::World;
+use crate::world::{World, frame, read};
 use velocior::protocol::{
     batch,
     messages::{
         create_partitions_request::*, create_topics_request::*, delete_records_request::*, fetch_request::*,
-        join_group_request::*, list_offsets_request::*, produce_request::*, sync_group_request::*, *,
+        join_group_request::*, list_offsets_request::*, offset_fetch_request::*, produce_request::*,
+        sync_group_request::*, *,
     },
-    request::hear,
+    request::{ask, hear},
     wire::Records,
 };
 
@@ -336,4 +337,45 @@ fn a_member_that_does_not_come_back_is_out_after_a_session() {
             assert_eq!((g.heartbeat(&second), g.count()), (AGAIN, left));
         }
     }
+}
+
+/// A name may have 32 KB, and whoever looks for it goes through all of them. However such names come in, the core does not go through more of
+/// them in one round than there is time for.
+#[test]
+fn long_names_are_work() {
+    let long = "n".repeat(i16::MAX as usize);
+    let steps = long.len() as u64 / 256;
+    let topic = |name, n| OffsetFetchRequestTopic { name, partition_indexes: (0..n).collect() };
+    let fetch = |group_id, topics| {
+        let r = OffsetFetchRequest { group_id, topics: Some(topics), ..Default::default() };
+        ask(&r, 6, 7, "test")[4..].to_vec()
+    };
+    let beat = ask(&HeartbeatRequest { group_id: &long, member_id: "m", ..Default::default() }, 4, 7, "test");
+    let mut hard = 0;
+    for seed in 0..60 {
+        let mut w = World::new(seed);
+        w.start(true);
+        while w.turn() {}
+        let topics = (w.batch() / 2 / 33_000).min(300);
+        // The same group again in every piece, a name for each topic, and many small requests.
+        let stories = [
+            (fetch(&long, vec![topic("t", 500)]), 1),
+            (fetch("g", vec![topic(&long, 1); topics]), 1),
+            (beat[4..].to_vec(), 300),
+        ];
+        for (story, (bytes, count)) in stories.into_iter().enumerate() {
+            if bytes.len() > w.batch() / 2 {
+                continue;
+            }
+            let pieces = read(&bytes).unwrap().pieces(w.piece).len();
+            let names = [pieces, topics, count][story] as u64;
+            let (line, before) = (w.connect(0), w.rounds);
+            w.hand(line, vec![frame(&bytes); count]).take(count).for_each(|n| drop(w.hear(n)));
+            let (rounds, most) = (w.rounds - before, (w.slice() + w.piece as u64) / steps + 1);
+            hard += (names > 2 * most) as u32;
+            let world = (seed, story, w.slice(), w.piece);
+            assert!(rounds * most >= names, "{world:?}: {names} long names in {rounds} rounds, {most} fit into one");
+        }
+    }
+    assert!(hard > 30, "only {hard} of these stories say anything");
 }

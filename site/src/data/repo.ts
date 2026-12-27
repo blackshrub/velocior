@@ -15,6 +15,12 @@ function section(file: File, heading: string): string {
   return text.slice(at + 4, text.indexOf('\n## ', at + 4));
 }
 
+/** The first paragraph below a smaller heading. */
+export function intro(heading: string, sub: string): string {
+  const text = section('README', heading), at = text.indexOf(`\n### ${sub}\n`); if (at < 0) throw new Error(`README, "${heading}": no heading "${sub}"`);
+  return inline(text.slice(at).split('\n\n')[1]!.replace(/\s*\n\s*/g, ' '));
+}
+
 /** Every table of a section: its heading row and its rows. */
 export function tables(file: File, heading: string): { head: string[]; rows: string[][] }[] {
   return section(file, heading).split(/\n(?!\|)/).map((part) => part.split('\n').filter((l) => l.startsWith('|')).map((l) => l.replace(/^\||\|\s*$/g, '').split('|').map((c) => c.trim()))).filter((t) => t.length > 2)
@@ -29,8 +35,11 @@ export function lead(text: string) {
 
 /** Rows that begin with bold words and end with a state. */
 export const points = (heading: string) => tables('README', heading)[0]!.rows.map(([text, state]) => ({ ...lead(text!), state: state! }));
-/** A numbered list or a list of points whose entries begin with bold words. */
-export const list = (heading: string) => section('README', heading).split(/\n(?=(?:\d+\.|-) \*\*)/).slice(1).map((e) => lead(e.replace(/^(?:\d+\.|-) /, '').split('\n\n')[0]!));
+/** A numbered list or a list of points whose entries begin with bold words, with the code that follows an entry. */
+export const list = (heading: string) => section('README', heading).split(/\n(?=(?:\d+\.|-) \*\*)/).slice(1).map((e) => {
+  const [text, ...rest] = e.replace(/^(?:\d+\.|-) /, '').split('\n\n'), code = rest.join('\n\n').match(/^\s*```\w*\n([\s\S]*?)\n\s*```/);
+  return { ...lead(text!), code: code?.[1]!.replace(/^ {3}/gm, '') };
+});
 /** A paragraph that begins with these bold words, without them. */
 export function part(heading: string, name: string): string {
   const p = section('README', heading).split('\n\n').find((t) => t.startsWith(`**${name}`)); if (!p) throw new Error(`README, "${heading}": no paragraph "${name}"`); return lead(p).text;
