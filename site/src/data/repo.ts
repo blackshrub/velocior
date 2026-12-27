@@ -35,8 +35,11 @@ export function lead(text: string) {
 
 /** Rows that begin with bold words and end with a state. */
 export const points = (heading: string) => tables('README', heading)[0]!.rows.map(([text, state]) => ({ ...lead(text!), state: state! }));
-/** A numbered list or a list of points whose entries begin with bold words. */
-export const list = (heading: string) => section('README', heading).split(/\n(?=(?:\d+\.|-) \*\*)/).slice(1).map((e) => lead(e.replace(/^(?:\d+\.|-) /, '').split('\n\n')[0]!));
+/** A numbered list or a list of points whose entries begin with bold words, with the code that follows an entry. */
+export const list = (heading: string) => section('README', heading).split(/\n(?=(?:\d+\.|-) \*\*)/).slice(1).map((e) => {
+  const [text, ...rest] = e.replace(/^(?:\d+\.|-) /, '').split('\n\n'), code = rest.join('\n\n').match(/^\s*```\w*\n([\s\S]*?)\n\s*```/);
+  return { ...lead(text!), code: code?.[1]!.replace(/^ {3}/gm, '') };
+});
 /** A paragraph that begins with these bold words, without them. */
 export function part(heading: string, name: string): string {
   const p = section('README', heading).split('\n\n').find((t) => t.startsWith(`**${name}`)); if (!p) throw new Error(`README, "${heading}": no paragraph "${name}"`); return lead(p).text;

@@ -6,8 +6,9 @@
 # Kafka-compatible event streaming with one log for all partitions
 
 velocior is an open source event streaming server written in Rust. It uses the Kafka protocol, so applications connect after a change of the server address.
-All topics and partitions are written to one log. By default, a record is on disk before it is acknowledged. The server is one process without a Java runtime.
-It needs 4 MB of memory without load and answers 31 milliseconds after its first start.
+All topics and partitions are written to one log, so one flush stores the records of every partition. By default, a record is on disk before it is acknowledged.
+At the same constant load, velocior used less than half the CPU time of the next of four other systems. The server is one process without a Java runtime. It needs
+4 MB of memory without load and answers 31 milliseconds after its first start.
 
 **Status:** pre-release for one server. Not intended for production data yet. Transactions, encryption and access control are not available
 yet. See [project status](#project-status).
@@ -31,12 +32,15 @@ for the disk. 27 December 2026.
 
 **Result.** Seven loads were measured: constant load, consumers without lag, consumers that start 8 seconds late, small batches, bursts, and maximum throughput
 with batches of 128 KB and of 4 KB. velocior used the least CPU time in all seven, at most 54 percent of the next system. In **49 measurements it ranks first in
-30 and is equal in 3**, which means a difference below 5 percent. Another system ranks first in 16.
+30 and is equal in 3**, which means a difference below 5 percent. Another system ranks first in 16. By measure, velocior ranks first in 7 of 7 loads for CPU time,
+5 for peak memory, 1 for median latency, 5 for the latency of 99 percent of the records, 6 for that of 99.9 percent and 5 for the maximum latency.
 
-**Where other systems are faster.** Redpanda has the lowest median latency in six of seven loads: 0.29 ms against 0.32 ms at constant load, and 0.84 ms against
-20.17 ms at maximum throughput with batches of 128 KB. The median latency of Kafka is also lower than that of velocior in five of seven loads. At maximum
-throughput, Kafka and Confluent write 4 to 5 percent more with batches of 128 KB, and NATS writes 8 percent more with batches of 4 KB. NATS answers 26 ms after its
-first start and velocior 31 ms. Pulsar, Iggy and AutoMQ have not been measured yet.
+**Where other systems are faster.** In 4 of the 49 measurements, velocior ranks last of the five systems. Three of them are the median latency in bursts (9.46 ms,
+Redpanda 1.17 ms) and at maximum throughput (20.2 ms with batches of 128 KB, Redpanda 0.84 ms, and 0.53 ms with batches of 4 KB, Redpanda 0.12 ms). The fourth is
+the maximum throughput with batches of 4 KB (458 MB per second, NATS 494). Redpanda has the lowest median latency in six of seven loads. Kafka has a lower one than
+velocior in five loads, and NATS in three. NATS also starts faster. With batches of 128 KB, Kafka and Confluent write 4 to 5 percent more.
+
+**Not measured yet.** The default setting of velocior, which waits for the disk, against all four systems on this machine. Pulsar, Iggy and AutoMQ.
 
 [All results and individual runs](bench/results/2026-12-27.md) · [Test script](bench/compare.sh)
 
@@ -57,27 +61,58 @@ An independent audit has not been carried out.
 
 ## Migration
 
-Kafka, Confluent, Redpanda, WarpStream and AutoMQ use the Kafka protocol. Applications keep their client library, code, topics and consumer groups. One line of
-the configuration changes:
+Kafka, Confluent, Redpanda, WarpStream and AutoMQ use the Kafka protocol. Applications keep their client library, code, topics and consumer groups. Only the address
+of the server changes, and the data is copied while the existing system remains in use.
 
-```diff
-- bootstrap.servers=kafka-1:9092,kafka-2:9092
-+ bootstrap.servers=velocior:9092
-```
+### Suitability today
 
-**Current restrictions.** Applications that need transactions, encryption or authentication cannot move yet. A Kafka cluster with several
-brokers becomes one velocior server, because replication is not available yet.
+| Requirement | Test migration possible today | Wait for a later release |
+| --- | --- | --- |
+| Servers | One server | Several brokers |
+| Network | Isolated network | TLS, SASL or access control lists |
+| Processing | At least once, idempotent producers | Transactions, including exactly-once processing in Kafka Streams |
+| Topics | Retention by age or size | Compaction that removes old versions of a key |
 
-1. **Install velocior next to the existing system.** The existing system is not changed.
-2. **Copy the data during operation.** MirrorMaker 2, which is part of Kafka, copies topics, configurations and records with
-   [this configuration](bench/move.properties). It only reads from the existing system.
-3. **Change the address of each application,** consumers first and producers afterwards. MirrorMaker 2 rounds consumer offsets down, so a consumer can receive
-   some records twice.
-4. **Switch off the previous system** when no application uses it any more. Until then the same configuration with exchanged addresses copies new records back,
-   so that a return remains possible.
+### Migration in five steps
+
+1. **Install velocior next to Kafka.** Kafka is not changed.
+
+   ```sh
+   velocior --data /var/lib/velocior
+   ```
+
+2. **Copy the data during operation.** MirrorMaker 2, which is part of Kafka, copies topics, configurations, records and consumer offsets with
+   [this configuration](bench/move.properties). It only reads from Kafka.
+
+   ```sh
+   connect-mirror-maker.sh move.properties --clusters velocior
+   ```
+
+3. **Move the consumers.** One line of their configuration changes. They continue at the committed offset. MirrorMaker 2 rounds this offset down, so a consumer
+   can receive some records twice.
+
+   ```diff
+   - bootstrap.servers=kafka-1:9092,kafka-2:9092
+   + bootstrap.servers=velocior:9092
+   ```
+
+4. **Move the producers.** Stop them until the copy is complete. Then start the copy in the opposite direction with [this configuration](bench/return.properties)
+   and start the producers with the new address. Kafka now receives every new record.
+
+   ```sh
+   connect-mirror-maker.sh return.properties --clusters kafka
+   ```
+
+5. **Return, or switch off Kafka.** To return, stop the producers until the second copy is complete and change the addresses back. Switch off Kafka when no
+   application uses it any more.
+
+**Without a return path.** The first copy continues, and the producers move one at a time without a pause.
 
 **Verification.** 23,000 records were copied from Kafka 4.4 and compared. Offset, timestamp, key, header and value were identical. After 1,000 further records
 had been written to velocior and copied back, both systems held the same 24,000 records. `bench/lab.sh move` repeats this test.
+
+**Limitation of MirrorMaker 2.** If Kafka has already deleted the beginning of a topic, the copy counts its offsets from 0. Committed offsets are translated.
+Offsets that an application stores itself are not.
 
 **In development.** `velocior --follow kafka-1:9092` copies without an additional tool and keeps the exact position of every consumer group.
 
@@ -88,7 +123,7 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | In use today | Result with velocior | Status |
 | --- | --- | --- |
 | Java client and nine further client libraries | Work without a change: `tests/clients/run.sh` | Available |
-| MirrorMaker 2 | Copies topics, configurations and records in both directions: `bench/lab.sh move` | Available |
+| MirrorMaker 2 | Copies topics, configurations, records and consumer offsets in both directions: `bench/lab.sh move` | Available |
 | Kafka Connect 4.4 | All 1,000 lines arrived although the worker was stopped with `kill -9`. About 100 lines arrived twice, because Connect delivers at least once: `tests/tools/run.sh connect` | Available |
 | Kafka Streams 4.4 | Counts were correct after the local state had been deleted. Exactly-once processing needs transactions: `tests/tools/run.sh streams` | Available |
 | Confluent Schema Registry 8.4, Karapace 6.2 | Schemas were present after a restart with `kill -9`, and an incompatible version was refused | Available |
@@ -153,21 +188,22 @@ option.
 
 ## Comparison with ten systems
 
-The table names one documented limitation of each system, with its source, and the corresponding property of velocior. It is not a complete comparison: what
-velocior does not offer yet is listed under [project status](#project-status). Sources accessed on 27 December 2026.
+The table names one documented limitation of each system, with its source, and the corresponding property of velocior. Where the vendor documents an option that
+removes the limitation, the table names it. It is not a complete comparison: what velocior does not offer yet is listed under [project status](#project-status).
+Sources accessed on 27 December 2026.
 
 | System | Documented limitation | velocior |
 | --- | --- | --- |
-| **Apache Kafka** 4.4 | Records are acknowledged before they are on disk. Protection against data loss comes from copies on other servers. The documentation recommends to ["disable application fsync entirely"](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) | Records are on disk before they are acknowledged. Copies on other servers are planned |
-| **Confluent Platform** 8.4 | Role-based access, audit logs, tiered storage and cluster linking [require a licence key](https://docs.confluent.io/platform/current/installation/license.html) | One edition without a licence key. These features are planned |
-| **Redpanda** 26.3 | Free for [up to 50 cores per organization](https://docs.redpanda.com/current/get-started/licensing/overview/). The [public repository](https://github.com/redpanda-data/redpanda) is archived | Apache License 2.0 for any number of cores |
-| **NATS JetStream** 2.15 | Flushes [every 2 minutes](https://docs.nats.io/learn/clustering/replication-and-r3) by default and acknowledges before that. In a [Jepsen test of version 2.12.1](https://jepsen.io/analyses/nats-2.12.1), simulated power failures lost 131,418 of 930,005 messages. The default is [the same in 2.15](https://github.com/nats-io/nats-server/blob/v2.15.4/server/filestore.go#L343) | Records are on disk before they are acknowledged. Every test run includes simulated power failures |
-| **Apache Pulsar** 5.0 | A cluster consists of brokers, bookies and a metadata store. The documentation requires ["at least 6 Linux machines or VMs"](https://pulsar.apache.org/docs/5.0.x/deploy-bare-metal/) | One server process without a separate metadata store. Clusters are planned |
-| **Apache Iggy** 0.10 | With the default settings of one server, acknowledged messages can ["exist only in the server process's memory"](https://github.com/apache/iggy-website/blob/main/content/docs-0.10/server/durability.mdx) | Acknowledged records survive the end of the process |
-| **WarpStream** | Depends on the vendor's cloud. Without the connection, agents ["reject the Produce request by default"](https://docs.warpstream.com/warpstream/kafka/advanced-agent-deployment-options/ripcord) | No external service |
-| **AutoMQ** 1.7 | The open source edition writes to object storage with ["P99 600+ milliseconds"](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features). Faster storage is part of the commercial edition | Acknowledgement from the local disk |
-| **Aeron** 1.54 | The archive leaves the disk to the operating system, ["which may mean some data loss in the event of a power failure"](https://github.com/aeron-io/aeron/blob/1.54.4/aeron-archive/src/main/java/io/aeron/archive/Archive.java) | Records are on disk before they are acknowledged |
-| **ZeroMQ** 4.3 | Does not store messages. A full queue leads to ["blocking or dropping sent messages"](https://github.com/zeromq/libzmq/blob/v4.3.5/doc/zmq_setsockopt.txt) | Records are stored and can be read again |
+| **Apache Kafka** 4.4 | By default, records are acknowledged before they are on disk, and copies on other servers protect against data loss. The documentation recommends the default settings, ["which disable application fsync entirely"](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md). The option [`flush.messages=1`](https://github.com/apache/kafka/blob/4.4/clients/src/main/java/org/apache/kafka/common/config/TopicConfig.java#L58) flushes after every message | Records are on disk before they are acknowledged. Copies on other servers are planned |
+| **Confluent Platform** 8.4 | Role-based access, audit logs, tiered storage and cluster linking belong to the [Enterprise licence](https://docs.confluent.io/platform/current/installation/license.html), a paid subscription in production. The developer licence is free for one broker per cluster outside production | One edition without a licence key. These features are planned |
+| **Redpanda** 26.3 | The Community Edition is free for [up to 50 cores per organization](https://docs.redpanda.com/current/get-started/licensing/overview/). More cores and the enterprise features need a paid licence. The [public repository](https://github.com/redpanda-data/redpanda) was archived on 12 November 2026, and its last release is 26.2.2 | Apache License 2.0 for any number of cores |
+| **NATS JetStream** 2.15 | By default, records are flushed [every 2 minutes](https://docs.nats.io/learn/clustering/replication-and-r3) and acknowledged before that. In a [Jepsen test of version 2.12.1](https://jepsen.io/analyses/nats-2.12.1) with this default, simulated power failures lost 131,418 of 930,005 messages. The option [`sync_interval: always`](https://docs.nats.io/reference/config/jetstream) flushes before the acknowledgement, "at the cost of the slowest writes" | Records are on disk before they are acknowledged. Every test run includes simulated power failures |
+| **Apache Pulsar** 5.0 | A cluster consists of brokers, bookies and a metadata store. The documentation recommends ["at least 6 Linux machines or VMs"](https://pulsar.apache.org/docs/5.0.x/deploy-bare-metal/). [Standalone mode](https://pulsar.apache.org/docs/5.0.x/getting-started-standalone/) runs everything in one process, for "local development and testing" | One server process without a separate metadata store. Clusters are planned |
+| **Apache Iggy** 0.10 | By default, one server can acknowledge messages that ["exist only in the server process's memory"](https://github.com/apache/iggy-website/blob/main/content/docs-0.10/server/durability.mdx). The topic option `durability=persisted` waits for stable storage | Acknowledged records survive the end of the process |
+| **WarpStream** | Depends on the vendor's cloud. Without the connection, agents ["reject the Produce request by default"](https://docs.warpstream.com/warpstream/kafka/advanced-agent-deployment-options/ripcord). The option Ripcord accepts these requests. Consumers remain unavailable, and idempotent producers and transactions do not work with it | No external service |
+| **AutoMQ** 1.7 | The open source edition writes to object storage with ["P99 600+ milliseconds"](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features). Storage with lower latency belongs to the commercial edition | Acknowledgement from the local disk |
+| **Aeron** 1.54 | By default, the archive leaves the disk to the operating system, ["which may mean some data loss in the event of a power failure"](https://github.com/aeron-io/aeron/blob/1.54.4/aeron-archive/src/main/java/io/aeron/archive/Archive.java). The option [`aeron.archive.file.sync.level=1`](https://github.com/aeron-io/aeron/blob/1.54.4/aeron-archive/README.md) forces the data to disk | Records are on disk before they are acknowledged |
+| **ZeroMQ** 4.3 | Does not store messages. A full queue leads to ["blocking or dropping sent messages"](https://github.com/zeromq/libzmq/blob/v4.3.5/doc/zmq_setsockopt.txt), depending on the socket type | Records are stored and can be read again |
 
 ### Planned features that other vendors license separately
 
