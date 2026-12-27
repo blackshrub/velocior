@@ -1,0 +1,22 @@
+# velocior for the programs on this computer. From the top folder of the repository:
+#
+#   docker compose -f packaging/compose.yml up -d
+name: velocior
+
+services:
+  velocior:
+    image: velocior
+    build:
+      context: ..
+      dockerfile: packaging/Dockerfile
+    # Clients connect to the address in --advertise, so it has to be right as they see it.
+    command: ["--data", "/data", "--listen", "0.0.0.0:9092", "--advertise", "localhost:9092"]
+    ports:
+      - "127.0.0.1:9092:9092"
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    # No health check: the image has nothing that could ask. With --metrics, /live and /ready answer from outside.
+
+volumes:
+  data:
