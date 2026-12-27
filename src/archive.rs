@@ -1,14 +1,15 @@
 //! Segments: where records are kept.
 //!
-//! Every chunk of the journal becomes one segment, and a segment never changes. Its layout:
+//! One chunk of the journal or several that follow each other become a segment. It has the number of the last one, and it never changes. Its layout:
 //!
 //! ```text
 //! records | runs | marks | table | counts | changes | foot
 //! ```
 //!
-//! If the records of each partition already lie together in long pieces, they stay in the file of the chunk, and only what is missing is
-//! written: a sorted copy of the short pieces, and the index. Such records are written once. A chunk of many short pieces is written again,
-//! sorted by partition, and its file is not needed any more.
+//! If the records of each partition already lie together in long pieces, they stay as they are, and only what is missing is made: a sorted copy of
+//! the short pieces, and the index. Where writes wait for the disk, such records stay in the file of the chunk, so they are written once.
+//! Otherwise the segment begins with a copy of its chunks, right from their memory. Of many short pieces the segment has a copy that is sorted by
+//! partition. In both cases it does not need the files of its chunks any more.
 //!
 //! A *run* says where records of one partition lie next to each other, *marks* point into long runs. The *table* has a row for every partition
 //! that existed, with its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds
@@ -17,12 +18,13 @@
 //! the journal after it is all that a start needs.
 use crate::{
     buf::{Buf, Bytes},
-    journal::{BATCH, Kept, Mark as Position, Place},
+    journal::{BATCH, Kept, Mark as Position},
     protocol::batch::{self, Batch},
 };
 use std::{
+    collections::BTreeMap,
     io,
-    ops::{Deref, Range},
+    ops::{Deref, Range, RangeInclusive},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -43,10 +45,12 @@ pub const IN_CHUNK: u64 = 1 << 48;
 pub trait Store: Send + Sync {
     /// The numbers of all complete segments, in order.
     fn list(&self) -> io::Result<Vec<u64>>;
-    /// A new file for the segment of about this size. If it is an index, most records stay in the file of the chunk with the same number.
-    fn create(&self, id: u64, index: bool, size: u64) -> io::Result<Box<dyn Sink + '_>>;
-    /// From here on these segments exist, also after a power cut. Before this they do not exist at all. The journal needs their chunks no more.
-    fn commit(&self, ids: &[u64]) -> io::Result<()>;
+    /// A new file for the segment of these chunks, of about this size. If it is an index, most records stay in the file of its only chunk.
+    fn create(&self, chunks: RangeInclusive<u64>, index: bool, size: u64) -> io::Result<Box<dyn Sink + '_>>;
+    /// From here on this segment exists, also after a power cut. Before this it does not exist at all. The journal needs its chunks no more.
+    fn commit(&self, id: u64) -> io::Result<()>;
+    /// Everything in the file of a chunk that is complete, if that is in memory.
+    fn whole(&self, chunk: u64) -> Option<Bytes>;
     /// Lets others go on for a moment.
     fn wait(&self);
     /// Does some work for each of the numbers up to `count`, for many of them at once.
@@ -57,8 +61,8 @@ pub trait Store: Send + Sync {
     fn kept(&self, id: u64) -> bool;
     /// The segment is not complete. Its chunk is a part of the journal again.
     fn revert(&self, id: u64) -> io::Result<()>;
-    /// What the file of a chunk takes on the disk, however little is in it.
-    fn chunk(&self) -> u64;
+    /// Whether the file with these chunks can stay as a part of a segment, if so many bytes of it are used.
+    fn stays(&self, chunks: &RangeInclusive<u64>, used: u64) -> bool;
     /// The size of the segment's own file.
     fn size(&self, id: u64) -> io::Result<u64>;
     fn read(&self, id: u64, pos: u64, out: &mut [u8]) -> io::Result<()>;
@@ -139,6 +143,8 @@ impl Slice {
 
 pub trait Sink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// The same for whole blocks that lie in blocks of memory. They come first.
+    fn blocks(&mut self, all: &[Bytes]) -> io::Result<()>;
     /// The segment is complete.
     fn close(self: Box<Self>) -> io::Result<()>;
 }
@@ -162,9 +168,9 @@ pub struct Snapshot {
     pub changes: Vec<u8>,
 }
 
-/// A chunk of the journal that is complete: all its groups, the state after it, and how far each cell has come.
+/// Chunks of the journal that are complete: all their groups, the state after the last one, and how far each cell has come there.
 pub struct Settle {
-    pub chunk: u64,
+    pub chunks: RangeInclusive<u64>,
     pub groups: Vec<Arc<Kept>>,
     pub snapshot: Snapshot,
     pub mark: Position,
@@ -253,6 +259,8 @@ impl Index {
 }
 
 struct Foot {
+    /// How many chunks it was made of.
+    chunks: u32,
     run: u64,
     span: u64,
     index: u64,
@@ -271,7 +279,8 @@ impl Foot {
             .iter()
             .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         let [runs, marks, rows, cells] = self.counts;
-        [runs, marks, rows, cells, self.index_crc, self.changes_crc, 0]
+        // Earlier versions had a zero there, and always one chunk.
+        [runs, marks, rows, cells, self.index_crc, self.changes_crc, self.chunks - 1]
             .iter()
             .for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
         b.extend_from_slice(&crc32c::crc32c(&b).to_le_bytes());
@@ -284,6 +293,7 @@ impl Foot {
             |i: usize| u32::from_le_bytes(b[48 + i * 4..][..4].try_into().unwrap()),
         );
         (b.len() == FOOT && long(0) == MAGIC && int(7) == crc32c::crc32c(&b[..FOOT - 4])).then(|| Foot {
+            chunks: int(6).saturating_add(1),
             run: long(1),
             span: long(2),
             index: long(3),
@@ -310,11 +320,6 @@ struct Spot {
     long: bool,
 }
 
-/// Where a byte of a group lies, seen from the segment.
-fn position(p: &Place, at: u32) -> u64 {
-    IN_CHUNK + p.pos + at as u64
-}
-
 /// The state after the last segment, the number of that segment, and where the journal goes on.
 pub type Last = (Snapshot, u64, Position);
 
@@ -337,6 +342,8 @@ impl Deref for List {
 pub struct Archive {
     store: Arc<dyn Store>,
     segments: RwLock<List>,
+    /// Segments that are complete, but do not count yet: by their first chunk, with the last one.
+    made: Mutex<BTreeMap<u64, (u64, Arc<Index>)>>,
     /// Recently used first.
     cache: Mutex<Vec<(u64, Arc<Index>)>>,
     /// See `Settings::long`.
@@ -344,6 +351,10 @@ pub struct Archive {
 }
 
 impl Archive {
+    fn new(store: Arc<dyn Store>, list: List, long: usize) -> Archive {
+        Archive { store, segments: RwLock::new(list), made: Mutex::default(), cache: Mutex::default(), long }
+    }
+
     pub fn open(store: Arc<dyn Store>, long: usize) -> io::Result<(Archive, Option<Last>)> {
         let mut segments = store.list()?;
         // After a power cut the last ones may be incomplete or missing, if nobody waited for the disk. The first of those ends what can be
@@ -351,12 +362,17 @@ impl Archive {
         let flushed = store.flushed();
         let sure = segments.partition_point(|id| *id <= flushed);
         if sure < segments.len() {
-            let checked = Archive { store: store.clone(), segments: RwLock::default(), cache: Mutex::default(), long };
+            let checked = Archive::new(store.clone(), List::default(), long);
             let late = &segments[sure..];
-            let good = AtomicUsize::new(late.iter().zip(flushed + 1..).take_while(|(id, next)| *id == next).count());
-            store.all(good.load(Relaxed), &|i| {
+            let good = AtomicUsize::new(late.len());
+            // One whose chunks do not follow those of the segment before it says that something is missing.
+            let follows = |i: usize| {
+                let before = if i == 0 { flushed } else { late[i - 1] };
+                checked.foot(late[i]).is_ok_and(|f| before + f.chunks as u64 == late[i])
+            };
+            store.all(late.len(), &|i| {
                 // Whatever comes after a bad one does not matter.
-                if i < good.load(Relaxed) && !store.kept(late[i]) && !checked.sound(late[i]) {
+                if i < good.load(Relaxed) && !(follows(i) && (store.kept(late[i]) || checked.sound(late[i]))) {
                     good.fetch_min(i, Relaxed);
                 }
                 Ok(())
@@ -367,7 +383,7 @@ impl Archive {
         }
         let last = segments.last().copied();
         let list = List { ids: Arc::new(segments), ..Default::default() };
-        let archive = Archive { store, segments: RwLock::new(list), cache: Mutex::default(), long };
+        let archive = Archive::new(store, list, long);
         let Some(id) = last else { return Ok((archive, None)) };
         let foot = archive.foot(id)?;
         let mut changes = vec![0; foot.len as usize];
@@ -468,20 +484,34 @@ impl Archive {
 
     // ---- Writing.
 
-    /// Turns chunks into segments. When it returns, the journal can forget their groups.
-    pub fn settle(&self, jobs: &[Settle]) -> io::Result<()> {
-        let done = jobs.iter().map(|j| Ok((j.chunk, Arc::new(self.segment(j)?)))).collect::<io::Result<Vec<_>>>()?;
-        let ids: Vec<u64> = done.iter().map(|d| d.0).collect();
-        self.store.commit(&ids)?;
-        self.cache.lock().unwrap().splice(0..0, done);
-        let mut segments = self.segments.write().unwrap();
-        segments.ids = Arc::new(segments.iter().copied().chain(ids).collect());
-        Ok(())
+    /// Turns chunks into a segment. Several threads can do that at the same time. A segment only exists after the one before it, so somebody else may
+    /// have to complete that first, and then this one exists, too. Returns the last chunk whose groups the journal can forget from now on.
+    pub fn settle(&self, job: &Settle) -> io::Result<Option<u64>> {
+        let index = Arc::new(self.segment(job)?);
+        self.made.lock().unwrap().insert(*job.chunks.start(), (*job.chunks.end(), index));
+        let mut last = None;
+        loop {
+            let (id, index) = {
+                let mut made = self.made.lock().unwrap();
+                let next = self.segments.read().unwrap().last().map_or(1, |id| id + 1);
+                // If it is not there, somebody else still writes it, or lets it count just now and then looks for the one after it.
+                let Some(next) = made.remove(&next) else { return Ok(last) };
+                next
+            };
+            let result = self.store.commit(id);
+            if result.is_ok() {
+                self.cache.lock().unwrap().insert(0, (id, index));
+                let mut segments = self.segments.write().unwrap();
+                segments.ids = Arc::new(segments.iter().copied().chain([id]).collect());
+            }
+            result?;
+            last = Some(id);
+        }
     }
 
-    /// Writes the segment for one chunk.
+    /// Writes one segment.
     fn segment(&self, job: &Settle) -> io::Result<Index> {
-        let id = job.chunk;
+        let (first, id) = (*job.chunks.start(), *job.chunks.end());
         let part = |s: &Spot| &job.groups[s.group as usize].parts[s.part as usize];
         let batch = |b: &Bytes| Batch::read(b).ok_or_else(|| damaged(id, "a batch cannot be read"));
         let row = |s: u64| job.snapshot.table.binary_search_by_key(&s, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
@@ -507,16 +537,32 @@ impl Archive {
         }
         let sum = |long: bool| spots.iter().filter(|s| s.long == long).map(|s| part(s).2.len()).sum::<usize>();
         let (long, short) = (sum(true), sum(false));
-        let keep = long >= used / 4 * 3 && used as u64 >= self.store.chunk() / 2;
-        let size = short + if keep { 0 } else { long } + job.snapshot.changes.len();
-        let (mut sink, mut pos) = (self.store.create(id, keep, size as u64)?, 0);
+        let worth = long >= used / 4 * 3;
+        let keep = worth && self.store.stays(&job.chunks, used as u64);
+        let whole = if worth && !keep { job.chunks.clone().map(|c| self.store.whole(c)).collect() } else { None };
+        let (whole, mut pos) = (whole.unwrap_or_else(Vec::new), 0);
+        // Where each chunk begins in the segment.
+        let place = |c: &Bytes| {
+            pos += c.len() as u64;
+            pos - c.len() as u64
+        };
+        let places: Vec<u64> = whole.iter().map(place).collect();
+        let copies = short + if keep || !whole.is_empty() { 0 } else { long };
+        let size = pos + (copies + job.snapshot.changes.len()) as u64;
+        let mut sink = self.store.create(job.chunks.clone(), keep, size)?;
+        if !whole.is_empty() {
+            sink.blocks(&whole)?;
+        }
         spots.sort_unstable_by_key(|s| (s.slot, s.base));
         let mut index = Index { table: job.snapshot.table.clone(), ..Default::default() };
         for s in &spots {
             let (_, from, bytes) = part(s);
             let b = batch(bytes)?;
+            let place = &job.groups[s.group as usize].place;
             let at = if keep && s.long {
-                position(&job.groups[s.group as usize].place, *from)
+                IN_CHUNK + place.pos + *from as u64
+            } else if s.long && !whole.is_empty() {
+                places[(place.chunk - first) as usize] + place.pos + *from as u64
             } else {
                 sink.write(bytes)?;
                 pos += bytes.len() as u64;
@@ -547,6 +593,7 @@ impl Archive {
         let counts = &job.mark.counts;
         let parts = [raw(&index.runs), raw(&index.marks), raw(&index.table), raw(counts)];
         let foot = Foot {
+            chunks: (id - first + 1) as u32,
             run: job.mark.run,
             span: job.mark.span,
             index: pos,

@@ -224,7 +224,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listener:
         connections: Vec::new(),
         free: Vec::new(),
         todo: Vec::new(),
-        waiting: [(); 2].map(|_| Turns::new(shared.seed)),
+        waiting: [(); 2].map(|_| Turns::new(shared.seed, 0)),
         front,
         scratch: vec![0; SCRATCH],
         shared,

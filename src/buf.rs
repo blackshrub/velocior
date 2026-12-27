@@ -6,7 +6,11 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{
+            AtomicUsize,
+            Ordering::{Acquire, Relaxed},
+            fence,
+        },
     },
 };
 
@@ -37,9 +41,11 @@ pub struct Buf {
 pub struct Map {
     start: NonNull<u8>,
     len: usize,
+    /// Nearly all pages before this byte belong to this process already.
+    there: AtomicUsize,
 }
 
-// SAFETY: it hands out every part only once, and does nothing else with its memory.
+// SAFETY: whoever asks for a part makes sure that nobody else changes it, and nothing else happens with the memory.
 unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 
@@ -50,16 +56,14 @@ impl Map {
         use std::os::fd::AsRawFd;
         let (file, kind) = file.map_or((-1, libc::MAP_ANONYMOUS), |f| (f.as_raw_fd(), 0));
         let (access, null) = (libc::PROT_READ | libc::PROT_WRITE, std::ptr::null_mut());
-        // SAFETY: this makes new memory and touches no other. The advice is that nothing around a part should come from the disk with it.
-        let start = unsafe {
-            let start = libc::mmap(null, len, access, libc::MAP_SHARED | kind, file, 0);
-            if start == libc::MAP_FAILED {
-                return None;
-            }
-            libc::madvise(start, len, libc::MADV_RANDOM);
-            start
-        };
-        Some(Arc::new(Map { start: NonNull::new(start.cast()).unwrap(), len }))
+        // Without any advice about how it is used. After MADV_RANDOM the system does not see that a page is in use. It would take those away before
+        // all others when it is short of memory, and then everybody has to wait until they come back from the disk.
+        // SAFETY: this makes new memory and touches no other.
+        let start = unsafe { libc::mmap(null, len, access, libc::MAP_SHARED | kind, file, 0) };
+        if start == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Arc::new(Map { start: NonNull::new(start.cast()).unwrap(), len, there: AtomicUsize::new(0) }))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -69,26 +73,64 @@ impl Map {
 
     /// A part of it, in whole blocks, for somebody who fills all of it. None if the system cannot do that.
     ///
-    /// All its pages are made at once. That takes less time than to make each one when it is used first, and tells about an error that would end
-    /// the program there.
+    /// All pages that are not there are made at once. That takes less time than to make each one when it is used first, and tells about an error
+    /// that would end the program there.
     ///
     /// # Safety
-    /// Nobody had this part before.
+    /// Nobody else has any of it.
     pub unsafe fn part(self: &Arc<Map>, at: usize, len: usize) -> Option<Buf> {
+        // MADV_POPULATE_WRITE
+        self.get(at, len, 23)
+    }
+
+    /// The same for its first bytes, and for somebody who only reads them.
+    ///
+    /// # Safety
+    /// Nobody changes any of them as long as this is there.
+    pub unsafe fn look(self: &Arc<Map>, len: usize) -> Option<Buf> {
+        // MADV_POPULATE_READ
+        self.get(0, len, 22)
+    }
+
+    fn get(self: &Arc<Map>, at: usize, len: usize, advice: i32) -> Option<Buf> {
         assert!(at + len <= self.len);
         // SAFETY: the part lies in the memory.
         let start = unsafe { self.start.add(at) };
         #[cfg(target_os = "linux")]
-        // SAFETY: as above. The number is that of MADV_POPULATE_WRITE. Before version 5.14, Linux says that it does not know it.
-        let made = unsafe { libc::madvise(start.as_ptr().cast(), len, 23) } == 0;
+        // SAFETY: as above. Before version 5.14, Linux says that it does not know this advice.
+        let made =
+            at + len <= self.there.load(Relaxed) || unsafe { libc::madvise(start.as_ptr().cast(), len, advice) } == 0;
         #[cfg(not(target_os = "linux"))]
-        let made = false;
+        let made = {
+            let _ = advice;
+            false
+        };
         made.then(|| Buf { start, len, map: Some(self.clone()) })
+    }
+
+    /// Nobody has a part of it any more, so all of it can be given out again.
+    pub fn is_free(self: &Arc<Map>) -> bool {
+        // Whoever had one has done with it whatever they wanted before this sees that it is gone.
+        Arc::strong_count(self) == 1 && {
+            fence(Acquire);
+            true
+        }
+    }
+
+    /// It was filled up to here.
+    pub fn keep(&self, len: usize) {
+        self.there.fetch_max(len, Relaxed);
+    }
+
+    /// The system has brought its pages to the disk, so it wants to know about each one that is changed again. `part` tells it about all of them at once.
+    pub fn renew(&self) {
+        self.there.store(0, Relaxed);
     }
 
     /// Its pages do not belong to this process any more, only to the system, like everything else that the system remembers of a file. Whoever
     /// uses them again gets them from there.
     pub fn rest(&self) {
+        self.renew();
         #[cfg(target_os = "linux")]
         // SAFETY: the memory of a file keeps its content.
         unsafe {
@@ -225,6 +267,16 @@ impl Bytes {
     pub fn new(buf: &Arc<Buf>, at: usize, len: usize) -> Bytes {
         assert!(at + len <= buf.len);
         Bytes { buf: buf.clone(), at: at as u32, len: len as u32 }
+    }
+
+    /// Bytes in the whole buffer. All of them stay in memory because of this part.
+    pub fn whole(&self) -> usize {
+        self.buf.len
+    }
+
+    /// Whether the other one is a part of the same buffer.
+    pub fn is_beside(&self, other: &Bytes) -> bool {
+        Arc::ptr_eq(&self.buf, &other.buf)
     }
 
     /// Replaces bytes where they are.

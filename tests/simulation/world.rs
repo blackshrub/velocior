@@ -19,20 +19,20 @@ use velocior::{
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
-    journal::{Hand, Job, Journal, Next, Way, Write},
+    journal::{Hand, Job, Journal, Kept, Next, Place, Way},
     protocol::{
         request::{Frame, Refused, Request, ask},
         wire::Message,
     },
     server::{
         self, Opened,
-        disk::{Begun, Behind, Disk, Early, Load},
+        disk::{Begun, Behind, Disk, Load},
     },
 };
 
 /// What a thread of the server does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Role {
+pub enum Role {
     Writer,
     Settler,
     Cleaner,
@@ -48,9 +48,9 @@ const CORE: usize = 7;
 enum Done {
     /// Whether that was a direct write.
     Begun(Begun),
-    Back(Vec<Result<Write, u64>>),
-    Again(u64, io::Result<Write>),
-    Settled(Vec<Settle>, io::Result<()>),
+    Back(Vec<Result<(Place, Option<Kept>), u64>>),
+    Again(u64, io::Result<(Place, Option<Kept>)>),
+    Settled(Settle, io::Result<Option<u64>>),
     Cleaned(io::Result<Vec<(u64, i64)>>),
     Helped(Front, io::Result<Helped>),
     Made(io::Result<bool>),
@@ -130,7 +130,7 @@ pub struct World {
     /// How often each role has its turn, and at the end the threads that run the core.
     speeds: [u64; CORE + 1],
     hands: u64,
-    settings: Settings,
+    pub settings: Settings,
     chunk: u64,
     server: Option<Server>,
     done: Arc<Mutex<Vec<(u64, Done)>>>,
@@ -143,8 +143,7 @@ impl World {
     pub fn new(seed: u64) -> World {
         let mut random = Random(seed);
         let turns = Turns::new();
-        let free = 1 << (16 + random.below(10));
-        let model = Model::new(random.draw(), turns.clone(), random.below(3) > 0, random.below(4) > 0, free);
+        let model = Model::new(random.draw(), turns.clone(), random.below(3) > 0, random.below(4) > 0);
         // In some runs one kind of thread is much slower than the others.
         let mut speeds = [1; CORE + 1];
         speeds.iter_mut().for_each(|s| *s = [1, 10, 100][random.below(3) as usize]);
@@ -246,7 +245,7 @@ impl World {
                         archive: Arc::new(archive),
                         behind: Some(Behind::default()),
                         jobs: VecDeque::new(),
-                        put: (0, 0),
+                        put: (0, self.settings.shape().least()),
                         again: Vec::new(),
                         settles: Vec::new(),
                         cleans: VecDeque::new(),
@@ -302,9 +301,9 @@ impl World {
         panic!("no answer to request {number}: {}", self.state());
     }
 
-    /// Whoever looks for old records gets no further, or goes on.
-    pub fn hold_cleaner(&mut self, hold: bool) {
-        self.speeds[Role::Cleaner as usize] = !hold as u64;
+    /// A thread gets no further, or goes on.
+    pub fn hold(&mut self, role: Role, hold: bool) {
+        self.speeds[role as usize] = !hold as u64;
     }
 
     pub fn send_on<'a, M: Message<'a>>(&mut self, line: u64, message: &M, version: i16) -> u64 {
@@ -464,28 +463,28 @@ impl World {
             let s = self.server.as_mut().unwrap();
             while let Some(j) = s.journal.take(self.now.wall) {
                 trace!("  a group for {:?}, {} bytes, {:?}", j.place, j.len, j.way);
-                let path = format!("/data/log/{:020}.chunk", j.place.chunk);
-                let safe = j.way == Way::Wait || self.model.has_space(Path::new(&path), j.place.pos, j.len);
-                assert!(safe, "a group counts, and then there may be no space for it");
-                if j.way == Way::Put {
+                if j.way != Way::Write {
                     s.put.0 += j.len as u64;
-                    assert!(s.put.0 <= s.put.1, "the system gets more into its memory than it takes");
+                    let waits = s.settles.is_empty() && !s.tasks.values().any(|r| *r == Role::Settler);
+                    assert!(s.put.0 <= s.put.1 || waits, "the system gets more into its memory than it takes");
                 }
                 s.jobs.push_back(j);
             }
             let busy = |role| s.tasks.values().filter(|r| **r == role).count();
-            if s.settles.is_empty() && busy(Role::Settler) == 0 {
+            let settlers = if self.settings.durable { 1 } else { 2 };
+            if s.settles.len() + busy(Role::Settler) < settlers {
                 match s.journal.settle() {
                     Next::Nothing => {}
                     Next::Ask(chunk, _) => s.inbox.push(Event::End(chunk)),
-                    Next::Settle(jobs) => s.settles = jobs,
+                    Next::Settle(job) => s.settles.push(job),
                 }
             }
             if !self.settings.durable && self.random.below(5) == 0 && s.journal.was_busy() {
-                let (there, Load { used, stop: most, .. }) = (s.journal.done_so_far().0, s.disk.load());
-                let room = (most.saturating_sub(used), most);
-                s.put.1 = there + room.0;
-                s.journal.allow(there, room);
+                let (there, Load { used, most, .. }) = (s.journal.there(), s.disk.load());
+                s.put.1 = there + most.saturating_sub(used);
+                s.journal.allow(there, most.saturating_sub(used), most);
+                let light = self.model.keeps() && self.random.below(2) == 0;
+                s.journal.signs.light.store(light, Relaxed);
                 let share = (self.random.below(3) > 0).then(|| 1 << self.random.below(24));
                 if s.journal.pace(share, 1 << self.random.below(24)) {
                     continue;
@@ -498,11 +497,10 @@ impl World {
                 (Role::Writer, Box::new(move || Done::Again(number, disk.again(number))))
             } else if self.model.flies() && busy(Role::Collector) == 0 {
                 (Role::Collector, Box::new(move || Done::Back(disk.back())))
-            } else if !s.settles.is_empty() && busy(Role::Settler) == 0 {
-                let jobs = std::mem::take(&mut s.settles);
+            } else if let Some(job) = s.settles.pop() {
                 let run = move || {
-                    let result = archive.settle(&jobs);
-                    Done::Settled(jobs, result)
+                    let result = archive.settle(&job);
+                    Done::Settled(job, result)
                 };
                 (Role::Settler, Box::new(run))
             } else if !s.cleans.is_empty() && busy(Role::Cleaner) == 0 {
@@ -524,12 +522,13 @@ impl World {
             } else if !self.settings.durable && s.behind.is_some() && (self.late || self.random.below(20) == 0) {
                 let mut behind = s.behind.take().unwrap();
                 self.late = false;
-                // A flush does not wait for the writes that are on their way.
-                self.flushes.0 += self.model.is_calm() as u64;
+                // A flush does not wait for the writes that are on their way, or that nobody has noted yet.
+                let calm = self.model.is_calm() && busy(Role::Collector) == 0;
+                self.flushes.0 += calm as u64;
                 let early = self.random.below(4) == 0;
                 let run = move || {
-                    let result = if early { disk.write_early(&mut Early::default()) } else { Ok(()) }
-                        .and_then(|_| disk.flush_now(&mut behind));
+                    let result =
+                        if early { disk.write_early(&mut 0) } else { Ok(()) }.and_then(|_| disk.flush_now(&mut behind));
                     Done::Flushed(behind, result)
                 };
                 (Role::Flusher, Box::new(run))
@@ -559,11 +558,22 @@ impl World {
         });
         if threads + core + slow == 0 {
             // A group can still wait for its share of the room, and the server gives it one after a while.
-            let short = self.server.as_ref().is_some_and(|s| s.journal.pace(None, 0));
-            if short {
+            let short = self.server.as_mut().is_some_and(|s| {
+                s.journal.leave_alone();
+                s.put.1 = s.put.0 + s.journal.shape.least();
+                s.journal.has_job()
+            });
+            // The last look at the room can have ended a segment.
+            let ready = |w: &World| {
+                let rests = |s: &Server| s.tasks.is_empty() && s.settles.is_empty() && s.inbox.is_empty();
+                w.server.as_ref().is_some_and(|s| rests(s) && s.journal.is_ready())
+            };
+            let more = short || ready(self);
+            if more {
                 self.begin();
+                assert!(!ready(self), "a segment could be made, and nobody does it");
             }
-            return short;
+            return more;
         }
         let mut left = self.random.below(threads + core + slow);
         if left >= threads + core {
@@ -608,15 +618,21 @@ impl World {
         trace!("  {:?} is done", s.tasks[&number]);
         s.tasks.remove(&number);
         let full = |e: &io::Error| e.kind() == io::ErrorKind::StorageFull;
-        let written = |write: Write| {
-            if write.group.is_none() {
-                s.journal.landed(write.place);
-            }
-            write.group.map(|group| Event::Written(s.journal.done(group)))
+        let written = |(place, group)| s.journal.done(place, group).map(Event::Written);
+        let safe = |group: &Kept| {
+            let path = format!("/data/log/{:020}.chunk", group.place.chunk);
+            let safe = self.model.has_space(Path::new(&path), group.place.pos, group.len);
+            assert!(safe, "a group counts, and then there may be no space for it");
         };
         let events = match done {
-            Done::Begun(Begun::Over(group)) => vec![Event::Written(s.journal.done(group))],
-            Done::Begun(Begun::Counts(group)) => vec![Event::Written(s.journal.sent(group))],
+            Done::Begun(Begun::Over(group)) => {
+                safe(&group);
+                s.journal.done(group.place, Some(group)).map(Event::Written).into_iter().collect()
+            }
+            Done::Begun(Begun::Taken(group)) => {
+                safe(&group);
+                vec![Event::Written(s.journal.taken(group))]
+            }
             Done::Begun(Begun::Sent) => Vec::new(),
             Done::Begun(Begun::Failed(number, _)) => {
                 s.again.push(number);
@@ -631,11 +647,11 @@ impl World {
             // The next try comes when there is space.
             Done::Again(number, Err(e)) if full(&e) => return s.again.push(number),
             Done::Again(_, Err(e)) => panic!("the journal cannot be written: {e}"),
-            Done::Settled(jobs, Ok(())) => {
-                s.journal.settled(jobs.last().unwrap().chunk);
+            Done::Settled(_, Ok(last)) => {
+                last.into_iter().for_each(|id| s.journal.settled(id));
                 Vec::new()
             }
-            Done::Settled(jobs, Err(e)) if full(&e) => return s.settles = jobs,
+            Done::Settled(job, Err(e)) if full(&e) => return s.settles.push(job),
             Done::Settled(_, Err(e)) => panic!("a segment cannot be written: {e}"),
             Done::Cleaned(Ok(starts)) => {
                 trace!("  too old, by slot: {:?}", starts.iter().filter(|s| s.1 > 0).collect::<Vec<_>>());
@@ -792,7 +808,9 @@ fn shape(random: &mut Random, settings: Settings) -> Settings {
         write: 4096 << random.below(6),
         span: 4096 << random.below(8),
         cache: [0, 64 << 10, 1 << 20][random.below(3) as usize],
-        long: [1, 500, 5000, 32 << 10][random.below(4) as usize],
+        long: [1, 500, 5000, 32 << 10, 32 << 10, 1 << 20][random.below(6) as usize],
+        // Short batches go through files that lie in memory, nearly always or hardly ever.
+        heavy: [0, 0, 60_000_000][random.below(3) as usize],
         queue: 16384 << random.below(5),
         ..settings
     }

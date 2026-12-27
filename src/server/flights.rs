@@ -48,15 +48,6 @@ impl Flights {
         Flights::Threads(Arc::default())
     }
 
-    /// See `File::keeps`.
-    pub fn keep(&self) -> bool {
-        match self {
-            #[cfg(all(target_os = "linux", target_endian = "little"))]
-            Flights::Kernel(_) => true,
-            Flights::Threads(_) => false,
-        }
-    }
-
     pub fn send(self, file: Arc<Open>, at: u64, bytes: Bytes, durable: bool, number: u64) -> io::Result<()> {
         match self {
             #[cfg(all(target_os = "linux", target_endian = "little"))]

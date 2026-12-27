@@ -2,7 +2,7 @@
 //!
 //! Every address gets the same share, and within it every connection. Each has a tag that grows with the work done for it, and the smallest tag
 //! comes first. Whoever comes back after a while starts where the others are now, so nobody can save up turns. The work of one connection stays
-//! in order.
+//! in order. A turn can be longer than one piece of work: then a connection gets its answers together, which costs both sides less.
 use crate::hash::{Map, Seed};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -66,11 +66,15 @@ pub struct Turns<T> {
     waiting: usize,
     /// Address and connection of the last one.
     last: (u64, u64),
+    /// Work of this cost makes a turn, and so much of the present one is left.
+    turn: u64,
+    left: u64,
 }
 
 impl<T> Turns<T> {
-    pub fn new(seed: Seed) -> Turns<T> {
-        Turns { seed, houses: Order::new(seed), waiting: 0, last: (0, 0) }
+    /// The next turn begins when the work of the present one has cost at least `turn`.
+    pub fn new(seed: Seed, turn: u64) -> Turns<T> {
+        Turns { seed, houses: Order::new(seed), waiting: 0, last: (0, 0), turn, left: 0 }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -87,18 +91,28 @@ impl<T> Turns<T> {
 
     /// The next piece of work. Before the one after it, `charge` has to tell what this one cost.
     pub fn next(&mut self) -> Option<T> {
+        let same = self.last;
+        if self.left > 0
+            && let Some((_, house)) = self.houses.all.get_mut(&same.0)
+            && let Some(work) = house.lines.all.get_mut(&same.1).and_then(|l| l.1.pop_front())
+        {
+            house.waiting -= 1;
+            self.waiting -= 1;
+            return Some(work);
+        }
         let (host, house) = self.houses.first(|h| h.waiting == 0)?;
         let (connection, line) = house.lines.first(VecDeque::is_empty).unwrap();
-        self.last = (host, connection);
+        (self.last, self.left) = ((host, connection), self.turn);
         house.waiting -= 1;
         self.waiting -= 1;
         line.pop_front()
     }
 
     pub fn charge(&mut self, cost: u64) {
+        self.left = self.left.saturating_sub(cost);
         if self.waiting == 0 {
             // Nobody has to be compared with anybody any more.
-            *self = Turns::new(self.seed);
+            *self = Turns::new(self.seed, self.turn);
             return;
         }
         let (host, connection) = self.last;
@@ -120,7 +134,7 @@ mod tests {
 
     #[test]
     fn a_flood_does_not_hold_up_the_others() {
-        let mut turns = Turns::new(Seed(1));
+        let mut turns = Turns::new(Seed(1), 0);
         let (bad, good) = (1, 2);
         (0..1000).for_each(|n| turns.push(bad, n % 100, n));
         for _ in 0..10 {
@@ -150,7 +164,7 @@ mod tests {
 
     #[test]
     fn whoever_was_away_has_saved_up_nothing() {
-        let mut turns = Turns::new(Seed(1));
+        let mut turns = Turns::new(Seed(1), 0);
         turns.push(1, 1, 'a');
         (0..100).for_each(|_| turns.push(2, 2, 'b'));
         let mut order = String::new();
@@ -165,5 +179,28 @@ mod tests {
         assert_eq!(order[2..41].matches('a').count(), 0);
         assert!(!order.contains("aa"), "{order}");
         assert!(order[41..].matches('a').count() >= 9, "{order}");
+    }
+
+    #[test]
+    fn a_turn_can_have_many_pieces() {
+        let mut turns = Turns::new(Seed(1), 100);
+        (0..24).for_each(|n| turns.push(1, n % 2, n));
+        let mut order = Vec::new();
+        while let Some(n) = turns.next() {
+            order.push(n);
+            // Somebody new comes right after a turn that has begun.
+            if order.len() == 14 {
+                turns.push(2, 5, 99);
+            }
+            turns.charge(30);
+        }
+        let first = order[0];
+        assert_eq!(order[..4], [first, first + 2, first + 4, first + 6]);
+        assert_eq!(order.iter().position(|n| *n == 99), Some(16), "{order:?}");
+        order.retain(|n| *n != 99);
+        assert_eq!(order.len(), 24);
+        assert!(order.chunks(4).all(|four| four.iter().all(|n| n % 2 == four[0] % 2)), "{order:?}");
+        assert!(order.chunks(8).all(|two| two[0] % 2 != two[4] % 2), "{order:?}");
+        assert!((0..2).all(|c| order.iter().filter(|n| **n % 2 == c).is_sorted()));
     }
 }

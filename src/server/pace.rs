@@ -2,75 +2,98 @@
 //!
 //! It takes them at any speed, up to a limit. After that nobody can go on before the disk has written as much, and a disk does not work evenly:
 //! for a moment it does nothing for this file, then a lot at once, and everybody who waits feels that. So the server slows down before the limit
-//! comes near. A part of the room stays free, to even out such moments. The rest is used up a little slower with every second, until groups go
-//! exactly as fast as the disk takes them.
+//! comes near. Groups have all their speed until much waits for the disk, and less with every moment after that, until they go exactly as fast as
+//! the disk takes them. The rest of the room stays free, for the next burst of the clients and the next pause of the disk.
+use super::disk::Load;
 use std::time::Duration;
 
-/// At this speed the room that is left would be used up in so many seconds.
-const TIME: f64 = 1.0;
-/// So many bytes stay free, or this part of all room if that is less.
-const CUSHION: f64 = 64e6;
-const PART: f64 = 0.25;
-/// The speed of the disk is an average over so many seconds. It does not show in less, because no disk works evenly.
-const AVERAGE: f64 = 1.0;
-/// So many seconds a burst can last.
-///
-/// At some level the system begins to write by itself, with the oldest files. Those are chunks, and most of the small ones are gone before they have
-/// to be on the disk. It also sends as much as it can at once, and then everybody else who needs the disk waits behind that. So usually everything
-/// stays below that level. A burst is over before any of this matters, and it can have all the room there is.
-const BURST: f64 = 3.0;
-
-/// What somebody saw at one moment.
-#[derive(Clone, Copy)]
-pub struct Look {
-    pub time: Duration,
-    /// Bytes that went to the disk directly, and have reached it.
-    pub landed: u64,
-    /// Bytes that it has written from the memory of the system, and how long it worked on them.
-    pub done: u64,
-    pub busy: Duration,
-    /// Bytes in that memory that it does not have yet. From where on the system writes by itself, and from where on it stops programs.
-    pub used: u64,
-    pub begin: u64,
-    pub stop: u64,
+/// How much of the room groups use, and how soon.
+struct Law {
+    /// Until as much waits as may wait for long, that would take so many seconds at the speed beyond the one of the disk.
+    time: f64,
+    /// This part of all room stays free, or `CUSHION` if that is less.
+    free: f64,
 }
+
+/// Files in memory go round, and a segment has to be made of them before they are free again.
+const ROUND: Law = Law { time: 0.5, free: 0.7 };
+/// What lies in a plain file only waits for the disk. So nearly all of the room is for that.
+const PLAIN: Law = Law { time: 0.2, free: 0.06 };
+const CUSHION: f64 = 512e6;
+/// The speed of the disk is an average over so many seconds of its work. It does not show in less, because no disk works evenly.
+const AVERAGE: f64 = 1.0;
+/// The disk works if so many bytes are on their way to it. If nobody has looked for so long, it is not known whether it did.
+const WORK: u64 = 1 << 20;
+const LONG: Duration = Duration::from_secs(1);
+
+/// So many threads take turns when the system holds back whoever writes: these if groups come as fast as the disk takes them, and those if they
+/// come much faster than that.
+const FEW: usize = 8;
+pub const MANY: usize = 64;
+const FAST: f64 = 1.5;
 
 #[derive(Default)]
 pub struct Pace {
-    last: Option<Look>,
-    /// Bytes a second that reach the disk, from the memory and directly.
-    slow: Option<f64>,
-    direct: f64,
-    /// How much of the time for a burst is over.
-    burst: f64,
+    /// Bytes that the disk had written at the last look, how long it had worked on them, and which of the two laws that was for.
+    last: (u64, Duration),
+    plain: bool,
+    /// Bytes that it writes every second. That is an average over so many seconds.
+    disk: Option<f64>,
+    known: f64,
+    /// When the last look was that had to do with plain files, and the bytes and the time up to then.
+    look: Duration,
+    left: (u64, Duration),
 }
 
 impl Pace {
-    /// Up to how many bytes can wait for the disk, and how many can go every second from now on.
-    pub fn after(&mut self, look: Look) -> (u64, f64) {
-        // If the system does not say how much it takes, nothing goes into its memory, and there is nothing to share out.
-        if look.stop == 0 {
-            return (0, f64::INFINITY);
+    /// How many bytes can go every second from now on. So many went to files until then.
+    pub fn after(&mut self, now: Duration, there: u64, load: &Load) -> f64 {
+        let (done, busy) = if load.plain { self.left(now, there, load) } else { (load.done, load.busy) };
+        if std::mem::replace(&mut self.plain, load.plain) != load.plain {
+            // The two count in different ways.
+            self.last = (done, busy);
         }
-        if let Some(last) = self.last.replace(look) {
-            let (time, busy) = ((look.time - last.time).as_secs_f64(), (look.busy - last.busy).as_secs_f64());
-            let part = |time: f64| (time / AVERAGE).min(1.0);
-            // The room would say the same, but in jumps: a segment comes at once, and then its chunk goes at once.
-            if busy > 0.0 {
-                let now = (look.done - last.done) as f64 / busy;
-                self.slow = Some(self.slow.map_or(now, |s| s + part(busy) * (now - s)));
-            }
-            if time > 0.0 {
-                self.direct += part(time) * ((look.landed - last.landed) as f64 / time - self.direct);
-            }
-            let more = if look.used > look.begin / 2 { time } else { -time };
-            self.burst = (self.burst + more / BURST).clamp(0.0, 1.0);
+        let last = std::mem::replace(&mut self.last, (done, busy));
+        let time = (busy - last.1).as_secs_f64();
+        if time > 0.0 {
+            let now = (done - last.0) as f64 / time;
+            self.known = (self.known + time).min(AVERAGE);
+            self.disk = Some(self.disk.map_or(now, |d| d + (time / self.known).min(1.0) * (now - d)));
         }
-        // Some machines are set to begin with nearly nothing.
-        let level = if look.begin < look.stop / 2 { look.stop } else { look.begin };
-        let most = look.stop as f64 - self.burst * (look.stop - level) as f64;
-        let (left, disk) = ((most - look.used as f64).max(0.0), self.slow.unwrap_or(0.0) + self.direct);
-        (most as u64, left / TIME + (disk - CUSHION.min(most * PART) / TIME).max(0.0))
+        let law = if load.plain { &PLAIN } else { &ROUND };
+        let (most, waits) = (load.most as f64, load.waits.min(load.most) as f64);
+        let (free, disk) = (CUSHION.min(most * law.free), self.disk.unwrap_or(most / law.time));
+        match most - free - waits {
+            more @ 0.0.. => disk + more / law.time,
+            // The nearer the limit, the slower. It never stops before.
+            _ => disk * (most - waits) / free,
+        }
+    }
+
+    /// The system can have written plain files by itself. But whatever came and does not wait any more is on the disk, whoever wrote it.
+    fn left(&mut self, now: Duration, there: u64, load: &Load) -> (u64, Duration) {
+        let time = now - std::mem::replace(&mut self.look, now);
+        if load.sent >= WORK && time < LONG {
+            self.left.1 += time;
+        }
+        // Others write files too, and it only seems then that something came back.
+        self.left.0 = self.left.0.max((there + (1 << 40)).saturating_sub(load.used));
+        self.left
+    }
+
+    /// Bytes that the disk writes every second, if that is known.
+    pub fn disk(&self) -> Option<f64> {
+        self.disk
+    }
+
+    /// How many threads should take turns at copying groups into files, if they go with this speed. The system holds back each thread for what it
+    /// has written itself, and nobody else can go on while one of them stands still. With 0 there is no need for that.
+    pub fn writers(&self, speed: f64, load: &Load) -> usize {
+        match self.disk {
+            _ if !load.holds => 0,
+            Some(disk) if speed <= FAST * disk => FEW,
+            _ => MANY,
+        }
     }
 }
 
@@ -78,70 +101,97 @@ impl Pace {
 mod tests {
     use super::*;
 
-    /// Clients send as much as they can, up to 2 GB/s. The disk writes as many MB/s as `disk` says for each hundredth of a second. Returns MB/s and
-    /// the room that is left in MB, each time.
-    fn run(all: f64, steps: usize, disk: impl Fn(usize) -> f64) -> Vec<(f64, f64)> {
-        run_with(all, all, steps, disk)
+    fn bytes(mb: f64) -> u64 {
+        (mb * 1e6) as u64
     }
 
-    fn run_with(begin: f64, all: f64, steps: usize, disk: impl Fn(usize) -> f64) -> Vec<(f64, f64)> {
+    /// Clients send as much as they can, up to 2 GB/s. The disk writes as many MB/s as `disk` says for each hundredth of a second. Returns MB/s and
+    /// the room that is left in MB, each time.
+    fn run(plain: bool, all: f64, steps: usize, disk: impl Fn(usize) -> f64) -> Vec<(f64, f64)> {
         let (mut pace, mut used, mut written, mut seen) = (Pace::default(), 0.0, 0.0, Vec::new());
         let (mut done, mut busy) = (0, Duration::ZERO);
         for i in 0..steps {
-            let time = Duration::from_millis(10 * i as u64);
-            let bytes = |mb: f64| (mb * 1e6) as u64;
+            let now = Duration::from_millis(10 * i as u64);
             if bytes(written) >= done + 32_000_000 {
                 // One more segment is on the disk. Before that nobody knows how long it takes.
-                (done, busy) = (bytes(written), time);
+                (done, busy) = (bytes(written), now);
             }
-            let look = Look { time, landed: 0, done, busy, used: bytes(used), begin: bytes(begin), stop: bytes(all) };
-            let speed = (pace.after(look).1 / 1e6).min(2000.0);
-            used += speed / 100.0;
-            let now = (disk(i) / 100.0).min(used);
+            // The disk begins when a little waits.
+            let (waits, there) = (bytes(used), bytes(used + written));
+            let sent = if used > all / 10.0 { waits.min(4 << 20) } else { 0 };
+            let (done, busy) = if plain { Default::default() } else { (done, busy) };
+            let load = Load { plain, used: waits, sent, most: bytes(all), waits, done, busy, holds: false };
+            let speed = pace.after(now, there, &load) / 1e6;
+            used += speed.min(2000.0) / 100.0;
+            let now = if sent == 0 { 0.0 } else { (disk(i) / 100.0).min(used) };
             (used, written) = (used - now, written + now);
-            seen.push((speed, all - used));
+            seen.push((speed.min(2000.0), all - used));
         }
         seen
     }
 
     #[test]
     fn it_ends_at_the_speed_of_the_disk() {
-        let seen = run(6000.0, 1500, |_| 500.0);
-        assert!(seen[..200].iter().all(|s| s.0 == 2000.0), "there is room for a burst");
-        assert!(seen.windows(2).all(|w| w[1].0 <= w[0].0 + 1.0 && w[1].0 > w[0].0 * 0.98), "it slows down evenly");
-        let (speed, left) = seen[1499];
-        assert!((speed - 500.0).abs() < 5.0 && (left - 64.0).abs() < 5.0, "{speed} MB/s, {left} MB left");
-    }
-
-    #[test]
-    fn a_burst_has_all_the_room() {
-        let seen = run_with(400.0, 600.0, 1500, |_| 500.0);
-        let used = |i: usize| 600.0 - seen[i].1;
-        assert!(used(100) < 400.0 && (200..300).any(|i| used(i) > 400.0), "it stays below the level at once");
-        assert!((600..1500).all(|i| used(i) < 400.0), "it goes on above the level");
-        assert!(seen.iter().all(|s| s.0 > 400.0), "it slows down too much on the way back");
-        let strange = run_with(10.0, 600.0, 1500, |_| 500.0);
-        assert_eq!(strange.last(), run(600.0, 1500, |_| 500.0).last(), "the system begins with nearly nothing");
-        // After a rest the next burst has it again.
-        let mut pace = Pace::default();
-        let mut most = |time, used| {
-            let time = Duration::from_secs(time);
-            pace.after(Look { time, landed: 0, done: 0, busy: Duration::ZERO, used, begin: 400, stop: 600 }).0
-        };
-        assert_eq!([most(0, 0), most(5, 390), most(6, 0), most(9, 0)], [600, 400, 466, 600]);
+        for (plain, all, free) in [(false, 6000.0, 512.0), (true, 6000.0, 360.0), (true, 776.0, 46.6)] {
+            let seen = run(plain, all, 1500, |_| 500.0);
+            assert!(seen[..(all / 30.0) as usize].iter().all(|s| s.0 == 2000.0), "there is room for a burst");
+            let evenly = |w: &[(f64, f64)]| w[1].0 <= w[0].0 + 1.0 && w[1].0 > w[0].0 * if plain { 0.9 } else { 0.98 };
+            assert!(seen.windows(2).all(evenly), "it slows down evenly");
+            let (speed, left) = seen[1499];
+            assert!((speed - 500.0).abs() < 5.0 && (left - free).abs() < 5.0, "{speed} MB/s, {left} MB left");
+        }
     }
 
     #[test]
     fn it_goes_on_while_there_is_room() {
         // The disk stands still for a fifth of every second.
-        let seen = run(6000.0, 3000, |i| if i % 100 < 20 { 0.0 } else { 625.0 });
+        let seen = run(false, 6000.0, 3000, |i| if i % 100 < 20 { 0.0 } else { 625.0 });
         let end = &seen[2000..];
         assert!(end.iter().all(|s| s.1 > 0.0), "all room was used up");
         assert!(end.iter().all(|s| s.0 > 200.0), "it stopped, or nearly");
         // A slow disk and a small room. What stays free is what the disk writes in a second, or less.
         for (all, disk) in [(6000.0, 20.0), (40.0, 100.0), (40.0, 5.0)] {
-            let (speed, left) = *run(all, 3000, |_| disk).last().unwrap();
+            let (speed, left) = *run(false, all, 3000, |_| disk).last().unwrap();
             assert!((speed / disk - 1.0).abs() < 0.05 && left > all.min(disk) / 5.0, "{speed} MB/s, {left} MB left");
         }
+    }
+
+    #[test]
+    fn what_leaves_the_memory_says_how_fast_the_disk_is() {
+        let (mut pace, mut now) = (Pace::default(), Duration::ZERO);
+        // So many MB were written to files, so many wait for the disk, and it works.
+        let mut look = |pace: &mut Pace, ms: u64, there: f64, used: f64, works: bool| {
+            now += Duration::from_millis(ms);
+            let sent = if works { WORK } else { WORK - 1 };
+            pace.after(
+                now,
+                bytes(there),
+                &Load { plain: true, used: bytes(used), most: 1 << 30, sent, ..Default::default() },
+            );
+            pace.disk().map(|d| (d / 1e6).round())
+        };
+        assert_eq!(look(&mut pace, 10, 0.0, 0.0, false), None);
+        assert_eq!(look(&mut pace, 100, 200.0, 200.0, false), None, "nobody has asked the disk for anything");
+        assert_eq!(look(&mut pace, 100, 300.0, 250.0, true), Some(500.0));
+        assert_eq!(look(&mut pace, 300, 300.0, 130.0, true), Some(425.0), "in the first second it is a plain average");
+        assert_eq!(look(&mut pace, 5000, 300.0, 0.0, true), Some(425.0), "it may have had nothing to do");
+        assert_eq!(
+            look(&mut pace, 500, 300.0, 900.0, true),
+            Some(189.0),
+            "somebody else writes files, nothing came back"
+        );
+        // With the other law, the disk says itself what it has done.
+        let round = Load { most: 1 << 30, done: 7 << 30, busy: Duration::from_secs(9), ..Default::default() };
+        pace.after(Duration::from_secs(9), 0, &round);
+        assert_eq!(pace.disk().map(|d| (d / 1e6).round()), Some(189.0), "that says nothing about the time before");
+    }
+
+    #[test]
+    fn threads_take_turns_when_the_system_holds_them_back() {
+        let (pace, holds) =
+            (Pace { disk: Some(5e8), ..Default::default() }, Load { holds: true, ..Default::default() });
+        assert_eq!(pace.writers(9e8, &Load::default()), 0);
+        assert_eq!([7e8, 9e8].map(|speed| pace.writers(speed, &holds)), [FEW, MANY]);
+        assert_eq!(Pace::default().writers(1e8, &holds), MANY, "nobody knows the disk yet");
     }
 }

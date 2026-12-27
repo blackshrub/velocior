@@ -3,6 +3,7 @@
 //! No thread belongs to the core. Whoever has events for it runs it, and takes along what others have left in the meantime. At low load an
 //! event therefore never waits for another thread to wake up, and at high load the events of all threads are handled in one go. What the core
 //! changes goes into the hand of that thread, and from there to the journal once the core is free again.
+mod crew;
 pub mod disk;
 pub mod files;
 mod flights;
@@ -15,13 +16,13 @@ use crate::{
     core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings},
     front::{Front, Helped, Slow},
     hash::Seed,
-    journal::{self, Hand, Job, Journal, Mark, Next, Write, assemble},
+    journal::{self, Hand, Job, Journal, Mark, Next, Way, assemble},
     protocol::pieces::PIECE,
     turns::Turns,
 };
-use disk::{Begun, Disk, Load};
+use disk::{Begun, Disk};
 use files::Files;
-use pace::{Look, Pace};
+use pace::Pace;
 use std::{
     collections::VecDeque,
     fs,
@@ -31,7 +32,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        atomic::{
+            AtomicBool, AtomicI64, AtomicU64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -51,6 +55,10 @@ pub struct Shared {
     inbox: Mutex<Vec<Event>>,
     mail: Vec<net::Mail>,
     journal: Arc<Journal>,
+    /// Threads that take turns at copying groups into files: how many do that now, how many turns there were, and what each one has to do.
+    writers: AtomicUsize,
+    turns: AtomicUsize,
+    copies: Vec<Queue<Job>>,
     /// Writes that have failed and have to be done again.
     later: Queue<u64>,
     cleans: Queue<Clean>,
@@ -84,9 +92,14 @@ const LONG_LOOK: Duration = Duration::from_millis(100);
 const FASTEST: f64 = 4e9;
 const QUIET: Duration = Duration::from_secs(1);
 
-/// If groups go faster than the system can take them for long, they get their share so often, and never more than that of `BURST` at once.
-const STEP: Duration = Duration::from_millis(1);
-const BURST: Duration = Duration::from_millis(4);
+/// If groups go faster than the system can take them for long, they get their share in steps, and each one is so many times as long as it takes to
+/// write what waits. Clients have a limit for what they send without an answer. So in each step all that wait go first, and then the same clients go
+/// on for a while without any waiting. In shorter steps everybody would always wait equally long, and be woken up for every single request.
+const STEPS: f64 = 3.0;
+const STEP: Duration = Duration::from_millis(4);
+const LONG_STEP: Duration = Duration::from_millis(100);
+/// Steps begin short and take this part of the time that has passed. A short burst is over before some have to wait longer than others.
+const SLOWLY: u32 = 32;
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
@@ -172,7 +185,7 @@ impl Shared {
             }
             if let Some(job) = self.journal.take(self.now().wall) {
                 // To begin a write takes less time than to wake up a thread for it. If there are more, somebody else can help.
-                if self.journal.has_job() {
+                if self.journal.needs_help() {
                     self.wake_one();
                 }
                 self.write(job).into_iter().for_each(|w| self.inbox.lock().unwrap().push(w));
@@ -205,11 +218,20 @@ impl Shared {
         }
     }
 
-    /// Brings a group to its file, or begins to. Returns something if it counts from now on.
+    /// Brings a group to its file, or begins to, or leaves it to the thread whose turn it is. Returns something if it counts from now on.
     fn write(&self, job: Job) -> Option<Event> {
+        let count = self.writers.load(Relaxed);
+        if count == 0 || job.way != Way::Copy {
+            return self.write_now(job);
+        }
+        self.copies[self.turns.fetch_add(1, Relaxed) % count].push(job);
+        None
+    }
+
+    fn write_now(&self, job: Job) -> Option<Event> {
         match self.disk.begin(job) {
-            Begun::Over(group) => Some(Event::Written(self.journal.done(group))),
-            Begun::Counts(group) => Some(Event::Written(self.journal.sent(group))),
+            Begun::Over(group) => self.journal.done(group.place, Some(group)).map(Event::Written),
+            Begun::Taken(group) => Some(Event::Written(self.journal.taken(group))),
             Begun::Sent => None,
             Begun::Failed(number, _) => {
                 self.later.push(number);
@@ -218,21 +240,13 @@ impl Shared {
         }
     }
 
-    /// A write is over. Returns something if its group counts from now on, and not since it was sent.
-    fn written(&self, write: Write) -> Option<Event> {
-        if write.group.is_none() {
-            self.journal.landed(write.place);
-        }
-        write.group.map(|group| Event::Written(self.journal.done(group)))
-    }
-
     /// Takes the writes that are over.
     fn collect(&self) {
         let (mut hand, mut events) = (Hand::new(self.journal.clone()), Vec::new());
         loop {
             for result in self.disk.back() {
                 match result {
-                    Ok(write) => events.extend(self.written(write)),
+                    Ok((place, group)) => events.extend(self.journal.done(place, group).map(Event::Written)),
                     Err(number) => self.later.push(number),
                 }
             }
@@ -273,55 +287,101 @@ impl Shared {
     fn write_later(&self) {
         loop {
             let number = self.later.next();
-            let write = self.insist(|| self.disk.again(number));
-            self.tell(self.written(write));
+            let (place, group) = self.insist(|| self.disk.again(number));
+            self.tell(self.journal.done(place, group).map(Event::Written));
         }
     }
 
     /// Tells the journal how much the system takes into its memory, for as long as there are groups.
-    fn watch(&self) {
-        let mut pace = Pace::default();
+    fn watch(self: &Arc<Self>) {
+        let (mut pace, mut started) = (Pace::default(), 0);
         loop {
             self.journal.wait_until_busy();
-            let (mut quiet, mut short) = (Duration::ZERO, false);
+            let (mut quiet, mut share) = (Duration::ZERO, Share::default());
             while quiet < QUIET {
                 // Whatever comes between the two looks counts twice, so it is never too much.
-                let (put, landed) = self.journal.done_so_far();
-                let Load { used, begin, stop, done, busy } = self.disk.load();
-                let time = self.clock.elapsed();
-                let (most, speed) = pace.after(Look { time, landed, done, busy, used, begin, stop });
-                let left = most.saturating_sub(used);
-                self.journal.allow(put, (left, most));
+                let (there, load) = (self.journal.there(), self.disk.load());
+                let left = load.most.saturating_sub(load.used);
+                self.journal.allow(there, left, load.most);
                 let rest = Duration::from_secs_f64(left as f64 / FASTEST).clamp(LOOK, LONG_LOOK);
-                short = self.share_out(speed, time + rest, short);
-                quiet = if self.journal.was_busy() { Duration::ZERO } else { quiet + rest };
+                let speed = pace.after(self.clock.elapsed(), there, &load);
+                self.journal.signs.disk.store(pace.disk().unwrap_or(0.0) as u64, Relaxed);
+                self.take_turns(pace.writers(speed, &load), &mut started);
+                self.share_out(&mut share, speed, self.clock.elapsed() + rest);
+                self.journal.signs.short.store(share.short, Relaxed);
+                // Whoever waits for room only hears from here when there is some.
+                let busy = self.journal.was_busy() || self.journal.queued() > 0;
+                quiet = if busy { Duration::ZERO } else { quiet + rest };
             }
-            // Until the next look nobody knows what others need.
-            self.journal.allow(0, (0, 0));
-            self.journal.pace(None, 0);
+            self.writers.store(0, Relaxed);
+            self.journal.leave_alone();
         }
     }
 
-    /// Until that time groups go with so many bytes a second. `short` is whether they would go faster if they could, and so is the answer.
-    fn share_out(&self, speed: f64, end: Duration, mut short: bool) -> bool {
-        let (mut last, bytes) = (self.clock.elapsed(), |time: Duration| (speed * time.as_secs_f64()) as u64);
+    /// So many threads take turns at copying groups from now on. Each one starts when it is needed for the first time.
+    fn take_turns(self: &Arc<Self>, count: usize, started: &mut usize) {
+        while *started < count {
+            let (shared, i) = (self.clone(), *started);
+            let work = move || {
+                loop {
+                    shared.tell(shared.write_now(shared.copies[i].next()));
+                }
+            };
+            if thread::Builder::new().name(format!("write-{i}")).spawn(work).is_err() {
+                break;
+            }
+            *started += 1;
+        }
+        self.writers.store(count.min(*started), Relaxed);
+    }
+
+    /// Until that time groups go with so many bytes a second.
+    fn share_out(&self, share: &mut Share, speed: f64, end: Duration) {
+        let bytes = |time: Duration| (speed * time.as_secs_f64()) as u64;
         while let now = self.clock.elapsed()
             && now < end
         {
-            // If nobody has to wait, all of it can be given at once.
-            let all = bytes(end - now);
-            let (more, burst) = if short { (bytes(now - last), bytes(BURST)) } else { (all, all) };
-            last = now;
-            if self.journal.pace(Some(more), burst) && !self.wake_one() {
+            let more = if !share.short {
+                // Nobody has to wait, so all of it can be given at once.
+                (share.last, share.next) = (now, end);
+                bytes(end - now)
+            } else if now < share.next {
+                thread::sleep(share.next.min(end) - now);
+                continue;
+            } else {
+                let time = now - std::mem::replace(&mut share.last, now);
+                share.time += time;
+                bytes(time)
+            };
+            // Whether somebody had to wait since the last time.
+            share.short = self.journal.is_short_within(Duration::ZERO);
+            if self.journal.pace(Some(more), more) {
                 self.tell(None);
             }
-            if short {
-                thread::sleep(STEP.min(end - now));
+            share.short = share.short || self.journal.is_short_within(end - now);
+            if share.short {
+                // Most of what waits is still outside the journal.
+                let waits = self.journal.queued().max(self.load.load(Relaxed)) as f64 / speed.max(1.0);
+                share.next = self.clock.elapsed() + step(Duration::from_secs_f64(waits.min(1.0)), share.time);
             }
-            short = self.journal.is_short_within(if short { Duration::ZERO } else { end - now });
         }
-        short
     }
+}
+
+/// How groups get their part of what the system can take.
+#[derive(Default)]
+struct Share {
+    /// They would go faster if they could, and so long that has been so since the last time when nobody sent anything.
+    short: bool,
+    time: Duration,
+    /// When they got something the last time, and when they get more.
+    last: Duration,
+    next: Duration,
+}
+
+/// How long a step is if it takes so long to write what waits, and if groups have been in steps for this long.
+fn step(waits: Duration, time: Duration) -> Duration {
+    waits.mul_f64(STEPS).min(time / SLOWLY).clamp(STEP, LONG_STEP)
 }
 
 impl Shared {
@@ -364,15 +424,19 @@ impl Shared {
 
     fn settle(&self) {
         loop {
-            let jobs = match self.journal.next_settle() {
-                Next::Settle(jobs) => jobs,
+            let job = match self.journal.next_settle() {
+                Next::Settle(job) => job,
                 Next::Ask(chunk, _) => {
                     self.tell(Some(Event::End(chunk)));
                     continue;
                 }
                 Next::Nothing => continue,
             };
-            while let Err(e) = self.archive.settle(&jobs) {
+            let last = loop {
+                let e = match self.archive.settle(&job) {
+                    Ok(last) => break last,
+                    Err(e) => e,
+                };
                 eprintln!("A segment cannot be written: {e}.");
                 if e.kind() != io::ErrorKind::StorageFull {
                     // What is on disk is not known after a failed write.
@@ -380,9 +444,9 @@ impl Shared {
                     std::process::exit(1);
                 }
                 thread::sleep(Duration::from_secs(1));
-            }
-            self.journal.settled(jobs.last().unwrap().chunk);
-            drop(jobs);
+            };
+            last.into_iter().for_each(|id| self.journal.settled(id));
+            drop(job);
             // Records can leave the memory now, and a write may have waited for this.
             self.tell(None);
         }
@@ -457,9 +521,9 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     }
     disk.go_on(segment, journal.chunk())?;
     let first = Mark { run, span: shape.span, counts: vec![0; shape.cells as usize] };
-    let mut write = journal::begin(journal.chunk() + 1, now.wall, &first, &mark).write(None);
-    disk.begin_run(&write)?;
-    journal.start(write.group.take().unwrap());
+    let (write, group) = journal::begin(journal.chunk() + 1, now.wall, &first, &mark).write(None);
+    disk.write(&write)?;
+    journal.start(group);
     core.ready(now);
     Ok(Opened { disk, archive, journal, core })
 }
@@ -491,10 +555,13 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         inbox: Mutex::default(),
         mail,
         journal,
+        writers: AtomicUsize::new(0),
+        turns: AtomicUsize::new(0),
+        copies: (0..pace::MANY).map(|_| Queue::default()).collect(),
         later: Queue::default(),
         cleans: Queue::default(),
-        readers: Pool(Mutex::new(Turns::new(seed)), Condvar::new()),
-        helpers: Pool(Mutex::new(Turns::new(seed)), Condvar::new()),
+        readers: Pool(Mutex::new(Turns::new(seed, 0)), Condvar::new()),
+        helpers: Pool(Mutex::new(Turns::new(seed, 0)), Condvar::new()),
         archive,
         disk,
         clock,
@@ -505,11 +572,11 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         load: AtomicUsize::new(0),
         memory,
     });
-    let spawn = |name: String, work: fn(&Shared)| {
+    let spawn = |name: String, work: fn(&Arc<Shared>)| {
         let shared = shared.clone();
         thread::Builder::new().name(name).spawn(move || work(&shared)).map(drop)
     };
-    spawn("collector".into(), Shared::collect)?;
+    spawn("collector".into(), |s| s.collect())?;
     spawn("maker".into(), |s| {
         s.disk.make_ready(|| {
             s.disk.stale().into_iter().for_each(|chunk| s.journal.leave(chunk));
@@ -518,7 +585,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         })
     })?;
     if !durable {
-        spawn("watcher".into(), Shared::watch)?;
+        spawn("watcher".into(), |s| s.watch())?;
         spawn("flusher".into(), |s| {
             if let Err(e) = s.disk.flush() {
                 eprintln!("The journal cannot be flushed: {e}. The server stops.");
@@ -533,9 +600,12 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
             .name(format!("{name}-{i}"))
             .spawn(move || shared.help(if reads { &shared.readers } else { &shared.helpers }, front))?;
     }
-    spawn("settler".into(), Shared::settle)?;
-    spawn("cleaner".into(), Shared::remove_old)?;
-    spawn("later".into(), Shared::write_later)?;
+    // One segment can be on its way to the disk while the last pieces of another one are. But if groups have to wait for the disk, they come first.
+    for i in 0..if durable { 1 } else { 2 } {
+        spawn(format!("settler-{i}"), |s| s.settle())?;
+    }
+    spawn("cleaner".into(), |s| s.remove_old())?;
+    spawn("later".into(), |s| s.write_later())?;
     let mut listener = Some(listener);
     for (i, (front, poll)) in fronts.into_iter().enumerate() {
         let (shared, listener) = (shared.clone(), listener.take());
@@ -546,4 +616,19 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     // Held until the process ends.
     std::mem::forget(lock);
     Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_grow_slowly_and_nobody_waits_long_for_them() {
+        let ms = Duration::from_millis;
+        assert_eq!(step(ms(25), ms(100)), STEP, "a short burst is over soon");
+        assert_eq!(step(ms(25), ms(640)), ms(20));
+        assert_eq!(step(ms(25), ms(60_000)), ms(75), "a third of the clients waits, and two thirds go on");
+        assert_eq!(step(ms(1000), ms(60_000)), LONG_STEP, "the disk is slow");
+        assert_eq!(step(ms(0), ms(60_000)), STEP);
+    }
 }

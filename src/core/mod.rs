@@ -69,6 +69,8 @@ pub struct Settings {
     /// Batches of a partition that lie next to each other are a long piece from this many bytes on. Finding a piece costs a disk about as much
     /// time as reading this many bytes.
     pub long: usize,
+    /// The load is heavy from so many bytes a second on. See `journal::Shape`.
+    pub heavy: u64,
     /// While more than this is queued for the journal, batches wait outside, and those who sent them take turns.
     pub queue: usize,
     pub auto_create: bool,
@@ -100,6 +102,7 @@ impl Default for Settings {
             span: 8 << 20,
             cache: 64 << 20,
             long: 32 << 10,
+            heavy: 60_000_000,
             queue: 2 << 20,
             auto_create: true,
             partitions: 1,
@@ -126,26 +129,29 @@ impl Settings {
         let shape = Shape {
             durable: self.durable,
             chunk: self.chunk,
+            turn: self.chunk / 16 * 15,
+            segment: 0,
             chunks: self.chunks,
             flights: self.flights,
             flying: self.flying,
             write: self.write,
             span: self.span,
             cache: self.cache,
+            long: self.long as u64 / 2,
+            heavy: self.heavy,
             cells: 1,
         };
         if self.durable {
             return shape;
         }
-        // Whoever waits for the disk gains from more changes in fewer writes. The others gain from handing them over at once. They are also
-        // faster than the file system, which has to give each segment its name. With smaller chunks the memory is free again sooner. So it is when
-        // less of the journal stays there for consumers: they find the rest in the segments, and the system has those in memory as well.
+        // Without that, the files of the journal are memory that goes round and round. The smaller each one is, the sooner it is free again. So it
+        // is when less of the journal stays there for consumers: they find the rest in the segments.
         Shape {
             chunk: self.chunk / 2,
-            chunks: self.chunks * 4,
-            flights: self.flights * 8,
-            flying: self.flying / 4,
-            cache: self.cache / 4,
+            turn: self.chunk / 16,
+            segment: self.chunk / 2,
+            chunks: self.chunks * 64,
+            cache: self.cache / 8,
             span: u64::MAX,
             ..shape
         }
@@ -465,8 +471,8 @@ impl Core {
             hand: Hand::new(journal),
             held: BTreeMap::new(),
             stored: VecDeque::new(),
-            records: Turns::new(seed),
-            others: Turns::new(seed),
+            records: Turns::new(seed, settings.slice),
+            others: Turns::new(seed, 0),
             spent: 0,
             busy: false,
             old: VecDeque::new(),
@@ -827,9 +833,11 @@ impl Core {
 
     /// The state is the one after all chunks before `next`.
     fn end_chunks(&mut self, next: u64) {
-        let state = Arc::new(self.snapshot());
         let chunks = std::mem::replace(&mut self.log.chunk, next)..next;
-        self.hand.journal.end(End { cell: 0, chunks, count: self.log.added, state });
+        if self.hand.journal.ends(chunks.clone()) {
+            let state = Arc::new(self.snapshot());
+            self.hand.journal.end(End { cell: 0, chunks, count: self.log.added, state });
+        }
     }
 
     /// Needs a place, see `make_room`.

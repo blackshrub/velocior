@@ -112,8 +112,6 @@ pub struct Model {
     direct: bool,
     /// Files can get their space before anything is written to them.
     reserves: bool,
-    /// How much space it says it has.
-    free: u64,
     /// Milliseconds since the server began.
     pub clock: AtomicI64,
 }
@@ -135,7 +133,7 @@ fn over() -> io::Error {
 }
 
 impl Model {
-    pub fn new(seed: u64, turns: Arc<Turns>, direct: bool, reserves: bool, free: u64) -> Arc<Model> {
+    pub fn new(seed: u64, turns: Arc<Turns>, direct: bool, reserves: bool) -> Arc<Model> {
         let state = State {
             random: Random(seed),
             nodes: BTreeMap::new(),
@@ -150,7 +148,7 @@ impl Model {
             full: false,
             gone: 0,
         };
-        Arc::new(Model { state: Mutex::new(state), turns, direct, reserves, free, clock: AtomicI64::new(1) })
+        Arc::new(Model { state: Mutex::new(state), turns, direct, reserves, clock: AtomicI64::new(1) })
     }
 
     /// Lets the server end after this many more calls.
@@ -192,6 +190,18 @@ impl Model {
 
     pub fn names(&self) -> Vec<PathBuf> {
         self.state.lock().unwrap().names.keys().cloned().collect()
+    }
+
+    /// The server does not run, and the file system has lost this name.
+    pub fn lose(&self, name: &Path) {
+        let s = &mut *self.state.lock().unwrap();
+        s.names.remove(name);
+        s.sure.remove(name);
+    }
+
+    /// Whether the system carries out what was sent to it after the server was killed.
+    pub fn keeps(&self) -> bool {
+        self.direct
     }
 
     /// Whether writes go on by themselves.
@@ -432,15 +442,12 @@ impl Files for Disk {
         Duration::from_millis(self.0.clock.load(Relaxed) as u64)
     }
 
-    fn free(&self, _: &Path) -> Option<u64> {
-        Some(self.0.free)
-    }
-
     fn room(&self) -> Room {
         let random = &mut self.0.state.lock().unwrap().random;
-        let left = (4096 << random.below(9)) * random.below(3);
-        let stop = left << random.below(5);
-        Room { used: stop - left, begin: stop / 4 * random.below(4), stop }
+        let most = (4096 << random.below(12)) * random.below(3);
+        let high = most * (1 + random.below(3));
+        let used = random.below(high + 1) >> random.below(4);
+        Room { used, sent: random.below(used + 1), most, high }
     }
 
     fn read_maps(&self, _: &Path) {}
@@ -612,6 +619,14 @@ impl File for Handle {
         })
     }
 
+    fn gather(&self, at: u64, pieces: &[Bytes], durable: bool) -> io::Result<()> {
+        match pieces {
+            [one] => self.write(at, one, durable),
+            // The system takes all of them with one call.
+            _ => self.write(at, &pieces.iter().map(|p| &p[..]).collect::<Vec<_>>().concat(), durable),
+        }
+    }
+
     fn write(&self, at: u64, bytes: &[u8], durable: bool) -> io::Result<()> {
         self.check(at, bytes);
         let mut bytes = bytes.to_vec();
@@ -639,6 +654,10 @@ impl File for Handle {
         result
     }
 
+    fn keeps(&self) -> bool {
+        self.direct
+    }
+
     fn send(self: Arc<Self>, at: u64, from: Bytes, durable: bool, number: u64) -> io::Result<()> {
         self.check(at, &from);
         let (mut s, fate) = self.model.call()?;
@@ -657,10 +676,6 @@ impl File for Handle {
         if taken { Ok(()) } else { Err(io::ErrorKind::WouldBlock.into()) }
     }
 
-    fn keeps(&self) -> bool {
-        self.direct
-    }
-
     fn map(&self, size: u64) -> Option<Arc<Map>> {
         let mut s = self.model.state.lock().unwrap();
         if s.random.below(10) == 0 {
@@ -674,7 +689,15 @@ impl File for Handle {
 
     fn filled(&self, at: u64, bytes: &[u8]) -> io::Result<()> {
         // It takes a while, and all that time the system can bring to the disk what is there.
-        let some = self.model.state.lock().unwrap().random.below(bytes.len() as u64 + 1) as usize;
+        let some = {
+            let mut s = self.model.state.lock().unwrap();
+            let space = s.nodes[&self.node].space.get(at as usize / BLOCK..(at as usize + bytes.len()).div_ceil(BLOCK));
+            assert!(
+                space.is_some_and(|b| b.iter().all(|b| *b)),
+                "the file has no space there, and that ends the server"
+            );
+            s.random.below(bytes.len() as u64 + 1) as usize
+        };
         for bytes in [&bytes[..some], bytes] {
             let (mut s, fate) = self.model.call()?;
             trace!("    memory of file {}: {} bytes are there at {at}", self.node, bytes.len());

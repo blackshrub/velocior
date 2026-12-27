@@ -223,7 +223,9 @@ impl Hostile {
             let key = if r.below(2) == 0 { keys[r.below(15) as usize] } else { APIS[r.below(all) as usize].0 };
             let mad = [0, 5, 20, 90][r.below(4) as usize];
             // So many that a request comes in some hundred pieces, but not in thousands.
-            let long = [5, 5, 100, 20_000][r.below(4) as usize].min(200 * w.piece as u64);
+            // Where the core takes one batch in a round, each of them can be a group and a chunk of its own.
+            let most = if w.settings.slice == 1 { 1000 } else { 200 * w.piece as u64 };
+            let long = [5, 5, 100, 20_000][r.below(4) as usize].min(most);
             let mut p = Pool { random: Random(r.draw()), things: &self.things, mad, long, room: 20_000 };
             any::request(&mut p, key).1[4..].to_vec()
         };

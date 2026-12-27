@@ -1,5 +1,9 @@
 //! Moments that chance hardly ever finds. Each is told from beginning to end here, in worlds that differ in everything else.
-use crate::world::{HONEST, World};
+use crate::{
+    files,
+    world::{HONEST, Role, World},
+};
+use std::path::{Path, PathBuf};
 use velocior::{
     archive::Slice,
     core::Answer,
@@ -13,6 +17,7 @@ use velocior::{
         request::hear,
         wire::Records,
     },
+    server::files::Files,
 };
 
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.
@@ -21,7 +26,7 @@ fn a_new_partition_is_not_taken_for_a_deleted_one() {
     let mut worlds = (1..100).map(World::new).filter(World::durable);
     for mut w in worlds.by_ref().take(5) {
         w.start(true);
-        w.hold_cleaner(true);
+        w.hold(Role::Cleaner, true);
         let name = "new";
         let topic = CreatableTopic { name, num_partitions: 3, replication_factor: 1, ..Default::default() };
         w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
@@ -43,7 +48,7 @@ fn a_new_partition_is_not_taken_for_a_deleted_one() {
             assert_eq!(r.responses[0].partition_responses[0].base_offset, count);
             count += 1;
         }
-        w.hold_cleaner(false);
+        w.hold(Role::Cleaner, false);
         while w.turn() {}
 
         // After a start, only what is on the disk is left.
@@ -94,7 +99,7 @@ fn records_on_their_way_outlast_their_file() {
     for seed in 1..=16 {
         let mut w = World::new(seed);
         w.start(true);
-        w.hold_cleaner(true);
+        w.hold(Role::Cleaner, true);
         let (name, configs) = ("old", vec![CreatableTopicConfig { name: "retention.bytes", value: Some("1") }]);
         let topic = CreatableTopic { name, num_partitions: 1, replication_factor: 1, configs, ..Default::default() };
         w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
@@ -118,7 +123,7 @@ fn records_on_their_way_outlast_their_file() {
 
         // Some of them have it by then.
         asked.retain(|n| w.random.below(2) == 0 || !is_right(&w.hear(*n), &all));
-        w.hold_cleaner(false);
+        w.hold(Role::Cleaner, false);
         // The next chunks take the files that were free last.
         for _ in 0..4 {
             w.pass(11_000);
@@ -132,6 +137,67 @@ fn records_on_their_way_outlast_their_file() {
         }
     }
     assert!(count >= 3, "only {count} times they came right from the file of a chunk");
+}
+
+/// In a power cut a file system can lose the name of a segment and still have that of a later one. Nothing behind such a gap counts.
+#[test]
+fn nothing_counts_behind_a_segment_that_is_missing() {
+    let mut count = 0;
+    for mut w in (1..60).map(World::new) {
+        w.start(true);
+        if w.durable() {
+            // Nothing counts before it is on the disk, and that has the names as well.
+            continue;
+        }
+        let name = "gap";
+        let topic = CreatableTopic { name, num_partitions: 1, replication_factor: 1, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        let mut all = fill(&mut w, name, 1);
+        w.hold(Role::Flusher, true);
+        all.extend(fill(&mut w, name, 4));
+        w.hold(Role::Flusher, false);
+        w.end();
+        w.model.restart();
+        // Those up to the last flush are safe, and only the others are looked at.
+        let files = files::Disk(w.model.clone());
+        let mut flushed = [0; 8];
+        let _ = files.look(Path::new("/data/flushed")).and_then(|f| f.read(0, &mut flushed));
+        let number = |p: &PathBuf| p.file_stem()?.to_str()?.parse::<u64>().ok();
+        let is_late = |p: &PathBuf| {
+            p.extension().is_some_and(|x| x == "segment" || x == "index")
+                && number(p) > Some(u64::from_le_bytes(flushed))
+        };
+        let late: Vec<PathBuf> = w.model.names().into_iter().filter(is_late).collect();
+        // One more has the topic and the first records.
+        if late.len() + (flushed != [0; 8]) as usize >= 3 {
+            w.model.lose(&late[late.len() - 2]);
+            count += 1;
+        }
+        w.start(true);
+        let mut next = 0;
+        loop {
+            let one = FetchPartition { fetch_offset: next as i64, partition_max_bytes: 1 << 20, ..Default::default() };
+            let topics = vec![FetchTopic { topic: name, partitions: vec![one], ..Default::default() }];
+            let bytes = w.ask(&FetchRequest { max_bytes: 1 << 20, topics, ..Default::default() }, 11);
+            let r: FetchResponse<'_> = hear(&bytes, 11).unwrap().1;
+            let p = &r.responses[0].partitions[0];
+            let Records::Here(records) = p.records else { panic!("no records") };
+            if records.is_empty() {
+                // Without the topic it is -1.
+                assert_eq!(p.high_watermark.max(0), next as i64, "records are missing, and later ones count");
+                break;
+            }
+            for (b, one) in batch::split(records) {
+                assert_eq!(b.base, next as i64, "records are missing, and later ones are there");
+                assert!(one[batch::COVERED..] == all[next][batch::COVERED..], "other records");
+                next += 1;
+            }
+        }
+        if count == 3 {
+            return;
+        }
+    }
+    panic!("only {count} worlds had enough segments");
 }
 
 /// Somebody in a group: the id it got, and the name it gave itself.

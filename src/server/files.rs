@@ -1,11 +1,13 @@
 //! What the server needs from a file system. There are two of them: the one of the machine, and one in the tests that forgets everything that was
 //! not flushed when the power goes.
 pub use super::room::Room;
-use super::{flights::Flights, room::Gauge};
+use super::{crew::Crew, flights::Flights, room::Gauge};
 use crate::{
     archive::Source,
     buf::{BLOCK, Bytes, Map},
 };
+#[cfg(target_os = "linux")]
+use std::io::IoSlice;
 use std::{
     collections::VecDeque,
     fs, io,
@@ -48,18 +50,23 @@ pub trait Files: Send + Sync {
     /// Has the disk write what the system still has of these files, and waits for that. Only a few pieces are on their way at a time: everybody
     /// else who needs the disk has to wait behind them. After a power cut the file system may still not find them.
     fn bring(&self, files: &[&dyn File]) -> io::Result<()> {
+        // The system wakes whoever waits for a piece again and again while it comes to an end, one page after the other. The last page is among the
+        // last, and once it is there the rest takes no time.
+        let over = |(file, at): (&dyn File, u64)| {
+            file.bring(at + PIECE - PAGE..at + PIECE, true)?;
+            file.bring(at..at + PIECE, true)
+        };
         let mut begun = VecDeque::new();
-        for file in files {
+        for file in files.iter().filter(|f| f.behind() != Some(0)) {
             for at in (0..file.size()?).step_by(PIECE as usize) {
                 if begun.len() == PIECES {
-                    let (first, at): (&&dyn File, u64) = begun.pop_front().unwrap();
-                    first.bring(at..at + PIECE, true)?;
+                    over(begun.pop_front().unwrap())?;
                 }
                 file.bring(at..at + PIECE, false)?;
-                begun.push_back((file, at));
+                begun.push_back((*file, at));
             }
         }
-        begun.iter().try_for_each(|(file, at)| file.bring(*at..*at + PIECE, true))
+        begun.into_iter().try_for_each(over)
     }
     /// Waits until some of the writes are over that began with `File::send`. Returns their numbers, and how they ended.
     fn back(&self) -> Vec<(u64, io::Result<()>)>;
@@ -67,9 +74,7 @@ pub trait Files: Send + Sync {
     fn wait(&self, time: Duration);
     /// A clock that never jumps.
     fn clock(&self) -> Duration;
-    /// Bytes that are free on the disk with this folder, if the system says it.
-    fn free(&self, folder: &Path) -> Option<u64>;
-    /// How much the system has in its memory that is not on the disk yet, and how much it takes. All zero if it does not say that.
+    /// How much the system has in its memory that is not on the disk yet, and how much that can be. All zero if it does not say it.
     fn room(&self) -> Room;
     /// Has the file system read its maps of free space, while the caller goes on. It would read one when it looks for space, too. But then
     /// everybody else has to wait until the disk answers, and that takes seconds if it is busy with a flush.
@@ -87,9 +92,17 @@ pub trait File: Source {
     fn read(&self, at: u64, out: &mut [u8]) -> io::Result<()>;
     /// Returns when the bytes are on disk, if that is wanted, or when the system has them.
     fn write(&self, at: u64, bytes: &[u8], durable: bool) -> io::Result<()>;
+    /// The same for several pieces, one after the other in the file.
+    fn gather(&self, mut at: u64, pieces: &[Bytes], durable: bool) -> io::Result<()> {
+        for p in pieces {
+            self.write(at, p, durable)?;
+            at += p.len() as u64;
+        }
+        Ok(())
+    }
     /// Begins a write and does not wait for it. `Files::back` says when it is over.
     fn send(self: Arc<Self>, at: u64, bytes: Bytes, durable: bool, number: u64) -> io::Result<()>;
-    /// Whatever was sent to this file reaches it, even if this program is killed right after that.
+    /// Whether the system carries out what was sent, even if this program ends at once.
     fn keeps(&self) -> bool;
     /// The first bytes of the file as memory, if the system can do that.
     fn map(&self, size: u64) -> Option<Arc<Map>>;
@@ -144,6 +157,7 @@ pub struct System {
     /// The writes that go on by themselves. How they do that shows with the first one.
     flights: Arc<OnceLock<Flights>>,
     room: Mutex<Gauge>,
+    crew: Crew,
 }
 
 pub struct Open {
@@ -154,7 +168,7 @@ pub struct Open {
 
 impl Default for System {
     fn default() -> System {
-        System { begin: Instant::now(), flights: Arc::default(), room: Mutex::default() }
+        System { begin: Instant::now(), flights: Arc::default(), room: Mutex::default(), crew: Crew::default() }
     }
 }
 
@@ -235,14 +249,14 @@ impl Files for System {
     }
 
     fn all(&self, count: usize, work: &(dyn Fn(usize) -> io::Result<()> + Sync)) -> io::Result<()> {
-        let next = AtomicUsize::new(0);
-        let hand = || (0..).map(|_| next.fetch_add(1, Relaxed)).take_while(|i| *i < count).try_for_each(work);
-        thread::scope(|s| {
-            // Where the system allows no more threads, the others do the rest.
-            let others = (1..count.min(HANDS)).map(|_| thread::Builder::new().spawn_scoped(s, hand));
-            let others: Vec<_> = others.flatten().collect();
-            others.into_iter().map(|t| t.join().unwrap()).fold(hand(), io::Result::and)
-        })
+        let (next, result) = (AtomicUsize::new(0), Mutex::new(Ok(())));
+        self.crew.work(count.min(HANDS) - count.min(1), &|| {
+            let mut own = (0..).map(|_| next.fetch_add(1, Relaxed)).take_while(|i| *i < count);
+            if let Err(e) = own.try_for_each(work) {
+                *result.lock().unwrap() = Err(e);
+            }
+        });
+        result.into_inner().unwrap()
     }
 
     fn back(&self) -> Vec<(u64, io::Result<()>)> {
@@ -255,21 +269,6 @@ impl Files for System {
 
     fn clock(&self) -> Duration {
         self.begin.elapsed()
-    }
-
-    fn free(&self, folder: &Path) -> Option<u64> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
-            // SAFETY: the call gets a valid path and only writes into `s`.
-            let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-            if unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0 {
-                return Some(s.f_bavail as u64 * s.f_frsize as u64);
-            }
-        }
-        let _ = folder;
-        None
     }
 
     fn room(&self) -> Room {
@@ -310,8 +309,37 @@ impl Source for Open {
 }
 
 const PAGE: u64 = 4096;
+/// Linux takes no more pieces than this in one call.
+#[cfg(target_os = "linux")]
+const AT_ONCE: usize = 1024;
 
 impl Open {
+    /// Writes all of these pieces, with as few calls as possible.
+    #[cfg(target_os = "linux")]
+    fn write_all(&self, mut at: u64, mut pieces: &mut [IoSlice<'_>], durable: bool) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let flags = if durable && self.direct { libc::RWF_DSYNC } else { 0 };
+        // Empty ones at the beginning are gone after that.
+        IoSlice::advance_slices(&mut pieces, 0);
+        while !pieces.is_empty() {
+            let (first, count) = (pieces.as_ptr().cast(), pieces.len().min(AT_ONCE));
+            // SAFETY: an `IoSlice` is what this call wants, and all of that memory is borrowed as long as it runs.
+            let n = unsafe { libc::pwritev2(self.file.as_raw_fd(), first, count as i32, at as i64, flags) };
+            if n < 0 {
+                match io::Error::last_os_error() {
+                    e if e.kind() == io::ErrorKind::Interrupted => continue,
+                    e => return Err(e),
+                }
+            }
+            if n == 0 || self.direct && !(n as usize).is_multiple_of(BLOCK) {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            at += n as u64;
+            IoSlice::advance_slices(&mut pieces, n as usize);
+        }
+        if durable && !self.direct { self.file.sync_data() } else { Ok(()) }
+    }
+
     /// How many of these pages the system has in its memory, how many of those were changed since they were on the disk, and how many are on their way
     /// there. Linux before 6.5 does not say it.
     fn pages(&self, part: Range<u64>) -> Option<[u64; 3]> {
@@ -405,25 +433,14 @@ impl File for Open {
     }
 
     #[cfg(target_os = "linux")]
-    fn write(&self, mut at: u64, mut bytes: &[u8], durable: bool) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let flags = if durable && self.direct { libc::RWF_DSYNC } else { 0 };
-        while !bytes.is_empty() {
-            let part = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
-            // SAFETY: `part` describes memory that is borrowed for the whole call.
-            let n = unsafe { libc::pwritev2(self.file.as_raw_fd(), &part, 1, at as i64, flags) };
-            if n < 0 {
-                match io::Error::last_os_error() {
-                    e if e.kind() == io::ErrorKind::Interrupted => continue,
-                    e => return Err(e),
-                }
-            }
-            if n == 0 || self.direct && !(n as usize).is_multiple_of(BLOCK) {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            (at, bytes) = (at + n as u64, &bytes[n as usize..]);
-        }
-        if durable && !self.direct { self.file.sync_data() } else { Ok(()) }
+    fn write(&self, at: u64, bytes: &[u8], durable: bool) -> io::Result<()> {
+        self.write_all(at, &mut [IoSlice::new(bytes)], durable)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gather(&self, at: u64, pieces: &[Bytes], durable: bool) -> io::Result<()> {
+        let mut all: Vec<_> = pieces.iter().map(|p| IoSlice::new(p)).collect();
+        self.write_all(at, &mut all, durable)
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]
@@ -446,7 +463,7 @@ impl File for Open {
     }
 
     fn keeps(&self) -> bool {
-        self.direct && self.flights.get_or_init(|| Flights::new(self.direct)).keep()
+        !matches!(self.flights.get_or_init(|| Flights::new(self.direct)), Flights::Threads(_))
     }
 
     fn map(&self, size: u64) -> Option<Arc<Map>> {
@@ -578,8 +595,13 @@ mod tests {
         assert_eq!(files.look(&path).unwrap().marked(), cfg!(target_os = "linux"));
         file.mark(false);
         assert!(!files.look(&path).unwrap().marked());
-        // Beside that go direct writes.
+        // Beside that go direct writes, and pieces from different places, more of them than fit into one call.
         file.write(0, &blocks(1, 2), false).unwrap();
+        let (some, mut pieces) = (blocks(3, 4), vec![Bytes::new(&blocks(1, 5), 0, 0)]);
+        pieces.extend((0..3 * 1024).map(|i| Bytes::new(&some, i * BLOCK / 1024, BLOCK / 1024)));
+        pieces.insert(7, Bytes::new(&blocks(1, 6), 9, 0));
+        files.open(&path, false).unwrap().gather(5 * BLOCK as u64, &pieces, false).unwrap();
+        all[5 * BLOCK..].fill(4);
         file.clone().send(3 * BLOCK as u64, Bytes::new(&blocks(2, 3), 0, 2 * BLOCK), false, 7).unwrap();
         assert!(matches!(files.back()[..], [(7, Ok(()))]));
         all[..BLOCK].fill(2);
