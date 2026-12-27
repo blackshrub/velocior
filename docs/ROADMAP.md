@@ -19,7 +19,7 @@ Version 1.0 is released when all its features are available and every criterion 
 | Fault simulation: crashes, power failures and, with several servers, network faults | 10,000 runs without the loss of an acknowledged record | 800 runs with one server, no loss |
 | Power failures on a physical drive | 100 interruptions of the power supply without the loss of an acknowledged record | Not carried out |
 | Continuous operation under load, with terminated processes, full disks and lost connections | 72 hours with constant memory and latency | Not carried out |
-| Compatibility | The client tests of Apache Kafka and librdkafka pass | Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
+| Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 94 of 103 tests pass (`tests/librdkafka`). The other nine need compaction, transactions, access control or share groups. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
 | Update | An update to the next version and the return to the previous one, with the same data | Not carried out |
 | Malformed input | 24 hours of fuzzing without a fault | 79,244 malformed requests in the simulation, no fault |
 | Performance | The default setting is compared with four other systems on dedicated hardware. No result is worse than the published one | 49 measurements with the option `--confirm system` |
