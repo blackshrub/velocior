@@ -296,6 +296,7 @@ planned. Logs are stored for years, so the encryption also has to remain secure 
 - [Installation](docs/INSTALL.md)
 - [Configuration](docs/CONFIGURATION.md)
 - [Monitoring](docs/MONITORING.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Design](docs/DESIGN.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Benchmarks and tests](bench)

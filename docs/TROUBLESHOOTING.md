@@ -1,0 +1,89 @@
+# Troubleshooting
+
+This page lists the messages of the server, what they mean and what to do. Words in CAPITALS stand for the parts that change, such as a name, a number or the
+reason that the system gives.
+
+With the systemd service from [Installation](INSTALL.md), `journalctl -u velocior` shows the messages. `Ready on` and the messages of `--follow` go to standard
+output, all others to standard error.
+
+## Exit codes
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| 0 | The server ended after SIGTERM or SIGINT. `--help` and `--version` also end with 0. | Nothing. |
+| 1 | The server could not start, stopped after a disk error, or did not finish `--follow`. | Read the last lines it printed. |
+| 2 | An option is wrong, or the address of `--metrics` cannot be used. | Correct it. The systemd service waits for `systemctl restart velocior`. |
+
+## Messages at the start
+
+| Message | Meaning | What to do |
+| --- | --- | --- |
+| `Ready on ADDRESS after N ms, data in FOLDER` | Clients can connect. | Nothing. |
+| `velocior: there is no option NAME, see --help` | The option does not exist. | Compare it with the list of `velocior --help`. |
+| `velocior: NAME needs a value` | Nothing follows the last option. | Add its value. |
+| `velocior: NAME does not accept VALUE` | The option exists, but this value is not allowed. | Choose a value from [Configuration](CONFIGURATION.md). |
+| `velocior: VALUE is not an address like 0.0.0.0:9092` | `--listen` needs an IP address and a port. | Replace a host name with its IP address. |
+| `velocior: VALUE is not an address like 127.0.0.1:9644` | `--metrics` needs an IP address and a port. | Replace a host name with its IP address. |
+| `velocior: VALUE is not a number` | `--threads` needs a whole number. | Correct the value. |
+| `velocior: cannot listen on ADDRESS: REASON` | The address of `--listen` (exit code 1) or `--metrics` (exit code 2) cannot be used. | If the port is in use, find the program with `ss -ltnp`, or choose another port. |
+| `velocior: cannot use the folder FOLDER: REASON` | The folder of `--data` cannot be created, or its file `lock` cannot be opened. | Correct what REASON names. The user that runs the server needs write access. |
+| `velocior: another server uses FOLDER` | The file `lock` in the folder cannot be locked. Another server runs with this data, or the file system has no file locks. | Stop the other server, or choose another folder with `--data`. |
+| `velocior: the data comes from a newer version of this program, or is damaged` | The stored state cannot be read. | After a return to an older version, start the newer one again. Otherwise see [Damaged data](#damaged-data). |
+| ``velocior: the file `flushed` is damaged`` | This file in the data folder does not match its checksum. | See [Damaged data](#damaged-data). |
+| `velocior: segment NUMBER is damaged: REASON` | A file with stored records is too short, or does not match its checksum. | See [Damaged data](#damaged-data). |
+| `velocior: REASON` | The system reported an error while the server read its data or started its threads. The message does not name the file. | Check the access rights of all files in the data folder, then the system log. |
+
+### Damaged data
+
+Do not delete or change anything in the data folder. Copy the whole folder to another disk first. Then check the disk and the system log for errors.
+
+## Messages during operation
+
+| Message | Meaning | What to do |
+| --- | --- | --- |
+| `The disk is full. Producers wait until there is space again.` | The journal, which stores every record first, cannot be written. | See [The disk is full](#the-disk-is-full). |
+| `No new file for the journal: REASON. Producers wait once the last one is full.` | Records are still stored, until the present files of the journal are full. The server tries again every second. | If space is missing, see [The disk is full](#the-disk-is-full). Otherwise correct what REASON names. |
+| `A segment cannot be written: REASON.` | Records cannot be moved from the journal to their final file. If the disk is full, the line returns every second. After any other error the server stops. | See [The disk is full](#the-disk-is-full), or the next line. |
+| `The server stops. Nothing that was confirmed is lost, a start continues here.` | The line before it states the error. The exit code is 1. | Check the disk and the system log, then start the server. |
+| `The journal cannot be written: REASON. The server stops, so that nothing is confirmed that is not there.` | A write failed, and the disk is not full. The exit code is 1. | Check the disk and the system log, then start the server. |
+| `The journal cannot be flushed: REASON. The server stops.` | With `--confirm system`, the system could not bring records from its memory to the disk. The exit code is 1. | Check the disk and the system log, then start the server. |
+| `The disk is full, so the last records are only safe while the system runs.` | With `--confirm system`, the last records are in the memory of the system and not on the disk. | Make space before the machine restarts. |
+| `Old records cannot be read: REASON` | Records for a client could not be read from the disk. The server closes this connection and goes on. | Check the disk and the system log. If REASON says `is damaged`, see [Damaged data](#damaged-data). |
+| `Old segments cannot be removed: REASON` | Records past their retention still use space. The server tries again at the next check, 5 minutes later. | Check the access rights in the data folder and the system log. |
+
+## Messages of `--follow`
+
+SOURCE is the address after `--follow`. An error with a number is an error code of the Kafka protocol. For example, 29 means that access to the topic is denied.
+
+| Message | Meaning | What to do |
+| --- | --- | --- |
+| `Following SOURCE: all its topics are copied. Writing to them here has to wait until --follow is gone` | The copy begins. Producers cannot write to these topics here while the server runs with `--follow`. | Wait for the line with `caught up`. |
+| `Following SOURCE: caught up with N topics, N records copied. New ones follow as they come` | The records of the source are here, and new ones are copied at once. `, N partitions are left out` can stand after `copied`. | If partitions are left out, look for their lines with `is not copied any further`. |
+| `Following SOURCE: REASON. It tries again until it works` | The source does not answer, or answers with an error. The line appears at most once a minute. | Check the address, the network and the source. Records need Kafka 2.3 or later there, positions of groups 2.5. |
+| `Following SOURCE: topic TOPIC waits: its settings cannot be read (error N)` | The topic is not copied until the source gives its settings. | Allow access to the settings of the topic at the source. |
+| `Following SOURCE: topic TOPIC is left out: REASON` | The topic was deleted here, has more partitions here, or cannot get its partitions or settings here. | Correct what REASON names, or copy into an empty data folder. |
+| `Following SOURCE: a setting of topic TOPIC is left out: REASON` | The topic is copied without a setting that is not accepted here. | [Configuration](CONFIGURATION.md) states what this means for retention. |
+| `Topic TOPIC partition N is not copied any further: REASON` | The partition differs from the source, was deleted here, or may not be read. | If reading is not allowed, allow it at the source and restart. Otherwise copy into an empty data folder. |
+| `Following SOURCE: all records are here` | After SIGTERM or SIGINT, the server compared itself with the source. No record is missing. | Read the line about the positions of the groups too. |
+| `Following SOURCE: records missing here: N (in N of N partitions, for example ONE). Before programs write here, start it with --follow again` | The last records did not arrive within 10 seconds. The exit code is 1. | Start with `--follow` again. Stop the producers at the source, wait for `caught up`, then end the server. |
+| `Following SOURCE: nobody can say whether all records are here, REASON` | The comparison with the source failed. The exit code is 1. | Make the source reachable, then proceed as for missing records. |
+| `Following SOURCE: it ends, and the positions of the groups are here` | The positions of the consumer groups are complete. | If all records are here too, start the server without `--follow`. |
+| `Following SOURCE: it ends, and the positions of the groups may be older here than there: REASON` | Consumers could read some records twice. The exit code is 1. | Proceed as for missing records. |
+
+## The disk is full
+
+Producers get no confirmation and wait, and `/ready` answers 503. Whatever else has to be stored waits too, such as new topics and changed settings. Consumers
+continue to read. The server tries again every second and continues without a restart as soon as there is space.
+
+1. Make space first: enlarge the file system, or delete files of other programs on it. Do not delete files in the data folder.
+2. Then shorten the retention of the largest topics, so that the disk does not fill up again. `retention.bytes` applies to each partition:
+
+```sh
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --topic orders --add-config retention.ms=86400000,retention.bytes=1073741824
+```
+
+The order matters. Old records are deleted only after the journal is written. Once producers wait, shorter retention frees nothing until there is some space.
+It can still help before that, while the server prints `No new file for the journal` or `A segment cannot be written`.
+
+The server looks for old records every 5 minutes and deletes whole segments of up to 64 MB, so space returns some minutes after the change.
+[Monitoring](MONITORING.md) shows how to see a day ahead that the disk will be full.
