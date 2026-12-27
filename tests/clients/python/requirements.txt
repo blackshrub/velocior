@@ -1,0 +1,7 @@
+aiokafka==0.15.0
+confluent-kafka==2.16.2
+cramjam==2.15.1
+kafka-python==3.0.13
+lz4==4.4.5
+python-snappy==0.7.3
+zstandard==0.26.0
