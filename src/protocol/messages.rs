@@ -28,6 +28,7 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (42, "DeleteGroups", 0, 3, 2),
     (44, "IncrementalAlterConfigs", 0, 1, 1),
     (47, "OffsetDelete", 0, 0, 32767),
+    (55, "DescribeQuorum", 0, 2, 0),
     (60, "DescribeCluster", 0, 2, 0),
 ];
 
@@ -56,6 +57,8 @@ macro_rules! every_message {
             DescribeConfigsResponse,
             DescribeGroupsRequest,
             DescribeGroupsResponse,
+            DescribeQuorumRequest,
+            DescribeQuorumResponse,
             FetchRequest,
             FetchResponse,
             FindCoordinatorRequest,
@@ -2585,6 +2588,454 @@ pub mod describe_groups_response {
         const KEY: i16 = 15;
         const VERSIONS: (i16, i16) = (0, 6);
         const FLEXIBLE: i16 = 5;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_quorum_request::DescribeQuorumRequest;
+pub mod describe_quorum_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeQuorumRequest<'a> {
+        /// The topics to describe.
+        pub topics: Vec<TopicData<'a>>,
+    }
+    impl Default for DescribeQuorumRequest<'_> {
+        fn default() -> Self {
+            Self { topics: Vec::new() }
+        }
+    }
+    impl<'a> DescribeQuorumRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topics = r.list(compact, |r| Ok(TopicData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct PartitionData {
+        /// The partition index.
+        pub partition_index: i32,
+    }
+    impl Default for PartitionData {
+        fn default() -> Self {
+            Self { partition_index: 0 }
+        }
+    }
+    impl PartitionData {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.partition_index = r.i32()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.partition_index);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicData<'a> {
+        /// The topic name.
+        pub topic_name: &'a str,
+        /// The partitions to describe.
+        pub partitions: Vec<PartitionData>,
+    }
+    impl Default for TopicData<'_> {
+        fn default() -> Self {
+            Self { topic_name: "", partitions: Vec::new() }
+        }
+    }
+    impl<'a> TopicData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic_name = r.str(compact)?;
+            s.partitions = r.list(compact, |r| Ok(PartitionData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.topic_name, compact);
+            w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeQuorumRequest<'a> {
+        const KEY: i16 = 55;
+        const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_quorum_response::DescribeQuorumResponse;
+pub mod describe_quorum_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeQuorumResponse<'a> {
+        /// The top level error code.
+        pub error_code: i16,
+        /// The error message, or null if there was no error.
+        pub error_message: Option<&'a str>,
+        /// The response from the describe quorum API.
+        pub topics: Vec<TopicData<'a>>,
+        /// The nodes in the quorum.
+        pub nodes: Vec<Node<'a>>,
+    }
+    impl Default for DescribeQuorumResponse<'_> {
+        fn default() -> Self {
+            Self { error_code: 0, error_message: Some(""), topics: Vec::new(), nodes: Vec::new() }
+        }
+    }
+    impl<'a> DescribeQuorumResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            if v >= 2 {
+                s.error_message = r.maybe_str(compact)?;
+            }
+            s.topics = r.list(compact, |r| Ok(TopicData::read(r, v)?))?;
+            if v >= 2 {
+                s.nodes = r.list(compact, |r| Ok(Node::read(r, v)?))?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i16(self.error_code);
+            if v >= 2 {
+                w.maybe_str(self.error_message, compact);
+            }
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if v >= 2 {
+                w.list(Some(&self.nodes[..]), compact, |w, x| x.write(w, v));
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Listener<'a> {
+        /// The name of the endpoint.
+        pub name: &'a str,
+        /// The hostname.
+        pub host: &'a str,
+        /// The port.
+        pub port: u16,
+    }
+    impl Default for Listener<'_> {
+        fn default() -> Self {
+            Self { name: "", host: "", port: 0 }
+        }
+    }
+    impl<'a> Listener<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            if v >= 2 {
+                s.name = r.str(compact)?;
+            }
+            if v >= 2 {
+                s.host = r.str(compact)?;
+            }
+            if v >= 2 {
+                s.port = r.u16()?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            if v >= 2 {
+                w.str(self.name, compact);
+            }
+            if v >= 2 {
+                w.str(self.host, compact);
+            }
+            if v >= 2 {
+                w.u16(self.port);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Node<'a> {
+        /// The ID of the associated node.
+        pub node_id: i32,
+        /// The listeners of this controller.
+        pub listeners: Vec<Listener<'a>>,
+    }
+    impl Default for Node<'_> {
+        fn default() -> Self {
+            Self { node_id: 0, listeners: Vec::new() }
+        }
+    }
+    impl<'a> Node<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            if v >= 2 {
+                s.node_id = r.i32()?;
+            }
+            if v >= 2 {
+                s.listeners = r.list(compact, |r| Ok(Listener::read(r, v)?))?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            if v >= 2 {
+                w.i32(self.node_id);
+            }
+            if v >= 2 {
+                w.list(Some(&self.listeners[..]), compact, |w, x| x.write(w, v));
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct PartitionData<'a> {
+        /// The partition index.
+        pub partition_index: i32,
+        /// The partition error code.
+        pub error_code: i16,
+        /// The error message, or null if there was no error.
+        pub error_message: Option<&'a str>,
+        /// The ID of the current leader or -1 if the leader is unknown.
+        pub leader_id: i32,
+        /// The latest known leader epoch.
+        pub leader_epoch: i32,
+        /// The high water mark.
+        pub high_watermark: i64,
+        /// The current voters of the partition.
+        pub current_voters: Vec<ReplicaState>,
+        /// The observers of the partition.
+        pub observers: Vec<ReplicaState>,
+    }
+    impl Default for PartitionData<'_> {
+        fn default() -> Self {
+            Self {
+                partition_index: 0,
+                error_code: 0,
+                error_message: Some(""),
+                leader_id: 0,
+                leader_epoch: 0,
+                high_watermark: 0,
+                current_voters: Vec::new(),
+                observers: Vec::new(),
+            }
+        }
+    }
+    impl<'a> PartitionData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.partition_index = r.i32()?;
+            s.error_code = r.i16()?;
+            if v >= 2 {
+                s.error_message = r.maybe_str(compact)?;
+            }
+            s.leader_id = r.i32()?;
+            s.leader_epoch = r.i32()?;
+            s.high_watermark = r.i64()?;
+            s.current_voters = r.list(compact, |r| Ok(ReplicaState::read(r, v)?))?;
+            s.observers = r.list(compact, |r| Ok(ReplicaState::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.partition_index);
+            w.i16(self.error_code);
+            if v >= 2 {
+                w.maybe_str(self.error_message, compact);
+            }
+            w.i32(self.leader_id);
+            w.i32(self.leader_epoch);
+            w.i64(self.high_watermark);
+            w.list(Some(&self.current_voters[..]), compact, |w, x| x.write(w, v));
+            w.list(Some(&self.observers[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ReplicaState {
+        /// The ID of the replica.
+        pub replica_id: i32,
+        /// The replica directory ID of the replica.
+        pub replica_directory_id: Uuid,
+        /// The last known log end offset of the follower or -1 if it is unknown.
+        pub log_end_offset: i64,
+        /// The last known leader wall clock time time when a follower fetched from the leader. This is reported as -1 both for the current leader or if it is unknown for a voter.
+        pub last_fetch_timestamp: i64,
+        /// The leader wall clock append time of the offset for which the follower made the most recent fetch request. This is reported as the current time for the leader and -1 if unknown for a voter.
+        pub last_caught_up_timestamp: i64,
+    }
+    impl Default for ReplicaState {
+        fn default() -> Self {
+            Self {
+                replica_id: 0,
+                replica_directory_id: Uuid::ZERO,
+                log_end_offset: 0,
+                last_fetch_timestamp: -1,
+                last_caught_up_timestamp: -1,
+            }
+        }
+    }
+    impl ReplicaState {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.replica_id = r.i32()?;
+            if v >= 2 {
+                s.replica_directory_id = r.uuid()?;
+            }
+            s.log_end_offset = r.i64()?;
+            if v >= 1 {
+                s.last_fetch_timestamp = r.i64()?;
+            }
+            if v >= 1 {
+                s.last_caught_up_timestamp = r.i64()?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.replica_id);
+            if v >= 2 {
+                w.uuid(self.replica_directory_id);
+            }
+            w.i64(self.log_end_offset);
+            if v >= 1 {
+                w.i64(self.last_fetch_timestamp);
+            }
+            if v >= 1 {
+                w.i64(self.last_caught_up_timestamp);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicData<'a> {
+        /// The topic name.
+        pub topic_name: &'a str,
+        /// The partition data.
+        pub partitions: Vec<PartitionData<'a>>,
+    }
+    impl Default for TopicData<'_> {
+        fn default() -> Self {
+            Self { topic_name: "", partitions: Vec::new() }
+        }
+    }
+    impl<'a> TopicData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic_name = r.str(compact)?;
+            s.partitions = r.list(compact, |r| Ok(PartitionData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.topic_name, compact);
+            w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeQuorumResponse<'a> {
+        const KEY: i16 = 55;
+        const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 0;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)

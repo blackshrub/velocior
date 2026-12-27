@@ -46,4 +46,5 @@ A language of its own for clients, a hosted service, running connectors inside t
 - 2026-12-26 Many cells instead of one lock. Reason: with one lock, 16 cores were slower than 8.
 - 2026-12-26 Everything that is no decision happens in the network threads. Reason: the lock was held 90% of the time at 8 cores.
 - 2026-12-25 No async runtime. Network threads wait on sockets directly, so it also runs where io_uring is blocked, as in Docker by default.
-- 2026-12-26 The name is velocior, Latin for faster, always in lower case. Look, voice and mascot: `brand/README.md`. Reason: the owner chose it, and velocior.io and velocior.dev are ours. The site is at velocior.io, the other address leads there.
+- 2026-12-26 The name is velocior, Latin for faster, always in lower case. Look and language: `brand/README.md`. Reason: the owner chose it, and velocior.io and velocior.dev are ours. The site is at velocior.io, the other address leads there.
+- 2026-12-27 Public pages use formal language and plain charts, and the fox appears only in the logo. Reason: a page has to help readers decide, and effects got in the way.

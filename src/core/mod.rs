@@ -7,6 +7,7 @@ pub mod configs;
 mod data;
 pub mod directory;
 mod groups;
+pub mod look;
 mod producers;
 mod topics;
 
@@ -28,9 +29,10 @@ use crate::{
 use change::Change;
 pub use data::Fetched;
 use directory::Directory;
+use look::{Look, Seen, Traffic};
 use producers::{Producer, Producers};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     ops::Range,
     sync::{
@@ -48,6 +50,9 @@ const EVENT: u64 = 4;
 
 #[derive(Clone)]
 pub struct Settings {
+    /// What stands in place of a transaction in requests that place batches. Nobody outside of this process knows it. While there is one, nobody
+    /// else can store records.
+    pub follower: Option<String>,
     pub node: i32,
     pub cluster: String,
     /// The address clients are told to use. Without it they get the one they already reached the server at.
@@ -90,6 +95,7 @@ impl Default for Settings {
         Settings {
             node: 1,
             cluster: "local".into(),
+            follower: None,
             advertised: None,
             seed: 1,
             run: 1,
@@ -250,6 +256,8 @@ pub struct Append {
     pub slot: u64,
     /// The server sets the time of its records.
     pub stamp: bool,
+    /// The batch goes to the offsets it carries. Only for the copy of another server.
+    pub placed: bool,
     pub batch: Batch,
     /// Nobody else has these bytes, so what the server decides about the batch is written right there.
     pub bytes: Bytes,
@@ -265,6 +273,8 @@ pub enum Ask {
     Cut(Vec<(u32, u64, i64)>),
     /// To create topics, because somebody asked for them.
     Make(Vec<Box<str>>),
+    /// To tell what there is, for the metrics.
+    Look(Look),
 }
 
 /// Nearly all events are batches, so to put these somewhere else would only cost time.
@@ -301,6 +311,8 @@ pub enum Answer {
     Found(Vec<(u32, Result<Found, Error>)>),
     Cut(Vec<(u32, Result<i64, Error>)>),
     Made(usize),
+    /// About what `Ask::Look` says.
+    Seen(Seen),
 }
 
 /// A batch is stored: its first offset, the time of its records if the server set it, and the first offset the partition still has.
@@ -424,12 +436,14 @@ pub struct Core {
     random: Random,
     topics: Topics,
     /// What the others know about topics.
-    directory: Arc<Directory>,
+    pub directory: Arc<Directory>,
     /// By slot. A slot is one partition, for as long as the data directory exists, and the next one gets this number.
     parts: Map<u64, Box<Part>>,
     slots: u64,
     producers: Producers,
     groups: Map<Arc<str>, groups::Group>,
+    /// Their names in order, so that a look at all of them can go on where it stopped.
+    names: BTreeSet<Arc<str>>,
     /// The entry in the journal that last removed a group.
     groups_gone: u64,
     log: Log,
@@ -452,6 +466,7 @@ pub struct Core {
     counter: u64,
     /// The next producer id, and the end of this run of numbers. See `producer_id`.
     ids: (i64, i64),
+    traffic: Traffic,
 }
 
 impl Core {
@@ -466,6 +481,7 @@ impl Core {
             slots: 0,
             producers: Producers::new(seed, settings.most_producers),
             groups: Map::with_hasher(seed),
+            names: BTreeSet::new(),
             groups_gone: 0,
             log: Log::default(),
             hand: Hand::new(journal),
@@ -481,6 +497,7 @@ impl Core {
             timers: BTreeMap::new(),
             counter: 0,
             ids: (0, 0),
+            traffic: Traffic::default(),
             settings: Arc::new(settings),
         }
     }
@@ -540,9 +557,9 @@ impl Core {
         }
         let batch = Batch::read(payload).ok_or(Malformed)?;
         if let Some(p) = self.part(e.slot) {
-            p.took(&batch);
+            p.took(&batch, group.time);
             self.producers.took(e.slot, &batch, group.time, &mut self.random);
-            self.show(group.seq, e.slot, payload, &mut Vec::new());
+            self.show(group, e.slot, payload, &mut Vec::new());
         }
         Ok(())
     }
@@ -727,6 +744,10 @@ impl Core {
                 self.spent += 10 * EVENT * names.len() as u64;
                 self.make(from, &names, out)
             }
+            Ask::Look(look) => {
+                let seen = self.look_at(look);
+                self.reply(from, Answer::Seen(seen), out)
+            }
         }
     }
 
@@ -759,6 +780,7 @@ impl Core {
             | Body::ApiVersions(_)
             | Body::FindCoordinator(_)
             | Body::DescribeCluster(_)
+            | Body::DescribeQuorum(_)
             | Body::DescribeConfigs(_) => unreachable!("the front takes care of these"),
         }
     }
@@ -796,7 +818,7 @@ impl Core {
                     checks.push((slot, time, bytes));
                 } else {
                     // Everything it has is still in memory.
-                    let old = p.recent.iter().take_while(|s| s.max_time < time).last().map_or(0, |s| s.end);
+                    let old = p.recent.iter().take_while(|s| s.since < time).last().map_or(0, |s| s.end);
                     let many = if bytes > 0 { p.newest(t.limits.retention_bytes) } else { 0 };
                     if old.max(many) > p.start {
                         gone.push((slot, old.max(many)));
@@ -943,12 +965,13 @@ impl Core {
                 }
                 self.log.durable = e.number;
                 if e.kind == BATCH {
-                    self.show(group.seq, e.slot, bytes, &mut ready);
+                    self.show(&group, e.slot, bytes, &mut ready);
                 }
             }
         }
         // Before anybody hears that a topic exists, everybody can know it.
         self.topics.publish(self.log.durable, &self.directory);
+        self.directory.set_safe(self.log.durable);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {
             out.replies.push(Reply { to, answer: Answer::Stored(Ok(stored)) });
@@ -962,11 +985,11 @@ impl Core {
     }
 
     /// Makes a batch visible that is on disk now. The fetches that have enough with it go to `ready`.
-    fn show(&mut self, group: u64, slot: u64, bytes: &Bytes, ready: &mut Vec<u64>) {
+    fn show(&mut self, group: &Kept, slot: u64, bytes: &Bytes, ready: &mut Vec<u64>) {
         let (Some(p), Some(batch)) = (self.parts.get_mut(&slot), Batch::read(bytes)) else { return };
-        let (base, end, max_time) = (batch.base, batch.end(), batch.max_time);
-        p.recent.push_back(Span { base, end, max_time, bytes: bytes.clone() });
-        self.log.recent.push_back((group, slot));
+        let (base, end, max_time, since) = (batch.base, batch.end(), batch.max_time, batch.since(group.time));
+        p.recent.push_back(Span { base, end, max_time, since, bytes: bytes.clone() });
+        self.log.recent.push_back((group.seq, slot));
         p.durable = end;
         for id in &p.waiting {
             if let Some(w) = self.waits.get_mut(id) {
@@ -994,12 +1017,23 @@ fn answer<'a, M: Message<'a>>(call: &Call, message: &M) -> Answer {
     call.asked().answer(message)
 }
 
+/// The version of Kafka that its tools show for this server: 4.4-IV2.
+///
+/// Kafka names more features here, for transactions, queues and the new group protocol. A client uses such a feature as
+/// soon as it is named, so each one is added together with what it stands for.
+const METADATA_VERSION: (&str, i16) = ("metadata.version", 33);
+
 /// Which requests the server understands.
 pub fn api_versions(error: i16) -> ApiVersionsResponse<'static> {
-    let one = |a: &(i16, &str, i16, i16, i16)| api_versions_response::ApiVersion {
-        api_key: a.0,
-        min_version: a.2,
-        max_version: a.3,
-    };
-    ApiVersionsResponse { error_code: error, api_keys: APIS.iter().map(one).collect(), ..Default::default() }
+    use api_versions_response::*;
+    let one = |a: &(i16, &str, i16, i16, i16)| ApiVersion { api_key: a.0, min_version: a.2, max_version: a.3 };
+    let (name, level) = METADATA_VERSION;
+    ApiVersionsResponse {
+        error_code: error,
+        api_keys: APIS.iter().map(one).collect(),
+        supported_features: vec![SupportedFeatureKey { name, min_version: level, max_version: level }],
+        finalized_features_epoch: 0,
+        finalized_features: vec![FinalizedFeatureKey { name, max_version_level: level, min_version_level: level }],
+        ..Default::default()
+    }
 }

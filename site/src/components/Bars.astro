@@ -1,0 +1,5 @@
+---
+interface Props { rows: { name: string; shown: string; w: number }[] }
+const { rows } = Astro.props;
+---
+<dl class="bars">{rows.map((r) => <div class={r.name === 'velocior' ? 'ours' : ''}><dt>{r.name}</dt><dd><i style={`--w:${r.w}`}></i><b>{r.shown}</b></dd></div>)}</dl>

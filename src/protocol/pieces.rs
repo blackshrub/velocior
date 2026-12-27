@@ -3,7 +3,7 @@
 use super::{
     messages::*,
     request::{Body, hear, respond},
-    wire::Message,
+    wire::{Message, steps},
 };
 
 /// How much work a piece may be, in steps of about a quarter of a microsecond.
@@ -25,40 +25,60 @@ pub fn work(body: &Body<'_>, named: usize) -> usize {
 /// list, 2 if it also went through an entry of that entry.
 type Part<T> = (u8, T);
 
+/// The same with the work that it is.
+type Piece<T> = (u8, usize, T);
+
 /// Cuts a list so that each part is `most` work, or a single entry.
-fn flat<T>(list: Vec<T>, most: usize, work: impl Fn(&T) -> usize) -> Vec<Part<Vec<T>>> {
+fn flat<T>(list: Vec<T>, most: usize, work: impl Fn(&T) -> usize) -> Vec<Piece<Vec<T>>> {
     pack(list.into_iter().map(|x| (0, x)), most, work)
 }
 
-fn pack<T>(list: impl Iterator<Item = Part<T>>, most: usize, work: impl Fn(&T) -> usize) -> Vec<Part<Vec<T>>> {
-    let (mut parts, mut room) = (Vec::new(), 0);
+/// An empty list is a part too, because every request needs its answer.
+fn pack<T>(list: impl Iterator<Item = Part<T>>, most: usize, work: impl Fn(&T) -> usize) -> Vec<Piece<Vec<T>>> {
+    let mut parts = vec![(0, 0, Vec::new())];
     for (goes_on, x) in list {
         let n = work(&x);
-        if n > room || parts.is_empty() {
-            parts.push((goes_on, Vec::new()));
-            room = most;
-        }
-        room = room.saturating_sub(n);
-        parts.last_mut().unwrap().1.push(x);
+        add(&mut parts, most, goes_on, n).push(x);
     }
     parts
 }
 
-/// Cuts a list of lists. An entry that does not fit into a part goes on in the next one.
-fn nested<T: Clone, P>(list: Vec<T>, most: usize, inner: fn(&mut T) -> &mut Vec<P>) -> Vec<Part<Vec<T>>> {
-    let (mut parts, mut room) = (vec![(0, Vec::new())], most);
+/// The part that the next entry belongs to: the last one, or a new one if it has no room for so much work.
+fn add<T>(parts: &mut Vec<Piece<Vec<T>>>, most: usize, goes_on: u8, work: usize) -> &mut Vec<T> {
+    if parts.last().is_some_and(|p| !p.2.is_empty() && p.1 + work > most) {
+        parts.push((goes_on, 0, Vec::new()));
+    }
+    let last = parts.last_mut().unwrap();
+    last.1 += work;
+    &mut last.2
+}
+
+/// Cuts a list of lists. An entry that does not fit into a part goes on in the next one, with its name and the work for that.
+fn nested<T: Clone, P>(
+    list: Vec<T>,
+    most: usize,
+    name: impl Fn(&T) -> &str,
+    inner: fn(&mut T) -> &mut Vec<P>,
+    work: impl Fn(&P) -> usize,
+) -> Vec<Piece<Vec<T>>> {
+    let mut parts = vec![(0, 0, Vec::new())];
     for mut x in list {
-        let mut left = std::mem::take(inner(&mut x)).into_iter();
+        let (own, mut left) = (1 + steps(name(&x)), std::mem::take(inner(&mut x)).into_iter().peekable());
         for goes_on in [0].into_iter().chain(std::iter::repeat(1)) {
-            if room < 2 {
-                parts.push((goes_on, Vec::new()));
-                room = most.max(2);
+            let (mut one, mut n) = (x.clone(), own);
+            // At least one goes along with the name, or it would never end.
+            if let Some(p) = left.next() {
+                n += work(&p);
+                inner(&mut one).push(p);
             }
-            let mut one = x.clone();
-            *inner(&mut one) = left.by_ref().take(room - 1).collect();
-            room -= 1 + inner(&mut one).len();
-            parts.last_mut().unwrap().1.push(one);
-            if left.len() == 0 {
+            add(&mut parts, most, goes_on, n).push(one);
+            let last = parts.last_mut().unwrap();
+            let list = inner(last.2.last_mut().unwrap());
+            while let Some(p) = left.next_if(|p| last.1 + work(p) <= most) {
+                last.1 += work(&p);
+                list.push(p);
+            }
+            if left.peek().is_none() {
                 break;
             }
         }
@@ -67,70 +87,88 @@ fn nested<T: Clone, P>(list: Vec<T>, most: usize, inner: fn(&mut T) -> &mut Vec<
 }
 
 /// Cuts a request, if that is possible for its kind. The things it names keep their order.
-pub fn cut(body: Body<'static>, most: usize) -> Vec<Part<Body<'static>>> {
+pub fn cut(body: Body<'static>, most: usize) -> Vec<Piece<Body<'static>>> {
     macro_rules! parts {
         ($kind:ident $request:ident $r:ident.$list:ident: $cut:expr) => {{
             let $list = std::mem::take(&mut $r.$list);
             // Some requests have nothing but their list.
             #[allow(clippy::needless_update)]
             let one = |$list| Body::$kind($request { $list, ..$r.clone() });
-            $cut.into_iter().map(|(goes_on, list)| (goes_on, one(list))).collect()
+            $cut.into_iter().map(|(goes_on, work, list)| (goes_on, work, one(list))).collect()
         }};
+    }
+    macro_rules! configs {
+        ($t:ident) => {
+            $t.configs.iter().map(|c| 1 + steps(c.name) + steps(c.value)).sum::<usize>()
+        };
     }
     match body {
         Body::OffsetCommit(mut r) => {
-            parts!(OffsetCommit OffsetCommitRequest r.topics: nested(topics, most, |t| &mut t.partitions))
+            parts!(OffsetCommit OffsetCommitRequest r.topics: nested(topics, most, |t| t.name, |t| &mut t.partitions, |p| 1 + steps(p.committed_metadata)))
         }
         Body::OffsetDelete(mut r) => {
-            parts!(OffsetDelete OffsetDeleteRequest r.topics: nested(topics, most, |t| &mut t.partitions))
+            parts!(OffsetDelete OffsetDeleteRequest r.topics: nested(topics, most, |t| t.name, |t| &mut t.partitions, |_| 1))
         }
         Body::OffsetFetch(mut r) if r.groups.is_empty() => match r.topics.take() {
-            None => vec![(0, Body::OffsetFetch(r))],
-            Some(topics) => nested(topics, most, |t| &mut t.partition_indexes)
+            None => vec![(0, 0, Body::OffsetFetch(r))],
+            Some(topics) => nested(topics, most, |t| t.name, |t| &mut t.partition_indexes, |_| 1)
                 .into_iter()
-                .map(|(n, topics)| (n, Body::OffsetFetch(OffsetFetchRequest { topics: Some(topics), ..r.clone() })))
+                .map(|(n, work, topics)| {
+                    (n, work, Body::OffsetFetch(OffsetFetchRequest { topics: Some(topics), ..r.clone() }))
+                })
                 .collect(),
         },
         Body::OffsetFetch(mut r) => {
             use offset_fetch_request::OffsetFetchRequestGroup as Group;
+            let own = |g: &Group| 1 + steps(g.group_id) + steps(g.member_id);
             let one = |mut g: Group<'static>| match g.topics.take() {
                 None => vec![(0, g)],
                 Some(topics) => (0..)
-                    .zip(nested(topics, most, |t| &mut t.partition_indexes))
-                    .map(|(i, (n, topics))| (n + (i > 0) as u8, Group { topics: Some(topics), ..g.clone() }))
+                    .zip(nested(topics, most.saturating_sub(own(&g)), |t| t.name, |t| &mut t.partition_indexes, |_| 1))
+                    .map(|(i, (n, _, topics))| (n + (i > 0) as u8, Group { topics: Some(topics), ..g.clone() }))
                     .collect(),
             };
-            let work = |g: &Group| 1 + g.topics.iter().flatten().map(|t| 1 + t.partition_indexes.len()).sum::<usize>();
+            let topics = |g: &Group| {
+                g.topics.iter().flatten().map(|t| 1 + steps(t.name) + t.partition_indexes.len()).sum::<usize>()
+            };
+            let work = |g: &Group| own(g) + topics(g);
             parts!(OffsetFetch OffsetFetchRequest r.groups: pack(groups.into_iter().flat_map(one), most, work))
         }
         Body::CreateTopics(mut r) => {
-            parts!(CreateTopics CreateTopicsRequest r.topics: flat(topics, most, |t| SETTINGS + t.configs.len() + t.assignments.len()))
+            parts!(CreateTopics CreateTopicsRequest r.topics: flat(topics, most, |t| {
+                let assigned = t.assignments.iter().map(|a| 1 + a.broker_ids.len()).sum::<usize>();
+                1 + steps(t.name) + SETTINGS + configs!(t) + assigned
+            }))
         }
         Body::AlterConfigs(mut r) => {
-            parts!(AlterConfigs AlterConfigsRequest r.resources: flat(resources, most, |t| 1 + t.configs.len()))
+            parts!(AlterConfigs AlterConfigsRequest r.resources: flat(resources, most, |t| 1 + steps(t.resource_name) + configs!(t)))
         }
         Body::IncrementalAlterConfigs(mut r) => {
-            parts!(IncrementalAlterConfigs IncrementalAlterConfigsRequest r.resources: flat(resources, most, |t| 1 + t.configs.len()))
+            parts!(IncrementalAlterConfigs IncrementalAlterConfigsRequest r.resources: flat(resources, most, |t| 1 + steps(t.resource_name) + configs!(t)))
         }
         Body::CreatePartitions(mut r) => {
-            parts!(CreatePartitions CreatePartitionsRequest r.topics: flat(topics, most, |t| 1 + t.assignments.as_ref().map_or(0, Vec::len)))
+            parts!(CreatePartitions CreatePartitionsRequest r.topics: flat(topics, most, |t| {
+                1 + steps(t.name) + t.assignments.iter().flatten().map(|a| 1 + a.broker_ids.len()).sum::<usize>()
+            }))
         }
         Body::DeleteTopics(mut r) if r.topic_names.is_empty() => {
-            parts!(DeleteTopics DeleteTopicsRequest r.topics: flat(topics, most, |_| 1))
+            parts!(DeleteTopics DeleteTopicsRequest r.topics: flat(topics, most, |t| 1 + steps(t.name)))
         }
         Body::DeleteTopics(mut r) => {
-            parts!(DeleteTopics DeleteTopicsRequest r.topic_names: flat(topic_names, most, |_| 1))
+            parts!(DeleteTopics DeleteTopicsRequest r.topic_names: flat(topic_names, most, |t| 1 + steps(*t)))
         }
         Body::DescribeGroups(mut r) => {
-            parts!(DescribeGroups DescribeGroupsRequest r.groups: flat(groups, most, |_| 1))
+            parts!(DescribeGroups DescribeGroupsRequest r.groups: flat(groups, most, |g| 1 + steps(*g)))
         }
         Body::DeleteGroups(mut r) => {
-            parts!(DeleteGroups DeleteGroupsRequest r.groups_names: flat(groups_names, most, |_| 1))
+            parts!(DeleteGroups DeleteGroupsRequest r.groups_names: flat(groups_names, most, |g| 1 + steps(*g)))
         }
         Body::LeaveGroup(mut r) => {
-            parts!(LeaveGroup LeaveGroupRequest r.members: flat(members, most, |_| 1))
+            parts!(LeaveGroup LeaveGroupRequest r.members: flat(members, most, |m| {
+                1 + steps(m.member_id) + steps(m.group_instance_id) + steps(m.reason)
+            }))
         }
-        other => vec![(0, other)],
+        other => vec![(0, 0, other)],
     }
 }
 
@@ -254,5 +292,20 @@ mod tests {
         let all: Vec<_> = answer.topics.iter().map(|t| (t.name, t.partitions.len())).collect();
         assert_eq!(all, [("a", 25), ("b", 0), ("b", 3), ("d", 4), ("d", 9)]);
         assert!((0..25).eq(answer.topics[0].partitions.iter().map(|p| p.partition_index)));
+    }
+    #[test]
+    fn a_long_name_is_work_in_every_piece() {
+        use offset_commit_request::*;
+        let long = "n".repeat(i16::MAX as usize);
+        let topic =
+            OffsetCommitRequestTopic { name: &long, partitions: vec![Default::default()], ..Default::default() };
+        let whole = OffsetCommitRequest { group_id: &long, topics: vec![topic; 500], ..Default::default() };
+        // A piece has 127 steps for the group, and 129 for each topic with its partition.
+        let mut pieces: Vec<_> = read(&whole, 8).pieces(1000).iter().map(Request::work).collect();
+        assert_eq!((pieces.len(), pieces.pop()), (84, Some(127 + 2 * 129)));
+        assert!(pieces.iter().all(|n| *n == 127 + 6 * 129));
+        // Nothing is in the list, but whoever asked gets an answer.
+        let nobody = read(&LeaveGroupRequest { group_id: &long, ..Default::default() }, 4);
+        assert!(nobody.pieces(10).iter().map(Request::work).eq([127]));
     }
 }

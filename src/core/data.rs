@@ -1,10 +1,11 @@
 //! Records go in and come out.
 use super::{
-    Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Stored, Timer, answer, directory::Topic,
-    topics::Part,
+    Address, Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Stored, Timer, answer, directory::Topic,
+    look::Amount, topics::Part,
 };
 use crate::{
     archive::{Archive, Slice, unless_gone},
+    buf::Bytes,
     journal::BATCH,
     protocol::{
         batch,
@@ -14,7 +15,11 @@ use crate::{
         wire::{Records, Uuid, Writer},
     },
 };
-use std::{io, ops::Range, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
 /// A fetch that waits for more records.
 pub(super) struct Wait {
@@ -33,6 +38,8 @@ pub struct Fetched {
     topics: Vec<(Option<Arc<str>>, Uuid, Range<usize>)>,
     parts: Vec<Place>,
     slices: Vec<Slice>,
+    /// How much `slices` holds from memory.
+    hot: Amount,
     cold: Vec<Cold>,
 }
 
@@ -86,14 +93,20 @@ impl Fetched {
     pub fn fill(&mut self, archive: &Archive) -> io::Result<()> {
         let mut read = std::mem::take(&mut self.cold).into_iter().peekable();
         let old = std::mem::take(&mut self.slices);
+        let mut cold = Amount::default();
         for (i, p) in self.parts.iter_mut().enumerate() {
             let from = self.slices.len();
             self.slices.extend_from_slice(&old[p.slices.clone()]);
             while let Some(c) = read.next_if(|c| c.part == i) {
-                self.slices.extend(unless_gone(archive.read(c.slot, c.offsets, c.limit))?);
+                for slice in unless_gone(archive.read(c.slot, c.offsets, c.limit))? {
+                    cold.add(slice.records(), slice.len());
+                    self.slices.push(slice);
+                }
             }
             p.slices = from..self.slices.len();
         }
+        archive.sent_records.fetch_add(cold.records, Relaxed);
+        archive.sent_bytes.fetch_add(cold.bytes, Relaxed);
         Ok(())
     }
 
@@ -144,6 +157,9 @@ impl Core {
     fn append(&mut self, a: Append) -> Result<Stored, Error> {
         let (slot, mut b, now) = (a.slot, a.batch, self.now.wall);
         let start = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?.start;
+        if a.placed {
+            return self.put(slot, b, a.bytes);
+        }
         let time = if a.stamp { now } else { -1 };
         if let Some(base) = self.producers.check(slot, &b)? {
             return Ok(Stored { base, time, start });
@@ -155,10 +171,36 @@ impl Core {
         self.make_room(b.len as usize);
         let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
-        part.took(&b);
+        part.took(&b, now);
+        self.traffic.stored.add(b.end() - b.base, b.len as usize);
         self.producers.took(slot, &b, now, &mut self.random);
         self.push(BATCH, slot, b.base, b.crc, a.bytes);
         Ok(Stored { base: b.base, time, start })
+    }
+
+    /// Stores a batch at the offsets it carries. They have to be the next ones, because the log never has a hole: where the source has none, the
+    /// copy brings a batch without records. Only the first batch of a partition may begin anywhere.
+    fn put(&mut self, slot: u64, b: batch::Batch, bytes: Bytes) -> Result<Stored, Error> {
+        let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let (stored, end) = (Stored { base: b.base, time: -1, start: part.start }, part.end);
+        if !(0..i64::MAX - i32::MAX as i64).contains(&b.base) {
+            return Err(Error::InvalidRecord);
+        }
+        // It came before. One below the start may never have been here, so it is not confirmed.
+        if b.end() <= end && b.base >= part.start {
+            return Ok(stored);
+        }
+        if b.base != end && end > 0 {
+            return Err(Error::OffsetOutOfRange);
+        }
+        self.make_room(b.len as usize);
+        let now = self.now.wall;
+        let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
+        part.took(&b, now);
+        let start = part.start;
+        self.producers.took(slot, &b, now, &mut self.random);
+        self.push(BATCH, slot, b.base, b.crc, bytes);
+        Ok(Stored { start, ..stored })
     }
 
     pub(super) fn init_producer(&mut self, call: &Call, r: &InitProducerIdRequest<'_>, out: &mut Out) {
@@ -180,11 +222,12 @@ impl Core {
     ///
     /// Two producers with one id would be worse than a lost record: the batches of the second look like repeated ones of the first, and are
     /// confirmed without being stored. Numbers that go on from the last one need a note in the journal, and that can be lost in a power cut.
+    /// The highest bit is always set, so none is ever one that Kafka gave out, which counts from 0: its batches may have been copied here.
     /// They stay below 2^53, because some clients keep them in a floating point number.
     fn producer_id(&mut self) -> i64 {
         const RUN: u32 = 20;
         if self.ids.0 == self.ids.1 {
-            let first = ((self.random.draw() >> (64 - 53 + RUN)) << RUN) as i64;
+            let first = ((self.random.draw() >> (64 - 52 + RUN)) << RUN | 1 << 52) as i64;
             self.ids = (first, first + (1 << RUN));
         }
         self.ids.0 += 1;
@@ -203,6 +246,7 @@ impl Core {
             topics: Vec::with_capacity(r.topics.len()),
             parts: Vec::with_capacity(count),
             slices: Vec::new(),
+            hot: Amount::default(),
             cold: Vec::new(),
         };
         let (mut slots, mut bytes, mut failed) = (Vec::with_capacity(count), 0, false);
@@ -235,7 +279,7 @@ impl Core {
                                     bytes += limit.max(1);
                                 }
                             } else {
-                                bytes += self.collect(part, p.fetch_offset, limit, bytes == 0, &mut found.slices);
+                                bytes += self.collect(part, p.fetch_offset, limit, bytes == 0, &mut found);
                                 one.slices.end = found.slices.len();
                             }
                         }
@@ -252,14 +296,15 @@ impl Core {
     }
 
     /// Adds the batches from `offset` on, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck.
-    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, slices: &mut Vec<Slice>) -> usize {
+    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, found: &mut Fetched) -> usize {
         let mut bytes = 0;
         let start = part.recent.partition_point(|s| s.end <= offset);
         for s in part.recent.range(start..) {
             if bytes + s.bytes.len() > limit && !(first && bytes == 0) {
                 break;
             }
-            slices.push(Slice::Here(s.bytes.clone()));
+            found.slices.push(Slice::Here(s.bytes.clone()));
+            found.hot.add(s.end - s.base, s.bytes.len());
             bytes += s.bytes.len();
         }
         bytes
@@ -271,7 +316,7 @@ impl Core {
         let need = r.min_bytes.min(r.max_bytes).max(0) as usize;
         let wait = r.max_wait_ms;
         if failed || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.is_gone() {
-            return fetched(call.from, found, out);
+            return self.fetched(call.from, found, out);
         }
         let timer = self.timer(wait as i64, Timer::Fetch(self.counter + 1));
         let id = timer.1;
@@ -301,8 +346,16 @@ impl Core {
         let Some(w) = self.stop_waiting(id) else { return };
         self.spent += w.slots.len() as u64;
         if let Body::Fetch(r) = w.call.request.body() {
-            fetched(w.call.from, self.look(&w.call, r).0, out);
+            let found = self.look(&w.call, r).0;
+            self.fetched(w.call.from, found, out);
         }
+    }
+
+    fn fetched(&mut self, to: Address, found: Fetched, out: &mut Out) {
+        self.traffic.sent.records += found.hot.records;
+        self.traffic.sent.bytes += found.hot.bytes;
+        let list = if found.cold.is_empty() { &mut out.replies } else { &mut out.slow };
+        list.push(Reply { to, answer: Answer::Fetched(Box::new(found)) });
     }
 
     // ---- List offsets.
@@ -343,9 +396,4 @@ impl Core {
         }
         Ok(start)
     }
-}
-
-fn fetched(to: super::Address, found: Fetched, out: &mut Out) {
-    let list = if found.cold.is_empty() { &mut out.replies } else { &mut out.slow };
-    list.push(Reply { to, answer: Answer::Fetched(Box::new(found)) });
 }

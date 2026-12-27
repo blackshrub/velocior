@@ -30,6 +30,7 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         42 => p.ask::<DeleteGroupsRequest>(),
         44 => p.ask::<IncrementalAlterConfigsRequest>(),
         47 => p.ask::<OffsetDeleteRequest>(),
+        55 => p.ask::<DescribeQuorumRequest>(),
         60 => p.ask::<DescribeClusterRequest>(),
         _ => panic!("there is no request {key}"),
     }
@@ -62,6 +63,7 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         42 => check::<DeleteGroupsResponse>(bytes, version),
         44 => check::<IncrementalAlterConfigsResponse>(bytes, version),
         47 => check::<OffsetDeleteResponse>(bytes, version),
+        55 => check::<DescribeQuorumResponse>(bytes, version),
         60 => check::<DescribeClusterResponse>(bytes, version),
         _ => panic!("there is no request {key}"),
     }
@@ -560,6 +562,24 @@ impl<'a> Any<'a> for offset_delete_request::OffsetDeleteRequestPartition {
 impl<'a> Any<'a> for offset_delete_request::OffsetDeleteRequestTopic<'a> {
     fn any(p: &mut Pool<'a>) -> Self {
         Self { name: p.str("OffsetDeleteRequestTopic", "name"), partitions: p.list(|p| Any::any(p)) }
+    }
+}
+
+impl<'a> Any<'a> for describe_quorum_request::DescribeQuorumRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { topics: p.list(|p| Any::any(p)) }
+    }
+}
+
+impl<'a> Any<'a> for describe_quorum_request::PartitionData {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { partition_index: p.number("partition_index") as i32 }
+    }
+}
+
+impl<'a> Any<'a> for describe_quorum_request::TopicData<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { topic_name: p.str("TopicData", "topic_name"), partitions: p.list(|p| Any::any(p)) }
     }
 }
 

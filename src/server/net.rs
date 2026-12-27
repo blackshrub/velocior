@@ -89,6 +89,18 @@ impl Mail {
         asleep
     }
 
+    /// For a thread that gets nothing but replies: sleeps until one comes or a socket has something to say, at most for this time.
+    pub fn wait(&self, poll: &mut Poll, events: &mut Events, most: Option<Duration>) -> Vec<Reply> {
+        let called = self.sleep();
+        let replies = std::mem::take(&mut self.post.lock().unwrap().replies);
+        let wait = if called || !replies.is_empty() { Some(Duration::ZERO) } else { most };
+        if let Err(e) = poll.poll(events, wait) {
+            assert_eq!(e.kind(), io::ErrorKind::Interrupted, "waiting for sockets failed: {e}");
+        }
+        self.state.store(AWAKE, SeqCst);
+        replies
+    }
+
     pub fn is_asleep(&self) -> bool {
         self.state.load(SeqCst) == ASLEEP
     }
@@ -361,6 +373,7 @@ impl Net {
         } else {
             self.connections[i] = Some(connection);
         }
+        self.shared.open.fetch_add(1, Relaxed);
         self.queue(i);
     }
 
@@ -380,6 +393,7 @@ impl Net {
         if let Some(mut c) = self.connections[i].take() {
             let _ = self.poll.registry().deregister(&mut c.stream);
             self.shared.load.fetch_sub(c.working, SeqCst);
+            self.shared.open.fetch_sub(1, Relaxed);
             self.free.push(i);
         }
     }

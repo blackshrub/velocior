@@ -1,0 +1,11 @@
+[package]
+name = "with-rdkafka"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rdkafka = { version = "=0.40.0", features = ["zstd"] }
+
+# Not a part of the server's own workspace.
+[workspace]

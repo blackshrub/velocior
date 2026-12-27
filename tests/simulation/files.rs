@@ -442,6 +442,10 @@ impl Files for Disk {
         Duration::from_millis(self.0.clock.load(Relaxed) as u64)
     }
 
+    fn free(&self, _: &Path) -> Option<u64> {
+        None
+    }
+
     fn room(&self) -> Room {
         let random = &mut self.0.state.lock().unwrap().random;
         let most = (4096 << random.below(12)) * random.below(3);

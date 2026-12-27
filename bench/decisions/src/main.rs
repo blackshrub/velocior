@@ -42,7 +42,7 @@ impl Bench {
             Signs { files: Mutex::new((0..100_000).map(|n| (n, Default::default())).collect()), ..Default::default() };
         let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::new(signs)));
         let run = Mark { run: 1, counts: vec![0], ..Default::default() };
-        journal.start(journal::begin(1, 0, &run, &Mark::default()).write(None).group.unwrap());
+        journal.start(journal::begin(1, 0, &run, &Mark::default()).write(None).1);
         let core = Core::new(settings, journal.clone());
         let mut b = Bench {
             front: core.front(1000),
@@ -117,12 +117,13 @@ impl Bench {
         self.open.retain(|o| !matches!(o.1, State::Ready(Answer::Bytes(_))));
         self.spent[0] += begin.elapsed();
         while let Some(job) = self.journal.take(now.wall) {
-            self.events.push(Event::Written(self.journal.done(job.write(None).group.unwrap())));
+            let group = job.write(None).1;
+            self.events.extend(self.journal.done(group.place, Some(group)).map(Event::Written));
         }
         match self.journal.settle() {
             Next::Nothing => {}
             Next::Ask(chunk, _) => self.events.push(Event::End(chunk)),
-            Next::Settle(jobs) => self.journal.settled(jobs.last().unwrap().chunk),
+            Next::Settle(job) => self.journal.settled(*job.chunks.end()),
         }
         more || !self.events.is_empty() || self.core.busy()
     }

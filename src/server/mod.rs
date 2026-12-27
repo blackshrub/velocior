@@ -10,10 +10,11 @@ mod flights;
 mod net;
 mod pace;
 mod room;
+mod watcher;
 
 use crate::{
     archive::Archive,
-    core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings},
+    core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings, directory::Directory},
     front::{Front, Helped, Slow},
     hash::Seed,
     journal::{self, Hand, Job, Journal, Mark, Next, Way, assemble},
@@ -28,7 +29,7 @@ use std::{
     fs,
     hash::BuildHasher,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -48,12 +49,17 @@ pub struct Options {
     /// Requests that are being worked on may use this much memory. Beyond it the server stops reading from sockets for a moment.
     pub memory: usize,
     pub settings: Settings,
+    /// Where `/live`, `/ready` and `/metrics` answer over HTTP, if they shall.
+    pub metrics: Option<TcpListener>,
 }
 
 pub struct Shared {
     core: Mutex<Core>,
     inbox: Mutex<Vec<Event>>,
     mail: Vec<net::Mail>,
+    /// The thread that says how the server is. It has no connections of clients, so it is not one of the others.
+    watcher: Option<Arc<net::Mail>>,
+    directory: Arc<Directory>,
     journal: Arc<Journal>,
     /// Threads that take turns at copying groups into files: how many do that now, how many turns there were, and what each one has to do.
     writers: AtomicUsize,
@@ -74,9 +80,16 @@ pub struct Shared {
     seed: Seed,
     /// How many connections there were so far. This is where they get their numbers from.
     connections: AtomicU64,
+    /// How many there are now.
+    open: AtomicUsize,
     /// Bytes of requests that are not answered yet.
     load: AtomicUsize,
     memory: usize,
+    /// Its number, and the address it tells clients if it was given one.
+    node: i32,
+    advertised: Option<String>,
+    /// When it started, in seconds since 1970.
+    begun: i64,
 }
 
 /// Threads that get old records from segments.
@@ -209,11 +222,11 @@ impl Shared {
             if Some(r.to.thread) == me {
                 mine.push(r);
             } else {
-                others.resize_with(self.mail.len().max(others.len()), Vec::new);
+                others.resize_with(self.mail.len() + 1, Vec::new);
                 others[r.to.thread as usize].push(r);
             }
         }
-        for (mail, replies) in self.mail.iter().zip(others).filter(|x| !x.1.is_empty()) {
+        for (mail, replies) in self.mail.iter().chain(self.watcher.as_deref()).zip(others).filter(|x| !x.1.is_empty()) {
             mail.post(|p| p.replies.extend(replies));
         }
     }
@@ -272,15 +285,24 @@ impl Shared {
     fn insist<T>(&self, write: impl Fn() -> io::Result<T>) -> T {
         for i in 0.. {
             match write() {
-                Ok(done) => return done,
+                Ok(done) => {
+                    self.disk.full.fetch_sub(usize::from(i > 0), Relaxed);
+                    return done;
+                }
                 Err(e) => self.check(e),
             }
+            self.disk.full.fetch_add(usize::from(i == 0), Relaxed);
             if i == 1 {
                 eprintln!("The disk is full. Producers wait until there is space again.");
             }
             thread::sleep(Duration::from_secs(1));
         }
         unreachable!()
+    }
+
+    /// Whether somebody waits for space on the disk.
+    fn is_full(&self) -> bool {
+        self.disk.full.load(Relaxed) > 0
     }
 
     /// Gives writes that have failed another try.
@@ -432,6 +454,7 @@ impl Shared {
                 }
                 Next::Nothing => continue,
             };
+            let mut waits = 0;
             let last = loop {
                 let e = match self.archive.settle(&job) {
                     Ok(last) => break last,
@@ -443,8 +466,11 @@ impl Shared {
                     eprintln!("The server stops. Nothing that was confirmed is lost, a start continues here.");
                     std::process::exit(1);
                 }
+                self.disk.full.fetch_add(1 - waits, Relaxed);
+                waits = 1;
                 thread::sleep(Duration::from_secs(1));
             };
+            self.disk.full.fetch_sub(waits, Relaxed);
             last.into_iter().for_each(|id| self.journal.settled(id));
             drop(job);
             // Records can leave the memory now, and a write may have waited for this.
@@ -505,7 +531,10 @@ pub struct Opened {
 
 /// Reads what earlier runs left: the state after the last segment, and the journal behind it. Then begins a new run.
 pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) -> io::Result<Opened> {
-    let strange = |_| io::Error::other("the data comes from a newer version of this program, or is damaged");
+    let strange = |_| {
+        let why = "a newer version wrote it, or it is damaged. Start the newest version of velocior";
+        io::Error::other(format!("cannot read the data in {}: {why}", data.display()))
+    };
     let (shape, run) = (settings.shape(), settings.run);
     let disk = Arc::new(Disk::open(files, data, &shape)?);
     let (archive, last) = Archive::open(disk.clone(), settings.long)?;
@@ -530,10 +559,17 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
 
 /// Opens the data directory and starts all threads. Returns the address the server listens on.
 pub fn start(options: Options) -> io::Result<SocketAddr> {
-    let Options { listen, data, threads, memory, settings } = options;
-    fs::create_dir_all(&data)?;
-    let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock"))?;
-    lock.try_lock().map_err(|_| io::Error::other(format!("another server uses {}", data.display())))?;
+    let Options { listen, data, threads, memory, settings, metrics } = options;
+    // The system only says what went wrong, not where.
+    let with = |what: String| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    let folder = || with(format!("cannot use the folder {}", data.display()));
+    fs::create_dir_all(&data).map_err(folder())?;
+    let lock =
+        fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock")).map_err(folder())?;
+    lock.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => io::Error::other(format!("another server uses {}", data.display())),
+        fs::TryLockError::Error(e) => with(format!("cannot lock {}", data.display()))(e),
+    })?;
     #[cfg(unix)]
     {
         make_room_for_files(&lock);
@@ -541,9 +577,15 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     }
     let (durable, seed) = (settings.durable, settings.hashes());
     let clock = Instant::now() - Duration::from_millis(1);
+    let (node, begun) = (settings.node, now(clock).wall / 1000);
+    let advertised = settings.advertised.as_ref().map(|(host, port)| format!("{host}:{port}"));
     let files = Arc::new(files::System::default());
+    let started = watcher::Started::default();
+    // Before the journal is read, because that can take long.
+    let watcher = metrics.map(|listener| watcher::start(listener, started.clone())).transpose()?;
     let Opened { disk, archive, journal, core } = open(files, &data, settings, now(clock))?;
-    let listener = mio::net::TcpListener::bind(listen)?;
+    let listener =
+        mio::net::TcpListener::bind(listen).map_err(with(format!("cannot listen on {listen} for --listen")))?;
     let address = listener.local_addr()?;
     let (polls, mail): (Vec<_>, Vec<_>) =
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
@@ -551,6 +593,8 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     let helpers = READERS + fronts.len().div_ceil(NETS_PER_HELPER);
     let helpers: Vec<_> = (0..helpers).map(|_| core.front(PIECE).of_helper()).collect();
     let shared = Arc::new(Shared {
+        watcher,
+        directory: core.directory.clone(),
         core: Mutex::new(core),
         inbox: Mutex::default(),
         mail,
@@ -569,8 +613,12 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         busy: AtomicBool::new(false),
         seed,
         connections: AtomicU64::new(0),
+        open: AtomicUsize::new(0),
         load: AtomicUsize::new(0),
         memory,
+        node,
+        advertised,
+        begun,
     });
     let spawn = |name: String, work: fn(&Arc<Shared>)| {
         let shared = shared.clone();
@@ -615,6 +663,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     }
     // Held until the process ends.
     std::mem::forget(lock);
+    let _ = started.set(shared);
     Ok(address)
 }
 

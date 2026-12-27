@@ -49,7 +49,7 @@ bodies! {
     InitProducerId InitProducerIdRequest, DescribeConfigs DescribeConfigsRequest, AlterConfigs AlterConfigsRequest,
     CreatePartitions CreatePartitionsRequest, DeleteGroups DeleteGroupsRequest,
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
-    DescribeCluster DescribeClusterRequest,
+    DescribeQuorum DescribeQuorumRequest, DescribeCluster DescribeClusterRequest,
 }
 
 /// The bytes of one request, without the length in front. Shared, because records in it are still needed when the request is done.
@@ -72,6 +72,8 @@ pub struct Request {
     frame: Frame,
     size: usize,
     work: usize,
+    /// The part of the work that every piece has again: the length of the names that are not in a list, such as the group.
+    again: usize,
     /// For a piece of a larger request: how far it goes on with the piece before. See `pieces`.
     pub goes_on: u8,
 }
@@ -123,15 +125,19 @@ impl Request {
         let mut body = body(key, version, &mut r)?;
         let records = match &mut body {
             Body::Produce(p) => {
-                let all = p.topic_data.iter_mut().flat_map(|t| &mut t.partition_data);
-                all.map(|p| (std::mem::replace(&mut p.records, Records::Null), None)).collect()
+                // Exactly as long as needed: a list that grows takes more memory than is counted below.
+                let mut all = Vec::with_capacity(p.topic_data.iter().map(|t| t.partition_data.len()).sum());
+                let each = p.topic_data.iter_mut().flat_map(|t| &mut t.partition_data);
+                all.extend(each.map(|p| (std::mem::replace(&mut p.records, Records::Null), None)));
+                all
             }
             _ => Vec::new(),
         };
         let size = frame.len() + r.taken + size_of_val(&records[..]);
-        let work = pieces::work(&body, r.entries());
+        let again = r.alone;
+        let work = again + pieces::work(&body, r.entries() + r.listed);
         let records = records.into_iter();
-        Ok(Request { key, version, correlation, client, body, records, frame, size, work, goes_on: 0 })
+        Ok(Request { key, version, correlation, client, body, records, frame, size, work, again, goes_on: 0 })
     }
 
     pub fn body(&self) -> &Body<'_> {
@@ -142,8 +148,10 @@ impl Request {
     pub fn is_only_for_sender(&self) -> bool {
         use Body::*;
         let reads = matches!(self.body, Fetch(_) | ListOffsets(_) | OffsetFetch(_) | Metadata(_) | FindCoordinator(_));
-        let describes =
-            matches!(self.body, DescribeGroups(_) | DescribeConfigs(_) | DescribeCluster(_) | ListGroups(_));
+        let describes = matches!(
+            self.body,
+            DescribeGroups(_) | DescribeConfigs(_) | DescribeCluster(_) | ListGroups(_) | DescribeQuorum(_)
+        );
         reads || describes || matches!(self.body, JoinGroup(_) | Heartbeat(_) | InitProducerId(_) | ApiVersions(_))
     }
 
@@ -164,7 +172,7 @@ impl Request {
             if let Records::Here(b) = records
                 && b.len() > LONG
             {
-                *checked = Some(Batch::check(b).map(drop));
+                *checked = Some(Batch::sound(b).map(drop));
             }
         }
     }
@@ -190,13 +198,14 @@ impl Request {
         if self.work <= most {
             return vec![self];
         }
-        let Request { key, version, correlation, client, body, frame, size, work, .. } = self;
-        let bodies = pieces::cut(body, most);
+        let Request { key, version, correlation, client, body, frame, size, work, again, .. } = self;
+        let bodies = pieces::cut(body, most.saturating_sub(again));
         let all = bodies.len();
-        let one = |(goes_on, body)| {
-            let (frame, size, work) = (frame.clone(), size / all, if all > 1 { work.min(most) } else { work });
+        debug_assert!(all == 1 || again + bodies.iter().map(|b| b.1).sum::<usize>() >= work, "pieces that hide work");
+        let one = |(goes_on, part, body)| {
+            let (frame, size, work) = (frame.clone(), size / all, if all > 1 { again + part } else { work });
             let records = Vec::new().into_iter();
-            Request { key, version, correlation, client, body, records, frame, size, work, goes_on }
+            Request { key, version, correlation, client, body, records, frame, size, work, again, goes_on }
         };
         bodies.into_iter().map(one).collect()
     }
@@ -228,7 +237,7 @@ impl Iterator for Batches<'_> {
         let (records, checked) = self.records.next()?;
         let Records::Here(b) = records else { return Some(Err(Error::InvalidRecord)) };
         let batch = match checked {
-            None => Batch::check(b),
+            None => Batch::sound(b),
             Some(result) => result.and_then(|_| Batch::read(b).ok_or(Error::InvalidRecord)),
         };
         Some(batch.map(|batch| (batch, part_of(self.frame, b))))
@@ -270,7 +279,7 @@ pub fn ask<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32, clie
 
 /// Reads a response as a client does, without the length in front.
 pub fn hear<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> Result<(i32, M), Malformed> {
-    let mut r = Reader::new(bytes);
+    let mut r = Reader::limited(bytes);
     let correlation = r.i32()?;
     if version >= M::FLEXIBLE && M::KEY != ApiVersionsRequest::KEY {
         r.skip_tags()?;

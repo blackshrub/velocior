@@ -5,6 +5,12 @@ const TEXT: usize = i16::MAX as usize;
 /// The lists of one request may have this many entries together. That is enough to name every partition of the largest server.
 const ENTRIES: usize = 1 << 19;
 
+/// The work for the length of a text, on top of the entry it belongs to: whoever looks for a name goes through all of it. A step for each 256
+/// bytes is about right, and names of the usual length cost nothing extra.
+pub fn steps<'a>(text: impl Into<Option<&'a str>>) -> usize {
+    text.into().map_or(0, |x| x.len() / 256)
+}
+
 /// The bytes do not follow the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Malformed;
@@ -62,6 +68,9 @@ pub struct Reader<'a> {
     /// How many entries lists may still have, and the memory that those until now have taken.
     entries: usize,
     pub taken: usize,
+    /// The work for the length of all texts until now: of those in lists, and of the others.
+    pub listed: usize,
+    pub alone: usize,
 }
 
 macro_rules! numbers {
@@ -70,7 +79,7 @@ macro_rules! numbers {
 
 impl<'a> Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Reader { left: bytes, entries: usize::MAX, taken: 0 }
+        Reader { left: bytes, entries: usize::MAX, taken: 0, listed: 0, alone: 0 }
     }
 
     /// For bytes from outside. Few of them must not turn into a lot of memory and work.
@@ -140,7 +149,11 @@ impl<'a> Reader<'a> {
         match self.length(compact, true)? {
             None => Ok(None),
             Some(n) if n > TEXT => Err(Malformed),
-            Some(n) => std::str::from_utf8(self.take(n)?).map(Some).map_err(|_| Malformed),
+            Some(n) => {
+                let text = std::str::from_utf8(self.take(n)?).map_err(|_| Malformed)?;
+                self.alone += steps(text);
+                Ok(Some(text))
+            }
         }
     }
 
@@ -169,10 +182,12 @@ impl<'a> Reader<'a> {
             Some(n) => {
                 self.entries = self.entries.checked_sub(n).ok_or(Malformed)?;
                 self.taken += n * size_of::<T>();
-                let mut all = Vec::with_capacity(n);
+                let (mut all, alone) = (Vec::with_capacity(n), self.alone);
                 for _ in 0..n {
                     all.push(item(self)?);
                 }
+                self.listed += self.alone - alone;
+                self.alone = alone;
                 Ok(Some(all))
             }
         }
@@ -187,7 +202,7 @@ impl<'a> Reader<'a> {
             let (tag, len) = (self.uvarint()?, self.uvarint()? as usize);
             let mut one = Reader { left: self.take(len)?, ..*self };
             each(tag, &mut one)?;
-            (self.entries, self.taken) = (one.entries, one.taken);
+            *self = Reader { left: self.left, ..one };
         }
         Ok(())
     }

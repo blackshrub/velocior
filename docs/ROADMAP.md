@@ -1,83 +1,205 @@
 # Roadmap
 
-Kafka plans in public. Before each of our releases we read its proposals (KIPs), its release plan and the issues with the most votes, and move
-what people wait for to the top of this list. State of Kafka in this document: 26 December 2026, with 4.4 as the current version.
+The first release of velocior is version 1.0. It is intended for production, on one server and on several. This document lists its features, the criteria that it
+has to meet, and the features that follow. Statements about Kafka refer to version 4.4, as of 26 December 2026. The proposals (KIPs), the
+release plan and the most requested issues of Apache Kafka are reviewed regularly, and features with a high demand receive priority.
 
-Each line says how far it is here:
-
-- **Works**: a test in this repository shows it, and the line names the test.
-- **Building**: the code is there, the proof is not.
+- **Available**: implemented, and the named test verifies it.
+- **In development**: the work has begun, the implementation or its verification is not complete.
 - **Planned**: not started.
 
-There are no dates. The order is the order of the work.
+No dates are given. A feature from the second part that is complete before the release becomes part of version 1.0.
 
-## First release: one server
+## Criteria for the release
 
-For everyone who runs one Kafka server today, or would like to.
+Version 1.0 is released when all its features are available and every criterion is met. Until then, velocior is not intended for production data.
 
-| What you get | In Kafka | Here |
+| Criterion | Required | Reached on 27 December 2026 |
 | --- | --- | --- |
-| A confirmed record is on disk | Confirmed once the system has it in memory. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) recommends to leave flushing to the system | Works: `bench/lab.sh kill` for a killed server, `tests/simulation` for power cuts |
-| Ready 40 to 60 ms after the start, without a format step. After a crash under load, 0.08 to 0.15 s | 7.1 to 7.7 s with formatting, 4.4 to 4.9 s after that, 14.4 to 15.1 s after a crash. [KIP-1262](https://cwiki.apache.org/confluence/x/joE8G) removes the format step, planned for 4.5 | Works: `bench/lab.sh start`, `kill` |
-| 5 MB of memory without load | 404 to 416 MB | Works: `bench/lab.sh start` |
-| A full disk stops nobody. Producers wait, consumers go on, and everything continues once there is space | With one data folder the server shuts down. [KIP-1201](https://cwiki.apache.org/confluence/x/Nw9JFg) is under discussion | Works: `bench/lab.sh full` |
-| A new group reads after 0.65 s, and most of that is the start of the client | 3.6 to 4.9 s. It waits [3 s](https://github.com/apache/kafka/blob/4.4/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java) for more members by default | Works: `bench/lab.sh groups` |
-| No record is skipped when a topic gets more partitions | A group that reads new records only missed 25 of 41 in the same test. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) warns that consumers can miss records. [KIP-1327](https://cwiki.apache.org/confluence/x/KY4mGQ) was withdrawn, [KIP-1282](https://cwiki.apache.org/confluence/x/mIY8G) is under discussion | Works: `bench/lab.sh grow` |
-| A group finds its place again for as long as the records after it are there | Its offsets are deleted seven days after the last member left. [KIP-1411](https://cwiki.apache.org/confluence/x/XoUmGQ) is under discussion | Building |
-| How far each group is behind, and the size of every partition, from the server itself | Needs another program. [KIP-999](https://cwiki.apache.org/confluence/x/nwqZE) is a draft, [KIP-1257](https://cwiki.apache.org/confluence/x/MAEXG) is accepted and in no release | Planned |
-| One limit for all topics together, so the disk does not run full in the first place | Limits per partition only. [KAFKA-1489](https://issues.apache.org/jira/browse/KAFKA-1489), open since 2014 | Planned |
-| Labels of your own on a topic, such as its owner | [KAFKA-5072](https://issues.apache.org/jira/browse/KAFKA-5072), open since 2017 | Works: `bench/lab.sh labels` |
-| Reading old records does not slow down new ones | Reads from disk can hold up a network thread. [KAFKA-7504](https://issues.apache.org/jira/browse/KAFKA-7504), open since 2018 | Building |
-| 100,000 partitions on one small server | Each partition has a folder with files that stay open | Planned |
+| Fault simulation: crashes, power failures and, with several servers, network faults | 10,000 runs without the loss of an acknowledged record | 800 runs with one server, no loss |
+| Power failures on a physical drive | 100 interruptions of the power supply without the loss of an acknowledged record | Not carried out |
+| Continuous operation under load, with terminated processes, full disks and lost connections | 72 hours with constant memory and latency | `tests/endurance/run.sh` carries it out. In its first run of one hour, the server's own records filled the disk after five minutes, and the server did not free any space by itself. The correction is in development |
+| Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 94 of 103 tests pass (`tests/librdkafka`). The other nine need compaction, transactions, access control or share groups. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
+| Update | An update to the next version and the return to the previous one, with the same data | Not carried out |
+| Malformed input | 24 hours of fuzzing without a fault | 125.7 million random batches in 10 minutes and 11.6 million random requests in 50 seconds without a fault, after repairs, and 79,244 malformed requests in the simulation. `fuzz/run.sh` runs it for any number of hours |
+| Performance | The default setting is compared with four other systems on dedicated hardware. No result is worse than the published one | 49 measurements with the option `--confirm system` |
+| Documentation | Installation, configuration, monitoring, backup, recovery, update and storage format | [Installation and update](INSTALL.md), [configuration](CONFIGURATION.md), [monitoring](MONITORING.md), [troubleshooting](TROUBLESHOOTING.md) and the [design document](DESIGN.md) |
+| Packages | Signed programs for x86-64 and ARM64, a container image and a list of all components | `packaging/build.sh` builds the programs, the image for both and the list. They are neither signed nor published yet |
 
-## Second release: what developers have asked for since 2015
+## Version 1.0
 
-All of it works with the Kafka clients people already have. No new library.
+### One log for all data
 
-| What you get | In Kafka | Here |
+velocior writes all topics and partitions to one log. The following features result from this design.
+
+| Feature | Other systems | Status |
 | --- | --- | --- |
-| Filtered topics. `orders-eu` shows the records of `orders` with the header `region=eu`, and only those cross the network | [KAFKA-6020](https://issues.apache.org/jira/browse/KAFKA-6020), open since 2017 | Planned |
-| Records that arrive later: a header says when | [KIP-1277](https://cwiki.apache.org/confluence/x/0oc8G) is under discussion | Planned |
-| Write only if nobody was faster, for event sourcing | [KAFKA-2260](https://issues.apache.org/jira/browse/KAFKA-2260) and [KIP-27](https://cwiki.apache.org/confluence/x/CwydAw), open since 2015 | Planned |
-| Queues where records with the same key stay in order | [KIP-1414](https://cwiki.apache.org/confluence/x/t4bcGw) is a draft | Planned |
-| Queues that wait longer after each failure before they try again | [KIP-1395](https://cwiki.apache.org/confluence/x/KgeWGw) is accepted and in no release | Planned |
-| Records that keep failing go to a topic of their own | Since 4.4 | Planned |
-| The new protocol for consumer groups, where a change does not stop the others | Since 4.0 | Planned |
+| One common order: every record and every change of a topic, group or setting has a position in the log | No other system known to us has an order across partitions | In development |
+| Consistent backup: a copy of the whole server at one position, during operation | One partition after the other, each at a different time | Planned |
+| Point-in-time recovery: the state of the whole server before an error can be read or restored. A restoration is an entry in the log and can be reversed | WarpStream resets a cluster while all its servers are stopped, and the reset cannot be reversed | Planned |
+
+### Operation on one server
+
+| Feature | Apache Kafka | Status |
+| --- | --- | --- |
+| Acknowledged records are on disk | Records are acknowledged when the operating system has them in memory. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) recommends to leave flushing to the system | Available: `bench/lab.sh kill` for a killed server, `tests/simulation` for power failures |
+| First answer 31 ms after the first start and 61 ms after a restart, without a format step. Recovery after a crash under load within 0.08 to 0.15 s | 1.7 s after the first start, in addition to the format step, and 1.8 s after a restart. 14.4 to 15.1 s after a crash. [KIP-1262](https://cwiki.apache.org/confluence/x/joE8G) removes the format step, planned for 4.5 | Available: `bench/compare.sh`, `bench/lab.sh kill` |
+| 4 MB of memory without load | 400 MB | Available: `bench/compare.sh` |
+| Continued operation with a full disk: producers wait, consumers continue, and writing resumes when space is available | With one data folder the server shuts down. [KIP-1201](https://cwiki.apache.org/confluence/x/Nw9JFg) is under discussion | Available: `bench/lab.sh full` |
+| A new consumer group reads after 0.65 s, most of which is the start of the client | 3.6 to 4.9 s. By default, the server waits [3 s](https://github.com/apache/kafka/blob/4.4/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupCoordinatorConfig.java) for further members | Available: `bench/lab.sh groups` |
+| No missed records when a topic receives more partitions | A group that reads only new records missed 25 of 41 in the same test. The [documentation](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) warns that consumers can miss records. [KIP-1327](https://cwiki.apache.org/confluence/x/KY4mGQ) was withdrawn, [KIP-1282](https://cwiki.apache.org/confluence/x/mIY8G) is under discussion | Available: `bench/lab.sh grow` |
+| The position of a consumer group is kept as long as the records after it exist | Positions are deleted seven days after the last member has left. [KIP-1411](https://cwiki.apache.org/confluence/x/XoUmGQ) is under discussion | In development |
+| Lag of every group and size of every partition, reported by the server | Requires an additional program. [KIP-999](https://cwiki.apache.org/confluence/x/nwqZE) is a draft, [KIP-1257](https://cwiki.apache.org/confluence/x/MAEXG) is accepted and in no release | Available: `tests/metrics.rs` |
+| One size limit for all topics together, which prevents a full disk | Limits per partition only. [KAFKA-1489](https://issues.apache.org/jira/browse/KAFKA-1489), open since 2014 | Planned |
+| Custom labels for topics, for example the owner | [KAFKA-5072](https://issues.apache.org/jira/browse/KAFKA-5072), open since 2017 | Available: `bench/lab.sh labels` |
+| Reading old records does not slow down new records | Reads from disk can block a network thread. [KAFKA-7504](https://issues.apache.org/jira/browse/KAFKA-7504), open since 2018 | In development |
+| 100,000 partitions on one small server | Each partition has a folder with files that remain open | Planned |
+
+### Several servers
+
+| Feature | Apache Kafka | Status |
+| --- | --- | --- |
+| Copies on several servers: a record is acknowledged when it is on disk on most of them, and another server takes over automatically | Copies since 0.8. By default, the servers acknowledge records that they have in memory | Planned |
+| Automatic distribution of the load | The [included tool](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) cannot calculate a plan | Planned |
+| Removal of a server with one command | An administrator writes the plan. [KAFKA-1753](https://issues.apache.org/jira/browse/KAFKA-1753), open since 2014 | Planned |
+| Return to the previous version after an update | [KIP-1155](https://cwiki.apache.org/confluence/x/sQq9F) is under discussion | Planned |
+
+### Features of Kafka
+
+All features work with existing Kafka clients.
+
+| Feature | Apache Kafka | Status |
+| --- | --- | --- |
 | Transactions, also together with a database (two-phase commit) | Transactions since 0.11. [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw) for databases is accepted and in no release | Planned |
-| Compaction that keeps the newest version, even if it arrived first | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Planned |
-| The server refuses records that do not match the schema | [KIP-940](https://cwiki.apache.org/confluence/x/MRc0Dw) is under discussion | Planned |
-| New TLS certificates are used as soon as the file changes | Somebody has to tell the server. [KAFKA-10731](https://issues.apache.org/jira/browse/KAFKA-10731), open since 2020 | Planned |
-| A client without TLS on a TLS port gets a closed connection | Java clients run out of memory. [KAFKA-4090](https://issues.apache.org/jira/browse/KAFKA-4090), open since 2016 | Planned |
-| A console in the browser, in the same program | None included | Planned |
-| Runs directly on Windows and macOS | Windows is [not well supported](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md). [KAFKA-2170](https://issues.apache.org/jira/browse/KAFKA-2170), open since 2015 | Planned |
+| Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Planned |
+| The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Planned |
+| Queues (share groups) | Since 4.2 | Planned |
+| Queues that keep the order of records with the same key | [KIP-1414](https://cwiki.apache.org/confluence/x/t4bcGw) is a draft | Planned |
+| Queues with a longer delay after each failed attempt | [KIP-1395](https://cwiki.apache.org/confluence/x/KgeWGw) is accepted and in no release | Planned |
+| A separate topic for records that fail repeatedly | Since 4.4 | Planned |
+| Quotas for producers, consumers and requests | Since 0.9 | Planned |
 
-## Third release: more than one server
+### Security
 
-| What you get | In Kafka | Here |
+velocior has no encryption, authentication or access control yet. Logs are stored for years, and connections that are recorded today could be decrypted by future
+quantum computers. The encryption of connections and the post-quantum key exchange are therefore developed together.
+
+| Feature | Method | Status |
 | --- | --- | --- |
-| Load moves to where there is room by itself | The [included tool](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) cannot work out a plan | Planned |
-| One command takes a server out | An administrator writes the plan. [KAFKA-1753](https://issues.apache.org/jira/browse/KAFKA-1753), open since 2014 | Planned |
-| A copy in another cluster, with the same offsets | [KIP-1279](https://cwiki.apache.org/confluence/x/LYs8G) is accepted and in no release | Planned |
-| Several teams on one cluster, each with topics and groups of its own | [KIP-1134](https://cwiki.apache.org/confluence/x/eI1EF) is under discussion | Planned |
-| Back to the previous version if an update goes wrong | [KIP-1155](https://cwiki.apache.org/confluence/x/sQq9F) is under discussion | Planned |
-| Fewer partitions than before | Not possible. [KIP-694](https://cwiki.apache.org/confluence/x/cyvZCQ) is under discussion | Planned |
+| Encryption of connections | TLS, with the settings that Kafka clients already have | In development |
+| Post-quantum key exchange | X25519MLKEM768 according to [RFC 10024](https://www.rfc-editor.org/info/rfc10024) is preferred. X25519 remains available for clients without support. [Java 27](https://openjdk.org/jeps/527), [Go 1.24](https://go.dev/doc/go1.24) and [OpenSSL 3.5](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md) offer it by default. The server reports how many clients connect without it | In development |
+| Certificates signed with ML-DSA | For the internal certificates of a company. Public authorities do not issue them yet | Planned |
+| Authentication and access control as in Kafka | SASL (PLAIN, SCRAM and OAUTHBEARER), client certificates, access control lists and roles | Planned |
+| New TLS certificates are used when the file changes | In Kafka, an administrator has to notify the server. [KAFKA-10731](https://issues.apache.org/jira/browse/KAFKA-10731), open since 2020 | Planned |
+| A client without TLS on a TLS port receives a closed connection | With Kafka, Java clients run out of memory. [KAFKA-4090](https://issues.apache.org/jira/browse/KAFKA-4090), open since 2016 | Planned |
+| Replaceable algorithms | Each part of a segment names its algorithm. A new algorithm receives a new number, and existing segments remain readable | Planned |
 
-## Fourth release: object storage
+### Monitoring, updates and packages
 
-| What you get | In Kafka | Here |
+| Feature | Method | Status |
 | --- | --- | --- |
-| Topics that live in object storage and need no copies on local disks | [KIP-1150](https://cwiki.apache.org/confluence/x/agyWF) is accepted and in no release | Planned |
-| Compacted topics too | Excluded from tiered storage. [KIP-1272](https://cwiki.apache.org/confluence/x/bYM8G) is under discussion | Planned |
-| Topics that a database can read as tables | [KIP-1008](https://cwiki.apache.org/confluence/x/XBCZE), Parquet inside of Kafka's files, is under discussion | Planned |
+| Version and controller for the tools of Kafka | `kafka-features.sh` and `kafka-metadata-quorum.sh` receive the same kind of answer as from Kafka 4.4. Verified by `tests/connections.rs` | Available |
+| Metrics, health checks and alerts | Reported by the server for Prometheus with `--metrics`, under the names of kafka_exporter where it has them. `/live` and `/ready` for health checks. [Six alert rules](alerts.yml), verified with `promtool test rules tests/alerts.yml` | Available |
+| Container image and systemd unit | The image has 40 MB and contains no shell. Image and service run without root privileges, and systemd restarts the service after a fault. Verified by `packaging/test.sh`: the server stops within a second, and a second container returns every record of the first | Available |
+| List of connected clients | Name, version, address and use of each client, in the answer to an administrator | Planned |
+| Audit log | Every change is an entry in the log, with its position and its author | Planned |
+| Identity of each cluster | Created at the first start and stored with the data. At present every server reports the same identity, `local` | Planned |
+| Documented storage format | Published with test files. A second, independent reader has to agree with the server in every test run | Planned |
+| Updates in both directions | A new version writes the previous format until the administrator changes this setting, so a return remains possible. If a file contains an unknown part, the server stops with a clear message | Planned |
+| Reproducible builds | The same source produces identical files. Each release has a list of its components and two signatures, one of them with ML-DSA | In development: identical files and the list are done, the signatures are not |
+| ARM as an equivalent platform | Tested and measured like x86 | Planned |
 
-After that: the same records through the protocols of Redis, a search engine and Postgres.
+## Migration
 
-## Not here yet
+The tools for the migration are part of the product. They include the return to the previous system.
 
-Clusters, transactions, queues, compaction and access control. Kafka has them, and fifteen years of use in production. Each of them has its line above.
+| Feature | Method | Status |
+| --- | --- | --- |
+| Applications of Kafka, Confluent, Redpanda, WarpStream and AutoMQ connect by changing the address | The protocol is the same, so the client library and the code remain unchanged. Tested with ten libraries for Java, Python, Go, Node.js, Rust and .NET | Available: `tests/clients/run.sh` |
+| Kafka Connect, Kafka Streams and Confluent Schema Registry work without a change | Tested with their internal topics and after `kill -9`. Compacted topics are accepted and keep every version | Available: `tests/tools/run.sh` |
+| A running Kafka is copied with one command: `velocior --follow kafka-1:9092` | All topics with their settings, records and offsets, and the exact position of every group. At the end, velocior states whether anything is missing. Tested with Kafka 4.4 and one broker | Available: `tests/follow/run.sh` |
+| `--follow` from a source with encryption and authentication, and for selected topics | Until then, MirrorMaker 2 copies from these sources. Part of version 1.0 | Planned |
+| Topics, settings and records are copied with the tool of Kafka | MirrorMaker 2, which is part of Kafka, with [this configuration](../bench/move.properties) | Available: `bench/lab.sh move` |
+| Return to the previous system: new records are copied back | MirrorMaker 2 with [this configuration](../bench/return.properties) | Available: `bench/lab.sh move` |
+| Verification before the decision | The copy is compared batch by batch. The actual traffic can run through both systems, which provides measurements for the workload of the user. Part of version 1.0 | Planned |
+| Migration without a common cut-over time | velocior runs in front of the existing system and forwards all writes. One command then reverses the roles: velocior leads and writes every record back until the existing system is switched off | Planned |
+| Applications of NATS connect by changing the address: core, JetStream, key-value | The NATS protocol writes to the same log. Streams keep their sequence numbers and consumers their positions. | Planned |
+| Applications of Pulsar connect by changing the address | The Pulsar protocol writes to the same log | Planned |
+| Applications of RabbitMQ, MQTT, ZeroMQ and Iggy connect by changing the address | One port for each protocol, in the order of demand | Planned |
 
-While the disk is saturated for a long time, the slowest one percent of our confirmations takes longer than in Kafka. We work on it.
+Applications that communicate through the shared memory of Aeron on one machine need no server, and a server would not make them faster. In this case, velocior
+stores the messages and the applications remain unchanged.
 
-## Missing something?
+## After version 1.0
 
-Open an issue and link the Kafka issue or proposal you wait for. Those with the most interest move up.
+### Features requested by users of Kafka
+
+| Feature | Apache Kafka | Status |
+| --- | --- | --- |
+| Filtered topics: `orders-eu` contains the records of `orders` with the header `region=eu`, and only these are transferred | [KAFKA-6020](https://issues.apache.org/jira/browse/KAFKA-6020), open since 2017 | Planned |
+| Delayed delivery: a header contains the time of delivery | [KIP-1277](https://cwiki.apache.org/confluence/x/0oc8G) is under discussion | Planned |
+| Conditional writes for event sourcing: a write succeeds only if no other producer has written before it | [KAFKA-2260](https://issues.apache.org/jira/browse/KAFKA-2260) and [KIP-27](https://cwiki.apache.org/confluence/x/CwydAw), open since 2015 | Planned |
+| Rejection of records that do not match the schema | [KIP-940](https://cwiki.apache.org/confluence/x/MRc0Dw) is under discussion | Planned |
+| No fixed number of partitions: consumers divide the log among themselves, with unchanged Kafka clients | The number cannot be reduced, and an increase assigns keys to [other partitions](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md) | Planned |
+| Reduction of the number of partitions | Not possible. [KIP-694](https://cwiki.apache.org/confluence/x/cyvZCQ) is under discussion | Planned |
+| A copy in another cluster with identical offsets | [KIP-1279](https://cwiki.apache.org/confluence/x/LYs8G) is accepted and in no release | Planned |
+| Several teams on one cluster, each with its own topics and groups | [KIP-1134](https://cwiki.apache.org/confluence/x/eI1EF) is under discussion | Planned |
+| A console for the browser in the same program | None included | Planned |
+| Native operation on Windows and macOS | Windows is [not well supported](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md). [KAFKA-2170](https://issues.apache.org/jira/browse/KAFKA-2170), open since 2015 | Planned |
+
+### Object storage
+
+| Feature | Apache Kafka | Status |
+| --- | --- | --- |
+| Topics in object storage without copies on local disks | [KIP-1150](https://cwiki.apache.org/confluence/x/agyWF) is accepted and in no release | Planned |
+| Compacted topics in object storage | Excluded from tiered storage. [KIP-1272](https://cwiki.apache.org/confluence/x/bYM8G) is under discussion | Planned |
+| Topics that a database can read as tables | [KIP-1008](https://cwiki.apache.org/confluence/x/XBCZE), Parquet inside the files of Kafka, is under discussion | Planned |
+
+### Further protection of data
+
+| Feature | Method | Status |
+| --- | --- | --- |
+| Post-quantum encryption of records and copies | AES-256, with a key for each topic or customer. Each key is wrapped with X25519 and ML-KEM together. A new wrapping does not change the records | Planned |
+| Proof that no record was changed, removed or added | Each segment contains the hash of the previous segment. Checkpoints are signed with Ed25519 and ML-DSA. One chain covers all topics, groups and rights, and every holder of a copy can verify it | Planned |
+| Access for AI agents | A server for the Model Context Protocol in the same program, with rights and an entry in the audit log for each request | Planned |
+
+Later: access to the same records through the protocols of Redis, a search engine and Postgres.
+
+## Features other vendors license separately
+
+velocior has one edition. The following features belong to a paid edition or service of another vendor, according to these pages on 27 December 2026:
+[Confluent](https://docs.confluent.io/platform/current/installation/license.html), [Redpanda](https://docs.redpanda.com/current/get-started/licensing/overview/),
+[AutoMQ](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features), [Synadia](https://www.synadia.com/platform) for NATS and
+[Aeron Premium](https://aeron.io/aeron-premium/). All of them are planned for velocior. Encryption of connections is in development.
+
+| Feature | Licensed by | Implementation in velocior | Planned for |
+| --- | --- | --- | --- |
+| Audit log | Confluent, Redpanda, Synadia, AutoMQ | Every change is an entry with its position and its author | Version 1.0 |
+| Restoration of a topic or of the whole server, recovery of deleted topics | Redpanda, WarpStream | Every position can be opened again while its records exist | Version 1.0 |
+| Alerts, health, connected clients | Confluent, Redpanda, Synadia, Aeron | The lag of a group is one subtraction | Version 1.0 |
+| Encryption of connections | Aeron | TLS, as in Kafka | Version 1.0 |
+| Access by role | Confluent, Redpanda, Synadia, AutoMQ | Rights are entries in the log. A change takes effect everywhere at one position, and the rights of an earlier date can be queried | Version 1.0 |
+| Automatic distribution of the load | Confluent, Redpanda, AutoMQ | Partition leadership moves without copying data | Version 1.0 |
+| Groups from the directory of the company, single sign-on, Kerberos | Redpanda, Synadia, AutoMQ | Sign-in with OIDC is part of version 1.0 | After version 1.0 |
+| Encrypted fields, keys from a key service | Confluent, Synadia | One key for each customer. Without it, the records are unreadable in every copy | After version 1.0 |
+| Schemas checked by the server, and rights on schemas | Confluent, Redpanda, Synadia | The registry uses the same log, so the valid schema of each record is known | After version 1.0 |
+| A console with sign-in and roles | Confluent, Redpanda, Synadia, AutoMQ | Part of the same program, without a separate database | After version 1.0 |
+| A second cluster with identical offsets, in both directions | Confluent, Redpanda, AutoMQ | The copy is the same log | After version 1.0 |
+| Several regions with a selectable leader | Confluent, Redpanda, AutoMQ | Every server accepts every record, and one copy crosses the zones | After version 1.0 |
+| Several teams on one cluster | Confluent | An empty topic has no cost. A team is a prefix with rights and limits | After version 1.0 |
+| A standby with automatic takeover | Aeron | Included in the second cluster | After version 1.0 |
+| An operator for Kubernetes, Terraform | Confluent, AutoMQ | One program and one volume require few operations | After version 1.0 |
+| Old records in object storage | Confluent, Redpanda | A few large files instead of several files for each partition | After version 1.0 |
+| Topics in object storage | Confluent, Redpanda, WarpStream | A setting of each topic that can be changed at any time | After version 1.0 |
+| Topics as Iceberg tables | Confluent, Redpanda | Records are sorted once, and the sorted file is the table | After version 1.0 |
+| Read-only servers in addition to the cluster | Redpanda | Every server with access to the files can deliver them | After version 1.0 |
+| MQTT, HTTP, further connectors | Confluent, Synadia | An additional protocol for the same log | After version 1.0 |
+| Builds for FIPS | Confluent, Redpanda, Synadia | | After version 1.0 |
+
+## Known limitation
+
+When the disk is saturated for a long time, the slowest one percent of the acknowledgements takes longer than in Kafka. This is being improved.
+
+## Requests
+
+Please open an issue and link the Kafka issue or proposal. Requests with the most interest receive priority.

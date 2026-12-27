@@ -1,0 +1,5 @@
+---
+// On a phone a long table shows one line for each row, and this button opens the rest. Without scripts, and on a wide screen, every row is open.
+interface Props { of: string }
+---
+<button type="button" class="more" aria-expanded="false" aria-label={`Details: ${Astro.props.of.replace(/\*\*|`/g, '')}`}></button>

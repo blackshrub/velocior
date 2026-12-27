@@ -14,6 +14,7 @@ macro_rules! trace {
 mod any;
 mod clients;
 mod files;
+mod follow;
 mod groups;
 mod hostile;
 mod moments;
@@ -125,8 +126,8 @@ fn run(seed: u64) -> [u64; 4] {
     [w.starts, c.checked, g.commits, h.answers]
 }
 
-#[test]
-fn nothing_that_was_promised_is_ever_lost() {
+/// Many runs of one story. Each returns how much there was of these things.
+fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
     let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     if let Some(seed) = number("SEED") {
         eprintln!("{:?}", run(seed));
@@ -155,7 +156,17 @@ fn nothing_that_was_promised_is_ever_lost() {
         let all: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
         all.into_iter().filter_map(|t| t.join().unwrap()).min()
     });
-    let [starts, batches, offsets, evil] = sums.map(|s| s.into_inner());
-    eprintln!("{runs} runs with {starts} starts, {batches} batches, {offsets} offsets and {evil} hostile requests");
+    let sums: Vec<_> = sums.iter().zip(what).map(|(sum, what)| format!("{} {what}", sum.load(Relaxed))).collect();
+    eprintln!("{runs} runs with {}", sums.join(", "));
     assert_eq!(failed, None, "repeat it with SEED");
+}
+
+#[test]
+fn nothing_that_was_promised_is_ever_lost() {
+    runs(run, ["starts", "batches", "offsets", "hostile requests"]);
+}
+
+#[test]
+fn a_copy_keeps_every_offset() {
+    runs(follow::run, ["starts", "batches", "records", "searches"]);
 }

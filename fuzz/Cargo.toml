@@ -1,0 +1,37 @@
+# Random input against the parsers. A workspace of its own: neither the normal build nor the lock file of the server knows about it.
+[workspace]
+
+[package]
+name = "velocior-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+crc32c = "0.6.9"
+libfuzzer-sys = "0.4"
+velocior = { path = ".." }
+
+# A number that grows beyond its type, or a wrong assumption, counts as a fault.
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+debug = "line-tables-only"
+
+[[bin]]
+name = "requests"
+path = "fuzz_targets/requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "batches"
+path = "fuzz_targets/batches.rs"
+test = false
+doc = false
+bench = false

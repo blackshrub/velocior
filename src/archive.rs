@@ -27,7 +27,7 @@ use std::{
     ops::{Deref, Range, RangeInclusive},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
 
@@ -88,6 +88,7 @@ pub struct Part {
     file: Arc<dyn Source>,
     at: u64,
     len: usize,
+    records: i64,
 }
 
 impl Part {
@@ -139,6 +140,14 @@ impl Slice {
             Slice::There(p) => p.len,
         }
     }
+
+    /// How many records there are.
+    pub fn records(&self) -> i64 {
+        match self {
+            Slice::Here(b) => batch::split(b).map(|(b, _)| b.end() - b.base).sum(),
+            Slice::There(p) => p.records,
+        }
+    }
 }
 
 pub trait Sink {
@@ -156,7 +165,7 @@ pub struct Row {
     pub slot: u64,
     pub start: i64,
     pub end: i64,
-    /// Bytes ever stored and the latest time of any record so far: both never go down.
+    /// Bytes ever stored and the latest time of any record so far: both never go down. Records without a time count from when they were stored.
     pub bytes: i64,
     pub max_time: i64,
 }
@@ -348,11 +357,22 @@ pub struct Archive {
     cache: Mutex<Vec<(u64, Arc<Index>)>>,
     /// See `Settings::long`.
     long: usize,
+    /// What consumers got from here since the start. Whoever has read an answer adds it once, so producers never touch this.
+    pub sent_records: AtomicU64,
+    pub sent_bytes: AtomicU64,
 }
 
 impl Archive {
     fn new(store: Arc<dyn Store>, list: List, long: usize) -> Archive {
-        Archive { store, segments: RwLock::new(list), made: Mutex::default(), cache: Mutex::default(), long }
+        Archive {
+            store,
+            segments: RwLock::new(list),
+            made: Mutex::default(),
+            cache: Mutex::default(),
+            long,
+            sent_records: 0.into(),
+            sent_bytes: 0.into(),
+        }
     }
 
     pub fn open(store: Arc<dyn Store>, long: usize) -> io::Result<(Archive, Option<Last>)> {
@@ -405,7 +425,7 @@ impl Archive {
                 self.store.read(id, pos, &mut buf)?;
                 let mut read = 0;
                 for (b, bytes) in batch::split(&buf) {
-                    if b.base != offset || Batch::check(bytes).is_err() {
+                    if b.base != offset || Batch::sound(bytes).is_err() {
                         return Ok(false);
                     }
                     (offset, read) = (b.end(), read + bytes.len() as u64);
@@ -414,7 +434,7 @@ impl Archive {
                     // One batch that is larger than the buffer.
                     let mut buf = Buf::new((end - pos) as usize);
                     self.store.read(id, pos, &mut buf)?;
-                    let Some((b, bytes)) = batch::split(&buf).next().filter(|b| Batch::check(b.1).is_ok()) else {
+                    let Some((b, bytes)) = batch::split(&buf).next().filter(|b| Batch::sound(b.1).is_ok()) else {
                         return Ok(false);
                     };
                     (offset, read) = (b.end(), bytes.len() as u64);
@@ -649,7 +669,7 @@ impl Archive {
                 let long = marks[first].first == offset && next <= offsets.end && to - from >= self.long as u64;
                 if long && let Some(file) = self.store.near(id, from, to - from)? {
                     let (at, len) = (from % IN_CHUNK, (to - from) as usize);
-                    found.push(Slice::There(Part { file, at, len }));
+                    found.push(Slice::There(Part { file, at, len, records: next - offset }));
                     (bytes, offset) = (bytes + len, next);
                     if bytes >= limit || offset < run.end || offset >= offsets.end {
                         return Ok(found);
@@ -730,8 +750,12 @@ impl Archive {
         }
         let Some((i, segments)) = self.first(slot, |r| r.end > start)? else { return Ok(None) };
         let mut latest = None;
-        for &id in &segments[i..] {
+        // From the newest on: nothing up to the end of a segment is later than its table says.
+        for &id in segments[i..].iter().rev() {
             let index = self.index(id)?;
+            if index.row(slot).is_some_and(|r| latest >= Some(r.max_time)) {
+                break;
+            }
             for piece in index.pieces(slot, start) {
                 let time = if piece.0.first >= start {
                     Some(piece.0.max_time)

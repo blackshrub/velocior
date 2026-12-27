@@ -1,0 +1,10 @@
+# Only what the build of the program reads: its source, and the other members of the workspace, without which cargo does not start.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!protocol
+!codegen
+!bench/decisions
+!bench/disk
+!bench/load

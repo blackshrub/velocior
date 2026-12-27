@@ -126,6 +126,8 @@ pub struct World {
     /// The same for the files that are ahead without need.
     quiet: bool,
     pub starts: u64,
+    /// How often the core had its turn.
+    pub rounds: u64,
     turns: Arc<Turns>,
     /// How often each role has its turn, and at the end the threads that run the core.
     speeds: [u64; CORE + 1],
@@ -170,6 +172,7 @@ impl World {
             late: false,
             quiet: false,
             starts: 0,
+            rounds: 0,
             turns,
             speeds,
             settings,
@@ -179,6 +182,11 @@ impl World {
             number: 0,
             piece,
         }
+    }
+
+    /// From the next start on the server is a copy, and only who knows the word can store something.
+    pub fn follow(&mut self, word: &str) {
+        self.settings.follower = Some(word.into());
     }
 
     pub fn durable(&self) -> bool {
@@ -193,6 +201,11 @@ impl World {
     /// The largest chunk that any run of the server had.
     pub fn chunk(&self) -> usize {
         self.chunk as usize
+    }
+
+    /// How much work the core may do in one round.
+    pub fn slice(&self) -> u64 {
+        self.settings.slice
     }
 
     pub fn runs(&self) -> bool {
@@ -414,6 +427,7 @@ impl World {
 
     /// Hands everything that came in to the core, like a thread of the server.
     fn round(&mut self) {
+        self.rounds += 1;
         let Some(server) = &mut self.server else { return };
         std::mem::take(&mut server.tired).into_iter().for_each(|id| self.go_on(id));
         let Some(server) = &mut self.server else { return };

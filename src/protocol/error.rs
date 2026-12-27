@@ -20,6 +20,7 @@ errors! {
     OffsetOutOfRange = 1, "The offset is outside the range the server keeps for this partition.";
     CorruptMessage = 2, "The checksum of the record batch is wrong.";
     UnknownTopicOrPartition = 3, "This topic or partition does not exist.";
+    NotLeaderOrFollower = 6, "This server copies another one and takes no records of its own until that ends.";
     MessageTooLarge = 10, "The record batch is larger than max.message.bytes allows.";
     OffsetMetadataTooLarge = 12, "The text that came with the offset is too long.";
     InvalidTopic = 17, "The topic name is not allowed: use up to 249 letters, digits, dots, underscores and hyphens.";

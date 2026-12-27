@@ -14,8 +14,8 @@ use std::{
     sync::{
         Arc, RwLock,
         atomic::{
-            AtomicBool,
-            Ordering::{Acquire, Release},
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
         },
     },
 };
@@ -95,16 +95,21 @@ struct Tables {
     partitions: usize,
 }
 
-pub struct Directory(RwLock<Tables>);
+pub struct Directory {
+    tables: RwLock<Tables>,
+    /// So many changes are on disk with everything before them, counted from the start of the server.
+    safe: AtomicU64,
+}
 
 impl Directory {
     pub fn new(seed: Seed) -> Directory {
-        Directory(RwLock::new(Tables { names: BTreeMap::new(), ids: Map::with_hasher(seed), partitions: 0 }))
+        let tables = Tables { names: BTreeMap::new(), ids: Map::with_hasher(seed), partitions: 0 };
+        Directory { tables: RwLock::new(tables), safe: AtomicU64::new(0) }
     }
 
     /// A topic is new, or has changed.
     pub(super) fn put(&self, (topic, configs): Entry) {
-        let mut t = self.0.write().unwrap();
+        let mut t = self.tables.write().unwrap();
         t.partitions += topic.count as usize;
         t.ids.insert(topic.id, topic.name.clone());
         if let Some(before) = t.names.insert(topic.name.clone(), (topic, configs)) {
@@ -114,14 +119,14 @@ impl Directory {
     }
 
     pub(super) fn remove(&self, id: Uuid) {
-        let mut t = self.0.write().unwrap();
+        let mut t = self.tables.write().unwrap();
         let Some((topic, _)) = t.ids.remove(&id).and_then(|name| t.names.remove(&name)) else { return };
         t.partitions -= topic.count as usize;
         topic.old.store(true, Release);
     }
 
     pub fn entry(&self, name: &str, id: Uuid) -> Result<Entry, Error> {
-        let t = self.0.read().unwrap();
+        let t = self.tables.read().unwrap();
         if id != Uuid::ZERO {
             t.ids.get(&id).and_then(|name| t.names.get(name)).cloned().ok_or(Error::UnknownTopicId)
         } else {
@@ -136,13 +141,22 @@ impl Directory {
 
     /// Topics in the order of their names, after this one. Nobody has to wait while a long list is read in parts.
     pub fn after(&self, name: &str, most: usize) -> Vec<Arc<Topic>> {
-        let t = self.0.read().unwrap();
+        let t = self.tables.read().unwrap();
         t.names.range::<str, _>((Excluded(name), Unbounded)).take(most).map(|e| e.1.0.clone()).collect()
+    }
+
+    pub(super) fn set_safe(&self, changes: u64) {
+        self.safe.store(changes, Relaxed)
+    }
+
+    /// How far the journal has come: so many changes since the start of the server are safe.
+    pub fn safe(&self) -> u64 {
+        self.safe.load(Relaxed)
     }
 
     /// How many topics and partitions there are.
     pub fn count(&self) -> usize {
-        let t = self.0.read().unwrap();
+        let t = self.tables.read().unwrap();
         t.names.len() + t.partitions
     }
 }

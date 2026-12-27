@@ -9,6 +9,7 @@ use crate::{
     protocol::{
         error::Error,
         messages::*,
+        operation,
         request::{Body, Request, respond},
         wire::{Message, Uuid},
     },
@@ -50,9 +51,10 @@ fn all(directory: &Directory) -> Vec<Sought> {
 impl Front {
     pub(super) fn about(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
         let (settings, directory, peer) = (self.settings.clone(), self.directory.clone(), peer.clone());
-        let heavy = request.work() > HEAVY * self.piece;
+        let (heavy, now) = (request.work() > HEAVY * self.piece, self.now.wall);
         self.write(from, heavy, move || match request.body() {
-            Body::DescribeCluster(_) => answer(&request, &describe_cluster(&settings, &peer)),
+            Body::DescribeCluster(r) => answer(&request, &describe_cluster(&settings, &peer, &r.0)),
+            Body::DescribeQuorum(r) => answer(&request, &describe_quorum(&settings, &peer, directory.safe(), now, r)),
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &peer, r)),
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, &request, r),
             _ => answer(&request, &api_versions(0)),
@@ -89,7 +91,7 @@ impl Front {
                 Some(list) => sought(list, |name, id| directory.find(name, id)),
                 None => all(&directory),
             });
-            answer(&request, &describe(&settings, &peer, &found))
+            answer(&request, &describe(&settings, &peer, &request, &found))
         })
     }
 }
@@ -98,8 +100,15 @@ fn sought(list: Vec<(&str, Uuid)>, mut find: impl FnMut(&str, Uuid) -> Result<Ar
     list.into_iter().map(|(name, id)| find(name, id).map_err(|e| (name.into(), id, e))).collect()
 }
 
-fn describe<'a>(settings: &'a Settings, peer: &'a Peer, topics: &'a [Sought]) -> MetadataResponse<'a> {
+fn describe<'a>(
+    settings: &'a Settings,
+    peer: &'a Peer,
+    request: &Request,
+    topics: &'a [Sought],
+) -> MetadataResponse<'a> {
     use metadata_response::*;
+    let Body::Metadata(r) = request.body() else { unreachable!() };
+    let (on_topic, on_cluster) = (r.include_topic_authorized_operations, r.include_cluster_authorized_operations);
     let node = settings.node;
     let one = |partition_index| MetadataResponsePartition {
         partition_index,
@@ -114,6 +123,7 @@ fn describe<'a>(settings: &'a Settings, peer: &'a Peer, topics: &'a [Sought]) ->
             name: Some(&t.name),
             topic_id: t.id,
             partitions: (0..t.count() as i32).map(one).collect(),
+            topic_authorized_operations: operation::allowed(on_topic, operation::TOPIC),
             ..Default::default()
         },
         Err((name, topic_id, e)) => {
@@ -133,17 +143,76 @@ fn describe<'a>(settings: &'a Settings, peer: &'a Peer, topics: &'a [Sought]) ->
         cluster_id: Some(&settings.cluster),
         controller_id: node,
         topics: topics.collect(),
+        cluster_authorized_operations: operation::allowed(on_cluster, operation::CLUSTER),
         ..Default::default()
     }
 }
 
-fn describe_cluster<'a>(settings: &'a Settings, peer: &'a Peer) -> DescribeClusterResponse<'a> {
+fn describe_cluster<'a>(
+    settings: &'a Settings,
+    peer: &'a Peer,
+    r: &DescribeClusterRequest,
+) -> DescribeClusterResponse<'a> {
     use describe_cluster_response::*;
+    let asked = r.include_cluster_authorized_operations;
     let (host, port) = address(settings, peer);
     DescribeClusterResponse {
         cluster_id: &settings.cluster,
         controller_id: settings.node,
         brokers: vec![DescribeClusterBroker { broker_id: settings.node, host, port, ..Default::default() }],
+        cluster_authorized_operations: operation::allowed(asked, operation::CLUSTER),
+        ..Default::default()
+    }
+}
+
+/// Where Kafka keeps what its controllers have decided. Nobody can read it here: that is a part of the journal.
+const DECISIONS: &str = "__cluster_metadata";
+
+/// Who decides about topics and settings: this server, which needs no other vote. `safe` changes are on disk.
+///
+/// The count is the one of this run: it begins again at a restart, until the position that storage format 2 gives every entry replaces it.
+fn describe_quorum<'a>(
+    settings: &'a Settings,
+    peer: &'a Peer,
+    safe: u64,
+    now: i64,
+    r: &DescribeQuorumRequest<'a>,
+) -> DescribeQuorumResponse<'a> {
+    use describe_quorum_response::*;
+    let (node, (host, port), end) = (settings.node, address(settings, peer), safe as i64);
+    let its_only = |t: &describe_quorum_request::TopicData| {
+        t.topic_name == DECISIONS && t.partitions.len() == 1 && t.partitions[0].partition_index == 0
+    };
+    // Kafka refuses all when anything else is named, also beside the right one.
+    let right = r.topics.len() == 1 && its_only(&r.topics[0]);
+    let voter = ReplicaState {
+        replica_id: node,
+        log_end_offset: end,
+        last_fetch_timestamp: now,
+        last_caught_up_timestamp: now,
+        ..Default::default()
+    };
+    let one = |p: &describe_quorum_request::PartitionData| match right {
+        true => PartitionData {
+            leader_id: node,
+            high_watermark: end,
+            current_voters: vec![voter.clone()],
+            ..Default::default()
+        },
+        false => PartitionData {
+            partition_index: p.partition_index,
+            error_code: Error::UnknownTopicOrPartition.code(),
+            ..Default::default()
+        },
+    };
+    let all = |t: &describe_quorum_request::TopicData<'a>| TopicData {
+        topic_name: t.topic_name,
+        partitions: t.partitions.iter().map(one).collect(),
+    };
+    let controller = || Listener { name: "CONTROLLER", host, port: port as u16 };
+    DescribeQuorumResponse {
+        topics: r.topics.iter().map(all).collect(),
+        nodes: right.then(|| Node { node_id: node, listeners: vec![controller()] }).into_iter().collect(),
         ..Default::default()
     }
 }

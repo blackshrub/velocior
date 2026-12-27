@@ -74,6 +74,8 @@ pub trait Files: Send + Sync {
     fn wait(&self, time: Duration);
     /// A clock that never jumps.
     fn clock(&self) -> Duration;
+    /// Bytes that are free on the disk with this folder, if the system says it.
+    fn free(&self, folder: &Path) -> Option<u64>;
     /// How much the system has in its memory that is not on the disk yet, and how much that can be. All zero if it does not say it.
     fn room(&self) -> Room;
     /// Has the file system read its maps of free space, while the caller goes on. It would read one when it looks for space, too. But then
@@ -269,6 +271,21 @@ impl Files for System {
 
     fn clock(&self) -> Duration {
         self.begin.elapsed()
+    }
+
+    fn free(&self, folder: &Path) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+            // SAFETY: the call gets a valid path and only writes into `s`.
+            let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(path.as_ptr(), &mut s) } == 0 {
+                return Some(s.f_bavail as u64 * s.f_frsize as u64);
+            }
+        }
+        let _ = folder;
+        None
     }
 
     fn room(&self) -> Room {

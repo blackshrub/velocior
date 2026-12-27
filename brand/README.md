@@ -1,47 +1,40 @@
-# The look of velocior
+# Brand guide
 
-**The name** is Latin for *faster*. Say it veh-LOH-see-or, write it in lower case, also at the start of a sentence.
+**Name.** velocior, Latin for "faster", pronounced veh-LOH-see-or. Always in lower case, also at the start of a sentence.
 
-**The mark** is a fox's face, and the first letter of the name. In plain text it is `:>`.
-
-**The fox** is the quick brown fox of the sentence every teleprinter was tested with. Its tail is the punched tape, so what you follow is always the
-tail. **The dog** is the lazy one. It is a good dog: it sleeps, it wakes up late, nobody laughs at it.
-
-**The tape** carries a real message in ITA2, the five-hole code: `THE QUICK BROWN FOX JUMPED OVER THE LAZY DOG'S BACK 1234567890`, the first one sent
-over the line between Washington and Moscow, on 30 August 1963. Never draw random holes.
+**Logo.** The word velocior, whose first letter is the face of a fox. The word is drawn and not set in a typeface: use the files in [`files`](files). The fox
+appears only in the logo and in the icon. In plain text the icon is `:>`.
 
 ## Colours
 
-| Role | Day | Night |
+| Role | Light | Dark |
 | --- | --- | --- |
-| Ground | `#fbc1cc` | `#1c1936` |
-| Fox | `#c6410f`, shade `#8f2c0b` | `#ea6a2c`, shade `#ab471b` |
-| Dog | `#ee95a9`, shade `#d76f88` | `#35305f`, shade `#4c4683` |
-| Tape and light text | `#fffaf4` | `#fffaf4` |
-| Text | `#2a1210` | `#fffaf4` |
+| Background | `#ffffff`, areas `#f7f6fa` | `#120f24` |
+| Text | `#1c1936`, secondary `#56516f` | `#f4f2fa`, secondary `#b3aecb` |
+| velocior in charts, primary action | `#ea6a2c` | `#ee7434` |
+| Other systems in charts | `#a9a4c0` | `#6f6a8c` |
+| Lines | `#e3e0ea` | `#ffffff24` |
 
-A third ground, rust `#b8390a`, is for one block of a page at most.
+Orange always stands for velocior or for the primary action. A status is never shown by colour alone.
 
-## Type
+## Typeface
 
-Gabarito, 900 for headings and 500 for text ([SIL Open Font License](https://github.com/naipefoundry/gabarito)). The word velocior itself is drawn,
-not set: take it from the files.
+Public Sans, 700 for headings and 400 for text ([SIL Open Font License](https://github.com/uswds/public-sans)).
 
-## Voice
+## Language
 
-Say the number, then how it was measured. Short sentences and words people use anyway. Where Kafka is better, the table says so.
+Public texts are formal, precise and short. A heading describes the content of its section. Every number has a unit, the conditions of its measurement and a
+source. Where another system is better, the text says so. A feature is described as available only if a test in this repository verifies it.
+
+## Charts
+
+Bars start at zero, the values are written next to them, and all systems of a test are shown. A chart has a title, a unit and the direction that is better.
+Charts have no decoration and no animation.
 
 ## Files
 
-`python3 brand/build.py brand/files site/src/art` draws everything again: banners for the README (day, night, phone), the picture for link previews, avatars,
-the word, the mark, the icon, and the scenes of the website. It needs numpy and shapely. The banners move once, for two seconds, and stand still for
-people who asked their system for less motion.
-
-| File | What is in it |
+| File | Content |
 | --- | --- |
-| `geom.py` | Outlines, curves, the code on the tape |
-| `word.py` | The mark and the letters |
-| `fox.py` | The fox: jumping, gathered, sitting, asleep, face |
-| `scene.py` | The dog, the tape along any line, the colours |
-| `run.py` | The moving scene |
-| `build.py` | Sizes and files |
+| `build.py` | `python3 brand/build.py brand/files site/src/art` draws the logo, the icon and the avatars. Needs numpy and shapely |
+| `pictures.py` | `python3 brand/pictures.py` draws the charts and the diagram of the README and the website from `bench/results`. Needs fonttools, brotli and uharfbuzz |
+| `geom.py`, `word.py`, `fox.py` | Outlines of the logo and the fox |

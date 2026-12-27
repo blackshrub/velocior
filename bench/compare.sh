@@ -15,6 +15,7 @@
 #          small   20,000 records a second, 16 in a batch, 4 producers
 #          burst   BURST (1.5) seconds as fast as the server answers, five times, each on a disk with nothing left to do
 #          start   from an empty folder to the first answer, again with the folder that is there, and the memory in between
+#          crash   killed (kill -9) after SECONDS_EACH of the load of `rate`, then from the start to the first answer
 #
 # A disk that is shared with others, or that has a cache of its own, is at a different speed each time. `bench/disk.sh` makes one of an even speed.
 #
@@ -48,7 +49,8 @@ def disk():
     for line in open('/proc/diskstats'):
         f = line.split()
         if f[2] == sys.argv[1]: return [int(x) for x in f[3:]]
-begin, calm = time.time(), 0
+# A folder in memory has no drive to wait for.
+begin, calm = time.time(), 0 if disk() else 6
 while calm < 6 and time.time() - begin < 90:
     a = disk(); time.sleep(.5); b = disk()
     calm = calm + 1 if b[11] == a[11] and b[6] - a[6] < 20000 and b[8] < 3 else 0
@@ -84,12 +86,16 @@ redpanda() {
     chown -R 65534:65534 "$D"
   fi
   local cores; cores=$(taskset -c "$SERVER_CORES" nproc)
+  # It takes its memory at the start, all of it, and refuses to work with less than 1 GB for a core. Its program itself comes on top of that, so its
+  # limit is 1 GB above MEMORY.
+  local own=("${own[@]}")
+  case ${MEMORY:-} in *G) own=("${own[@]/#MemoryMax=*/MemoryMax=$((${MEMORY%G} + 1))G}") ;; esac
   run as env LD_LIBRARY_PATH="$home/lib" "$home/lib/ld.so" "$home/libexec/redpanda" --redpanda-cfg "$D/redpanda.yaml" --smp "$cores" \
     --cpuset "$SERVER_CORES" --memory "${cores}G" --reserve-memory 0M ${IO_PROPERTIES:+--io-properties-file "$IO_PROPERTIES"}
 }
 
 # Starts a program on the cores of the server and remembers its number.
-own=(); [ "${MEMORY:-}" ] && own=(systemd-run --quiet --scope --collect --slice-inherit -p MemoryMax="$MEMORY")
+own=(); [ "${MEMORY:-}${WRITES:-}" ] && own=(systemd-run --quiet --scope --collect --slice-inherit ${MEMORY:+-p MemoryMax="$MEMORY"} ${WRITES:+-p IOWriteBandwidthMax="$WRITES"})
 run() {
   if [ "$1" = as ]; then
     shift
@@ -152,6 +158,11 @@ one() {
   start)
     sleep 2; said="empty folder: first answer after $waited ms, memory without work $(memory VmRSS) MB"; stop -TERM; start "$server"
     said="$said, again after $waited ms" ;;
+  crash)
+    taskset -c "$LOAD_CORES" "$LOAD" --server 127.0.0.1:$port --speaks $speaks $full --warm 1 --seconds 600 --rate "${RATE:-300000}" > /dev/null 2>&1 & local writer=$!
+    sleep "$SECONDS_EACH"; kill -0 $writer 2>/dev/null || { echo "the load stopped before the crash" >&2; exit 1; }
+    said="$(du -sm "$D/data" | cut -f1) MB on the disk, killed"; stop; kill $writer 2>/dev/null; wait $writer 2>/dev/null; before=0; start "$server"
+    said="$said, first answer after $waited ms" ;;
   esac
   local used; used=$(echo "$(processor) - $before" | bc)
   echo "$said" | sed "s/^produce: //; s/^/$test $1 | /; \$s/\$/ | processor $used s, most memory $(memory VmHWM) MB, load of the machine $(cut -d' ' -f1 /proc/loadavg)/"

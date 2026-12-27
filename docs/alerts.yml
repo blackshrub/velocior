@@ -1,0 +1,68 @@
+# Alert rules for Prometheus.
+#
+# 1. Start the server with --metrics ADDRESS.
+# 2. Let Prometheus read http://ADDRESS/metrics with the job name "velocior".
+# 3. Name this file under rule_files in the settings of Prometheus.
+#
+# Test after a change: promtool test rules tests/alerts.yml
+groups:
+  - name: velocior
+    rules:
+      - alert: VelociorDown
+        expr: up{job="velocior"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "velocior at {{ $labels.instance }} does not answer"
+          description: >-
+            Look at the last lines the server has printed. A server that has just started reads its log first: /live answers then, and /ready does as
+            soon as clients can connect.
+
+      - alert: VelociorDiskFull
+        expr: velocior_disk_full == 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "The disk of velocior at {{ $labels.instance }} is full"
+          description: >-
+            Producers wait, and nothing that was acknowledged is lost. Make space on the disk first, then lower retention.ms or retention.bytes of the
+            largest topics (velocior_partition_bytes_in_total shows which receive the most). The server continues by itself as soon as there is space.
+
+      - alert: VelociorDiskFullWithinADay
+        expr: >-
+          predict_linear(velocior_disk_free_bytes[6h], 24 * 3600) < 0
+          and velocior_disk_free_bytes < 0.3 * (velocior_disk_free_bytes + velocior_log_bytes)
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "The disk of velocior at {{ $labels.instance }} will be full within a day"
+          description: >-
+            {{ $value | humanize1024 }}B would be missing in 24 hours if it goes on like in the last six. Make the disk larger, or lower retention.ms
+            or retention.bytes of the largest topics.
+
+      - alert: VelociorRestarts
+        expr: changes(process_start_time_seconds{job="velocior"}[1h]) > 2
+        labels: {severity: warning}
+        annotations:
+          summary: "velocior at {{ $labels.instance }} has started {{ $value }} times within an hour"
+          description: "Look at what the server printed before each start, and whether the system stopped it for lack of memory."
+
+      - alert: ConsumerGroupStopped
+        expr: kafka_consumergroup_lag_sum > 0 and changes(kafka_consumergroup_current_offset_sum[15m]) == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Group {{ $labels.consumergroup }} has committed nothing in {{ $labels.topic }} for 20 minutes"
+          description: >-
+            {{ $value }} records wait for it. If kafka_consumergroup_members is 0, its programs do not run. Otherwise they do not get past a record or
+            do not commit. A group that nobody needs any more can be deleted with kafka-consumer-groups.sh --delete.
+
+      - alert: ConsumerGroupFallsBehind
+        expr: kafka_consumergroup_lag_sum > 1000 and deriv(kafka_consumergroup_lag_sum[15m]) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Group {{ $labels.consumergroup }} falls further and further behind in {{ $labels.topic }}"
+          description: >-
+            {{ $value }} records wait for it, and there are more all the time. Start more members, up to one for each partition, or find out what makes
+            each of them slow.

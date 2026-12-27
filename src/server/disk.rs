@@ -46,7 +46,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::Duration,
@@ -269,6 +269,8 @@ pub struct Load {
 }
 
 pub struct Disk {
+    /// How many threads wait for space.
+    pub full: AtomicUsize,
     files: Arc<dyn Files>,
     data: PathBuf,
     /// Where all chunks and segments are.
@@ -386,19 +388,22 @@ const FLUSHED: &str = "flushed";
 
 impl Disk {
     pub fn open(files: Arc<dyn Files>, data: &Path, shape: &Shape) -> io::Result<Disk> {
-        let flushed = match files.size(&data.join(FLUSHED))? {
+        let path = data.join(FLUSHED);
+        let flushed = match files.size(&path)? {
             Some(_) => {
                 let mut b = [0; 12];
-                files.look(&data.join(FLUSHED))?.read(0, &mut b)?;
+                files.look(&path)?.read(0, &mut b)?;
                 let (number, crc) = b.split_at(8);
                 if crc32c::crc32c(number).to_le_bytes() != crc {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "the file `flushed` is damaged"));
+                    let why = format!("the file {} is damaged", path.display());
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, why));
                 }
                 u64::from_le_bytes(number.try_into().unwrap())
             }
             None => u64::MAX,
         };
         let disk = Disk {
+            full: AtomicUsize::new(0),
             files,
             data: data.into(),
             log: data.join("log"),
@@ -585,6 +590,17 @@ impl Disk {
         Ok(())
     }
 
+    /// The bytes that all files of the log take.
+    pub fn log_size(&self) -> io::Result<u64> {
+        // Files come and go all the time.
+        let sizes = self.files.list(&self.log)?.into_iter().map(|p| Ok(self.files.size(&p)?.unwrap_or(0)));
+        sizes.sum()
+    }
+
+    pub fn free(&self) -> Option<u64> {
+        self.files.free(&self.log)
+    }
+
     /// The first chunk of the run, as soon as a better one is ready. There is no reason to stay in it any longer. Says it once.
     pub fn stale(&self) -> Option<u64> {
         let mut c = self.chunks.lock().unwrap();
@@ -748,9 +764,14 @@ impl Disk {
 
     /// Looks after the files of the journal for as long as the server runs, and calls `made` after each new one.
     pub fn make_ready(&self, made: impl Fn()) {
-        let (mut told, mut quiet) = (false, false);
+        let (mut told, mut quiet, mut waits) = (false, false, 0);
         loop {
-            match self.tend(quiet) {
+            let result = self.tend(quiet);
+            let full = |e: &io::Error| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded);
+            let waited = std::mem::replace(&mut waits, result.as_ref().is_err_and(full).into());
+            self.full.fetch_add(waits, Relaxed);
+            self.full.fetch_sub(waited, Relaxed);
+            match result {
                 Ok(true) => {
                     (told, quiet) = (false, false);
                     made();
