@@ -1,0 +1,13 @@
+---
+import word from '../art/word.svg?raw';
+import { HOME } from '../data/repo';
+const here = Astro.url.pathname.replace(/\/$/, '');
+const links = [['Benchmarks', '/benchmarks'], ['Compare', '/#compare'], ['Moving', '/#move'], ['Roadmap', '/roadmap'], ['Design', '/design']];
+---
+<header class="top">
+  <a class="word" href="/" aria-label="velocior, first page"><Fragment set:html={word} /></a>
+  <nav aria-label="Pages">
+    {links.map(([name, to]) => <a class="page" href={to} aria-current={here === to ? 'page' : undefined}>{name}</a>)}
+    <a class="hub" href={HOME}>GitHub</a>
+  </nav>
+</header>

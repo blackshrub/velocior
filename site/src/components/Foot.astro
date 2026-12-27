@@ -1,0 +1,15 @@
+---
+import word from '../art/word.svg?raw';
+import { HOME } from '../data/repo';
+---
+<footer class="foot">
+  <div class="tapeline" aria-hidden="true"></div>
+  <div class="in">
+    <div class="word" set:html={word} />
+    <p class="say"><i lang="la">Velocior</i> is Latin for faster. Say <b>veh-LOH-see-or</b>.</p>
+    <nav aria-label="More">
+      <a href="/benchmarks">Benchmarks</a><a href="/roadmap">Roadmap</a><a href="/design">Design</a><a href={HOME}>GitHub</a><a href={`${HOME}/blob/main/SECURITY.md`}>Report a hole</a><a href={`${HOME}/blob/main/LICENSE`}>Apache License 2.0</a>
+    </nav>
+    <p class="legal">Kafka, Pulsar and Iggy are trademarks of the Apache Software Foundation. The other names belong to their owners. velocior has no tie to any of them. This page loads nothing from anywhere else and stores nothing.</p>
+  </div>
+</footer>

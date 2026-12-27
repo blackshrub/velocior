@@ -1,101 +1,186 @@
 ---
 import Base from '../layouts/Base.astro';
-import word from '../art/word.svg?raw';
-import wide from '../art/scene-wide.svg?raw';
-import tall from '../art/scene-tall.svg?raw';
-import fox from '../art/fox-sit.svg?raw';
-import dog from '../art/dog.svg?raw';
-import awake from '../art/dog-awake.svg?raw';
-import footWide from '../art/foot-wide.svg?raw';
-import footTall from '../art/foot-tall.svg?raw';
-import { start, memory, ahead, behind, when } from '../data/measured';
+import { SERVERS, tests, board, others, lines, won, against, type Line } from '../data/results';
+import { HOME, points, sold, table, inline } from '../data/repo';
+import { rivals } from '../data/rivals';
+import { runs, sum } from '../data/runs';
+import drawing from '../../../brand/files/logs-night.svg?url';
+import drawingPhone from '../../../brand/files/logs-phone-night.svg?url';
 
-const pieces = (n: number) => Array.from({ length: Math.ceil(n / 10) }, (_, i) => ({ at: i * 10, n: Math.min(10, n - i * 10) }));
+if (lines !== 49 || won !== 32) throw new Error(`the headings say 32 of 49, the file says ${won} of ${lines}`);
+const first = board[0]!.lines[0]!, widest = Math.max(...first.values), widths = first.values.map((v) => v / widest);
+const say = (l: Line, row: string) => `${row}, ${l.short.toLowerCase()}. First: ${SERVERS[l.first]} with ${l.shown[l.first]}. velocior: ${l.shown[0]}`;
+const data = (l: Line) => ({ 'data-name': l.name, 'data-about': l.about, 'data-values': JSON.stringify(l.values), 'data-shown': JSON.stringify(l.shown), 'data-more': l.more ? '1' : undefined });
+const times = (v: number) => (v < 10 ? v.toFixed(1) : String(Math.round(v)));
+const follows = points('One log, and what follows from it'), lasts = points('Made to last'), can = table('README', 'What works, and what does not yet');
+const doors = table('README', 'Moving here is one line').map(([who, what, state]) => { const [, name, rest] = who!.match(/^\*\*(.+?)\*\*(.*)$/)!; return { name: name! + rest, what: inline(what!), state: state! }; });
+const move = (r: { name: string; kafka: boolean }) => r.kafka ? 'Change one address. Client library, code and topics stay.' : r.name === 'Aeron' ? 'Today a program needs a Kafka client. Later velocior keeps what goes through Aeron, and two programs on one machine stay as they are.' : 'Today its programs need a Kafka client. They will be able to keep the one they have: velocior learns its protocol too.';
+const releases = ['First', 'Second', 'Third', 'Fourth', 'Later'];
+const sellers = [...new Set(sold.flatMap((s) => s.by))].map((name) => ({ name, sells: sold.filter((s) => s.by.includes(name)).length })).sort((a, b) => b.sells - a.sells);
+const many = (n: number) => n.toLocaleString('en'), life = 69, told = runs[life - 1]!;
+// A column for each run and a hole for each crash. Round ends turn dashes without length into dots.
+const HALF = 100, STEP = 6, HIGH = (Math.max(...runs.map((r) => r.crashes)) + 1) * STEP, holes = (from: number) => runs.slice(from, from + HALF).map((r, i) => `M${i * STEP + 3} ${HIGH - 6}v${-(r.crashes - 1) * STEP - 0.01}`).join('');
 ---
-<Base title="velocior: faster than Kafka" description="A streaming server that speaks Kafka's protocol. Your clients stay, the wait goes. In the making, open source under the Apache License 2.0.">
-  <header class="first">
-    <div class="top">
-      <div class="word" set:html={word} />
-      <div class="say">
-        <h1>Faster than Kafka.<br />It’s in the name.</h1>
-        <p><i lang="la">Velocior</i> is Latin for faster. It takes the place of Apache Kafka and speaks its protocol, so your clients stay as they are. A record counts as confirmed once it is on disk, and not a moment before. The first release is in the making.</p>
+<Base title="velocior: an open source replacement for Kafka with one log" description="Kafka cut the log into pieces. velocior keeps it whole: one program, one log for all topics, on disk before it is confirmed. Speaks Kafka's protocol. Apache License 2.0.">
+  <main id="main">
+    <section class="hero">
+      <canvas id="tape" aria-hidden="true"></canvas>
+      <div class="drawn" aria-hidden="true"></div>
+      <div class="in">
+        <h1><span>Kafka cut the log into pieces.</span> velocior keeps it whole.</h1>
+        <p>An event streaming server that speaks Kafka’s protocol. All topics and partitions share one log, and a record is on disk before it is confirmed.</p>
+        <div class="act"><a class="button" href={HOME}>View on GitHub</a><a href="#move">Moving here is one line</a></div>
+        <p class="note">One server works today. Not released yet.</p>
       </div>
-    </div>
-    <div class="wide" set:html={wide} />
-    <div class="tall" set:html={tall} />
-  </header>
-
-  <main class="long">
-    <div class="rail" aria-hidden="true"></div>
-
-    <section class="block night">
-      <h2>Ready in {start.ours} seconds. Kafka takes {start.kafka}.</h2>
-      <p class="lead">Both begin with an empty folder on the same machine. Press start and wait with the dog.</p>
-      <button type="button" id="start">Start both</button>
-      <div class="race" id="race" data-ours={start.ours} data-kafka={start.kafka}>
-        <div class="lane">
-          <h3>velocior</h3>
-          <p class="clock" id="ours">{start.ours}<small>s</small></p>
-          <div class="stage fox-stage" set:html={fox} />
-        </div>
-        <div class="lane">
-          <h3>Apache Kafka {when.kafka}</h3>
-          <p class="clock" id="kafka">{start.kafka}<small>s</small></p>
-          <div class="stage dog-stage"><div class="asleep" set:html={dog} /><div class="awake" set:html={awake} /></div>
-        </div>
+      <div class="cutter needs">
+        <label for="cut">Cut it yourself</label>
+        <input id="cut" type="range" min="1" max="12" value="1" step="1" />
+        <output id="said" for="cut">One log, one file to flush</output>
       </div>
-      <p class="sr" role="status" id="told"></p>
     </section>
 
-    <section class="block">
-      <h2>{memory.ours} MB while it waits. Kafka takes {memory.kafka}.</h2>
-      <p class="lead">One row of holes is one megabyte of memory.</p>
-      <div class="weights">
-        {[['velocior', memory.ours], ['Apache Kafka', memory.kafka]].map(([name, n]) => (
-          <div>
-            <h3>{name}, {n} MB</h3>
-            <div class="strip" aria-hidden="true">{pieces(Number(n)).map((p) => <i style={`--at:${p.at};--n:${p.n}`} />)}</div>
+    <section class="numbers" id="numbers">
+      <div class="in">
+        <div class="head"><h2>First in {won} of {lines}. The other {lines - won} are here too.</h2>
+        <p>Five servers took the same seven loads, one after the other, on the same rented machine. A lit hole is a line that velocior won. Press any hole to see all five.</p></div>
+        <div class="score">
+          <div class="card" id="board">
+            <div class="grid" role="group" aria-label="Six measures for seven loads">
+              <span></span>{tests.map((t) => <span class="col">{t}</span>)}
+              {board.map((row) => <><span class="row">{row.name}</span>{row.lines.map((l) => (
+                <button type="button" class={l.won ? 'hole lit' : 'hole'} aria-label={say(l, row.name)} aria-pressed={l === first ? 'true' : 'false'} {...data(l)}><b>{l.shown[l.first]}</b><i>{SERVERS[l.first]}</i></button>))}</>)}
+            </div>
+            <div class="rest" role="group" aria-label="Seven more lines">
+              {others.map((l) => <div><button type="button" class={l.won ? 'hole lit' : 'hole'} aria-label={say(l, l.name)} aria-pressed="false" {...data(l)}><b>{l.shown[l.first]}</b><i>{SERVERS[l.first]}</i></button><span>{l.short}</span></div>)}
+            </div>
           </div>
-        ))}
-      </div>
-      <table role="table">
-        <caption><strong>Same machine, same promise</strong>Measured on {when.day} against Apache Kafka {when.kafka}, one after the other on a shared server, with {when.cores} cores and 1 KB records. The first two rows are short bursts. In the first, Kafka was set to write before it confirms, as velocior does by itself. velocior is a development build. The scripts come with the source.</caption>
-        <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader"><span class="sr">What was measured</span></th><th scope="col" role="columnheader">velocior</th><th scope="col" role="columnheader">Kafka</th></tr></thead>
-        <tbody role="rowgroup">{ahead.map((r) => <tr role="row"><th scope="row" role="rowheader">{r.what}</th><td role="cell" class="best">{r.ours}</td><td role="cell">{r.kafka}</td></tr>)}</tbody>
-        <tbody role="rowgroup">
-          <tr role="row" class="turn"><th scope="rowgroup" role="rowheader" colspan="3"><strong>Where Kafka is still ahead</strong>When the drive is the limit, it keeps the steadier pace. We work on that before anything new.</th></tr>
-          {behind.map((r) => <tr role="row"><th scope="row" role="rowheader">{r.what}</th><td role="cell">{r.ours}</td><td role="cell" class="best">{r.kafka}</td></tr>)}
-        </tbody>
-      </table>
-    </section>
-
-    <section class="block rust">
-      <h2>Swap the server. Keep the rest.</h2>
-      <div class="facts">
-        <div><h3>Your clients stay</h3><p>The messages are made from Kafka’s own definitions. Change the address in the configuration, and that is the move.</p></div>
-        <div><h3>Confirmed means on disk</h3><p>Kafka confirms a record while it is still in the memory of the operating system, and counts on copies on other servers. Here it is on the drive first. Kafka’s way is one switch.</p></div>
-        <div><h3>One program</h3><p>No Java to install and tune. Nothing to set before the first message.</p></div>
-        <div><h3>4,500 disasters before every change</h3><p>Power cuts in the middle of a write, kills, a full disk. One number plays any of them again, step by step.</p></div>
-        <div><h3>All of it is open</h3><p>Apache License 2.0. No limit on cores, no feature behind a key.</p></div>
-        <div><h3>In the making</h3><p>Today it is one server, tested with Kafka’s own tools. Clusters, transactions and access rights come next. The source opens with the first release.</p></div>
+          <div class="detail" id="detail" aria-live="polite">
+            <h3>{first.name}</h3><p class="about">{first.about}. Shorter is better.</p>
+            <dl>{SERVERS.map((n, i) => <div class={i ? '' : 'ours'}><dt>{n}</dt><dd><i style={`--w:${widths[i]}`}></i><b>{first.shown[i]}</b></dd></div>)}</dl>
+            <p class="verdict">Confluent comes next, with 2.1 times as much.</p>
+          </div>
+        </div>
+        <p class="more">27 December 2026, 8 cores and 8 GB of memory for each server. Pulsar, Iggy and AutoMQ are measured next. <a href="/benchmarks">All numbers and every run</a> <a href={`${HOME}/blob/main/bench/compare.sh`}>The script to repeat it</a></p>
       </div>
     </section>
 
-    <footer class="block night">
-      <h2>What is on the tape?</h2>
-      <p class="lead">THE QUICK BROWN FOX JUMPED OVER THE LAZY DOG’S BACK 1234567890. Washington sent it to Moscow on 30 August 1963, as the <a href="https://en.wikipedia.org/wiki/Moscow%E2%80%93Washington_hotline#Usage">first message over the hotline</a>. The holes along this page spell it in the code of that time.</p>
-      <div class="punch">
-        <div class="slot" aria-hidden="true"><div id="fed"><i></i></div></div>
-        <form id="send" autocomplete="off">
-          <label for="type">Punch your own</label>
-          <div class="line"><span aria-hidden="true">:&gt;</span><input id="type" type="text" maxlength="120" placeholder="type a message" enterkeyhint="send" autocapitalize="characters" spellcheck="false" aria-describedby="how" /></div>
-        </form>
-        <p id="how">Take a letter back, and the tape gets a row with all five holes. Nothing on it is ever removed, only added. A log works the same way.</p>
-        <p class="sr" role="status" id="punched"></p>
+    <section class="kill">
+      <div class="in"><div class="head"><h2>Kill both. One is back before you look up.</h2>
+        <p>We ended both servers under load with <code>kill -9</code>. velocior answered again after 0.08 to 0.15 seconds, Kafka after 14.4 to 15.1. The clocks run in real time, with our slowest run against Kafka’s fastest.</p></div></div>
+      <div class="lanes" id="lanes" data-ours="0.15" data-kafka="14.4">
+        {[['ours', 'velocior', '0.15'], ['kafka', 'Kafka', '14.4']].map(([id, name, t]) => (
+          <div class="lane up" id={id}><div class="strip"><i></i></div><div class="in"><h3>{name}</h3><p class="state">until its first answer</p><p class="clock"><b>{t}</b> s</p></div></div>))}
       </div>
-      <p class="legal">Kafka and Apache Kafka are trademarks of the Apache Software Foundation. velocior is a project of its own and has no tie to it.</p>
-    </footer>
-    <div class="end night" aria-hidden="true"><div class="wide" set:html={footWide} /><div class="tall" set:html={footTall} /></div>
+      <div class="in needs"><button class="button" type="button" id="kill">Kill both servers</button></div>
+    </section>
+
+    <section class="worlds" id="tested">
+      <div class="in">
+        <div class="head"><h2>We crashed it {many(sum('crashes'))} times. Nothing confirmed was lost.</h2>
+        <p>Before every change, the server’s own code lives through {runs.length} runs on a disk in memory. One number decides when the power goes and which sectors of a write survive. Each column is a run, each hole a crash.</p></div>
+        <div class="lives" id="lives" data-runs={runs.map((r) => Object.values(r).join()).join(' ')}>
+          {[0, HALF].map((from) => <svg viewBox={`0 0 ${HALF * STEP} ${HIGH}`} role="img" aria-label={`Crashes in runs ${from + 1} to ${from + HALF}`}><path d={holes(from)} /></svg>)}
+        </div>
+        <input class="needs" id="life" type="range" min="1" max={runs.length} value={life} aria-label="Run" />
+        <div class="told" id="told">
+          <p class="which">Run <b>{life}</b></p>
+          <dl><div><dt>crashes</dt><dd>{many(told.crashes)}</dd></div><div><dt>batches, all there</dt><dd>{many(told.batches)}</dd></div><div><dt>reader positions, all right</dt><dd>{many(told.positions)}</dd></div><div><dt>hostile requests</dt><dd>{many(told.hostile)}</dd></div></dl>
+          <p class="again">Play it again yourself: <code>SEED=<b>{life}</b> cargo test --test simulation</code></p>
+        </div>
+      </div>
+    </section>
+
+    <section class="paper compare" id="compare">
+      <div class="in">
+        <div class="head"><h2>What do you run today?</h2>
+        <p>Ten systems, and what each of them asks you to accept. The quotes are from their own pages, read on 27 December 2026.</p></div>
+        <div class="ten" id="ten">
+          {rivals.map((r, i) => {
+            const x = against(r.name.replace('Apache ', '').split(' ')[0]!), sells = r.seller ? sold.filter((s) => s.by.includes(r.seller!)) : [];
+            return <>
+              <h3><button type="button" id={`t${i}`} aria-expanded={i ? 'false' : 'true'} aria-controls={`p${i}`}>{r.name}{r.version && <small>{r.version}</small>}</button></h3>
+              <div class={i ? 'panel' : 'panel open'} id={`p${i}`} role="region" aria-labelledby={`t${i}`}>
+                <blockquote cite={r.link}><p>{r.quote.length > 45 ? `“${r.quote}”` : `“… ${r.quote}”`}</p><a href={r.link}>{r.page}</a></blockquote>
+                <dl>
+                  <div><dt>You accept</dt><dd>{r.accept}</dd></div>
+                  <div class="ours"><dt>velocior</dt><dd>{r.here}</dd></div>
+                  {x && <div><dt>Measured</dt><dd class="x"><span><b>{times(x[0]!)}×</b> our processor time</span><span><b>{times(x[1]!)}×</b> our memory</span><span><b>{times(x[2]!)}×</b> our longest wait</span></dd></div>}
+                  {sells.length > 0 && <div><dt>Sold there, free here</dt><dd class="sells">{sells.map((s) => <span>{s.what}</span>)}<small>In the works, release by release. <a href="#free">See the order</a></small></dd></div>}
+                  <div><dt>To move</dt><dd>{move(r)} <a href="#move">How it goes</a></dd></div>
+                </dl>
+              </div>
+            </>; })}
+        </div>
+      </div>
+    </section>
+
+    <section class="move" id="move">
+      <div class="in">
+        <div class="head"><h2>Moving here is one line.</h2>
+        <p>Kafka, Confluent, Redpanda, WarpStream and AutoMQ all speak Kafka’s protocol, and so does velocior. Your programs keep their client library, their code, their topics and their groups.</p></div>
+        <div class="line" id="line"><p class="gone"><del><s><span>bootstrap.servers=</span><span>kafka-1:9092,</span><span>kafka-2:9092,</span><span>kafka-3:9092</span></s></del></p><p class="new"><ins><span>bootstrap.servers=</span><b>velocior:9092</b></ins></p></div>
+      </div>
+      <div class="splice" id="splice" data-step="3" aria-hidden="true">
+        <div class="pieces">{[0, 1, 2, 3, 4, 5].map((i) => <i style={`--i:${i}`}></i>)}</div><div class="whole"><i></i></div>
+        <span class="label">What you run</span><span class="label ours">velocior</span>
+        {[['billing', '36%'], ['search', '58%'], ['shop', '84.2%']].map(([name, x], i) => <span class="prog" style={`--x:${x};--d:${i}`}>{name}</span>)}
+      </div>
+      <div class="in">
+        <ol class="steps" id="steps">
+          {[['Start velocior', 'Beside what you run. It is one program and one folder, and nothing of yours has to change for it.'], ['Let it fill', 'Topics, settings and records are copied while everything goes on. We copied a Kafka 4.4 and compared all 23,000 records: same offset, time, key, header and value.'], ['Change the address', 'One program at a time, readers first and then the writers. The copy goes on until the last one has moved.'], ['Switch the old one off', 'When nobody uses it any more. Until then it can get everything that is written here, so you can go back. We tested that too.']].map(([name, text], i) => (
+            <li><button type="button" aria-pressed={i === 2 ? 'true' : 'false'}>{name}</button><p>{text}</p></li>))}
+        </ol>
+        <p class="more">Today the copying is done by MirrorMaker 2, which comes with Kafka. <a href={`${HOME}/blob/main/bench/move.properties`}>The file that tells it what to do</a> <a href="/roadmap">Next: one command of our own</a></p>
+        <h3 class="also">NATS, Pulsar and the others: every address will lead into the same log.</h3>
+        <ul class="points">{doors.map((d) => <li><h3>{d.name}</h3><p set:html={d.what} /><span class={`state ${d.state.toLowerCase()}`}>{d.state}</span></li>)}</ul>
+        <p class="also">What a NATS program writes, a Kafka program will read. No team has to wait for another.</p>
+      </div>
+    </section>
+
+    <section class="follows">
+      <div class="in">
+        <div class="head"><h2>One log, and what follows from it</h2>
+        <p>A partition in Kafka is a folder with files of its own. Each one has to be planned, moved, flushed and paid for, and no two of them share an order. velocior writes everything into one journal and sorts it later.</p></div>
+        <picture class="drawing"><source media="(max-width: 640px)" srcset={drawingPhone} width="720" height="1128" /><img src={drawing} width="1280" height="420" loading="lazy" decoding="async" alt="Kafka keeps a log for every partition: six partitions, six files to flush. velocior keeps one log for all of them: six partitions, one file to flush." /></picture>
+        <ul class="points">{follows.map((p) => <li><h3>{p.name}</h3><p set:html={p.text} /><span class={`state ${p.state.toLowerCase()}`}>{p.state}</span></li>)}</ul>
+      </div>
+    </section>
+
+    <section class="free" id="free">
+      <div class="in">
+        <div class="head"><h2>What others sell is part of the one edition here.</h2>
+        <p>There is no paid edition. This is what others keep behind a licence key, in the order in which we build it. None of these lines is finished. The <a href="/roadmap">roadmap</a> says how each one works and shows its state.</p>
+          <p class="hint needs">Of the {sold.length} lines, each of them sells this many. Press a name to mark them.</p>
+          <div class="who needs" id="who" role="group" aria-label="Mark what one of them sells">{sellers.map((x) => <button type="button" aria-pressed="false"><span>{x.name}</span><i style={`--w:${x.sells / sellers[0]!.sells}`}></i><b>{x.sells}</b></button>)}</div>
+        </div>
+        <div class="receipt" id="receipt">
+          <p class="shop">velocior<br />Apache License 2.0</p>
+          {releases.map((r) => { const rows = sold.filter((s) => s.release === r); return rows.length > 0 && <div class="group"><h3>{r === 'Later' ? 'Later' : `${r} release`}</h3><ul>{rows.map((s) => <li data-by={s.by.join()}><span class="what">{s.what}</span><span class="by">sold by {s.by.join(', ')}</span><b>0</b></li>)}</ul></div>; })}
+          <ul class="sum"><li><span class="what">Licence keys</span><b>0</b></li><li><span class="what">Limit on cores</span><b>none</b></li><li class="total"><span class="what">Total</span><b>0.00</b></li></ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="last">
+      <div class="in">
+        <div class="head"><h2>Made to last</h2><p>A log is kept for years, so what protects it has to hold for years, also against computers that do not exist yet.</p></div>
+        <div class="chain needs" id="chain" role="group" aria-label="Six segments of one log, each with its hash"></div>
+        <p class="chained needs"><output id="proof">The plan, running in your browser: each hash covers its segment and the hash before it. Press a segment to change one record in it.</output> <button type="button" id="mend" hidden>Put it back</button></p>
+        <ul class="points">{lasts.map((p) => <li><h3>{p.name}</h3><p set:html={p.text} /><span class={`state ${p.state.toLowerCase()}`}>{p.state}</span></li>)}</ul>
+      </div>
+    </section>
+
+    <section class="paper try" id="try">
+      <div class="in">
+        <div class="head"><h2>Try it with the tools you have</h2><p>velocior listens on port 9092 and keeps everything in <code>./data</code>. Your Kafka clients can use it as they are.</p></div>
+        <div class="two">
+          {[['Build and start', `git clone ${HOME}\ncd velocior\ncargo build --release\ntarget/release/velocior`], ['Write and read with Kafka’s own tools', `echo "hello" | kafka-console-producer.sh \\\n  --bootstrap-server localhost:9092 \\\n  --topic greetings\nkafka-console-consumer.sh \\\n  --bootstrap-server localhost:9092 \\\n  --topic greetings --from-beginning`]].map(([name, text]) => (
+            <div><div class="name"><h3>{name}</h3><button type="button" class="copy needs" aria-label={`Copy: ${name}`}>Copy</button></div><div class="code"><pre><code>{text}</code></pre></div></div>))}
+        </div>
+        <div class="can"><div><h3>Works</h3><ul>{can.map(([a]) => a && <li set:html={inline(a)} />)}</ul></div><div><h3>Not yet</h3><ul>{can.map(([, b]) => b && <li set:html={inline(b)} />)}</ul></div></div>
+        <div class="act"><a class="button" href={HOME}>View on GitHub</a><span>Do not put your only copy of anything in it yet.</span></div>
+      </div>
+    </section>
   </main>
-  <script>import "../scripts/race"; import "../scripts/tape";</script>
+  <script>import '../scripts/page';</script>
 </Base>

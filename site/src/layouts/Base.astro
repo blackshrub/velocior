@@ -1,8 +1,10 @@
 ---
 import '../styles/site.css';
+import Top from '../components/Top.astro';
+import Foot from '../components/Foot.astro';
 interface Props { title: string; description: string; index?: boolean }
 const { title, description, index = true } = Astro.props;
-const address = new URL(Astro.url.pathname, Astro.site);
+const address = new URL(Astro.url.pathname.replace(/(.)\/$/, '$1'), Astro.site);
 ---
 <!doctype html>
 <html lang="en">
@@ -16,8 +18,8 @@ const address = new URL(Astro.url.pathname, Astro.site);
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <meta name="theme-color" content="#fbc1cc" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#1c1936" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#120f24" />
+    <meta name="color-scheme" content="dark" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="velocior" />
     <meta property="og:title" content={title} />
@@ -26,8 +28,9 @@ const address = new URL(Astro.url.pathname, Astro.site);
     <meta property="og:image" content={new URL('/social.png', Astro.site)} />
     <meta property="og:image:width" content="1280" />
     <meta property="og:image:height" content="640" />
-    <meta property="og:image:alt" content="A fox jumps over a sleeping dog. Its tail is a punched paper tape." />
+    <meta property="og:image:alt" content="Kafka cut the log into pieces. velocior keeps it whole. A punched paper tape in the light of its reader." />
     <meta name="twitter:card" content="summary_large_image" />
+    <noscript><style is:inline>.drawn{display:block!important}.needs{display:none!important}.ten .panel{display:block!important}</style></noscript>
   </head>
-  <body><slot /></body>
+  <body><a class="skip" href="#main">Skip to the text</a><Top /><slot /><Foot /></body>
 </html>

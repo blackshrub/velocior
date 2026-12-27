@@ -35,7 +35,8 @@ Say the number, then how it was measured. Short sentences and words people use a
 
 ## Files
 
-`python3 brand/build.py brand/files site/src/art` draws the picture for link previews, avatars, the word, the mark, the icon, and the scenes of the website.
+`python3 brand/build.py brand/files site/src/art` draws avatars, the word, the mark, the icon, and the tape of the website. The tape in three dimensions on
+its first screen is drawn by the page itself (`site/src/scripts/tape3d.ts`).
 It needs numpy and shapely. `python3 brand/pictures.py` draws the pictures of the README: the tape that comes together, the chart with the numbers from
 `bench/results`, and one log against many. It needs fonttools, brotli and uharfbuzz as well.
 

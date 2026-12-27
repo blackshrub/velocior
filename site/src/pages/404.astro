@@ -1,10 +1,6 @@
 ---
 import Base from '../layouts/Base.astro';
-import dog from '../art/dog.svg?raw';
 ---
-<Base title="velocior: no such page" description="This page does not exist." index={false}>
-  <main class="none">
-    <div class="say"><h1>Nothing here but the dog.</h1><p class="lead">This page does not exist. <a href="/">Back to the fox</a></p></div>
-    <div class="dog" set:html={dog} />
-  </main>
+<Base title="velocior: no such page" description="This address is not in the log." index={false}>
+  <main id="main" class="doc lost"><h1>This address is not in the log.</h1><p>The page was moved or never written.</p><a class="button" href="/">Go to the first page</a></main>
 </Base>

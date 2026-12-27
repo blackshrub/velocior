@@ -1,0 +1,24 @@
+---
+import Base from '../layouts/Base.astro';
+import * as results from '../../../bench/results/2026-12-27.md';
+import * as roadmap from '../../../docs/ROADMAP.md';
+import * as design from '../../../docs/DESIGN.md';
+
+export const getStaticPaths = () => [
+  { params: { page: 'benchmarks' }, props: { doc: results, folder: 'bench/results', title: 'velocior benchmarks: Kafka, Confluent, NATS and Redpanda on one machine', description: 'Five streaming servers, seven loads, 49 lines, and every single run. Measured on a rented machine on 27 December 2026, with the script to repeat it.' } },
+  { params: { page: 'roadmap' }, props: { doc: roadmap, folder: 'docs', title: 'velocior roadmap: what works, what is being built, what is planned', description: 'What people have asked Kafka for, for years, what others sell in paid editions, and when it comes to velocior under the Apache License 2.0.' } },
+  { params: { page: 'design' }, props: { doc: design, folder: 'docs', title: 'velocior design: one journal for all partitions', description: 'How velocior is built and why: one journal, one order over all topics, confirmed when it is on disk.' } },
+];
+const { doc, folder, title, description } = Astro.props;
+
+// The repository's own files as pages: their links lead to pages here or to the repository, and wide tables scroll.
+const pages: Record<string, string> = { 'docs/ROADMAP.md': '/roadmap', 'docs/DESIGN.md': '/design', 'bench/results/2026-12-27.md': '/benchmarks', 'README.md': '/' };
+const lead = (to: string) => {
+  if (/^(https?:|#|mailto:)/.test(to)) return to;
+  const [name, part] = to.split('#'), at = new URL(name!, `file:///${folder}/`).pathname.slice(1).replace(/\/$/, '');
+  return (pages[at] ?? `https://github.com/blackshrub/velocior/blob/main/${at}`) + (part ? `#${part}` : '');
+};
+const html = (await doc.compiledContent()).replace(/href="([^"]+)"/g, (_: string, to: string) => `href="${lead(to)}"`)
+  .replace(/<table/g, '<div class="wide" tabindex="0" role="group" aria-label="Table"><table').replace(/<\/table>/g, '</table></div>');
+---
+<Base title={title} description={description}><main id="main" class="doc" set:html={html} /></Base>
