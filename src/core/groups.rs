@@ -26,7 +26,10 @@ use crate::protocol::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::{Deref, Range, RangeInclusive},
+    ops::{
+        Bound::{Excluded, Unbounded},
+        Deref, Range, RangeInclusive,
+    },
     sync::Arc,
 };
 
@@ -271,6 +274,12 @@ struct Offset {
 }
 
 impl Group {
+    /// How many members it has, and its offsets behind this one, or all of them.
+    pub(super) fn after(&self, told: Option<(Uuid, i32)>) -> (usize, impl Iterator<Item = ((Uuid, i32), i64)>) {
+        let offsets = self.offsets.range((told.map_or(Unbounded, Excluded), Unbounded));
+        (self.members.len(), offsets.map(|(at, o)| (*at, o.offset)))
+    }
+
     fn with_instance(&self, instance: &str) -> Option<&Arc<str>> {
         self.members.named.get(instance)
     }
@@ -603,6 +612,8 @@ impl Core {
 
     /// Fails if parts of a group do not fit together. Returns how many timers all groups have.
     pub(super) fn audit_groups(&self) -> usize {
+        assert_eq!(self.names.len(), self.groups.len(), "the names of the groups");
+        assert!(self.names.iter().all(|n| self.groups.contains_key(n)), "the name of a group that is gone");
         let mut timers = 0;
         for (id, g) in &self.groups {
             let has = |at: &At, timer: Timer| assert_eq!(self.timers.get(at), Some(&timer), "a timer is missing");
@@ -963,6 +974,7 @@ impl Core {
 
     fn remove_group(&mut self, id: &str) {
         let Some(g) = self.groups.remove(id) else { return };
+        self.names.remove(id);
         for at in g.members.values().map(|m| m.timer).chain(g.invited.into_values()).chain(g.timer) {
             self.timers.remove(&at);
         }
@@ -984,7 +996,9 @@ impl Core {
         if !self.groups.contains_key(id) {
             // One with the same name may have been deleted just now.
             let changed = self.groups_gone;
-            self.groups.insert(id.into(), Group { changed, ..Default::default() });
+            let name: Arc<str> = id.into();
+            self.names.insert(name.clone());
+            self.groups.insert(name, Group { changed, ..Default::default() });
         }
         self.groups.get_mut(id).unwrap()
     }

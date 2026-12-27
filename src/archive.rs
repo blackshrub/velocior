@@ -23,7 +23,7 @@ use crate::{
 use std::{
     io,
     ops::{Deref, Range},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, atomic::AtomicU64},
 };
 
 const MAGIC: u64 = 0x3354_4e45_4d47_4553;
@@ -266,6 +266,9 @@ pub struct Archive {
     segments: RwLock<List>,
     /// Recently used first.
     cache: Mutex<Vec<(u64, Arc<Index>)>>,
+    /// What consumers got from here since the start. Whoever has read an answer adds it once, so producers never touch this.
+    pub sent_records: AtomicU64,
+    pub sent_bytes: AtomicU64,
 }
 
 impl Archive {
@@ -276,7 +279,13 @@ impl Archive {
         let flushed = store.flushed();
         let sure = segments.partition_point(|id| *id <= flushed);
         if sure < segments.len() {
-            let checked = Archive { store: store.clone(), segments: RwLock::default(), cache: Mutex::default() };
+            let checked = Archive {
+                store: store.clone(),
+                segments: RwLock::default(),
+                cache: Mutex::default(),
+                sent_records: 0.into(),
+                sent_bytes: 0.into(),
+            };
             let good = |(id, next): &(&u64, u64)| **id == *next && checked.sound(**id);
             let sound = segments[sure..].iter().zip(flushed + 1..).take_while(good).count();
             segments[sure + sound..].iter().try_for_each(|id| store.revert(*id))?;
@@ -284,7 +293,13 @@ impl Archive {
         }
         let last = segments.last().copied();
         let list = List { ids: Arc::new(segments), ..Default::default() };
-        let archive = Archive { store, segments: RwLock::new(list), cache: Mutex::default() };
+        let archive = Archive {
+            store,
+            segments: RwLock::new(list),
+            cache: Mutex::default(),
+            sent_records: 0.into(),
+            sent_bytes: 0.into(),
+        };
         let Some(id) = last else { return Ok((archive, None)) };
         let foot = archive.foot(id)?;
         let mut changes = vec![0; foot.len as usize];

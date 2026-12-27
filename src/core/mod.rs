@@ -7,6 +7,7 @@ pub mod configs;
 mod data;
 pub mod directory;
 mod groups;
+pub mod look;
 mod producers;
 mod topics;
 
@@ -28,9 +29,10 @@ use crate::{
 use change::Change;
 pub use data::Fetched;
 use directory::Directory;
+use look::{Look, Seen, Traffic};
 use producers::{Producer, Producers};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     ops::Range,
     sync::{
@@ -244,6 +246,8 @@ pub enum Ask {
     Cut(Vec<(u32, u64, i64)>),
     /// To create topics, because somebody asked for them.
     Make(Vec<Box<str>>),
+    /// To tell what there is, for the metrics.
+    Look(Look),
 }
 
 /// Nearly all events are batches, so to put these somewhere else would only cost time.
@@ -280,6 +284,8 @@ pub enum Answer {
     Found(Vec<(u32, Result<Found, Error>)>),
     Cut(Vec<(u32, Result<i64, Error>)>),
     Made(usize),
+    /// About what `Ask::Look` says.
+    Seen(Seen),
 }
 
 /// A batch is stored: its first offset, the time of its records if the server set it, and the first offset the partition still has.
@@ -409,6 +415,8 @@ pub struct Core {
     slots: u64,
     producers: Producers,
     groups: Map<Arc<str>, groups::Group>,
+    /// Their names in order, so that a look at all of them can go on where it stopped.
+    names: BTreeSet<Arc<str>>,
     /// The entry in the journal that last removed a group.
     groups_gone: u64,
     log: Log,
@@ -431,6 +439,7 @@ pub struct Core {
     counter: u64,
     /// The next producer id, and the end of this run of numbers. See `producer_id`.
     ids: (i64, i64),
+    traffic: Traffic,
 }
 
 impl Core {
@@ -445,6 +454,7 @@ impl Core {
             slots: 0,
             producers: Producers::new(seed, settings.most_producers),
             groups: Map::with_hasher(seed),
+            names: BTreeSet::new(),
             groups_gone: 0,
             log: Log::default(),
             hand: Hand::new(journal),
@@ -460,6 +470,7 @@ impl Core {
             timers: BTreeMap::new(),
             counter: 0,
             ids: (0, 0),
+            traffic: Traffic::default(),
             settings: Arc::new(settings),
         }
     }
@@ -705,6 +716,10 @@ impl Core {
             Ask::Make(names) => {
                 self.spent += 10 * EVENT * names.len() as u64;
                 self.make(from, &names, out)
+            }
+            Ask::Look(look) => {
+                let seen = self.look_at(look);
+                self.reply(from, Answer::Seen(seen), out)
             }
         }
     }

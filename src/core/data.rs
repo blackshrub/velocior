@@ -1,7 +1,7 @@
 //! Records go in and come out.
 use super::{
-    Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Stored, Timer, answer, directory::Topic,
-    topics::Part,
+    Address, Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Stored, Timer, answer, directory::Topic,
+    look::Amount, topics::Part,
 };
 use crate::{
     archive::{Archive, unless_gone},
@@ -15,7 +15,11 @@ use crate::{
         wire::{Records, Uuid, Writer},
     },
 };
-use std::{io, ops::Range, sync::Arc};
+use std::{
+    io,
+    ops::Range,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
 /// A fetch that waits for more records.
 pub(super) struct Wait {
@@ -34,6 +38,8 @@ pub struct Fetched {
     topics: Vec<(Option<Arc<str>>, Uuid, Range<usize>)>,
     parts: Vec<Place>,
     slices: Vec<Bytes>,
+    /// How much `slices` holds from memory.
+    hot: Amount,
     cold: Vec<Cold>,
 }
 
@@ -87,14 +93,20 @@ impl Fetched {
     pub fn fill(&mut self, archive: &Archive) -> io::Result<()> {
         let mut read = std::mem::take(&mut self.cold).into_iter().peekable();
         let old = std::mem::take(&mut self.slices);
+        let mut cold = Amount::default();
         for (i, p) in self.parts.iter_mut().enumerate() {
             let from = self.slices.len();
             self.slices.extend_from_slice(&old[p.slices.clone()]);
             while let Some(c) = read.next_if(|c| c.part == i) {
-                self.slices.extend(unless_gone(archive.read(c.slot, c.offsets, c.limit))?);
+                for bytes in unless_gone(archive.read(c.slot, c.offsets, c.limit))? {
+                    batch::split(&bytes).for_each(|(b, one)| cold.add(b.end() - b.base, one.len()));
+                    self.slices.push(bytes);
+                }
             }
             p.slices = from..self.slices.len();
         }
+        archive.sent_records.fetch_add(cold.records, Relaxed);
+        archive.sent_bytes.fetch_add(cold.bytes, Relaxed);
         Ok(())
     }
 
@@ -154,6 +166,7 @@ impl Core {
         let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
         part.took(&b, now);
+        self.traffic.stored.add(b.end() - b.base, b.len as usize);
         self.producers.took(slot, &b, now, &mut self.random);
         self.push(BATCH, slot, b.base, b.crc, a.bytes);
         Ok(Stored { base: b.base, time, start })
@@ -201,6 +214,7 @@ impl Core {
             topics: Vec::with_capacity(r.topics.len()),
             parts: Vec::with_capacity(count),
             slices: Vec::new(),
+            hot: Amount::default(),
             cold: Vec::new(),
         };
         let (mut slots, mut bytes, mut failed) = (Vec::with_capacity(count), 0, false);
@@ -233,7 +247,7 @@ impl Core {
                                     bytes += limit.max(1);
                                 }
                             } else {
-                                bytes += self.collect(part, p.fetch_offset, limit, bytes == 0, &mut found.slices);
+                                bytes += self.collect(part, p.fetch_offset, limit, bytes == 0, &mut found);
                                 one.slices.end = found.slices.len();
                             }
                         }
@@ -250,14 +264,15 @@ impl Core {
     }
 
     /// Adds the batches from `offset` on, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck.
-    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, slices: &mut Vec<Bytes>) -> usize {
+    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, found: &mut Fetched) -> usize {
         let mut bytes = 0;
         let start = part.recent.partition_point(|s| s.end <= offset);
         for s in part.recent.range(start..) {
             if bytes + s.bytes.len() > limit && !(first && bytes == 0) {
                 break;
             }
-            slices.push(s.bytes.clone());
+            found.slices.push(s.bytes.clone());
+            found.hot.add(s.end - s.base, s.bytes.len());
             bytes += s.bytes.len();
         }
         bytes
@@ -269,7 +284,7 @@ impl Core {
         let need = r.min_bytes.min(r.max_bytes).max(0) as usize;
         let wait = r.max_wait_ms;
         if failed || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.is_gone() {
-            return fetched(call.from, found, out);
+            return self.fetched(call.from, found, out);
         }
         let timer = self.timer(wait as i64, Timer::Fetch(self.counter + 1));
         let id = timer.1;
@@ -299,8 +314,16 @@ impl Core {
         let Some(w) = self.stop_waiting(id) else { return };
         self.spent += w.slots.len() as u64;
         if let Body::Fetch(r) = w.call.request.body() {
-            fetched(w.call.from, self.look(&w.call, r).0, out);
+            let found = self.look(&w.call, r).0;
+            self.fetched(w.call.from, found, out);
         }
+    }
+
+    fn fetched(&mut self, to: Address, found: Fetched, out: &mut Out) {
+        self.traffic.sent.records += found.hot.records;
+        self.traffic.sent.bytes += found.hot.bytes;
+        let list = if found.cold.is_empty() { &mut out.replies } else { &mut out.slow };
+        list.push(Reply { to, answer: Answer::Fetched(Box::new(found)) });
     }
 
     // ---- List offsets.
@@ -341,9 +364,4 @@ impl Core {
         }
         Ok(start)
     }
-}
-
-fn fetched(to: super::Address, found: Fetched, out: &mut Out) {
-    let list = if found.cold.is_empty() { &mut out.replies } else { &mut out.slow };
-    list.push(Reply { to, answer: Answer::Fetched(Box::new(found)) });
 }
