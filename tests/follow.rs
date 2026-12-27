@@ -5,7 +5,11 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    thread::sleep,
+    sync::{
+        Arc,
+        atomic::{AtomicI16, AtomicUsize, Ordering::Relaxed},
+    },
+    thread::{sleep, spawn},
     time::{Duration, Instant},
 };
 use velocior::{
@@ -90,7 +94,9 @@ struct Program(Child, SocketAddr, PathBuf);
 
 impl Program {
     fn start(data: &Path, source: Option<SocketAddr>) -> Program {
-        Program::start_at(TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap(), data, source)
+        // The port has to be free again before the program starts.
+        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        Program::start_at(address, data, source)
     }
 
     fn start_at(address: SocketAddr, data: &Path, source: Option<SocketAddr>) -> Program {
@@ -213,7 +219,7 @@ fn new_topic(at: SocketAddr, name: &str, num_partitions: i32, set: &[(&str, &str
 /// What is set on a topic, without the defaults.
 fn set_on(at: SocketAddr, resource_name: &str) -> Option<BTreeMap<String, String>> {
     use describe_configs_request::*;
-    let resources = vec![DescribeConfigsResource { resource_type: 2, resource_name, ..Default::default() }];
+    let resources = vec![DescribeConfigsResource { resource_type: 2, resource_name, configuration_keys: None }];
     let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
     let ask = DescribeConfigsRequest { resources, ..Default::default() };
     let r: DescribeConfigsResponse<'_> = call(&mut c, &mut buf, &ask, 1);
@@ -243,15 +249,20 @@ fn now() -> i64 {
 }
 
 /// Three records of 30 days ago.
+fn old() -> Vec<u8> {
+    batch::build(&[(now() - 30 * 86_400_000, b"key".as_slice(), b"old".as_slice()); 3], -1, -1, -1)
+}
+
 fn put_old(at: SocketAddr, name: &str, index: i32) {
-    let b = batch::build(&[(now() - 30 * 86_400_000, b"key".as_slice(), b"old".as_slice()); 3], -1, -1, -1);
-    put(&mut TcpStream::connect(at).unwrap(), None, name, index, &b);
+    put(&mut TcpStream::connect(at).unwrap(), None, name, index, &old());
 }
 
 fn same(a: SocketAddr, b: SocketAddr, name: &str, index: i32) {
     let all = read(a, name, index).unwrap();
     until(&format!("{name} {index} is here"), || read(b, name, index).is_some_and(|m| m.1 >= all.1));
-    assert!(read(b, name, index).unwrap() == all, "{name} {index} is not the same");
+    let mine = read(b, name, index).unwrap();
+    let short = |f: &Found| format!("{} to {}, batches at {:?}", f.0, f.1, f.2.keys());
+    assert!(mine == all, "{name} {index}: {} instead of {}", short(&mine), short(&all));
 }
 
 #[test]
@@ -266,9 +277,10 @@ fn settings_come_before_the_records_and_what_is_new_comes_while_it_runs() {
     new_topic(copy, "control", 1, &[]);
     // Only a check that deletes old records says anything about those that stay.
     let checked = || {
-        let end = read(copy, "control", 0).unwrap().1 + 3;
-        put_old(copy, "control", 0);
-        until("a check has deleted old records", || read(copy, "control", 0).unwrap().0 >= end);
+        let (end, mut b) = (read(copy, "control", 0).unwrap().1, old());
+        b[..8].copy_from_slice(&end.to_be_bytes());
+        put(&mut TcpStream::connect(copy).unwrap(), Some("word"), "control", 0, &b);
+        until("a check has deleted old records", || read(copy, "control", 0).unwrap().0 >= end + 3);
     };
     checked();
     let topics = [("forever", 0), ("latest", 0), ("known", 0), ("known", 1)];
@@ -284,6 +296,9 @@ fn settings_come_before_the_records_and_what_is_new_comes_while_it_runs() {
         }
     };
     all_same(&topics);
+    let has = |topic, name: &str, value: &str| set_on(copy, topic).unwrap().get(name).is_some_and(|v| v == value);
+    assert!(has("forever", "retention.ms", "-1") && has("forever", "label.team", "sales"));
+    assert!(has("latest", "cleanup.policy", "compact") && has("known", "retention.ms", "-1"));
 
     new_topic(source, "new", 1, &[("retention.ms", "-1")]);
     put_old(source, "new", 0);
@@ -295,6 +310,7 @@ fn settings_come_before_the_records_and_what_is_new_comes_while_it_runs() {
     for name in ["latest", "forever"] {
         until("the settings have changed", || set_on(copy, name) == set_on(source, name));
     }
+    assert!(has("latest", "label.team", "other") && !has("forever", "label.team", "sales"));
     all_same(&[("new", 0), ("forever", 0), ("forever", 1), ("latest", 0), ("known", 0), ("known", 1)]);
 }
 
@@ -327,4 +343,81 @@ fn it_goes_on_when_the_source_comes_back() {
     let said = std::fs::read_to_string(&p.2).unwrap();
     assert_eq!(said.matches("It tries again until it works").count(), 1, "{said}");
     assert!(said.lines().count() < 6, "{said}");
+}
+
+/// Stands before a source, and can let it answer every fetch of the topic "lonely" with an error.
+#[derive(Default)]
+struct Door {
+    error: AtomicI16,
+    refused: AtomicUsize,
+    connections: AtomicUsize,
+}
+
+impl Door {
+    fn open(self: Arc<Door>, listen: TcpListener, source: SocketAddr) {
+        fn frame(from: &mut TcpStream) -> Option<Vec<u8>> {
+            let mut all = vec![0; 4];
+            from.read_exact(&mut all).ok()?;
+            all.resize(4 + u32::from_be_bytes(all[..4].try_into().unwrap()) as usize, 0);
+            from.read_exact(&mut all[4..]).ok()?;
+            Some(all)
+        }
+        for c in listen.incoming() {
+            let (mut c, mut s, door) = (c.unwrap(), TcpStream::connect(source).unwrap(), self.clone());
+            door.connections.fetch_add(1, Relaxed);
+            spawn(move || -> Option<()> {
+                loop {
+                    let ask = frame(&mut c)?;
+                    s.write_all(&ask).ok()?;
+                    let (mut answer, error) = (frame(&mut s)?, door.error.load(Relaxed));
+                    // After the name come the number of partitions, which one is the first, and its error.
+                    let at = answer.windows(8).position(|w| w == b"\0\x06lonely");
+                    if let Some(at) = at.filter(|_| ask[4..6] == [0, 1] && error != 0) {
+                        answer[at + 16..at + 18].copy_from_slice(&error.to_be_bytes());
+                        door.refused.fetch_add(1, Relaxed);
+                    }
+                    c.write_all(&answer).ok()?;
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn a_partition_that_cannot_be_read_stops_no_other() {
+    let (listen, door) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Door::default()));
+    let address = listen.local_addr().unwrap();
+    let advertised = Some((address.ip().to_string(), address.port() as i32));
+    let source = server("door-source", Settings { advertised, ..Default::default() });
+    let copy = server("door-copy", Settings { follower: Some("word".into()), ..Default::default() });
+    let d = door.clone();
+    spawn(move || d.open(listen, source));
+    let write = |name| {
+        let b = batch::build(&[(now(), b"key".as_slice(), b"value".as_slice())], -1, -1, -1);
+        put(&mut TcpStream::connect(source).unwrap(), None, name, 0, &b);
+    };
+    for name in ["lonely", "busy"] {
+        new_topic(source, name, 1, &[]);
+        write(name);
+    }
+    follow::start(copy, address.to_string(), "word".into(), Duration::from_millis(200)).unwrap();
+    ["lonely", "busy"].iter().for_each(|name| same(source, copy, name, 0));
+    let connections = door.connections.load(Relaxed);
+    // What it asks for was deleted, and: somebody else leads it now.
+    for error in [1, 6] {
+        let before = door.refused.load(Relaxed);
+        door.error.store(error, Relaxed);
+        write("lonely");
+        for _ in 0..20 {
+            write("busy");
+            same(source, copy, "busy", 0);
+            sleep(Duration::from_millis(30));
+        }
+        assert!(read(copy, "lonely", 0).unwrap().1 < read(source, "lonely", 0).unwrap().1);
+        let refused = door.refused.load(Relaxed) - before;
+        assert!((1..40).contains(&refused), "asked {refused} times");
+        door.error.store(0, Relaxed);
+        same(source, copy, "lonely", 0);
+    }
+    assert_eq!(door.connections.load(Relaxed), connections, "the copy of the others was not interrupted");
 }

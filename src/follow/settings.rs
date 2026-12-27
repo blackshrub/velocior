@@ -16,7 +16,8 @@ pub fn read(link: &mut Link, names: &[&str]) -> io::Result<HashMap<String, Resul
         let resources = names.iter().map(|resource_name| DescribeConfigsResource {
             resource_type: OF_TOPIC,
             resource_name,
-            ..Default::default()
+            // An empty list would ask for nothing.
+            configuration_keys: None,
         });
         link.say(&DescribeConfigsRequest { resources: resources.collect(), ..Default::default() }, DESCRIBE)?;
         let r: DescribeConfigsResponse<'_> = link.hear(&mut buf, DESCRIBE)?;
