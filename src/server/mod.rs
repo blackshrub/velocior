@@ -581,18 +581,27 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     Ok(Opened { disk, archive, journal, core })
 }
 
-/// What a start would find now: the moment after the last segment, and every change behind it that counts. Only tests need this.
+/// What a start would find now. Only tests need this.
 #[doc(hidden)]
-pub fn left(disk: &Arc<Disk>, long: usize) -> io::Result<(u64, Vec<(journal::Entry, crate::buf::Bytes)>)> {
-    let (_, last) = Archive::open(disk.clone(), long)?;
+pub struct Left {
+    /// Every batch in the segments: its partition, its bytes and its moment.
+    pub settled: Vec<(u64, crate::buf::Bytes, u64)>,
+    /// The first moment behind the segments, and every change there that counts.
+    pub moment: u64,
+    pub changes: Vec<(journal::Entry, crate::buf::Bytes)>,
+}
+
+#[doc(hidden)]
+pub fn left(disk: &Arc<Disk>, long: usize) -> io::Result<Left> {
+    let (archive, last) = Archive::open(disk.clone(), long)?;
     let (snapshot, segment, mark) = last.unwrap_or_default();
     let strange = |_| io::Error::other("the journal cannot be read");
-    let mut all = Vec::new();
+    let mut changes = Vec::new();
     for old in assemble(mark.clone(), disk.recover(segment, mark.span)?).map_err(strange)? {
         let change = |(g, i): &(u32, u32)| old.groups[*g as usize].change(*i);
-        all.extend(old.order.iter().map(change).map(|(e, _, bytes)| (*e, bytes.clone())));
+        changes.extend(old.order.iter().map(change).map(|(e, _, bytes)| (*e, bytes.clone())));
     }
-    Ok((snapshot.moment, all))
+    Ok(Left { settled: archive.batches()?, moment: snapshot.moment, changes })
 }
 
 /// Opens the data directory and starts all threads. Returns the address the server listens on.

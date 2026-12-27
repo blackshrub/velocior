@@ -4,15 +4,12 @@
 //! confirmed. If not, those hold that were known before the last flush began, and what is left is an earlier state without holes.
 use crate::world::{HONEST, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use velocior::{
-    journal::BATCH,
-    protocol::{
-        batch::{self, Batch},
-        error::Error,
-        messages::*,
-        request::hear,
-        wire::{Message, Records, Uuid},
-    },
+use velocior::protocol::{
+    batch::{self, Batch},
+    error::Error,
+    messages::*,
+    request::hear,
+    wire::{Message, Records, Uuid},
 };
 
 /// Milliseconds: a client does not send a batch again that is older. The server forgets a producer after a day.
@@ -905,14 +902,15 @@ impl Clients {
     /// are the clock.
     pub fn check_order(&self, w: &World) {
         let (mut heard, mut sent) = (Vec::new(), Vec::new());
-        for (e, bytes) in w.left.iter().filter(|c| c.0.kind == BATCH) {
+        for (bytes, moment) in &w.batches {
             let Some(order) = made(bytes).and_then(|n| self.order.get(&n)) else { continue };
-            sent.push((order.0, e.moment));
-            heard.extend(order.1.filter(|h| h.1 == e.base).map(|h| (h.0, e.moment)));
+            let base = Batch::read(bytes).unwrap().base;
+            sent.push((order.0, *moment));
+            heard.extend(order.1.filter(|h| h.1 == base).map(|h| (h.0, *moment)));
         }
         heard.sort_unstable();
         sent.sort_unstable();
-        trace!("{} batches in the journal, {} of them confirmed", sent.len(), heard.len());
+        trace!("{} batches found, {} of them confirmed", sent.len(), heard.len());
         let (mut heard, mut latest) = (heard.into_iter().peekable(), None);
         for (at, moment) in sent {
             while let Some(h) = heard.next_if(|h| h.0 < at) {

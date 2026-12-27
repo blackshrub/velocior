@@ -186,6 +186,14 @@ impl Model {
         self.state.lock().unwrap().left = None;
     }
 
+    /// The test looks at the files itself. That does not bring the end any nearer.
+    pub fn aside<T>(&self, look: impl FnOnce() -> T) -> T {
+        let left = self.state.lock().unwrap().left.take();
+        let found = look();
+        self.state.lock().unwrap().left = left;
+        found
+    }
+
     /// Whether anything new still has a place.
     pub fn set_full(&self, full: bool) {
         let mut s = self.state.lock().unwrap();

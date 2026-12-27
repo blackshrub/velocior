@@ -3,7 +3,7 @@
 //! One chunk of the journal or several that follow each other become a segment. It has the number of the last one, and it never changes. Its layout:
 //!
 //! ```text
-//! records | runs | marks | table | counts | changes | about | list | tail
+//! records | runs | marks | table | counts | changes | moments | about | list | tail
 //! ```
 //!
 //! If the records of each partition already lie together in long pieces, they stay as they are, and only what is missing is made: a sorted copy of
@@ -15,7 +15,8 @@
 //! that existed, with its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds
 //! any offset, any time and any amount of bytes. Nothing about old segments has to be read at the start or kept in memory. The *changes* rebuild
 //! the rest of the state: topics, groups, producers. The *counts* say how far each cell has come in the journal. The last segment together with
-//! the journal after it is all that a start needs.
+//! the journal after it is all that a start needs. The *moments* say of each batch how many records and other changes came before it, see `journal`.
+//! They are in the order of the runs, as distances from the first moment of the segment, and runs and marks know which of them is theirs.
 //!
 //! Everything behind the records is a *part*. The *list* has a row for each of them: what it is, where it lies, its checksum, and whether one has to
 //! understand it. So a later version can add parts. *About* holds a few numbers on the segment itself. Whoever reads begins with the *tail*:
@@ -50,8 +51,11 @@ const MARKS: u32 = 3;
 const TABLE: u32 = 4;
 const COUNTS: u32 = 5;
 const CHANGES: u32 = 6;
+const MOMENTS: u32 = 7;
 /// The flag of a part that one has to understand. Whoever does not know another one skips it.
 const MUST: u32 = 1;
+/// A flag of the moments: each of them has 8 bytes instead of 4. A batch of a few bytes can claim two billion records, and nobody looks into it.
+const WIDE: u32 = 2;
 /// One read of old records gives up after this many segments, once it has something.
 const SPAN: usize = 8;
 /// Memory for the runs, marks and tables of segments that are read from.
@@ -138,7 +142,8 @@ struct Run {
     slot: u64,
     /// The first of its marks.
     mark: u32,
-    spare: u32,
+    /// The first of its batches, counted over all runs.
+    batch: u32,
     first: i64,
     end: i64,
     pos: u64,
@@ -153,6 +158,9 @@ struct Mark {
     pos: u64,
     /// The latest time of the records from here to the next mark.
     max_time: i64,
+    /// The batch that begins here, counted over all runs.
+    batch: u32,
+    zero: u32,
 }
 
 /// Fixed-size records are written as they lie in memory, on the machines this runs on always little-endian.
@@ -163,6 +171,7 @@ impl Plain for Row {}
 impl Plain for About {}
 impl Plain for Listed {}
 impl Plain for u64 {}
+impl Plain for u32 {}
 impl Plain for u8 {}
 const _: () = assert!(cfg!(target_endian = "little"));
 
@@ -302,7 +311,7 @@ impl Foot {
             return bad("it has no valid end");
         }
         let mut parts = cooked::<Listed>(&body[(list - from) as usize..]);
-        if parts.iter().any(|p| !(ABOUT..=CHANGES).contains(&p.kind) && p.flags & MUST != 0) {
+        if parts.iter().any(|p| !(ABOUT..=MOMENTS).contains(&p.kind) && p.flags & MUST != 0) {
             return Err(later(id));
         }
         // They are listed as they lie there, so it is enough to look at the one before.
@@ -513,6 +522,38 @@ impl Archive {
         whole().ok_or_else(|| damaged(id, "the index does not match its checksum"))
     }
 
+    /// The moments of all batches in a segment, in the order of its runs.
+    fn moments(&self, id: u64) -> io::Result<Vec<u64>> {
+        let foot = self.foot(id)?;
+        let part = foot.parts.iter().find(|p| p.kind == MOMENTS).ok_or_else(|| damaged(id, "it has no moments"))?;
+        let b = self.part(id, part)?;
+        let wide = part.flags & WIDE != 0;
+        let far = if wide { cooked(&b) } else { cooked::<u32>(&b).into_iter().map(u64::from).collect() };
+        Ok(far.into_iter().map(|m| foot.about.first + m).collect())
+    }
+
+    /// Every batch in the segments: its partition, its bytes and its moment. Only tests need this.
+    #[doc(hidden)]
+    pub fn batches(&self) -> io::Result<Vec<(u64, Bytes, u64)>> {
+        let (segments, mut found) = (self.segments.read().unwrap().clone(), Vec::new());
+        for &id in segments.iter() {
+            let (index, moments, before) = (self.index(id)?, self.moments(id)?, found.len());
+            for runs in index.runs.chunk_by(|a, b| a.slot == b.slot) {
+                for (mark, end) in index.pieces(runs[0].slot, i64::MIN) {
+                    let (buf, mut at) = (Arc::new(self.piece(id, (mark, end))?), 0);
+                    for ((_, one), moment) in batch::split(&buf).zip(&moments[mark.batch as usize..]) {
+                        found.push((runs[0].slot, Bytes::new(&buf, at, one.len()), *moment));
+                        at += one.len();
+                    }
+                }
+            }
+            if found.len() - before != moments.len() {
+                return Err(damaged(id, "it does not have one moment for each batch"));
+            }
+        }
+        Ok(found)
+    }
+
     // ---- Writing.
 
     /// Turns chunks into a segment. Several threads can do that at the same time. A segment only exists after the one before it, so somebody else may
@@ -586,7 +627,7 @@ impl Archive {
         }
         spots.sort_unstable_by_key(|s| (s.slot, s.base));
         let mut index = Index { table: job.snapshot.table.clone(), ..Default::default() };
-        for s in &spots {
+        for (n, s) in spots.iter().enumerate() {
             let (group, one) = (&job.groups[s.group as usize], part(s));
             let (b, place, from, len) = (batch(&one.2)?, &group.place, one.1, one.0.len as u64);
             let at = if keep && s.long {
@@ -603,7 +644,7 @@ impl Archive {
                 let run = Run {
                     slot: s.slot,
                     mark,
-                    spare: 0,
+                    batch: n as u32,
                     first: b.base,
                     end: b.base,
                     pos: at,
@@ -614,7 +655,7 @@ impl Archive {
             }
             let run = index.runs.last_mut().unwrap();
             if run.len == 0 || at - index.marks.last().unwrap().pos >= 2 * self.long as u64 {
-                index.marks.push(Mark { first: b.base, pos: at, max_time: i64::MIN });
+                index.marks.push(Mark { first: b.base, pos: at, max_time: i64::MIN, batch: n as u32, zero: 0 });
             }
             let mark = index.marks.last_mut().unwrap();
             mark.max_time = mark.max_time.max(b.max_time);
@@ -623,26 +664,31 @@ impl Archive {
         // How a run begins is an entry, too, but it has no moment.
         let entries = job.groups.iter().flat_map(|g| &g.parts).map(|p| p.0);
         let moments = entries.filter(|e| matches!(e.kind, BATCH | CHANGE)).map(|e| e.moment);
+        let start = moments.chain([job.snapshot.moment]).min().unwrap();
+        let moments: Vec<u64> = spots.iter().map(|s| part(s).0.moment - start).collect();
+        let short: Option<Vec<u32>> = moments.iter().map(|m| u32::try_from(*m).ok()).collect();
+        let (wide, moments) = short.as_ref().map_or((WIDE, raw(&moments)), |m| (0, raw(m)));
         let about = [About {
             chunks: (id - first + 1) as u32,
             zero: 0,
             run: job.mark.run,
             span: job.mark.span,
-            first: moments.chain([job.snapshot.moment]).min().unwrap(),
+            first: start,
             next: job.snapshot.moment,
         }];
         let parts = [
-            (RUNS, raw(&index.runs)),
-            (MARKS, raw(&index.marks)),
-            (TABLE, raw(&index.table)),
-            (COUNTS, raw(&job.mark.counts)),
-            (CHANGES, &job.snapshot.changes[..]),
-            (ABOUT, raw(&about)),
+            (RUNS, MUST, raw(&index.runs)),
+            (MARKS, MUST, raw(&index.marks)),
+            (TABLE, MUST, raw(&index.table)),
+            (COUNTS, MUST, raw(&job.mark.counts)),
+            (CHANGES, MUST, &job.snapshot.changes[..]),
+            (MOMENTS, wide, moments),
+            (ABOUT, MUST, raw(&about)),
         ];
         let mut list = Vec::new();
-        for (kind, b) in parts {
+        for (kind, flags, b) in parts {
             sink.write(b)?;
-            list.push(Listed { kind, flags: MUST, at: pos, len: b.len() as u64, crc: crc32c::crc32c(b), zero: 0 });
+            list.push(Listed { kind, flags, at: pos, len: b.len() as u64, crc: crc32c::crc32c(b), zero: 0 });
             pos += b.len() as u64;
         }
         sink.write(&Foot::write(pos, &list))?;
@@ -932,6 +978,10 @@ mod tests {
             Ok(None)
         }
 
+        fn expect(&self, _: u64, _: u64, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+
         fn remove(&self, _: u64) -> io::Result<()> {
             *self.segment.lock().unwrap() = None;
             Ok(())
@@ -955,7 +1005,7 @@ mod tests {
 
     const ROW: Row = Row { slot: 3, start: 0, end: 2, bytes: 90, max_time: 7 };
     /// Where `about` begins in the segment that `made` makes.
-    const HERE: usize = 436;
+    const HERE: usize = 448;
 
     /// A segment with one batch, and the file of its chunk.
     fn made() -> (Vec<u8>, Vec<u8>) {
@@ -971,7 +1021,7 @@ mod tests {
         let mark = Position { run: 9, span: 8, counts: vec![6, 7] };
         let store = Arc::new(Memory::default());
         let archive = Archive::new(store.clone(), List::default(), 1);
-        archive.settle(&Settle { chunks: 1..=1, groups: vec![group], snapshot, mark }).unwrap();
+        archive.settle(&Settle { chunks: 1..=1, groups: vec![group], snapshot, mark, hold: Arc::default() }).unwrap();
         (store.segment.lock().unwrap().take().unwrap(), chunk)
     }
 
@@ -1004,7 +1054,7 @@ mod tests {
         let (found, store) = open(&segment, &chunk, 1);
         let (archive, last) = found.unwrap();
         // The end, the state, the index.
-        assert_eq!(store.reads.lock().unwrap()[..], [(segment.len() as u64 - END, 512), (136, 300), (0, 136)]);
+        assert_eq!(store.reads.lock().unwrap()[..], [(segment.len() as u64 - END, 512), (144, 300), (0, 144)]);
         let (snapshot, id, mark) = last.unwrap();
         assert_eq!((id, &snapshot.table[..], snapshot.moment), (1, &[ROW][..], 42));
         assert_eq!((snapshot.changes, mark.run, mark.span, mark.counts), (vec![5; 300], 9, 8, vec![6, 7]));
@@ -1023,13 +1073,77 @@ mod tests {
             let mut bad = segment.clone();
             bad[i] ^= 1 << (i % 8);
             for bad in [&bad[..], &segment[..i]] {
-                let e = open(bad, &chunk, 1).0.err().unwrap();
+                let found = open(bad, &chunk, 1).0;
+                // A start does not need the moments. Whoever reads them sees the damage.
+                assert_eq!(found.is_ok(), bad.len() > i && (HERE - 4..HERE).contains(&i), "byte {i}");
+                let e = found.and_then(|f| f.0.batches()).err().unwrap();
                 assert_eq!(e.kind(), io::ErrorKind::InvalidData, "byte {i}: {e}");
                 // If nobody has waited for the disk, the journal goes on from there.
                 let (found, store) = open(bad, &chunk, 0);
                 assert!(found.unwrap().1.is_none() && store.list().unwrap().is_empty(), "byte {i}");
             }
         }
+    }
+
+    /// A segment of these batches with two records each: partition, first offset, moment. In the chunk they lie one after the other.
+    fn of(batches: &[(u64, i64, u64)], long: usize) -> Archive {
+        let one = batch::build(&[(5, b"a", b"one"), (7, b"b", b"two")], -1, -1, -1);
+        let mut buf = Buf::new(one.len() * batches.len());
+        for (b, out) in batches.iter().zip(buf.chunks_exact_mut(one.len())) {
+            out.copy_from_slice(&one);
+            out[..8].copy_from_slice(&b.1.to_be_bytes());
+        }
+        let (chunk, buf, len) = (buf.to_vec(), Arc::new(buf), one.len() as u32);
+        let part = |(i, b): (usize, &(u64, i64, u64))| {
+            let entry = Entry { kind: BATCH, slot: b.0, number: 0, moment: b.2, base: b.1, len, crc: 0 };
+            (entry, i as u32 * len, Bytes::new(&buf, i * one.len(), one.len()))
+        };
+        let (parts, order) = (batches.iter().enumerate().map(part).collect(), (0..batches.len() as u32).collect());
+        let group = Arc::new(Kept::new(Place { chunk: 1, pos: 0 }, chunk.len(), 0, 1, parts, order, 1));
+        let mut table: Vec<Row> = batches.iter().map(|b| Row { slot: b.0, end: 100, ..ROW }).collect();
+        table.sort_by_key(|r| r.slot);
+        table.dedup();
+        let moment = batches.iter().map(|b| b.2 + 2).max().unwrap();
+        let snapshot = Snapshot { table, changes: Vec::new(), moment };
+        let archive = Archive::new(Arc::new(Memory { chunk, ..Default::default() }), List::default(), long);
+        let mark = Position::default();
+        archive.settle(&Settle { chunks: 1..=1, groups: vec![group], snapshot, mark, hold: Arc::default() }).unwrap();
+        // Whoever reads from it now has to look at the segment itself.
+        archive.cache.lock().unwrap().clear();
+        archive
+    }
+
+    #[test]
+    fn each_batch_has_its_moment() {
+        let most = 40 + u32::MAX as u64;
+        for (last, flags, len) in [(56, 0, 32), (most, 0, 32), (most + 1, WIDE, 64), (1 << 50, WIDE, 64)] {
+            let mut all =
+                [(7, 0, 42), (3, 0, 40), (3, 2, 44), (3, 4, 46), (7, 2, 48), (3, 6, 50), (3, 8, 54), (7, 4, last)];
+            // Each batch has a mark, every second one, or only the first one of a sorted run.
+            let archives = [1, 70, 1 << 30].map(|long| of(&all, long));
+            all.sort_unstable();
+            for archive in archives {
+                let seen = archive.batches().unwrap();
+                let seen: Vec<_> = seen.iter().map(|(s, b, m)| (*s, Batch::read(b).unwrap().base, *m)).collect();
+                assert_eq!(seen, all);
+                let part = archive.foot(1).unwrap().parts[MOMENTS as usize - 1];
+                assert_eq!((part.flags, part.len), (flags, len));
+                let index = archive.index(1).unwrap();
+                for (run, marks) in [3, 7].iter().flat_map(|slot| index.runs(*slot)) {
+                    let place = |first| all.iter().position(|b| (b.0, b.1) == (run.slot, first)).unwrap() as u32;
+                    assert_eq!(run.batch, place(run.first));
+                    assert!(marks.iter().all(|m| m.batch == place(m.first)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_segment_without_moments_says_so() {
+        let (segment, chunk) = made();
+        let without = other(&segment, &|_, parts| parts.retain(|p| p.kind != MOMENTS));
+        let archive = open(&without, &chunk, 1).0.unwrap().0;
+        assert_eq!(archive.batches().err().unwrap().to_string(), "segment 1 is damaged: it has no moments");
     }
 
     #[test]
@@ -1043,7 +1157,7 @@ mod tests {
         });
         // So many parts that one read is just enough, or not any more.
         let empty = |end| other(&segment, &|b, p| (20..end).for_each(|kind| add(b, p, kind, 0, b"")));
-        for (segment, flushed) in [(&more, 0), (&more, 1), (&empty(27), 0), (&empty(27), 1)] {
+        for (segment, flushed) in [(&more, 0), (&more, 1), (&empty(26), 0), (&empty(26), 1)] {
             let last = open(segment, &chunk, flushed).0.unwrap().1.unwrap();
             assert_eq!((last.0.moment, last.2.run), (42, 9));
         }
@@ -1052,7 +1166,7 @@ mod tests {
         assert!(open(&more, &chunk, 1).0.unwrap().1.is_some());
         assert!(open(&more, &chunk, 0).0.unwrap().1.is_none());
         let must = other(&segment, &|b, p| add(b, p, 9, MUST, b"new"));
-        for segment in [must, empty(28), empty(40)] {
+        for segment in [must, empty(27), empty(40)] {
             for flushed in [0, 1] {
                 let (found, store) = open(&segment, &chunk, flushed);
                 assert_eq!(found.err().unwrap().to_string(), "segment 1 was written by a later version");
@@ -1069,8 +1183,11 @@ mod tests {
             assert!(e.kind() == io::ErrorKind::InvalidData && e.to_string().contains(what), "{what}, but: {e}");
         };
         let check = |what: &str, change: &dyn Fn(&mut Vec<u8>, &mut Vec<Listed>)| fails(what, &other(&segment, change));
-        for i in 0..CHANGES as usize {
-            check("missing", &|_, p| _ = p.remove(i));
+        // As they lie there: from the runs to the moments, then what it is about. Only the moments may be missing.
+        for i in 0..MOMENTS as usize {
+            if i as u32 + RUNS != MOMENTS {
+                check("missing", &|_, p| _ = p.remove(i));
+            }
             check("twice", &|b, p| {
                 let kind = p[i].kind;
                 add(b, p, kind, MUST, b"");

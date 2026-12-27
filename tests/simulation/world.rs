@@ -19,14 +19,14 @@ use velocior::{
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
-    journal::{BATCH, Entry, Hand, Job, Journal, Kept, Next, Way},
+    journal::{BATCH, Hand, Job, Journal, Kept, Next, Way},
     protocol::{
         batch::Batch,
         request::{Frame, Refused, Request, ask},
         wire::Message,
     },
     server::{
-        self, Opened,
+        self, Left, Opened,
         disk::{Begun, Behind, Disk, Load},
         files::is_full,
     },
@@ -135,8 +135,10 @@ pub struct World {
     pub crashes: u64,
     /// How often the core had its turn.
     pub rounds: u64,
-    /// What the last start has found behind the last segment: every change that counts, by its moment.
-    pub left: Vec<(Entry, Bytes)>,
+    /// What the last start has found: every batch that counts, with its moment.
+    pub batches: Vec<(Bytes, u64)>,
+    /// The moment of each of them by its partition and first offset, and of those that were written since then.
+    moments: BTreeMap<(u64, i64), u64>,
     turns: Arc<Turns>,
     /// Whether the server has the same options at every start.
     pub same: bool,
@@ -186,7 +188,8 @@ impl World {
             starts: 0,
             crashes: 0,
             rounds: 0,
-            left: Vec::new(),
+            batches: Vec::new(),
+            moments: BTreeMap::new(),
             turns,
             speeds,
             settings,
@@ -306,26 +309,47 @@ impl World {
     }
 
     /// No two changes share a moment, later offsets of a partition have later ones, and the server goes on right behind the last change that counts.
+    /// Whatever was in the journal when it was confirmed still has the moment it had there, also in a segment.
     fn look_at_moments(&mut self, disk: &Arc<Disk>, next: u64) {
-        let found = server::left(disk, self.settings.long);
-        self.left.clear();
+        self.batches.clear();
         if self.model.ended().is_some() {
             return;
         }
-        let (mut end, mut left) = found.expect("what the start has read can be read again");
-        left.sort_by_key(|c| c.0.moment);
-        let mut ends = BTreeMap::new();
-        for (e, bytes) in &left {
-            assert!(e.moment >= end, "{e:?} begins before {end}, where the change before it ends");
-            let batch = (e.kind == BATCH).then(|| Batch::read(bytes).unwrap());
-            end = e.moment + batch.map_or(1, |b| b.count as u64);
-            if let Some(b) = batch {
-                let before = ends.insert(e.slot, b.end());
-                assert!(before.is_none_or(|x| x <= e.base), "{e:?} has a later moment than the offsets behind it");
+        let found = self.model.aside(|| server::left(disk, self.settings.long));
+        let Left { settled, moment, changes } = found.expect("what the start has read can be read again");
+        let old: Vec<_> = settled.into_iter().map(|(slot, bytes, at)| (at, Some((slot, bytes)))).collect();
+        let new: Vec<_> =
+            changes.into_iter().map(|(e, bytes)| (e.moment, (e.kind == BATCH).then_some((e.slot, bytes)))).collect();
+        let (mut end, mut ends, mut seen) = (0, BTreeMap::new(), BTreeMap::new());
+        for (from, mut all) in [(0, old), (moment, new)] {
+            assert!(end <= from, "the last segment says that {from} comes next, but its batches end at {end}");
+            end = from;
+            all.sort_by_key(|c| c.0);
+            for (at, batch) in all {
+                assert!(at >= end, "a change begins at {at}, before {end}, where the one before it ends");
+                end = at + 1;
+                let Some((slot, bytes)) = batch else { continue };
+                let b = Batch::read(&bytes).unwrap();
+                end = at + b.count as u64;
+                let before = ends.insert(slot, b.end());
+                assert!(
+                    before.is_none_or(|x| x <= b.base),
+                    "{slot} has at {at} a later moment than the offsets behind it"
+                );
+                let known = self.moments.get(&(slot, b.base)).copied().unwrap_or(at);
+                assert_eq!(at, known, "{slot} has another moment at {} than when it was written", b.base);
+                seen.insert((slot, b.base), at);
+                self.batches.push((bytes, at));
             }
         }
         assert_eq!(next, end, "the server does not go on behind the last change that counts");
-        self.left = left;
+        trace!(
+            "{} of {} batches have the moment they had",
+            seen.keys().filter(|k| self.moments.contains_key(*k)).count(),
+            seen.len()
+        );
+        // What is lost comes back with another one.
+        self.moments = seen;
     }
 
     /// Every request that is sent from now on has a higher number.
@@ -693,10 +717,13 @@ impl World {
             trace!("  the disk has {:?}, free {:?}", s.journal.signs.space(), s.disk.free());
             s.inbox.push(Event::Space);
         }
-        let written = |group: Kept| {
+        // Before anything is confirmed.
+        let mut written = |group: Kept| {
             let path = format!("/data/log/{:020}.chunk", group.place.chunk);
             let safe = self.model.has_space(Path::new(&path), group.place.pos, group.len);
             assert!(safe, "a group counts, and then there may be no space for it");
+            let batches = group.parts.iter().map(|p| p.0).filter(|e| e.kind == BATCH);
+            self.moments.extend(batches.map(|e| ((e.slot, e.base), e.moment)));
             Event::Written(s.journal.done(group))
         };
         let events = match done {
