@@ -103,13 +103,14 @@ of the server changes, and the data is copied while the existing system remains 
    connect-mirror-maker.sh return.properties --clusters kafka
    ```
 
-5. **Return, or switch off Kafka.** To return, stop the producers until the second copy is complete and change the addresses back. Switch off Kafka when no
-   application uses it any more.
+5. **Return, or switch off Kafka.** To return, stop the producers until the second copy is complete and change the addresses back. Consumers can again receive some
+   records twice. Switch off Kafka when no application uses it any more.
 
 **Without a return path.** The first copy continues, and the producers move one at a time without a pause.
 
-**Verification.** 23,000 records were copied from Kafka 4.4 and compared. Offset, timestamp, key, header and value were identical. After 1,000 further records
-had been written to velocior and copied back, both systems held the same 24,000 records. `bench/lab.sh move` repeats this test.
+**Verification.** 23,000 records were copied from Kafka 4.4 and compared. Offset, timestamp, key, header and value were identical. A consumer group that had read
+12,000 records in Kafka received 476 of them again in velocior. The producers were stopped for 24 seconds while the copy changed its direction. After 1,000
+further records had been written to velocior and copied back, both systems held the same 24,000 records. `bench/lab.sh move` repeats this test.
 
 **Limitation of MirrorMaker 2.** If Kafka has already deleted the beginning of a topic, the copy counts its offsets from 0. Committed offsets are translated.
 Offsets that an application stores itself are not.
