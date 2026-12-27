@@ -1,15 +1,14 @@
 ---
 import word from '../art/word.svg?raw';
 import { HOME } from '../data/repo';
+const groups = [
+  ['Product', [['Performance', '/#performance'], ['Migration', '/#migration'], ['Comparison', '/#comparison'], ['Architecture', '/#architecture'], ['Project status', '/#status']]],
+  ['Documentation', [['Benchmark results', '/benchmarks'], ['Roadmap', '/roadmap'], ['Design', '/design'], ['Evaluation', '/#evaluation']]],
+  ['Project', [['Source code', HOME], ['Issue tracker', `${HOME}/issues`], ['Report a vulnerability', `${HOME}/blob/main/SECURITY.md`], ['Apache License 2.0', `${HOME}/blob/main/LICENSE`]]],
+] as const;
 ---
-<footer class="foot">
-  <div class="tapeline" aria-hidden="true"></div>
-  <div class="in">
-    <div class="word" set:html={word} />
-    <p class="say"><i lang="la">Velocior</i> is Latin for faster. Say <b>veh-LOH-see-or</b>.</p>
-    <nav aria-label="More">
-      <a href="/benchmarks">Benchmarks</a><a href="/roadmap">Roadmap</a><a href="/design">Design</a><a href={HOME}>GitHub</a><a href={`${HOME}/blob/main/SECURITY.md`}>Report a hole</a><a href={`${HOME}/blob/main/LICENSE`}>Apache License 2.0</a>
-    </nav>
-    <p class="legal">Kafka, Pulsar and Iggy are trademarks of the Apache Software Foundation. The other names belong to their owners. velocior has no tie to any of them. This page loads nothing from anywhere else and stores nothing.</p>
-  </div>
-</footer>
+<footer class="foot"><div class="in">
+  <div class="about"><div class="word" set:html={word} /><p>Open source event streaming server, compatible with Kafka applications</p></div>
+  {groups.map(([name, links]) => <nav aria-label={name}><b>{name}</b>{links.map(([text, to]) => <a href={to}>{text}</a>)}</nav>)}
+  <p class="legal">Kafka, Pulsar and Iggy are trademarks of the Apache Software Foundation. All other names belong to their respective owners. velocior is not affiliated with any of them. This website does not load external content and does not store any data.</p>
+</div></footer>
