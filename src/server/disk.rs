@@ -35,7 +35,7 @@
 //! segment everything is on disk, and a start checks what comes after it.
 use super::files::{File, Files, Room, is_full};
 use crate::{
-    archive::{IN_CHUNK, Sink, Store},
+    archive::{IN_CHUNK, Sink, Store, TURN, last_chunk},
     buf::{BLOCK, Buf, Bytes, Map, blocks},
     journal::{self, Job, Kept, Place, Shape, Signs, Space, Way, Write},
     slice::Source,
@@ -207,6 +207,8 @@ pub struct Behind {
     segments: Vec<Closed>,
     /// Segments that nobody needs any more, with the last write that was on its way when that was clear, and the last chunk.
     unused: Vec<(u64, u64, u64)>,
+    /// Who waits for a flush: the last write and the last chunk that it has to have, and where it says so.
+    waiting: Vec<(u64, u64, Arc<AtomicBool>)>,
     /// Chunks from an earlier run whose files can go, once everything else is on disk.
     old: Vec<u64>,
     /// Files got a name.
@@ -225,6 +227,7 @@ impl Behind {
         self.files.is_empty()
             && self.segments.is_empty()
             && self.unused.is_empty()
+            && self.waiting.is_empty()
             && self.old.is_empty()
             && !self.names
     }
@@ -298,6 +301,10 @@ pub struct Disk {
     work: Mutex<Work>,
     /// Complete segments that still have to get their name.
     closed: Mutex<Vec<Closed>>,
+    /// How many chunks each merged segment stands for.
+    merged: Mutex<BTreeMap<u64, u64>>,
+    /// The merged segment that waits for a flush, and whether that has ended.
+    waits: Mutex<Option<(u64, Arc<AtomicBool>)>>,
     /// Recently read files, the last one first, and all others that somebody still has.
     open: Mutex<Vec<Opened>>,
     /// Files of chunks that nobody needs any more. But some of their records can be on their way to a client.
@@ -308,11 +315,13 @@ pub struct Disk {
 }
 
 /// What a file is, from its name.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Chunk,
     Index,
     Segment,
+    /// Merged from others, with so many chunks up to its last one.
+    Merged(u64),
 }
 
 fn kind(path: &Path) -> Option<(u64, Kind)> {
@@ -321,7 +330,11 @@ fn kind(path: &Path) -> Option<(u64, Kind)> {
         "chunk" => Kind::Chunk,
         "index" => Kind::Index,
         "segment" => Kind::Segment,
-        _ => return None,
+        _ => {
+            let (turn, chunks) = end.strip_suffix(".merged")?.split_once('.')?;
+            let id = number.parse::<u64>().ok()? | turn.parse::<u64>().ok()? << TURN;
+            return Some((id, Kind::Merged(chunks.parse().ok()?)));
+        }
     };
     Some((number.parse().ok()?, kind))
 }
@@ -448,6 +461,8 @@ impl Disk {
             early: Condvar::new(),
             work: Mutex::default(),
             closed: Mutex::default(),
+            merged: Mutex::default(),
+            waits: Mutex::default(),
             open: Mutex::default(),
             lent: Mutex::default(),
             signs: Arc::default(),
@@ -458,7 +473,31 @@ impl Disk {
             disk.files.remove(p)?;
         }
         disk.files.sync_folder(data)?;
+        disk.remove_replaced()?;
         Ok(disk)
+    }
+
+    /// The server may have stopped after a merged segment began to count, and before those were gone that it stands for.
+    fn remove_replaced(&self) -> io::Result<()> {
+        let files = self.files.list(&self.log)?;
+        let all = || files.iter().filter_map(|p| kind(p).map(|k| (p, k)));
+        let merged: BTreeMap<u64, u64> = all()
+            .filter_map(|(_, k)| if let Kind::Merged(chunks) = k.1 { Some((k.0, chunks)) } else { None })
+            .collect();
+        let is_in = |id: u64, m: (&u64, &u64)| {
+            let (chunk, last) = (last_chunk(id), last_chunk(*m.0));
+            id >> TURN < m.0 >> TURN && chunk <= last && chunk + m.1 > last
+        };
+        let old: Vec<_> = all().filter(|(_, k)| k.1 != Kind::Chunk && merged.iter().any(|m| is_in(k.0, m))).collect();
+        if !old.is_empty() {
+            // Its name has to be there for good before.
+            self.files.sync_folder(&self.log)?;
+            old.iter().try_for_each(|(path, _)| self.files.remove(path))?;
+            self.files.sync_folder(&self.log)?;
+        }
+        let gone = |id: &u64| old.iter().any(|(_, k)| k.0 == *id);
+        *self.merged.lock().unwrap() = merged.into_iter().filter(|m| !gone(&m.0)).collect();
+        Ok(())
     }
 
     fn path(&self, id: u64, kind: Kind) -> PathBuf {
@@ -466,8 +505,36 @@ impl Disk {
             Kind::Chunk => "chunk",
             Kind::Index => "index",
             Kind::Segment => "segment",
+            Kind::Merged(chunks) => {
+                return self.log.join(format!("{:020}.{}.{chunks}.merged", last_chunk(id), id >> TURN));
+            }
         };
         self.log.join(format!("{id:020}.{end}"))
+    }
+
+    /// The names the segment's own file can have.
+    fn own(&self, id: u64) -> Vec<PathBuf> {
+        match self.merged.lock().unwrap().get(&id) {
+            Some(chunks) => vec![self.path(id, Kind::Merged(*chunks))],
+            None => vec![self.path(id, Kind::Segment), self.path(id, Kind::Index)],
+        }
+    }
+
+    /// Whether everything is on disk for certain that was decided before the first of these calls.
+    fn is_flushed(&self, id: u64) -> bool {
+        let mut waits = self.waits.lock().unwrap();
+        if self.durable || waits.as_ref().is_some_and(|w| w.0 == id && w.1.load(Relaxed)) {
+            *waits = None;
+            return true;
+        }
+        if waits.as_ref().is_none_or(|w| w.0 != id) {
+            let (last, chunk) = (self.flights.lock().unwrap().count, self.chunks.lock().unwrap().newest);
+            let there = Arc::new(AtomicBool::new(false));
+            self.behind.lock().unwrap().waiting.push((last, chunk, there.clone()));
+            *waits = Some((id, there));
+            self.written.notify_one();
+        }
+        false
     }
 
     /// Opens the file of a chunk, if there is one, for groups that get there in this way.
@@ -593,7 +660,7 @@ impl Disk {
         let zero = Duration::ZERO;
         behind.files.extend(chunks.files.range(..=last).map(|(number, c)| (*number, (zero, c.file.clone()))));
         behind.sure.extend(behind.files.keys());
-        for id in self.list()?.into_iter().filter(|id| *id > flushed) {
+        for id in self.list()?.into_iter().filter(|id| last_chunk(*id) > flushed) {
             let index = indexes.contains(&id);
             if index {
                 behind.files.insert(id, (zero, self.open_chunk(id, self.plain())?.file));
@@ -726,7 +793,7 @@ impl Disk {
 
     /// Whether records of this segment are in the file of its chunk.
     fn needs_chunk(&self, id: u64) -> io::Result<bool> {
-        Ok(self.files.size(&self.path(id, Kind::Segment))?.is_none())
+        Ok(id >> TURN == 0 && self.files.size(&self.path(id, Kind::Segment))?.is_none())
     }
 
     /// Files of chunks that nobody needs any more are kept for the next chunks, or can go.
@@ -1395,6 +1462,7 @@ impl Disk {
             }
             taken.segments.append(&mut b.segments);
             taken.unused.append(&mut b.unused);
+            taken.waiting.append(&mut b.waiting);
             taken.old.append(&mut b.old);
             taken.names |= std::mem::take(&mut b.names);
             taken.left = b.files.first_key_value().map(|f| *f.0);
@@ -1402,10 +1470,11 @@ impl Disk {
         self.flush_all(taken)?;
         // The journal says that nobody needs them, but after a power cut that could be missing while it is not on the disk.
         let left = taken.left.unwrap_or(u64::MAX);
-        let sure = |u: &(u64, u64, u64)| u.1 < first && u.2 < left;
-        let unused: Vec<u64> = taken.unused.iter().filter(|u| sure(u)).map(|u| u.0).collect();
+        let sure = |last, chunk| last < first && chunk < left;
+        let unused: Vec<u64> = taken.unused.iter().filter(|u| sure(u.1, u.2)).map(|u| u.0).collect();
         self.delete(&unused)?;
-        taken.unused.retain(|u| !sure(u));
+        taken.unused.retain(|u| !sure(u.1, u.2));
+        taken.waiting.extract_if(.., |w| sure(w.0, w.1)).for_each(|w| w.2.store(true, Relaxed));
         Ok(())
     }
 
@@ -1435,11 +1504,12 @@ impl Disk {
             if self.needs_chunk(*id)? {
                 old.push(*id);
             }
-            for own in [self.path(*id, Kind::Segment), self.path(*id, Kind::Index)] {
+            for own in self.own(*id) {
                 if self.files.size(&own)?.is_some() {
                     self.files.remove(&own)?;
                 }
             }
+            self.merged.lock().unwrap().remove(id);
         }
         if old.is_empty() {
             return Ok(());
@@ -1467,8 +1537,10 @@ impl Disk {
         if let Some(f) = self.known((id, chunk), None) {
             return Ok(f);
         }
-        let look = |kind| self.files.look(&self.path(id, kind));
-        let new = if chunk { look(Kind::Chunk)? } else { look(Kind::Segment).or_else(|_| look(Kind::Index))? };
+        let names = if chunk { vec![self.path(id, Kind::Chunk)] } else { self.own(id) };
+        let mut tries = names.iter().map(|p| self.files.look(p));
+        let first = tries.next().unwrap();
+        let new = first.or_else(|e| tries.next().unwrap_or(Err(e)))?;
         Ok(self.known((id, chunk), Some(new)).unwrap())
     }
 }
@@ -1478,7 +1550,7 @@ impl Store for Disk {
         let files = self.files.list(&self.log)?;
         let own = files.iter().filter_map(|p| kind(p)).filter(|k| k.1 != Kind::Chunk);
         let mut all: Vec<u64> = own.map(|k| k.0).collect();
-        all.sort_unstable();
+        all.sort_unstable_by_key(|id| last_chunk(*id));
         Ok(all)
     }
 
@@ -1622,8 +1694,47 @@ impl Store for Disk {
         chunks.start() == chunks.end() && c.files.get(chunks.end()).is_some_and(|c| c.way == Way::Copy)
     }
 
+    fn room(&self) -> u64 {
+        // The last space is for what is stored already: the next chunk, and the segment of those before it.
+        self.files.space(&self.log).map_or(u64::MAX, |(free, _)| free.saturating_sub(self.size + self.whole()))
+    }
+
+    fn create_merged(&self, id: u64, chunks: u64, size: u64) -> io::Result<Box<dyn Sink + '_>> {
+        self.merged.lock().unwrap().insert(id, chunks);
+        let path = self.path(id, Kind::Merged(chunks)).with_extension("new");
+        // Nobody reads these records now, so they do not take the memory of others.
+        let file = self.files.open(&path, true)?;
+        file.reserve(size, false)?;
+        let buf = Buf::new(STEP);
+        Ok(Box::new(Growing { disk: self, path, file, chunks: id..=id, index: false, pieces: 1, buf, have: 0, at: 0 }))
+    }
+
+    fn commit_merged(&self, id: u64) -> io::Result<bool> {
+        // After a power cut a partition must not begin earlier than its records in here.
+        if !self.is_flushed(id) {
+            return Ok(false);
+        }
+        let c = self.closed.lock().unwrap().extract_if(.., |c| c.id() == id).next().expect("nobody has made it");
+        self.files.sync(&[&*c.file])?;
+        self.files.rename(&c.path, &self.own(id)[0])?;
+        self.files.sync_folder(&self.log)?;
+        Ok(true)
+    }
+
+    fn give_up(&self, id: u64) {
+        self.closed.lock().unwrap().retain(|c| c.id() != id);
+        for own in self.own(id) {
+            let _ = self.files.remove(&own.with_extension("new"));
+        }
+    }
+
     fn size(&self, id: u64) -> io::Result<u64> {
         self.file(id, false)?.size()
+    }
+
+    fn takes(&self, id: u64) -> io::Result<u64> {
+        let chunk = if self.needs_chunk(id)? { self.file(id, true)?.size()? } else { 0 };
+        Ok(self.size(id)? + chunk)
     }
 
     fn read(&self, id: u64, pos: u64, out: &mut [u8]) -> io::Result<()> {

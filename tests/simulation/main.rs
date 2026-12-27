@@ -40,7 +40,7 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 static CLOCK: AtomicI64 = AtomicI64::new(0);
 
 /// One life of a server, with everything that happens to it.
-fn run(seed: u64) -> [u64; 5] {
+fn run(seed: u64) -> [u64; 6] {
     let mut w = World::new(seed);
     // In some runs the disk is full of records sooner or later, and nothing may be lost by that either.
     if w.random.below(4) == 0 {
@@ -136,7 +136,7 @@ fn run(seed: u64) -> [u64; 5] {
         w.start(true);
     }
     c.check_order(&w);
-    [w.starts, w.crashes, c.checked, g.commits, h.answers]
+    [w.starts, w.crashes, c.checked, g.commits, h.answers, w.merges]
 }
 
 /// Much more is sent than the disk can take, and every partition may only keep a little. Nobody helps the server, so it has to make room by itself, every
@@ -195,11 +195,12 @@ const DEFAULT: &str = "crashes with the default setting";
 
 /// Many runs of one story. Each returns how much there was of these things. A run that fails does so again, because it follows from its
 /// number. Only the limits on the time are different: on a busy machine one of them can be reached once, and that says nothing.
-fn runs<const N: usize>(run: fn(u64) -> [u64; N], what: [&str; N]) {
+fn runs<const N: usize>(run: fn(u64) -> [u64; N], what: [&str; N]) -> (u64, [u64; N]) {
     let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     if let Some(seed) = number("SEED") {
-        eprintln!("{:?}", run(seed));
-        return;
+        let counts = run(seed);
+        eprintln!("{counts:?}");
+        return (1, counts);
     }
     let (runs, first) = (number("RUNS").unwrap_or(200), number("FIRST").unwrap_or(1));
     let threads = number("THREADS").unwrap_or(4);
@@ -227,17 +228,20 @@ fn runs<const N: usize>(run: fn(u64) -> [u64; N], what: [&str; N]) {
         };
         (0..threads).for_each(|_| drop(s.spawn(work)));
     });
-    let sums: Vec<_> = sums.iter().zip(what).map(|(sum, what)| format!("{} {what}", sum.load(Relaxed))).collect();
+    let sums = sums.map(|sum| sum.into_inner());
+    let list: Vec<_> = sums.iter().zip(what).map(|(sum, what)| format!("{sum} {what}")).collect();
     let done = next.load(Relaxed).min(first + runs) - first;
-    eprintln!("{done} runs with {}", sums.join(", "));
+    eprintln!("{done} runs with {}", list.join(", "));
     let mut failed = failed.into_inner().unwrap();
     failed.sort_unstable();
     assert!(failed.is_empty(), "these runs failed, repeat each with SEED: {failed:?}");
+    (done, sums)
 }
 
 #[test]
 fn nothing_that_was_promised_is_ever_lost() {
-    runs(run, ["starts", DEFAULT, "batches", "offsets", "hostile requests"]);
+    let (runs, sums) = runs(run, ["starts", DEFAULT, "batches", "offsets", "hostile requests", "merges"]);
+    assert!(runs < 100 || sums[5] > runs, "old segments were only merged {} times", sums[5]);
 }
 
 #[test]

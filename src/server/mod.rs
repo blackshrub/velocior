@@ -14,7 +14,7 @@ mod room;
 mod watcher;
 
 use crate::{
-    archive::Archive,
+    archive::{Archive, Merge},
     core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings, directory::Directory},
     front::{Front, Helped, Slow},
     hash::Seed,
@@ -503,12 +503,29 @@ impl Shared {
     }
 
     fn remove_old(&self) {
+        let mut clean = self.cleans.next();
         loop {
-            match self.cleans.next().run(&self.archive) {
+            match clean.run(&self.archive) {
                 Ok(starts) => self.tell(Some(Event::Expired(starts))),
                 Err(e) => eprintln!("Old segments cannot be removed: {e}"),
             }
             self.look_for_space();
+            // Until there is nothing to gain any more, or something new to remove.
+            let next = loop {
+                match clean.merge(&self.archive) {
+                    Ok(Merge::Done) => self.look_for_space(),
+                    Ok(Merge::Waits) => thread::sleep(Duration::from_millis(10)),
+                    Ok(Merge::Nothing) => break None,
+                    Err(e) => {
+                        eprintln!("Old segments cannot be merged: {e}");
+                        break None;
+                    }
+                }
+                if let next @ Some(_) = self.cleans.0.lock().unwrap().pop_front() {
+                    break next;
+                }
+            };
+            clean = next.unwrap_or_else(|| self.cleans.next());
         }
     }
 }
@@ -562,7 +579,7 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     };
     let (shape, run) = (settings.shape(), settings.run);
     let disk = Arc::new(Disk::open(files, data, &shape)?);
-    let (archive, last) = Archive::open(disk.clone(), settings.long, settings.cluster)?;
+    let (archive, last) = Archive::open(disk.clone(), (settings.long, 4 * settings.chunk), settings.cluster)?;
     let (snapshot, segment, mut mark) = last.unwrap_or_default();
     let journal = Arc::new(Journal::new(shape, run, segment, disk.signs.clone()));
     let mut core = Core::new(settings, journal.clone());
@@ -595,7 +612,7 @@ pub struct Left {
 
 #[doc(hidden)]
 pub fn left(disk: &Arc<Disk>, settings: &Settings) -> io::Result<Left> {
-    let (archive, last) = Archive::open(disk.clone(), settings.long, settings.cluster)?;
+    let (archive, last) = Archive::open(disk.clone(), (settings.long, 4 * settings.chunk), settings.cluster)?;
     let (snapshot, segment, mark) = last.unwrap_or_default();
     let strange = |_| io::Error::other("the journal cannot be read");
     let mut changes = Vec::new();

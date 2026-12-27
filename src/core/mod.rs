@@ -12,7 +12,7 @@ mod producers;
 mod topics;
 
 use crate::{
-    archive::{Archive, Row, Snapshot},
+    archive::{Archive, Merge, Row, Snapshot},
     buf::Bytes,
     front::Front,
     hash::{Map, Random, Seed},
@@ -407,8 +407,13 @@ impl Clean {
 
     /// Removes the segments nobody needs, and finds out which records are too old: for each slot, up to which offset.
     pub fn run(&self, archive: &Archive) -> io::Result<Vec<(u64, i64)>> {
-        archive.clean(|slot| self.start(slot))?;
+        archive.clean(&|slot| self.start(slot), self.known)?;
         self.checks.iter().map(|&(slot, time, bytes)| Ok((slot, archive.expired(slot, time, bytes)?))).collect()
+    }
+
+    /// Merges a few segments, see there.
+    pub fn merge(&self, archive: &Archive) -> io::Result<Merge> {
+        archive.merge(&|slot| self.start(slot))
     }
 }
 

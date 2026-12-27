@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 use velocior::{
-    archive::{Archive, Settle},
+    archive::{Archive, Merge, Settle},
     buf::{BLOCK, Buf, Bytes},
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
@@ -53,7 +53,8 @@ enum Done {
     Back(Vec<Result<Kept, u64>>),
     Again(u64, io::Result<Kept>),
     Settled(Settle, io::Result<Option<u64>>),
-    Cleaned(io::Result<Vec<(u64, i64)>>),
+    /// And how often segments were merged.
+    Cleaned(io::Result<Vec<(u64, i64)>>, u64),
     Helped(Front, io::Result<Helped>),
     Made(io::Result<bool>),
     Flushed(Behind, io::Result<()>),
@@ -123,6 +124,8 @@ pub struct World {
     pub given: BTreeMap<u64, i64>,
     /// How often everything that was confirmed up to some point went to the disk: counts begun and ended flushes.
     pub flushes: (u64, u64),
+    /// How often old segments were merged.
+    pub merges: u64,
     /// Everything that the server has found at its start is on the disk.
     pub solid: bool,
     /// So much time has passed since a flush began that the next one is certain.
@@ -183,6 +186,7 @@ impl World {
             answers: Vec::new(),
             given: BTreeMap::new(),
             flushes: (0, 0),
+            merges: 0,
             solid: true,
             late: false,
             flushed: 1,
@@ -615,8 +619,19 @@ impl World {
                 };
                 (Role::Settler, Box::new(run))
             } else if !s.cleans.is_empty() && busy(Role::Cleaner) == 0 {
-                let clean = s.cleans.pop_front().unwrap();
-                (Role::Cleaner, Box::new(move || Done::Cleaned(clean.run(&archive))))
+                let (clean, merges) = (s.cleans.pop_front().unwrap(), self.random.below(4));
+                let run = move || {
+                    let (mut found, mut done) = (clean.run(&archive), 0);
+                    while found.is_ok() && done < merges {
+                        match clean.merge(&archive) {
+                            Ok(Merge::Done) => done += 1,
+                            Ok(_) => break,
+                            Err(e) => found = Err(e),
+                        }
+                    }
+                    Done::Cleaned(found, done)
+                };
+                (Role::Cleaner, Box::new(run))
             } else if !s.outside.is_empty()
                 && let Some(mut front) = s.helpers.pop()
             {
@@ -769,11 +784,13 @@ impl World {
                 return self.make_space();
             }
             Done::Settled(_, Err(e)) => panic!("a segment cannot be written: {e}"),
-            Done::Cleaned(Ok(starts)) => {
+            Done::Cleaned(Ok(starts), merges) => {
+                self.merges += merges;
+                trace!("  merged {merges} times");
                 trace!("  too old, by slot: {:?}", starts.iter().filter(|s| s.1 > 0).collect::<Vec<_>>());
                 vec![Event::Expired(starts)]
             }
-            Done::Cleaned(Err(e)) => panic!("old segments cannot be removed: {e}"),
+            Done::Cleaned(Err(e), _) => panic!("old segments cannot be removed: {e}"),
             Done::Helped(mut front, Ok(helped)) => {
                 s.outside.extend(front.slow.drain(..));
                 s.helpers.push(front);
