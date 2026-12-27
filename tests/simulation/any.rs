@@ -32,6 +32,8 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         47 => p.ask::<OffsetDeleteRequest>(),
         55 => p.ask::<DescribeQuorumRequest>(),
         60 => p.ask::<DescribeClusterRequest>(),
+        68 => p.ask::<ConsumerGroupHeartbeatRequest>(),
+        69 => p.ask::<ConsumerGroupDescribeRequest>(),
         _ => panic!("there is no request {key}"),
     }
 }
@@ -65,6 +67,8 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         47 => check::<OffsetDeleteResponse>(bytes, version),
         55 => check::<DescribeQuorumResponse>(bytes, version),
         60 => check::<DescribeClusterResponse>(bytes, version),
+        68 => check::<ConsumerGroupHeartbeatResponse>(bytes, version),
+        69 => check::<ConsumerGroupDescribeResponse>(bytes, version),
         _ => panic!("there is no request {key}"),
     }
 }
@@ -589,6 +593,39 @@ impl<'a> Any<'a> for describe_cluster_request::DescribeClusterRequest {
             include_cluster_authorized_operations: p.bool(),
             endpoint_type: p.number("endpoint_type") as i8,
             include_fenced_brokers: p.bool(),
+        }
+    }
+}
+
+impl<'a> Any<'a> for consumer_group_heartbeat_request::ConsumerGroupHeartbeatRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            group_id: p.str("ConsumerGroupHeartbeatRequest", "group_id"),
+            member_id: p.str("ConsumerGroupHeartbeatRequest", "member_id"),
+            member_epoch: p.number("member_epoch") as i32,
+            instance_id: p.maybe(|p| p.str("ConsumerGroupHeartbeatRequest", "instance_id")),
+            rack_id: p.maybe(|p| p.str("ConsumerGroupHeartbeatRequest", "rack_id")),
+            rebalance_timeout_ms: p.number("rebalance_timeout_ms") as i32,
+            subscribed_topic_names: p
+                .maybe(|p| p.list(|p| p.str("ConsumerGroupHeartbeatRequest", "subscribed_topic_names"))),
+            subscribed_topic_regex: p.maybe(|p| p.str("ConsumerGroupHeartbeatRequest", "subscribed_topic_regex")),
+            server_assignor: p.maybe(|p| p.str("ConsumerGroupHeartbeatRequest", "server_assignor")),
+            topic_partitions: p.maybe(|p| p.list(|p| Any::any(p))),
+        }
+    }
+}
+
+impl<'a> Any<'a> for consumer_group_heartbeat_request::TopicPartitions {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { topic_id: p.uuid(), partitions: p.list(|p| p.number("partitions") as i32) }
+    }
+}
+
+impl<'a> Any<'a> for consumer_group_describe_request::ConsumerGroupDescribeRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            group_ids: p.list(|p| p.str("ConsumerGroupDescribeRequest", "group_ids")),
+            include_authorized_operations: p.bool(),
         }
     }
 }

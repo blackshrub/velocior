@@ -30,6 +30,8 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (47, "OffsetDelete", 0, 0, 32767),
     (55, "DescribeQuorum", 0, 2, 0),
     (60, "DescribeCluster", 0, 2, 0),
+    (68, "ConsumerGroupHeartbeat", 0, 1, 0),
+    (69, "ConsumerGroupDescribe", 0, 1, 0),
 ];
 
 /// Calls a macro with the name of every message.
@@ -41,6 +43,10 @@ macro_rules! every_message {
             AlterConfigsResponse,
             ApiVersionsRequest,
             ApiVersionsResponse,
+            ConsumerGroupDescribeRequest,
+            ConsumerGroupDescribeResponse,
+            ConsumerGroupHeartbeatRequest,
+            ConsumerGroupHeartbeatResponse,
             CreatePartitionsRequest,
             CreatePartitionsResponse,
             CreateTopicsRequest,
@@ -619,6 +625,626 @@ pub mod api_versions_response {
         const KEY: i16 = 18;
         const VERSIONS: (i16, i16) = (0, 5);
         const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use consumer_group_describe_request::ConsumerGroupDescribeRequest;
+pub mod consumer_group_describe_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ConsumerGroupDescribeRequest<'a> {
+        /// The ids of the groups to describe.
+        pub group_ids: Vec<&'a str>,
+        /// Whether to include authorized operations.
+        pub include_authorized_operations: bool,
+    }
+    impl Default for ConsumerGroupDescribeRequest<'_> {
+        fn default() -> Self {
+            Self { group_ids: Vec::new(), include_authorized_operations: false }
+        }
+    }
+    impl<'a> ConsumerGroupDescribeRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.group_ids = r.list(compact, |r| Ok(r.str(compact)?))?;
+            s.include_authorized_operations = r.bool()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.group_ids[..]), compact, |w, x| w.str(*x, compact));
+            w.bool(self.include_authorized_operations);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ConsumerGroupDescribeRequest<'a> {
+        const KEY: i16 = 69;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use consumer_group_describe_response::ConsumerGroupDescribeResponse;
+pub mod consumer_group_describe_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Assignment<'a> {
+        /// The assigned topic-partitions to the member.
+        pub topic_partitions: Vec<TopicPartitions<'a>>,
+    }
+    impl Default for Assignment<'_> {
+        fn default() -> Self {
+            Self { topic_partitions: Vec::new() }
+        }
+    }
+    impl<'a> Assignment<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic_partitions = r.list(compact, |r| Ok(TopicPartitions::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.topic_partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ConsumerGroupDescribeResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// Each described group.
+        pub groups: Vec<DescribedGroup<'a>>,
+    }
+    impl Default for ConsumerGroupDescribeResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, groups: Vec::new() }
+        }
+    }
+    impl<'a> ConsumerGroupDescribeResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.groups = r.list(compact, |r| Ok(DescribedGroup::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.list(Some(&self.groups[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribedGroup<'a> {
+        /// The describe error, or 0 if there was no error.
+        pub error_code: i16,
+        /// The top-level error message, or null if there was no error.
+        pub error_message: Option<&'a str>,
+        /// The group ID string.
+        pub group_id: &'a str,
+        /// The group state string, or the empty string.
+        pub group_state: &'a str,
+        /// The group epoch.
+        pub group_epoch: i32,
+        /// The assignment epoch.
+        pub assignment_epoch: i32,
+        /// The selected assignor.
+        pub assignor_name: &'a str,
+        /// The members.
+        pub members: Vec<Member<'a>>,
+        /// 32-bit bitfield to represent authorized operations for this group.
+        pub authorized_operations: i32,
+    }
+    impl Default for DescribedGroup<'_> {
+        fn default() -> Self {
+            Self {
+                error_code: 0,
+                error_message: None,
+                group_id: "",
+                group_state: "",
+                group_epoch: 0,
+                assignment_epoch: 0,
+                assignor_name: "",
+                members: Vec::new(),
+                authorized_operations: -2147483648,
+            }
+        }
+    }
+    impl<'a> DescribedGroup<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.group_id = r.str(compact)?;
+            s.group_state = r.str(compact)?;
+            s.group_epoch = r.i32()?;
+            s.assignment_epoch = r.i32()?;
+            s.assignor_name = r.str(compact)?;
+            s.members = r.list(compact, |r| Ok(Member::read(r, v)?))?;
+            s.authorized_operations = r.i32()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.str(self.group_id, compact);
+            w.str(self.group_state, compact);
+            w.i32(self.group_epoch);
+            w.i32(self.assignment_epoch);
+            w.str(self.assignor_name, compact);
+            w.list(Some(&self.members[..]), compact, |w, x| x.write(w, v));
+            w.i32(self.authorized_operations);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Member<'a> {
+        /// The member ID.
+        pub member_id: &'a str,
+        /// The member instance ID.
+        pub instance_id: Option<&'a str>,
+        /// The member rack ID.
+        pub rack_id: Option<&'a str>,
+        /// The current member epoch.
+        pub member_epoch: i32,
+        /// The client ID.
+        pub client_id: &'a str,
+        /// The client host.
+        pub client_host: &'a str,
+        /// The subscribed topic names.
+        pub subscribed_topic_names: Vec<&'a str>,
+        /// the subscribed topic regex otherwise or null of not provided.
+        pub subscribed_topic_regex: Option<&'a str>,
+        /// The current assignment.
+        pub assignment: Assignment<'a>,
+        /// The target assignment.
+        pub target_assignment: Assignment<'a>,
+        /// -1 for unknown. 0 for classic member. +1 for consumer member.
+        pub member_type: i8,
+    }
+    impl Default for Member<'_> {
+        fn default() -> Self {
+            Self {
+                member_id: "",
+                instance_id: None,
+                rack_id: None,
+                member_epoch: 0,
+                client_id: "",
+                client_host: "",
+                subscribed_topic_names: Vec::new(),
+                subscribed_topic_regex: None,
+                assignment: Assignment::default(),
+                target_assignment: Assignment::default(),
+                member_type: -1,
+            }
+        }
+    }
+    impl<'a> Member<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.member_id = r.str(compact)?;
+            s.instance_id = r.maybe_str(compact)?;
+            s.rack_id = r.maybe_str(compact)?;
+            s.member_epoch = r.i32()?;
+            s.client_id = r.str(compact)?;
+            s.client_host = r.str(compact)?;
+            s.subscribed_topic_names = r.list(compact, |r| Ok(r.str(compact)?))?;
+            s.subscribed_topic_regex = r.maybe_str(compact)?;
+            s.assignment = Assignment::read(r, v)?;
+            s.target_assignment = Assignment::read(r, v)?;
+            if v >= 1 {
+                s.member_type = r.i8()?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.member_id, compact);
+            w.maybe_str(self.instance_id, compact);
+            w.maybe_str(self.rack_id, compact);
+            w.i32(self.member_epoch);
+            w.str(self.client_id, compact);
+            w.str(self.client_host, compact);
+            w.list(Some(&self.subscribed_topic_names[..]), compact, |w, x| w.str(*x, compact));
+            w.maybe_str(self.subscribed_topic_regex, compact);
+            self.assignment.write(w, v);
+            self.target_assignment.write(w, v);
+            if v >= 1 {
+                w.i8(self.member_type);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicPartitions<'a> {
+        /// The topic ID.
+        pub topic_id: Uuid,
+        /// The topic name.
+        pub topic_name: &'a str,
+        /// The partitions.
+        pub partitions: Vec<i32>,
+    }
+    impl Default for TopicPartitions<'_> {
+        fn default() -> Self {
+            Self { topic_id: Uuid::ZERO, topic_name: "", partitions: Vec::new() }
+        }
+    }
+    impl<'a> TopicPartitions<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic_id = r.uuid()?;
+            s.topic_name = r.str(compact)?;
+            s.partitions = r.list(compact, |r| Ok(r.i32()?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.uuid(self.topic_id);
+            w.str(self.topic_name, compact);
+            w.list(Some(&self.partitions[..]), compact, |w, x| w.i32(*x));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ConsumerGroupDescribeResponse<'a> {
+        const KEY: i16 = 69;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use consumer_group_heartbeat_request::ConsumerGroupHeartbeatRequest;
+pub mod consumer_group_heartbeat_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ConsumerGroupHeartbeatRequest<'a> {
+        /// The group identifier.
+        pub group_id: &'a str,
+        /// The member id generated by the consumer. The member id must be kept during the entire lifetime of the consumer process.
+        pub member_id: &'a str,
+        /// The current member epoch; 0 to join the group; -1 to leave the group; -2 to indicate that the static member will rejoin.
+        pub member_epoch: i32,
+        /// null if not provided or if it didn't change since the last heartbeat; the instance Id otherwise.
+        pub instance_id: Option<&'a str>,
+        /// null if not provided or if it didn't change since the last heartbeat; the rack ID of consumer otherwise.
+        pub rack_id: Option<&'a str>,
+        /// -1 if it didn't change since the last heartbeat; the maximum time in milliseconds that the coordinator will wait on the member to revoke its partitions otherwise.
+        pub rebalance_timeout_ms: i32,
+        /// null if it didn't change since the last heartbeat; the subscribed topic names otherwise.
+        pub subscribed_topic_names: Option<Vec<&'a str>>,
+        /// null if it didn't change since the last heartbeat; the subscribed topic regex otherwise.
+        pub subscribed_topic_regex: Option<&'a str>,
+        /// null if not used or if it didn't change since the last heartbeat; the server side assignor to use otherwise.
+        pub server_assignor: Option<&'a str>,
+        /// null if it didn't change since the last heartbeat; the partitions owned by the member.
+        pub topic_partitions: Option<Vec<TopicPartitions>>,
+    }
+    impl Default for ConsumerGroupHeartbeatRequest<'_> {
+        fn default() -> Self {
+            Self {
+                group_id: "",
+                member_id: "",
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                rebalance_timeout_ms: -1,
+                subscribed_topic_names: None,
+                subscribed_topic_regex: None,
+                server_assignor: None,
+                topic_partitions: None,
+            }
+        }
+    }
+    impl<'a> ConsumerGroupHeartbeatRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.group_id = r.str(compact)?;
+            s.member_id = r.str(compact)?;
+            s.member_epoch = r.i32()?;
+            s.instance_id = r.maybe_str(compact)?;
+            s.rack_id = r.maybe_str(compact)?;
+            s.rebalance_timeout_ms = r.i32()?;
+            s.subscribed_topic_names = r.maybe_list(compact, |r| Ok(r.str(compact)?))?;
+            if v >= 1 {
+                s.subscribed_topic_regex = r.maybe_str(compact)?;
+            }
+            s.server_assignor = r.maybe_str(compact)?;
+            s.topic_partitions = r.maybe_list(compact, |r| Ok(TopicPartitions::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.group_id, compact);
+            w.str(self.member_id, compact);
+            w.i32(self.member_epoch);
+            w.maybe_str(self.instance_id, compact);
+            w.maybe_str(self.rack_id, compact);
+            w.i32(self.rebalance_timeout_ms);
+            w.list(self.subscribed_topic_names.as_deref(), compact, |w, x| w.str(*x, compact));
+            if v >= 1 {
+                w.maybe_str(self.subscribed_topic_regex, compact);
+            }
+            w.maybe_str(self.server_assignor, compact);
+            w.list(self.topic_partitions.as_deref(), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicPartitions {
+        /// The topic ID.
+        pub topic_id: Uuid,
+        /// The partitions.
+        pub partitions: Vec<i32>,
+    }
+    impl Default for TopicPartitions {
+        fn default() -> Self {
+            Self { topic_id: Uuid::ZERO, partitions: Vec::new() }
+        }
+    }
+    impl TopicPartitions {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic_id = r.uuid()?;
+            s.partitions = r.list(compact, |r| Ok(r.i32()?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.uuid(self.topic_id);
+            w.list(Some(&self.partitions[..]), compact, |w, x| w.i32(*x));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ConsumerGroupHeartbeatRequest<'a> {
+        const KEY: i16 = 68;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use consumer_group_heartbeat_response::ConsumerGroupHeartbeatResponse;
+pub mod consumer_group_heartbeat_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Assignment {
+        /// The partitions assigned to the member that can be used immediately.
+        pub topic_partitions: Vec<TopicPartitions>,
+    }
+    impl Default for Assignment {
+        fn default() -> Self {
+            Self { topic_partitions: Vec::new() }
+        }
+    }
+    impl Assignment {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic_partitions = r.list(compact, |r| Ok(TopicPartitions::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.topic_partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ConsumerGroupHeartbeatResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The top-level error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// The top-level error message, or null if there was no error.
+        pub error_message: Option<&'a str>,
+        /// The member id is generated by the consumer starting from version 1, while in version 0, it can be provided by users or generated by the group coordinator.
+        pub member_id: Option<&'a str>,
+        /// The member epoch.
+        pub member_epoch: i32,
+        /// The heartbeat interval in milliseconds.
+        pub heartbeat_interval_ms: i32,
+        /// null if not provided; the assignment otherwise.
+        pub assignment: Option<Assignment>,
+    }
+    impl Default for ConsumerGroupHeartbeatResponse<'_> {
+        fn default() -> Self {
+            Self {
+                throttle_time_ms: 0,
+                error_code: 0,
+                error_message: None,
+                member_id: None,
+                member_epoch: 0,
+                heartbeat_interval_ms: 0,
+                assignment: None,
+            }
+        }
+    }
+    impl<'a> ConsumerGroupHeartbeatResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.member_id = r.maybe_str(compact)?;
+            s.member_epoch = r.i32()?;
+            s.heartbeat_interval_ms = r.i32()?;
+            s.assignment = if r.i8()? < 0 { None } else { Some(Assignment::read(r, v)?) };
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.maybe_str(self.member_id, compact);
+            w.i32(self.member_epoch);
+            w.i32(self.heartbeat_interval_ms);
+            match &self.assignment {
+                None => w.i8(-1),
+                Some(x) => {
+                    w.i8(1);
+                    x.write(w, v)
+                }
+            };
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicPartitions {
+        /// The topic ID.
+        pub topic_id: Uuid,
+        /// The partitions.
+        pub partitions: Vec<i32>,
+    }
+    impl Default for TopicPartitions {
+        fn default() -> Self {
+            Self { topic_id: Uuid::ZERO, partitions: Vec::new() }
+        }
+    }
+    impl TopicPartitions {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic_id = r.uuid()?;
+            s.partitions = r.list(compact, |r| Ok(r.i32()?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.uuid(self.topic_id);
+            w.list(Some(&self.partitions[..]), compact, |w, x| w.i32(*x));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ConsumerGroupHeartbeatResponse<'a> {
+        const KEY: i16 = 68;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 0;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)
