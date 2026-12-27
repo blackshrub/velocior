@@ -173,9 +173,12 @@ impl Session {
                 }
                 Ok(Next::TransmitTlsData(data)) => data.done(),
                 Ok(Next::WriteTraffic(_) | Next::BlockedHandshake) => open = Some(true),
-                // One more round, for the words that tell the client why.
-                Err(_) if !failed => failed = true,
+                Err(_) => failed = true,
                 _ => open = Some(false),
+            }
+            // After a fault only the words that tell the client why are still to come. It must not see the same bytes again.
+            if failed && !self.session.wants_write() {
+                open = Some(false);
             }
             at += discard;
             if let Some(open) = open {
