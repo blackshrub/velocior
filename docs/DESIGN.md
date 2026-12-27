@@ -214,6 +214,6 @@ The server takes memory in the normal pages of the system. Huge pages looked fas
   a disk in memory that loses, tears and reorders what was not durable. Random clients produce, consume, retry, join groups, and one of them is hostile. The server crashes at any moment. After every crash each acknowledged record is present once and in order, and no
   other record exists. One number repeats one run exactly. Rare moments have separate tests.
 - **Threads** (`tests/connections.rs`). The real server with sockets, hundreds of clients, and rules that make everything happen in small steps.
-- **Real programs.** The command line tools of Kafka and ten client libraries (`tests/clients`) run against the real program.
+- **Real programs.** The command line tools of Kafka, ten client libraries (`tests/clients`) and librdkafka's own tests (`tests/librdkafka`) run against the real program. A running Kafka moves to it with one command, and Kafka's own client library compares both (`tests/follow`).
 - **Real crashes.** The process is killed under load, started again, and every acknowledged record is compared (`bench/lab.sh kill`).
 - **Speed.** One load tool (`bench/load`), the same settings and the same durability for every broker, with the script in the repository.

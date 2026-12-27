@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod buf;
 pub mod core;
+pub mod follow;
 pub mod front;
 pub mod hash;
 pub mod journal;

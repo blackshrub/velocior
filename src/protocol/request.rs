@@ -169,7 +169,7 @@ impl Request {
             if let Records::Here(b) = records
                 && b.len() > LONG
             {
-                *checked = Some(Batch::check(b).map(drop));
+                *checked = Some(Batch::sound(b).map(drop));
             }
         }
     }
@@ -234,7 +234,7 @@ impl Iterator for Batches<'_> {
         let (records, checked) = self.records.next()?;
         let Records::Here(b) = records else { return Some(Err(Error::InvalidRecord)) };
         let batch = match checked {
-            None => Batch::check(b),
+            None => Batch::sound(b),
             Some(result) => result.and_then(|_| Batch::read(b).ok_or(Error::InvalidRecord)),
         };
         Some(batch.map(|batch| (batch, part_of(self.frame, b))))
@@ -276,7 +276,7 @@ pub fn ask<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32, clie
 
 /// Reads a response as a client does, without the length in front.
 pub fn hear<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> Result<(i32, M), Malformed> {
-    let mut r = Reader::new(bytes);
+    let mut r = Reader::limited(bytes);
     let correlation = r.i32()?;
     if version >= M::FLEXIBLE && M::KEY != ApiVersionsRequest::KEY {
         r.skip_tags()?;

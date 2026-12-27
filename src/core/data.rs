@@ -154,6 +154,9 @@ impl Core {
     fn append(&mut self, a: Append) -> Result<Stored, Error> {
         let (slot, mut b, now) = (a.slot, a.batch, self.now.wall);
         let start = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?.start;
+        if a.placed {
+            return self.put(slot, b, a.bytes);
+        }
         let time = if a.stamp { now } else { -1 };
         if let Some(base) = self.producers.check(slot, &b)? {
             return Ok(Stored { base, time, start });
@@ -170,6 +173,31 @@ impl Core {
         self.producers.took(slot, &b, now, &mut self.random);
         self.push(BATCH, slot, b.base, b.crc, a.bytes);
         Ok(Stored { base: b.base, time, start })
+    }
+
+    /// Stores a batch at the offsets it carries. They have to be the next ones, because the log never has a hole: where the source has none, the
+    /// copy brings a batch without records. Only the first batch of a partition may begin anywhere.
+    fn put(&mut self, slot: u64, b: batch::Batch, bytes: Bytes) -> Result<Stored, Error> {
+        let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let (stored, end) = (Stored { base: b.base, time: -1, start: part.start }, part.end);
+        if !(0..i64::MAX - i32::MAX as i64).contains(&b.base) {
+            return Err(Error::InvalidRecord);
+        }
+        // It came before. One below the start may never have been here, so it is not confirmed.
+        if b.end() <= end && b.base >= part.start {
+            return Ok(stored);
+        }
+        if b.base != end && end > 0 {
+            return Err(Error::OffsetOutOfRange);
+        }
+        self.make_room(b.len as usize);
+        let now = self.now.wall;
+        let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
+        part.took(&b, now);
+        let start = part.start;
+        self.producers.took(slot, &b, now, &mut self.random);
+        self.push(BATCH, slot, b.base, b.crc, bytes);
+        Ok(Stored { start, ..stored })
     }
 
     pub(super) fn init_producer(&mut self, call: &Call, r: &InitProducerIdRequest<'_>, out: &mut Out) {
@@ -191,11 +219,12 @@ impl Core {
     ///
     /// Two producers with one id would be worse than a lost record: the batches of the second look like repeated ones of the first, and are
     /// confirmed without being stored. Numbers that go on from the last one need a note in the journal, and that can be lost in a power cut.
+    /// The highest bit is always set, so none is ever one that Kafka gave out, which counts from 0: its batches may have been copied here.
     /// They stay below 2^53, because some clients keep them in a floating point number.
     fn producer_id(&mut self) -> i64 {
         const RUN: u32 = 20;
         if self.ids.0 == self.ids.1 {
-            let first = ((self.random.draw() >> (64 - 53 + RUN)) << RUN) as i64;
+            let first = ((self.random.draw() >> (64 - 52 + RUN)) << RUN | 1 << 52) as i64;
             self.ids = (first, first + (1 << RUN));
         }
         self.ids.0 += 1;

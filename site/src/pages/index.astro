@@ -93,13 +93,10 @@ const commands = [
       <h3 class="sub">Suitability today</h3>
       <table class="data choice"><thead><tr>{suitable.head.map((h, i) => <th scope="col" class={['', 'yes', 'no'][i]}>{h}</th>)}</tr></thead>
         <tbody>{suitable.rows.map(([what, yes, no]) => <tr><th scope="row">{what}</th><td data-label={suitable.head[1]} class="yes">{yes}</td><td data-label={suitable.head[2]} class="no">{no}</td></tr>)}</tbody></table>
-      <h3 class="sub">Migration in five steps</h3>
+      <h3 class="sub">Migration in four steps</h3>
       <ol class="route">{list('Migration').map((s) => <li><div><h4>{s.name}</h4><p set:html={s.text} /></div>{s.code && <Code text={s.code} of={s.name} />}</li>)}</ol>
       <div class="two proof">
-        <div><h3>Without a return path</h3><p set:html={part('Migration', 'Without a return path')} /></div>
-        <div><h3>Verification</h3><p set:html={part('Migration', 'Verification')} /></div>
-        <div><h3>Limitation of MirrorMaker 2</h3><p set:html={part('Migration', 'Limitation of MirrorMaker 2')} /></div>
-        <div><h3>In development</h3><p set:html={part('Migration', 'In development')} /></div>
+        {['Verification', 'Return path', 'Migration with MirrorMaker 2', 'Not yet tested'].map((name) => <div><h3>{name}</h3><p set:html={part('Migration', name)} /></div>)}
       </div>
       <h3 class="sub">Compatibility today</h3>
       <p class="lead" set:html={intro('Migration', 'Compatibility today')} />

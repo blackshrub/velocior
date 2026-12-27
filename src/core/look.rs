@@ -199,7 +199,14 @@ mod tests {
             let (epoch, sequence) = if producer < 0 { (-1, -1) } else { (0, 0) };
             let bytes = batch::build(&vec![(1, &b"key"[..], &b"value"[..]); records], producer, epoch, sequence);
             let batch = Batch::read(&bytes).unwrap();
-            let a = Append { to: Address::default(), slot, stamp: false, batch, bytes: Bytes::from(&bytes[..]) };
+            let a = Append {
+                to: Address::default(),
+                slot,
+                stamp: false,
+                placed: false,
+                batch,
+                bytes: Bytes::from(&bytes[..]),
+            };
             self.run(|c, out| c.handle(Now::default(), Event::Append(a), out));
             bytes.len()
         }

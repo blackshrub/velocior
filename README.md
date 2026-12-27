@@ -57,7 +57,7 @@ production data.
 | Creating, changing and deleting topics and their configuration | **Encryption, authentication, access control.** Operate velocior only in an isolated network |
 | Adding partitions without missed records | **Transactions.** Applications that use them cannot move yet |
 | Retention by age, size or offset | **Metrics of the server.** kafka_exporter and the tools of Kafka show the lag of consumer groups |
-| Copying topics from and to Kafka with MirrorMaker 2 | **Compaction.** Compacted topics are accepted and keep every version |
+| Copying a running Kafka with one command, and back with MirrorMaker 2 | **Compaction.** Compacted topics are accepted and keep every version |
 | Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Queues (share groups), quotas, Windows, macOS** |
 
 An independent audit has not been carried out.
@@ -76,49 +76,43 @@ of the server changes, and the data is copied while the existing system remains 
 | Processing | At least once, idempotent producers | Transactions, including exactly-once processing in Kafka Streams |
 | Topics | Retention by age or size | Compaction that removes old versions of a key |
 
-### Migration in five steps
+### Migration in four steps
 
-1. **Install velocior next to Kafka.** Kafka is not changed.
+1. **Copy everything during operation.** Start velocior next to Kafka with the address of one of its brokers. It copies all topics with their configuration, records
+   and offsets, and the position of every consumer group. It only reads from Kafka.
+
+   ```sh
+   velocior --data /var/lib/velocior --follow kafka-1:9092
+   ```
+
+2. **Stop the applications.** The message `caught up` says that all existing records are copied. Then stop the producers and consumers.
+
+3. **Switch.** End velocior with Ctrl+C or `SIGTERM`. It copies the last records and positions, reports `all records are here` and returns the exit code 0. If
+   records are missing, it states their number and returns the exit code 1. Then start it without `--follow`.
 
    ```sh
    velocior --data /var/lib/velocior
    ```
 
-2. **Copy the data during operation.** MirrorMaker 2, which is part of Kafka, copies topics, configurations, records and consumer offsets with
-   [this configuration](bench/move.properties). It only reads from Kafka.
-
-   ```sh
-   connect-mirror-maker.sh move.properties --clusters velocior
-   ```
-
-3. **Move the consumers.** One line of their configuration changes. They continue at the committed offset. MirrorMaker 2 rounds this offset down, so a consumer
-   can receive some records twice.
+4. **Start the applications with the new address.** One line of their configuration changes. Every consumer group continues at its exact position.
 
    ```diff
    - bootstrap.servers=kafka-1:9092,kafka-2:9092
    + bootstrap.servers=velocior:9092
    ```
 
-4. **Move the producers.** Stop them until the copy is complete. Then start the copy in the opposite direction with [this configuration](bench/return.properties)
-   and start the producers with the new address. Kafka now receives every new record.
+**Verification.** `tests/follow/run.sh` moves a Kafka 4.4 with these steps while applications write and read. In the run of 27 December 2026, all 18,219 records had
+the same offset, timestamp, key, value and headers as in Kafka, in every compression and also in a topic with a deleted beginning. One consumer group moved in the
+middle of its work: it had read 7,076 records in Kafka and read the remaining 11,217 in velocior, none twice and none missing.
 
-   ```sh
-   connect-mirror-maker.sh return.properties --clusters kafka
-   ```
+**Return path.** The copy does not change Kafka. To keep Kafka up to date after the switch, start MirrorMaker 2 with [this configuration](bench/return.properties)
+before the producers. It copies every new record back, and after a return, consumers can receive some records twice. `bench/lab.sh move` tests this direction.
 
-5. **Return, or switch off Kafka.** To return, stop the producers until the second copy is complete and change the addresses back. Consumers can again receive some
-   records twice. Switch off Kafka when no application uses it any more.
+**Migration with MirrorMaker 2.** `--follow` copies all topics and reads from Kafka 2.5 or later without encryption and authentication. For other sources, or for
+selected topics, use MirrorMaker 2, which is part of Kafka, with [this configuration](bench/move.properties). It rounds the positions down: in the test, a
+consumer group received 476 of 12,000 records twice. If Kafka has already deleted the beginning of a topic, it counts the offsets of the copy from 0.
 
-**Without a return path.** The first copy continues, and the producers move one at a time without a pause.
-
-**Verification.** 23,000 records were copied from Kafka 4.4 and compared. Offset, timestamp, key, header and value were identical. A consumer group that had read
-12,000 records in Kafka received 476 of them again in velocior. The producers were stopped for 24 seconds while the copy changed its direction. After 1,000
-further records had been written to velocior and copied back, both systems held the same 24,000 records. `bench/lab.sh move` repeats this test.
-
-**Limitation of MirrorMaker 2.** If Kafka has already deleted the beginning of a topic, the copy counts its offsets from 0. Committed offsets are translated.
-Offsets that an application stores itself are not.
-
-**In development.** `velocior --follow kafka-1:9092` copies without an additional tool and keeps the exact position of every consumer group.
+**Not yet tested.** Sources with several brokers, transactions or compacted topics.
 
 ### Compatibility today
 
@@ -147,6 +141,9 @@ offset and reads from a point in time. The Java client is tested with the tools 
 | Java | Python | Go | Node.js | Rust | .NET |
 | --- | --- | --- | --- | --- | --- |
 | kafka-clients 4.4 | confluent-kafka 2.16<br>kafka-python 3.0<br>aiokafka 0.15 | franz-go 1.22<br>Sarama 1.62<br>kafka-go 0.4 | kafkajs 2.2 | rdkafka 0.40 | Confluent.Kafka 2.16 |
+
+confluent-kafka, rdkafka and Confluent.Kafka are built on librdkafka. 103 of the tests of librdkafka run against a server, and velocior passes 94 of them. The other
+nine need compaction, transactions, access control or share groups, [listed by name](tests/librdkafka/missing.txt). Kafka 4.4 passes 97 in the same setup.
 
 ### Migration by current system
 
@@ -189,7 +186,8 @@ kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic greetings --
 4. **Measure the actual workload** on the intended hardware, with and without `--confirm system`.
 
 `velocior --help` lists all options. `--confirm system` acknowledges records before they are on disk, as Kafka does by default. The published benchmarks use this
-option.
+option. `--partitions 6` gives a new topic six partitions if the client names no number. The default is one, as in Kafka. With `--auto-create no`, a topic exists only
+after somebody has created it.
 
 ## Comparison with ten systems
 

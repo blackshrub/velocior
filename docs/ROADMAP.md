@@ -19,7 +19,7 @@ Version 1.0 is released when all its features are available and every criterion 
 | Fault simulation: crashes, power failures and, with several servers, network faults | 10,000 runs without the loss of an acknowledged record | 800 runs with one server, no loss |
 | Power failures on a physical drive | 100 interruptions of the power supply without the loss of an acknowledged record | Not carried out |
 | Continuous operation under load, with terminated processes, full disks and lost connections | 72 hours with constant memory and latency | Not carried out |
-| Compatibility | The client tests of Apache Kafka and librdkafka pass | Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
+| Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 94 of 103 tests pass (`tests/librdkafka`). The other nine need compaction, transactions, access control or share groups. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
 | Update | An update to the next version and the return to the previous one, with the same data | Not carried out |
 | Malformed input | 24 hours of fuzzing without a fault | 79,244 malformed requests in the simulation, no fault |
 | Performance | The default setting is compared with four other systems on dedicated hardware. No result is worse than the published one | 49 measurements with the option `--confirm system` |
@@ -115,9 +115,10 @@ The tools for the migration are part of the product. They include the return to 
 | --- | --- | --- |
 | Applications of Kafka, Confluent, Redpanda, WarpStream and AutoMQ connect by changing the address | The protocol is the same, so the client library and the code remain unchanged. Tested with ten libraries for Java, Python, Go, Node.js, Rust and .NET | Available: `tests/clients/run.sh` |
 | Kafka Connect, Kafka Streams and Confluent Schema Registry work without a change | Tested with their internal topics and after `kill -9`. Compacted topics are accepted and keep every version | Available: `tests/tools/run.sh` |
-| Topics, settings and records are copied during operation | MirrorMaker 2, which is part of Kafka, with [this configuration](../bench/move.properties) | Available: `bench/lab.sh move` |
+| A running Kafka is copied with one command: `velocior --follow kafka-1:9092` | All topics with their settings, records and offsets, and the exact position of every group. At the end, velocior states whether anything is missing. Tested with Kafka 4.4 and one broker | Available: `tests/follow/run.sh` |
+| `--follow` from a source with encryption and authentication, and for selected topics | Until then, MirrorMaker 2 copies from these sources. Part of version 1.0 | Planned |
+| Topics, settings and records are copied with the tool of Kafka | MirrorMaker 2, which is part of Kafka, with [this configuration](../bench/move.properties) | Available: `bench/lab.sh move` |
 | Return to the previous system: new records are copied back | MirrorMaker 2 with [this configuration](../bench/return.properties) | Available: `bench/lab.sh move` |
-| Copy with one command: `velocior --follow kafka-1:9092` | Every record keeps its offset, also in topics with gaps, and every group keeps its exact position. After a restart, the copy continues where it stopped. Part of version 1.0 | In development |
 | Verification before the decision | The copy is compared batch by batch. The actual traffic can run through both systems, which provides measurements for the workload of the user. Part of version 1.0 | Planned |
 | Migration without a common cut-over time | velocior runs in front of the existing system and forwards all writes. One command then reverses the roles: velocior leads and writes every record back until the existing system is switched off | Planned |
 | Applications of NATS connect by changing the address: core, JetStream, key-value | The NATS protocol writes to the same log. Streams keep their sequence numbers and consumers their positions. | Planned |
