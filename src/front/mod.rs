@@ -7,7 +7,9 @@
 //! have a front of their own.
 mod about;
 mod records;
+pub mod scram;
 pub mod talk;
+pub mod users;
 
 use crate::{
     archive::Archive,
