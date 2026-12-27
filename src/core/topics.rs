@@ -45,6 +45,10 @@ impl Topics {
         Topics { names, all, last: 0, deleted: 0, news: VecDeque::new() }
     }
 
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.keys().map(|n| &**n)
+    }
+
     pub fn named(&self, name: &str) -> Option<&Topic> {
         if name.len() > NAME {
             return None;

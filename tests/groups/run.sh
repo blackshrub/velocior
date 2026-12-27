@@ -6,8 +6,8 @@
 #
 # A topic with six partitions holds the records 0, 1, 2 and so on, so that lost and repeated ones show. On one server a consumer reads 1,000 of them, commits
 # and closes, and in another group a classic consumer, a new one and a classic one follow each other. On a second server two consumers share a group and
-# 600 records, and 600 more after the server was stopped and started again with the same data. The server does not know patterns yet: a subscription to one
-# has to end with an error, and not hang.
+# 600 records, and 600 more after the server was stopped and started again with the same data. With librdkafka one more
+# consumer reads the 1,000 by a pattern instead of the name of the topic.
 # KAFKA is an unpacked release of Apache Kafka 4 whose console tools know --command-property, like 4.4 (needs Java). PYTHON has to have confluent-kafka 2.12
 # or later. Everything runs in a network of its own. One line for each check, OK or WRONG, and what the programs said in $WORK. Ends with the number of
 # wrong ones.
@@ -58,8 +58,6 @@ shared() {
 }
 # column NUMBER GROUP FILE WANTED: what the lines of the group have there
 column() { grep "^$2 " "$3" || echo "the group is not listed"; [ "$(awk -v group="$2" -v n="$1" '$1 == group { print $n }' "$3" | xargs)" = "$4" ]; }
-# refused NAME: the program ended with what the server answered. A status of 124 is one that hung.
-refused() { echo "status $(cat "$1.status")"; [ "$(cat "$1.status")" = 1 ] && grep -q 'KafkaException.*Broker: Invalid request' "$1.log"; }
 # arrive COUNT: waits until both groups have so many, and a second more for those that come twice
 arrive() {
   for client in $clients; do
@@ -82,7 +80,7 @@ on_the_steady_server() {
     $client $steady orders consumer "$client-alone" 1000 > "$client-alone.1.out" 2> "$client-alone.1.log" &
     one_after_the_other "$client" &
   done
-  [ -z "${PYTHON:-}" ] || { limit=10 librdkafka $steady '^orders.*' consumer pattern 1 > pattern.log 2>&1; echo $? > pattern.status; } &
+  [ -z "${PYTHON:-}" ] || librdkafka $steady '^orders.*' consumer pattern 1000 > pattern.out 2> pattern.log &
   wait
   tool consumer-groups $steady --describe --all-groups > offsets & tool groups $steady --list > types & wait
 }
@@ -118,5 +116,5 @@ for client in $clients; do
   check "$client: its group has the type Consumer" "$client-alone" column 2 "$client-alone" types Consumer
   check "$client: a classic consumer, a new one and a classic one went on where the one before stopped" "$client-mixed" once 999 "$client-mixed".[123].out
 done
-[ -z "${PYTHON:-}" ] || check "librdkafka: a subscription to a pattern ends with an error within 10 seconds" pattern refused pattern
+[ -z "${PYTHON:-}" ] || check "librdkafka: one consumer with a pattern read 1,000 records, each once" pattern once 999 pattern.out
 exit $failed

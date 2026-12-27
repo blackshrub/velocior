@@ -141,6 +141,7 @@ records! {
         rebalance: i32,
         epoch: i32,
         topics: Vec<&'a str>,
+        pattern: Option<&'a str>,
         owned: Vec<(Uuid, Vec<i32>)>,
         returns: Vec<(Uuid, Vec<i32>)>,
     }
@@ -189,6 +190,7 @@ mod tests {
             rebalance: 300_000,
             epoch: -2,
             topics: vec!["orders", "visits"],
+            pattern: Some("bills.*"),
             owned: vec![(Uuid([1; 16]), vec![0, 2])],
             returns: vec![(Uuid([2; 16]), vec![1])],
         };

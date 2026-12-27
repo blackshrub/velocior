@@ -888,6 +888,11 @@ impl World {
         self.server = None;
     }
 
+    /// Fails if something that the server keeps does not fit together.
+    pub fn audit(&self) {
+        self.server.as_ref().unwrap().core.audit();
+    }
+
     /// The server ends now.
     pub fn end(&mut self) {
         let end = self.any_end();

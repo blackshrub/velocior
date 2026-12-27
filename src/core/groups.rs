@@ -633,6 +633,8 @@ impl Core {
     pub(super) fn audit_groups(&self) -> usize {
         assert_eq!(self.names.len(), self.groups.len(), "the names of the groups");
         assert!(self.names.iter().all(|n| self.groups.contains_key(n)), "the name of a group that is gone");
+        let members = self.groups.values().filter_map(Group::consumers).flat_map(|c| c.each());
+        self.patterns.audit(members.filter_map(|(m, _)| m.pattern));
         let mut timers = 0;
         for (id, g) in &self.groups {
             let has = |at: &At, timer: Timer| assert_eq!(self.timers.get(at), Some(&timer), "a timer is missing");

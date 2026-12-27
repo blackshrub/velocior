@@ -55,6 +55,7 @@ errors! {
     UnreleasedInstanceId = 111, "Another member still uses this group instance id.";
     UnsupportedAssignor = 112, "The server shares out partitions in one way, called uniform.";
     StaleMemberEpoch = 113, "The member has a new epoch, which it learns with its next heartbeat.";
+    InvalidRegularExpression = 128, "The pattern for names of topics is not a valid regular expression.";
 }
 
 impl Error {

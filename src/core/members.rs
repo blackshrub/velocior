@@ -16,7 +16,10 @@
 //! There is no network, no disk and no clock in here: the caller brings the time.
 use super::change;
 use crate::protocol::{error::Error, wire::Uuid};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// The id of a topic, and the number of one of its partitions.
 pub type Partition = (Uuid, i32);
@@ -47,6 +50,8 @@ pub struct Heartbeat<'a> {
     /// 0 to join, `LEAVES`, `AWAY`, otherwise the epoch from the last answer that arrived.
     pub epoch: i32,
     pub topics: Option<Vec<&'a str>>,
+    /// A regular expression for more of them. An empty one takes it away.
+    pub pattern: Option<&'a str>,
     /// The partitions that it has in its hands.
     pub owned: Option<Partitions>,
     /// How long it may take to give something back, in milliseconds. -1 when it leaves that out.
@@ -80,6 +85,7 @@ struct Member {
     host: String,
     stands: Stands,
     topics: BTreeSet<String>,
+    pattern: Option<String>,
     /// The epoch in the last answer to it, and the one that it came with. The answer has arrived for certain once it comes with the new one.
     epoch: i32,
     previous: i32,
@@ -96,6 +102,17 @@ struct Member {
 }
 
 impl Member {
+    /// Whether that is another one than before. `uses` is for the one who counts.
+    fn set_pattern(&mut self, pattern: Option<&str>, uses: &mut Vec<(String, bool)>) -> bool {
+        if self.pattern.as_deref() == pattern {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.pattern, pattern.map(String::from));
+        uses.extend(self.pattern.clone().map(|p| (p, true)));
+        uses.extend(old.map(|p| (p, false)));
+        true
+    }
+
     /// Whether it can come with this epoch. If the last answer got lost it comes with the epoch before once more, and says what it has. An older
     /// message that arrives late must not count: what it says about the partitions is no longer true. One that is late but not older looks like
     /// a repeated one, so the caller must not bring messages from a connection that the client has given up.
@@ -156,6 +173,10 @@ pub struct Members {
     all: BTreeMap<String, Member>,
     /// The id of each topic that somebody reads, and how many partitions it has.
     topics: BTreeMap<String, (Uuid, i32)>,
+    /// The topics that each pattern stands for.
+    matches: BTreeMap<String, BTreeSet<String>>,
+    /// Since the last look, each pattern that a member began to use, or gave up (false).
+    uses: Vec<(String, bool)>,
     /// Every partition that a member has or still has to give back.
     held: Partitions,
     session: i32,
@@ -171,8 +192,8 @@ pub struct Members {
 impl Members {
     /// The epochs go on from this one. A member may be silent for so long and should come so often, in milliseconds.
     pub fn new(epoch: i32, session: i32, interval: i32) -> Members {
-        let (all, topics, held, news) = Default::default();
-        Members { epoch, all, topics, held, session, interval, calm: i64::MIN, news, work: 0 }
+        let (all, topics, matches, uses, held, news) = Default::default();
+        Members { epoch, all, topics, matches, uses, held, session, interval, calm: i64::MIN, news, work: 0 }
     }
 
     pub fn epoch(&self) -> i32 {
@@ -183,15 +204,30 @@ impl Members {
         self.all.len()
     }
 
-    /// The names of the topics that somebody reads.
+    /// The names that somebody subscribed to.
     pub fn topics(&self) -> BTreeSet<&str> {
         self.all.values().flat_map(|m| &m.topics).map(|t| &t[..]).collect()
     }
 
-    /// The topics that somebody reads or is about to read, as far as there are any with these names.
-    pub fn set_topics(&mut self, topics: BTreeMap<String, (Uuid, i32)>) {
-        let changed = self.all.values().flat_map(|m| &m.topics).any(|t| self.topics.get(t) != topics.get(t));
-        self.topics = topics;
+    pub fn patterns(&self) -> BTreeSet<&str> {
+        self.all.values().filter_map(|m| m.pattern.as_deref()).collect()
+    }
+
+    pub fn pattern(&self, member: &str) -> Option<&str> {
+        self.all.get(member)?.pattern.as_deref()
+    }
+
+    pub fn take_uses(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.uses)
+    }
+
+    /// The topics that somebody reads or is about to read, as far as there are any with these names, and the names that each pattern stands for.
+    pub fn set_topics(&mut self, topics: BTreeMap<String, (Uuid, i32)>, matches: BTreeMap<String, BTreeSet<String>>) {
+        let other = |t: &String| self.topics.get(t) != topics.get(t);
+        let finds_others = |p| self.matches.get(p) != matches.get(p) || matches.get(p).into_iter().flatten().any(other);
+        let changed =
+            self.all.values().flat_map(|m| &m.topics).any(other) || self.patterns().into_iter().any(finds_others);
+        (self.topics, self.matches) = (topics, matches);
         if changed {
             self.share_out();
         }
@@ -248,9 +284,14 @@ impl Members {
             m.rebalance = beat.rebalance;
         }
         let topics = beat.topics.iter().flatten().map(|t| t.to_string()).collect();
-        let reads_others = is_new || beat.topics.is_some() && m.topics != topics;
-        if reads_others {
+        let other_names = beat.topics.is_some() && m.topics != topics;
+        if other_names {
             m.topics = topics;
+        }
+        let pattern = |p| Some(p).filter(|p: &&str| !p.is_empty());
+        let other_pattern = beat.pattern.is_some_and(|p| m.set_pattern(pattern(p), &mut self.uses));
+        let reads_others = is_new || other_names || other_pattern;
+        if reads_others {
             self.share_out();
         }
         let m = self.all.get_mut(beat.member).ok_or(Error::UnknownMember)?;
@@ -290,8 +331,9 @@ impl Members {
 
     fn remove(&mut self, members: &[String]) {
         for id in members {
-            if let Some(m) = self.all.remove(id) {
+            if let Some(mut m) = self.all.remove(id) {
                 m.release(&mut self.held);
+                m.set_pattern(None, &mut self.uses);
                 self.news.push(id.clone());
             }
         }
@@ -304,9 +346,17 @@ impl Members {
         let topics = &self.topics;
         let mut free: Partitions = topics.values().flat_map(|&(id, count)| (0..count).map(move |n| (id, n))).collect();
         self.work += (free.len() + 4 * self.all.len()) as u64;
-        let mut shares: Vec<(BTreeSet<Uuid>, &mut Partitions)> = Vec::new();
+        let ids = |names: &BTreeSet<String>| names.iter().filter_map(|t| topics.get(t)).map(|t| t.0).collect();
+        // Once for each pattern, as many members may have the same one.
+        let found: BTreeMap<&String, BTreeSet<Uuid>> = self.matches.iter().map(|(p, names)| (p, ids(names))).collect();
+        let mut shares: Vec<(Cow<'_, BTreeSet<Uuid>>, &mut Partitions)> = Vec::new();
         for m in self.all.values_mut() {
-            let reads: BTreeSet<Uuid> = m.topics.iter().filter_map(|t| topics.get(t)).map(|t| t.0).collect();
+            let named: BTreeSet<Uuid> = ids(&m.topics);
+            let reads = match m.pattern.as_ref().and_then(|p| found.get(p)) {
+                Some(found) if named.is_empty() => Cow::Borrowed(found),
+                Some(found) => Cow::Owned(&named | found),
+                None => Cow::Owned(named),
+            };
             m.target.retain(|p| reads.contains(&p.0) && free.remove(p));
             shares.push((reads, &mut m.target));
         }
@@ -355,6 +405,7 @@ impl Members {
             rebalance: m.rebalance,
             epoch: if m.stands == Stands::Away { AWAY } else { m.epoch },
             topics: m.topics.iter().map(|t| &t[..]).collect(),
+            pattern: m.pattern.as_deref(),
             owned: by_topic(&m.owned),
             returns: by_topic(&m.returns),
         })
@@ -368,8 +419,9 @@ impl Members {
     /// Puts a member back as it was written down.
     pub fn put(&mut self, epoch: i32, c: &change::Consumer<'_>) {
         self.take_out(epoch, None);
-        let old = self.all.remove(c.id).unwrap_or_default();
+        let mut old = self.all.remove(c.id).unwrap_or_default();
         old.release(&mut self.held);
+        old.set_pattern(c.pattern, &mut self.uses);
         let (owned, returns) = (from_topics(&c.owned), from_topics(&c.returns));
         self.held.extend(owned.iter().chain(&returns));
         let m = Member {
@@ -390,8 +442,9 @@ impl Members {
     /// The group was at this epoch when this member was written down as gone.
     pub fn take_out(&mut self, epoch: i32, gone: Option<&str>) {
         self.epoch = self.epoch.max(epoch);
-        if let Some(m) = gone.and_then(|id| self.all.remove(id)) {
+        if let Some(mut m) = gone.and_then(|id| self.all.remove(id)) {
             m.release(&mut self.held);
+            m.set_pattern(None, &mut self.uses);
         }
     }
 
@@ -485,6 +538,7 @@ mod tests {
                 host: "",
                 epoch: self.epoch,
                 topics: self.full.then(|| self.topics.clone()),
+                pattern: None,
                 owned: (self.full || self.has != self.said).then(|| self.has.clone()),
                 rebalance: if self.full { 90_000 } else { -1 },
             }
@@ -558,7 +612,7 @@ mod tests {
         /// At first the topics have only a part of their partitions.
         fn set_topics(&mut self, part: i32) {
             let topics = TOPICS.iter().zip(1..).map(|(t, n)| (t.0.into(), (Uuid([n; 16]), t.1 / part)));
-            self.group.set_topics(topics.collect());
+            self.group.set_topics(topics.collect(), BTreeMap::new());
             self.part = part;
         }
 

@@ -1,6 +1,5 @@
 //! The regular expressions that consumers of a group subscribe with. The topics of each one are kept, so that a name is only matched
 //! when the topic is made or the pattern is new, and not whenever a member asks.
-#![allow(dead_code)] // until consumers.rs uses it
 use regex_lite::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,6 +60,14 @@ impl Patterns {
     /// The topics of a pattern, in order. None at all if nobody uses it.
     pub fn names(&self, text: &str) -> impl Iterator<Item = &str> {
         self.all.get(text).into_iter().flat_map(|p| &p.names).map(|n| &**n)
+    }
+
+    /// Fails if the patterns are not exactly those of the members, given one by one.
+    pub fn audit<'a>(&self, members: impl Iterator<Item = &'a str>) {
+        let mut users = BTreeMap::<&str, usize>::new();
+        members.for_each(|text| *users.entry(text).or_default() += 1);
+        let counted: BTreeMap<&str, usize> = self.all.iter().map(|(text, p)| (&**text, p.users)).collect();
+        assert_eq!(counted, users, "the patterns and how many use them");
     }
 }
 

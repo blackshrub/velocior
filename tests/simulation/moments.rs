@@ -755,3 +755,57 @@ fn long_names_are_work() {
     }
     assert!(hard > 30, "only {hard} of these stories say anything");
 }
+
+/// A heartbeat of the only consumer in a group of the new kind, which joins with epoch 0. The error, the epoch, and how many partitions of each topic it may
+/// read, if the answer says so.
+fn beat(w: &mut World, member_epoch: i32, pattern: Option<&str>) -> (i16, i32, Option<Vec<usize>>) {
+    let request = ConsumerGroupHeartbeatRequest {
+        group_id: "g",
+        member_id: "m",
+        member_epoch,
+        rebalance_timeout_ms: 60_000,
+        subscribed_topic_names: (member_epoch == 0).then(Vec::new),
+        subscribed_topic_regex: pattern,
+        topic_partitions: (member_epoch == 0).then(Vec::new),
+        ..Default::default()
+    };
+    let bytes = w.ask(&request, 1);
+    let r = hear::<ConsumerGroupHeartbeatResponse<'_>>(&bytes, 1).unwrap().1;
+    let counts = r.assignment.map(|a| {
+        let mut all: Vec<usize> = a.topic_partitions.iter().map(|t| t.partitions.len()).collect();
+        all.sort_unstable();
+        all
+    });
+    (r.error_code, r.member_epoch, counts)
+}
+
+#[test]
+fn a_pattern_finds_topics_that_come_later() {
+    for mut w in (1..100).map(World::new).filter(World::durable).take(5) {
+        w.start(true);
+        let make = |w: &mut World, name, num_partitions| {
+            let topic = CreatableTopic { name, num_partitions, replication_factor: 1, ..Default::default() };
+            w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        };
+        make(&mut w, "other", 7);
+        make(&mut w, "orders-1", 3);
+        let (error, epoch, reads) = beat(&mut w, 0, Some("orders.*"));
+        assert_eq!((error, reads), (0, Some(vec![3])));
+        // One that is not valid changes nothing.
+        assert_eq!(beat(&mut w, epoch, Some("orders(")).0, 128);
+        assert_eq!(beat(&mut w, epoch, None), (0, epoch, None));
+        make(&mut w, "orders-2", 2);
+        let (error, _, reads) = beat(&mut w, epoch, None);
+        assert_eq!((error, reads), (0, Some(vec![2, 3])));
+        // The pattern is still known after a start. A server that is not sure of the last changes waits a while, and lets everybody join again.
+        w.end();
+        w.start(true);
+        make(&mut w, "orders-3", 1);
+        w.pass(6000);
+        let (error, _, reads) = beat(&mut w, 0, None);
+        assert_eq!((error, reads), (0, Some(vec![1, 2, 3])));
+        assert_eq!(beat(&mut w, -1, None).0, 0);
+        // Fails if a pattern is left without a member.
+        w.audit();
+    }
+}

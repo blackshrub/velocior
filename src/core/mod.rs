@@ -488,6 +488,8 @@ pub struct Core {
     now: Now,
     random: Random,
     topics: Topics,
+    /// The regular expressions that members of all groups subscribe with.
+    patterns: groups::patterns::Patterns,
     /// What the others know about topics.
     pub directory: Arc<Directory>,
     /// By slot. A slot is one partition, for as long as the data directory exists, and the next one gets this number.
@@ -538,6 +540,7 @@ impl Core {
             now: Now::default(),
             random: Random(settings.seed),
             topics: Topics::new(seed),
+            patterns: Default::default(),
             directory: Arc::new(Directory::new(seed)),
             parts: Map::with_hasher(seed),
             slots: 0,
@@ -1051,6 +1054,7 @@ impl Core {
             Change::NewTopic { id, name, first, count, configs } => {
                 let own = configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect();
                 self.topics.add(*id, name, own, (*first, *count), entry);
+                self.patterns.made(name);
                 self.add_parts(*first, *count);
             }
             Change::MorePartitions { id, first, count } => {
@@ -1060,6 +1064,7 @@ impl Core {
             }
             Change::NoTopic { id } => {
                 if let Some(topic) = self.topics.remove(*id, entry) {
+                    self.patterns.gone(&topic.name);
                     topic.slots().for_each(|slot| drop(self.parts.remove(&slot)));
                 }
                 self.forget_topic(*id);

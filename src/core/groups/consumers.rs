@@ -53,15 +53,14 @@ impl Group {
 /// Kafka's own checks. What is missing in a request is something that the member has to say in this state.
 fn check(r: &ConsumerGroupHeartbeatRequest<'_>, version: i16) -> Result<(), Error> {
     let (joins, empty) = (r.member_epoch == 0, |s: Option<&str>| s.is_some_and(str::is_empty));
-    // Some clients send an empty pattern beside their names, and that means none.
-    let pattern = r.subscribed_topic_regex.is_some_and(|p| !p.is_empty());
     let nameless = r.group_id.is_empty() || empty(r.instance_id) || empty(r.rack_id);
     // In the first version the server gave out the ids.
     let unknown = r.member_id.is_empty() && !(joins && version == 0);
-    let silent = r.rebalance_timeout_ms < 0 || r.subscribed_topic_names.is_none();
+    let subscribes = r.subscribed_topic_names.is_some() || r.subscribed_topic_regex.is_some();
+    let silent = r.rebalance_timeout_ms < 0 || !subscribes;
     let bad_join = joins && (silent || r.topic_partitions.as_ref().is_none_or(|t| !t.is_empty()));
     let bad_leave = r.member_epoch < AWAY || r.member_epoch == AWAY && r.instance_id.is_none();
-    if nameless || unknown || bad_join || bad_leave || pattern {
+    if nameless || unknown || bad_join || bad_leave {
         Err(Error::InvalidRequest)
     } else if r.server_assignor.is_some_and(|a| a != UNIFORM) {
         Err(Error::UnsupportedAssignor)
@@ -123,6 +122,19 @@ impl Core {
             None if joins => {}
             _ => return Err(Error::UnknownMember),
         }
+        let has = self.groups.get(r.group_id).and_then(Group::consumers).and_then(|c| c.pattern(member));
+        // Some clients send an empty pattern beside their names, and that means none.
+        let new = |p: &&str| !p.is_empty() && has != Some(*p) && r.member_epoch >= 0;
+        let pattern = r.subscribed_topic_regex.filter(new);
+        if let Some(p) = pattern {
+            // This use ends with the request. That of the member is counted where its change takes effect.
+            let mut looked = 0;
+            let valid = self.patterns.add(p, self.topics.names().inspect(|_| looked += 1));
+            self.spent += looked;
+            if !valid {
+                return Err(Error::InvalidRegularExpression);
+            }
+        }
         self.group(r.group_id);
         let (id, _) = self.groups.get_key_value(r.group_id).unwrap();
         let id = id.clone();
@@ -130,13 +142,17 @@ impl Core {
         let last = Some(self.topics.last);
         let known = std::mem::replace(&mut g.shared.topics, last) == last;
         let c = g.share();
-        if !known || r.subscribed_topic_names.is_some() {
+        if !known || r.subscribed_topic_names.is_some() || pattern.is_some() {
+            let found = |p: &str| (p.to_string(), self.patterns.names(p).map(String::from).collect());
+            let matches: BTreeMap<String, BTreeSet<String>> =
+                c.patterns().into_iter().chain(pattern).map(found).collect();
             let mut names = c.topics();
             names.extend(r.subscribed_topic_names.iter().flatten());
+            names.extend(matches.values().flatten().map(|n| &n[..]));
             self.spent += names.len() as u64;
             let topics = names.into_iter().filter_map(|n| self.topics.named(n));
             let topics = topics.map(|t| (t.name.to_string(), (t.id, t.count() as i32))).collect();
-            c.set_topics(topics);
+            c.set_topics(topics, matches);
         }
         let owned = r.topic_partitions.as_ref();
         let beat = Heartbeat {
@@ -146,6 +162,7 @@ impl Core {
             host: &call.peer.address,
             epoch: r.member_epoch,
             topics: r.subscribed_topic_names.clone(),
+            pattern: r.subscribed_topic_regex,
             owned: owned.map(|all| all.iter().flat_map(|t| t.partitions.iter().map(|p| (t.topic_id, *p))).collect()),
             rebalance: r.rebalance_timeout_ms,
         };
@@ -153,6 +170,9 @@ impl Core {
         let end = c.end(member);
         self.write_consumers(&id);
         self.watch(&id, end);
+        if let Some(p) = pattern {
+            self.patterns.remove(p);
+        }
         let reply = reply?;
         // An assignment tells about topics. Those have to exist after a power cut too.
         let topics = if reply.assignment.is_some() { self.topics.last } else { 0 };
@@ -214,6 +234,13 @@ impl Core {
             }
             _ => {}
         }
+        for (pattern, begins) in g.share().take_uses() {
+            if begins {
+                self.patterns.add(&pattern, self.topics.names());
+            } else {
+                self.patterns.remove(&pattern);
+            }
+        }
     }
 
     /// Everything a start needs to know about the members of such a group.
@@ -260,6 +287,7 @@ impl Core {
                     client_id: m.client,
                     client_host: m.host,
                     subscribed_topic_names: m.topics,
+                    subscribed_topic_regex: m.pattern,
                     assignment: assignment(m.owned),
                     target_assignment: assignment(target),
                     // One that uses this protocol. A group can have no others here.
