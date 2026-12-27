@@ -287,15 +287,13 @@ impl Shared {
             while quiet < QUIET {
                 // Whatever comes between the two looks counts twice, so it is never too much.
                 let (put, landed) = self.journal.done_so_far();
-                let Load { used, most, done, busy } = self.disk.load();
+                let Load { used, begin, stop, done, busy } = self.disk.load();
+                let time = self.clock.elapsed();
+                let (most, speed) = pace.after(Look { time, landed, done, busy, used, begin, stop });
                 let left = most.saturating_sub(used);
                 self.journal.allow(put, (left, most));
-                let begin = self.clock.elapsed();
-                // If the system does not say how much it takes, nothing goes into its memory, and there is nothing to share out.
-                let look = Look { time: begin, landed, done, busy, used, most };
-                let speed = if most > 0 { pace.after(look) } else { f64::INFINITY };
                 let rest = Duration::from_secs_f64(left as f64 / FASTEST).clamp(LOOK, LONG_LOOK);
-                short = self.share_out(speed, begin + rest, short);
+                short = self.share_out(speed, time + rest, short);
                 quiet = if self.journal.was_busy() { Duration::ZERO } else { quiet + rest };
             }
             // Until the next look nobody knows what others need.

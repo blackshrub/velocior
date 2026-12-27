@@ -482,7 +482,7 @@ impl World {
                 }
             }
             if !self.settings.durable && self.random.below(5) == 0 && s.journal.was_busy() {
-                let (there, Load { used, most, .. }) = (s.journal.done_so_far().0, s.disk.load());
+                let (there, Load { used, stop: most, .. }) = (s.journal.done_so_far().0, s.disk.load());
                 let room = (most.saturating_sub(used), most);
                 s.put.1 = there + room.0;
                 s.journal.allow(there, room);

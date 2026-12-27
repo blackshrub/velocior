@@ -200,9 +200,11 @@ pub struct Early {
 
 /// How much waits for the disk, and what it does.
 pub struct Load {
-    /// Bytes that the system has in its memory and the disk does not have yet, and how many there may be.
+    /// Bytes that the system has in its memory and the disk does not have yet. From where on the system begins to write by itself, and from where on
+    /// it stops programs.
     pub used: u64,
-    pub most: u64,
+    pub begin: u64,
+    pub stop: u64,
     /// So many bytes of the journal the disk has written, and so long it took. Only while it always had more to write.
     pub done: u64,
     pub busy: Duration,
@@ -791,11 +793,8 @@ impl Disk {
             self.early.notify_one();
         }
         drop(b);
-        // The system would begin with the oldest files. Those are chunks, and most of the small ones are gone before they have to be on the disk. It
-        // would also send as much as it can at once, and then everybody else who needs the disk waits behind that.
-        let most = if room.begin >= room.stop / 2 { room.begin } else { room.stop };
         let (done, busy) = (self.done.load(Relaxed), Duration::from_micros(self.busy.load(Relaxed)));
-        Load { used: room.used, most, done, busy }
+        Load { used: room.used, begin: room.begin, stop: room.stop, done, busy }
     }
 
     /// Puts a group together in its file, or begins to write it. That goes on by itself, and `back` says when it is over.
