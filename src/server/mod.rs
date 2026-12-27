@@ -7,6 +7,7 @@ mod crew;
 pub mod disk;
 pub mod files;
 mod flights;
+mod identity;
 mod net;
 mod pace;
 mod room;
@@ -561,7 +562,7 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     };
     let (shape, run) = (settings.shape(), settings.run);
     let disk = Arc::new(Disk::open(files, data, &shape)?);
-    let (archive, last) = Archive::open(disk.clone(), settings.long)?;
+    let (archive, last) = Archive::open(disk.clone(), settings.long, settings.cluster)?;
     let (snapshot, segment, mut mark) = last.unwrap_or_default();
     let journal = Arc::new(Journal::new(shape, run, segment, disk.signs.clone()));
     let mut core = Core::new(settings, journal.clone());
@@ -589,11 +590,12 @@ pub struct Left {
     /// The first moment behind the segments, and every change there that counts.
     pub moment: u64,
     pub changes: Vec<(journal::Entry, crate::buf::Bytes)>,
+    pub archive: Archive,
 }
 
 #[doc(hidden)]
-pub fn left(disk: &Arc<Disk>, long: usize) -> io::Result<Left> {
-    let (archive, last) = Archive::open(disk.clone(), long)?;
+pub fn left(disk: &Arc<Disk>, settings: &Settings) -> io::Result<Left> {
+    let (archive, last) = Archive::open(disk.clone(), settings.long, settings.cluster)?;
     let (snapshot, segment, mark) = last.unwrap_or_default();
     let strange = |_| io::Error::other("the journal cannot be read");
     let mut changes = Vec::new();
@@ -601,7 +603,7 @@ pub fn left(disk: &Arc<Disk>, long: usize) -> io::Result<Left> {
         let change = |(g, i): &(u32, u32)| old.groups[*g as usize].change(*i);
         changes.extend(old.order.iter().map(change).map(|(e, _, bytes)| (*e, bytes.clone())));
     }
-    Ok(Left { settled: archive.batches()?, moment: snapshot.moment, changes })
+    Ok(Left { settled: archive.batches()?, moment: snapshot.moment, changes, archive })
 }
 
 /// Opens the data directory and starts all threads. Returns the address the server listens on.
@@ -610,7 +612,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     // The system only says what went wrong, not where.
     let with = |what: String| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let folder = || with(format!("cannot use the folder {}", data.display()));
-    fs::create_dir_all(&data).map_err(folder())?;
+    identity::make_folder(&data).map_err(folder())?;
     let lock =
         fs::OpenOptions::new().create(true).truncate(false).write(true).open(data.join("lock")).map_err(folder())?;
     lock.try_lock().map_err(|e| match e {
@@ -622,6 +624,7 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
         make_room_for_files(&lock);
         explain_a_broken_disk();
     }
+    let settings = Settings { cluster: identity::identity(&data)?, ..settings };
     let (durable, seed) = (settings.durable, settings.hashes());
     let clock = Instant::now() - Duration::from_millis(1);
     let (node, begun) = (settings.node, now(clock).wall / 1000);

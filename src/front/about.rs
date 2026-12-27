@@ -53,7 +53,9 @@ impl Front {
         let (settings, directory, peer) = (self.settings.clone(), self.directory.clone(), peer.clone());
         let (heavy, now) = (request.work() > HEAVY * self.piece, self.now.wall);
         self.write(from, heavy, move || match request.body() {
-            Body::DescribeCluster(r) => answer(&request, &describe_cluster(&settings, &peer, &r.0)),
+            Body::DescribeCluster(r) => {
+                answer(&request, &describe_cluster(&settings, &peer, &settings.cluster.to_string(), &r.0))
+            }
             Body::DescribeQuorum(r) => answer(&request, &describe_quorum(&settings, &peer, directory.safe(), now, r)),
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &peer, r)),
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, &request, r),
@@ -91,7 +93,7 @@ impl Front {
                 Some(list) => sought(list, |name, id| directory.find(name, id)),
                 None => all(&directory),
             });
-            answer(&request, &describe(&settings, &peer, &request, &found))
+            answer(&request, &describe(&settings, &peer, &settings.cluster.to_string(), &request, &found))
         })
     }
 }
@@ -103,6 +105,7 @@ fn sought(list: Vec<(&str, Uuid)>, mut find: impl FnMut(&str, Uuid) -> Result<Ar
 fn describe<'a>(
     settings: &'a Settings,
     peer: &'a Peer,
+    cluster_id: &'a str,
     request: &Request,
     topics: &'a [Sought],
 ) -> MetadataResponse<'a> {
@@ -140,7 +143,7 @@ fn describe<'a>(
     let (host, port) = address(settings, peer);
     MetadataResponse {
         brokers: vec![MetadataResponseBroker { node_id: node, host, port, rack: None }],
-        cluster_id: Some(&settings.cluster),
+        cluster_id: Some(cluster_id),
         controller_id: node,
         topics: topics.collect(),
         cluster_authorized_operations: operation::allowed(on_cluster, operation::CLUSTER),
@@ -151,13 +154,14 @@ fn describe<'a>(
 fn describe_cluster<'a>(
     settings: &'a Settings,
     peer: &'a Peer,
+    cluster_id: &'a str,
     r: &DescribeClusterRequest,
 ) -> DescribeClusterResponse<'a> {
     use describe_cluster_response::*;
     let asked = r.include_cluster_authorized_operations;
     let (host, port) = address(settings, peer);
     DescribeClusterResponse {
-        cluster_id: &settings.cluster,
+        cluster_id,
         controller_id: settings.node,
         brokers: vec![DescribeClusterBroker { broker_id: settings.node, host, port, ..Default::default() }],
         cluster_authorized_operations: operation::allowed(asked, operation::CLUSTER),

@@ -164,6 +164,14 @@ the last 512 bytes gets this list, and one more gets the index or the state.
 A segment sorts its records by partition, so their places no longer say what came first. The moments still do: they take 4 bytes for each batch, as
 distances from the first moment of the segment. Only whoever needs that order reads them, so a start and a normal read do not get slower.
 
+Another part connects the moments with the clock: for each 100 ms in which something came, the latest time and the moment that was next at that time.
+That is about three bytes for each of those pieces. So the moment of any time can be found, and it parts the log in a precise way: whatever was acknowledged more
+than 100 ms before that time comes before it, and whatever arrived at that time or later comes after it. Going back to a point in time needs this.
+If the clock of the computer was set back, a time occurs twice, and the server chooses one of the two.
+
+Each segment also names its cluster. The identity of a cluster is created at the first start, in the file `identity` in the data folder, and clients see
+it in the metadata. A server refuses data without this file and segments of another cluster, and leaves them as they are.
+
 A later version can add a part, and the segments that are there already stay as they are. The list also says which parts a server has to understand.
 An older server skips the others. If it does not know one that it has to understand, it says that a later version wrote this segment, and leaves the
 segment as it is.

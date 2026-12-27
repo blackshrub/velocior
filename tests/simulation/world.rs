@@ -138,7 +138,9 @@ pub struct World {
     /// What the last start has found: every batch that counts, with its moment.
     pub batches: Vec<(Bytes, u64)>,
     /// The moment of each of them by its partition and first offset, and of those that were written since then.
-    moments: BTreeMap<(u64, i64), u64>,
+    moments: BTreeMap<(u64, i64), (u64, Option<i64>)>,
+    /// From when on which moments were given.
+    came: Vec<(i64, u64)>,
     turns: Arc<Turns>,
     /// Whether the server has the same options at every start.
     pub same: bool,
@@ -190,6 +192,7 @@ impl World {
             rounds: 0,
             batches: Vec::new(),
             moments: BTreeMap::new(),
+            came: Vec::new(),
             turns,
             speeds,
             settings,
@@ -315,8 +318,8 @@ impl World {
         if self.model.ended().is_some() {
             return;
         }
-        let found = self.model.aside(|| server::left(disk, self.settings.long));
-        let Left { settled, moment, changes } = found.expect("what the start has read can be read again");
+        let found = self.model.aside(|| server::left(disk, &self.settings));
+        let Left { settled, moment, changes, archive } = found.expect("what the start has read can be read again");
         let old: Vec<_> = settled.into_iter().map(|(slot, bytes, at)| (at, Some((slot, bytes)))).collect();
         let new: Vec<_> =
             changes.into_iter().map(|(e, bytes)| (e.moment, (e.kind == BATCH).then_some((e.slot, bytes)))).collect();
@@ -336,9 +339,9 @@ impl World {
                     before.is_none_or(|x| x <= b.base),
                     "{slot} has at {at} a later moment than the offsets behind it"
                 );
-                let known = self.moments.get(&(slot, b.base)).copied().unwrap_or(at);
+                let (known, time) = self.moments.get(&(slot, b.base)).copied().unwrap_or((at, None));
                 assert_eq!(at, known, "{slot} has another moment at {} than when it was written", b.base);
-                seen.insert((slot, b.base), at);
+                seen.insert((slot, b.base), (at, time));
                 self.batches.push((bytes, at));
             }
         }
@@ -348,6 +351,18 @@ impl World {
             seen.keys().filter(|k| self.moments.contains_key(*k)).count(),
             seen.len()
         );
+        // A time parts what was confirmed from what came later. What is lost gives back its moments.
+        self.came.iter_mut().for_each(|(_, moment)| *moment = next.min(*moment));
+        let times: BTreeSet<_> =
+            seen.values().filter_map(|(_, time)| *time).flat_map(|t| [t, t + 1, t + 200]).collect();
+        let from = |time: &i64| (*time, archive.moment_at(*time).expect("the times can be read"));
+        let from: Vec<_> = self.model.aside(|| times.iter().map(from).collect());
+        for (time, from) in from.into_iter().filter_map(|(time, from)| Some((time, from?))) {
+            let came = self.came.iter().find(|c| c.0 >= time).map_or(next, |c| c.1);
+            assert!(from <= came, "the time {time} begins at {from}, but {came} came then");
+            let late = seen.iter().find(|(_, (at, made))| *at >= from && made.is_some_and(|t| t <= time - 100));
+            assert!(late.is_none(), "the time {time} begins at {from}, but {late:?} was made before it");
+        }
         // What is lost comes back with another one.
         self.moments = seen;
     }
@@ -723,7 +738,7 @@ impl World {
             let safe = self.model.has_space(Path::new(&path), group.place.pos, group.len);
             assert!(safe, "a group counts, and then there may be no space for it");
             let batches = group.parts.iter().map(|p| p.0).filter(|e| e.kind == BATCH);
-            self.moments.extend(batches.map(|e| ((e.slot, e.base), e.moment)));
+            self.moments.extend(batches.map(|e| ((e.slot, e.base), (e.moment, Some(group.time)))));
             Event::Written(s.journal.done(group))
         };
         let events = match done {
@@ -860,6 +875,7 @@ impl World {
             }
         }
         (self.now.wall, self.now.steady) = (self.now.wall + time, self.now.steady + time);
+        self.came.extend(self.server.as_ref().map(|s| (self.now.wall, s.core.moment())));
         self.late |= self.now.steady - self.flushed > 10_000;
         self.quiet |= time > 10_000;
         self.model.clock.store(self.now.steady, Relaxed);

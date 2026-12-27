@@ -22,7 +22,7 @@ use crate::{
         error::Error,
         messages::*,
         request::{Body, Request, respond},
-        wire::{Malformed, Message, Reader, Writer},
+        wire::{Malformed, Message, Reader, Uuid, Writer},
     },
     slice::Slice,
     turns::Turns,
@@ -58,7 +58,8 @@ pub struct Settings {
     /// else can store records.
     pub follower: Option<String>,
     pub node: i32,
-    pub cluster: String,
+    /// Which cluster this is, see `server::identity`.
+    pub cluster: Uuid,
     /// The address clients are told to use. Without it they get the one they already reached the server at.
     pub advertised: Option<(String, i32)>,
     /// Random, and another one for each start. Whoever sees many ids may find out the first one. Nobody may ever learn the second.
@@ -98,7 +99,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             node: 1,
-            cluster: "local".into(),
+            cluster: Uuid::ZERO,
             follower: None,
             advertised: None,
             seed: 1,

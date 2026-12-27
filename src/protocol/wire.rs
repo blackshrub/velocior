@@ -20,12 +20,21 @@ pub struct Uuid(pub [u8; 16]);
 
 impl Uuid {
     pub const ZERO: Uuid = Uuid([0; 16]);
+
+    /// Reads what `Display` writes.
+    pub fn parse(text: &str) -> Option<Uuid> {
+        let six = |c: u8| ALPHABET.iter().position(|a| *a == c).map(|n| n as u128);
+        let (last, most) = text.as_bytes().split_last().filter(|_| text.len() == 22)?;
+        let n = most.iter().try_fold(0, |n, c| Some(n << 6 | six(*c)?))?;
+        Some(Uuid((n << 2 | six(*last)? >> 4).to_be_bytes()))
+    }
 }
+
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Kafka shows its ids as URL-safe base64.
 impl std::fmt::Display for Uuid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let n = u128::from_be_bytes(self.0);
         for i in (0..22).rev() {
             // 22 characters hold 132 bits: the last one is padded with four zero bits.

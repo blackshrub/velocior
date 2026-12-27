@@ -147,7 +147,7 @@ pub fn split(mut b: &[u8]) -> impl Iterator<Item = (Batch, &[u8])> {
     })
 }
 
-fn varint(r: &mut Reader<'_>) -> Option<i64> {
+pub fn varint(r: &mut Reader<'_>) -> Option<i64> {
     let mut n = 0u64;
     for shift in (0..64).step_by(7) {
         let b = r.i8().ok()? as u8;
