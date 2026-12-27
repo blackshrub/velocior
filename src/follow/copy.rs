@@ -1,7 +1,7 @@
 //! Copies the partitions that one server of the source leads: at most one fetch is on its way while what the one before has brought is stored.
 use super::{
     Following,
-    cut::cut,
+    cut::{cut, empty},
     link::{Link, wrong},
     *,
 };
@@ -15,9 +15,11 @@ use std::{
     collections::HashMap,
     io,
     sync::{
-        atomic::Ordering::Relaxed,
+        Arc,
+        atomic::{AtomicI64, Ordering::*},
         mpsc::{Receiver, Sender},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// The most that one fetch brings, unless a single batch is larger.
@@ -44,12 +46,14 @@ pub struct Part {
     first: bool,
     over: bool,
     behind: bool,
+    /// Up to where it is here, for those who ask.
+    copied: Arc<AtomicI64>,
 }
 
 impl Part {
-    pub fn new(topic: String, index: i32) -> Part {
+    pub fn new(topic: String, index: i32, copied: Arc<AtomicI64>) -> Part {
         let (new, deleted, first, over, behind) = (true, false, false, false, true);
-        Part { topic, index, next: 0, from: 0, asked: -1, start: 0, new, deleted, first, over, behind }
+        Part { topic, index, next: 0, from: 0, asked: -1, start: 0, new, deleted, first, over, behind, copied }
     }
 
     fn go_on(&mut self, end: i64) {
@@ -108,7 +112,7 @@ fn offsets(link: &mut Link, parts: &[&Part], time: i64) -> io::Result<Vec<Result
 }
 
 /// The batch that holds an offset, or the first one after it. None if there is none any more.
-fn batch_at(link: &mut Link, p: &Part, offset: i64) -> io::Result<Option<Batch>> {
+pub fn batch_at(link: &mut Link, p: &Part, offset: i64) -> io::Result<Option<Batch>> {
     link.say(&question([(p, offset, 1)].into_iter(), 1, 0), FETCH)?;
     let mut buf = Vec::new();
     let r: FetchResponse<'_> = link.hear(&mut buf, FETCH)?;
@@ -192,8 +196,16 @@ impl Copy<'_> {
                 self.end(i, "there is more in it here than in the source");
             } else if mine > 0 && !self.is_copy(i, from, mine)? {
                 self.end(i, "what is in it here did not come from this source");
-            } else if from < start && mine > start {
-                self.trim(i)?;
+            } else if mine == 0 && start == end && start > 0 {
+                // All its records are deleted. The next one gets the same offset here, and the positions of groups stay valid.
+                let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64);
+                self.send(&[(i, &empty(start - 1, 1, time))])?;
+                self.parts[i].go_on(start);
+            } else {
+                self.parts[i].copied.store(mine, Release);
+                if from < start && mine > start {
+                    self.trim(i)?;
+                }
             }
         }
         Ok(())
@@ -379,7 +391,11 @@ impl Copy<'_> {
         }
         for ((i, b), result) in batches.iter().zip(results) {
             match result {
-                0 => _ = self.all.records.fetch_add(Batch::read(b).map_or(0, |b| b.records as u64), Relaxed),
+                0 => {
+                    let b = Batch::read(b).ok_or_else(|| wrong("a batch that was stored cannot be read"))?;
+                    self.all.records.fetch_add(b.records as u64, Relaxed);
+                    self.parts[*i].copied.fetch_max(b.base + b.count as i64, Release);
+                }
                 _ if self.parts[*i].over => {}
                 // Somebody else was faster, or a part is missing: it is asked again where the copy ends.
                 1 => self.lose(*i, "does not end here where the copy should"),

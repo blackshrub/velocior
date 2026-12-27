@@ -87,7 +87,7 @@ pub fn cut<'a>(
     Ok(out)
 }
 
-fn empty(base: i64, count: i32, time: i64) -> Vec<u8> {
+pub fn empty(base: i64, count: i32, time: i64) -> Vec<u8> {
     let mut b = vec![0; HEAD];
     b[..8].copy_from_slice(&base.to_be_bytes());
     b[8..12].copy_from_slice(&(HEAD as i32 - 12).to_be_bytes());

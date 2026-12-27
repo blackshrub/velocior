@@ -94,9 +94,11 @@ struct Program(Child, SocketAddr, PathBuf);
 
 impl Program {
     fn start(data: &Path, source: Option<SocketAddr>) -> Program {
-        // The port has to be free again before the program starts.
-        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-        Program::start_at(address, data, source)
+        // Below the ports that the system gives out: nobody else gets this one before the program starts, or while it is away.
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(20_000);
+        let mut ports = std::iter::repeat_with(|| NEXT.fetch_add(1, Relaxed));
+        let port = ports.find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap();
+        Program::start_at(([127, 0, 0, 1], port).into(), data, source)
     }
 
     fn start_at(address: SocketAddr, data: &Path, source: Option<SocketAddr>) -> Program {
@@ -420,4 +422,166 @@ fn a_partition_that_cannot_be_read_stops_no_other() {
         same(source, copy, "lonely", 0);
     }
     assert_eq!(door.connections.load(Relaxed), connections, "the copy of the others was not interrupted");
+}
+
+fn commit(at: SocketAddr, group_id: &str, name: &str, index: i32, offset: i64) {
+    use offset_commit_request::*;
+    let partition = OffsetCommitRequestPartition {
+        partition_index: index,
+        committed_offset: offset,
+        committed_leader_epoch: 7,
+        committed_metadata: Some("a note"),
+    };
+    let topics = vec![OffsetCommitRequestTopic { name, partitions: vec![partition], ..Default::default() }];
+    let ask = OffsetCommitRequest { group_id, generation_id_or_member_epoch: -1, topics, ..Default::default() };
+    let mut buf = Vec::new();
+    let r: OffsetCommitResponse<'_> = call(&mut TcpStream::connect(at).unwrap(), &mut buf, &ask, 7);
+    assert_eq!(r.topics[0].partitions[0].error_code, 0);
+}
+
+/// Where a group is, -1 if nowhere. What a client needs beside it is right too.
+fn position(at: SocketAddr, group_id: &str, name: &str, partition: i32) -> i64 {
+    use offset_fetch_request::*;
+    let topics = Some(vec![OffsetFetchRequestTopic { name, partition_indexes: vec![partition] }]);
+    let ask = OffsetFetchRequest { group_id, topics, ..Default::default() };
+    let mut buf = Vec::new();
+    let r: OffsetFetchResponse<'_> = call(&mut TcpStream::connect(at).unwrap(), &mut buf, &ask, 7);
+    let p = &r.topics[0].partitions[0];
+    if p.committed_offset >= 0 {
+        assert_eq!(p.metadata, Some("a note"));
+    }
+    p.committed_offset
+}
+
+/// So many records, one after the other.
+fn put_some(at: SocketAddr, name: &str, index: i32, count: usize) {
+    let all: Vec<(i64, &[u8], &[u8])> = (0..count).map(|_| (now(), &b"key"[..], &b"value"[..])).collect();
+    put(&mut TcpStream::connect(at).unwrap(), None, name, index, &batch::build(&all, -1, -1, -1));
+}
+
+fn delete_all(at: SocketAddr, name: &str) {
+    use delete_records_request::*;
+    let partitions = vec![DeleteRecordsPartition { partition_index: 0, offset: -1 }];
+    let ask = DeleteRecordsRequest { topics: vec![DeleteRecordsTopic { name, partitions }], timeout_ms: 5000 };
+    let mut buf = Vec::new();
+    let _: DeleteRecordsResponse<'_> = call(&mut TcpStream::connect(at).unwrap(), &mut buf, &ask, 1);
+}
+
+#[test]
+fn groups_are_where_they_were() {
+    let source = server("groups-source", Settings::default());
+    let here = server("groups-here", Settings { follower: Some("w".into()), ..Default::default() });
+    for (name, count) in [("orders", 2), ("gone", 1)] {
+        new_topic(source, name, count, &[]);
+        put_some(source, name, 0, 10);
+    }
+    delete_all(source, "gone");
+    commit(source, "reads", "orders", 0, 4);
+    commit(source, "rests", "orders", 0, 10);
+    commit(source, "rests", "gone", 0, 10);
+    commit(source, "mine", "orders", 0, 9);
+    commit(source, "beyond", "orders", 1, 25);
+    // Somebody reads with this group here.
+    let protocols = vec![join_group_request::JoinGroupRequestProtocol { name: "range", ..Default::default() }];
+    let join = JoinGroupRequest {
+        group_id: "mine",
+        session_timeout_ms: 60_000,
+        rebalance_timeout_ms: 60_000,
+        protocol_type: "consumer",
+        protocols,
+        ..Default::default()
+    };
+    let (mut member, mut buf) = (TcpStream::connect(here).unwrap(), Vec::new());
+    let r: JoinGroupResponse<'_> = call(&mut member, &mut buf, &join, 3);
+    assert_eq!(r.error_code, 0);
+
+    velocior::follow::start(here, source.to_string(), "w".into(), Duration::from_millis(200)).unwrap();
+    until("the positions are here", || {
+        position(here, "reads", "orders", 0) == 4 && position(here, "rests", "orders", 0) == 10
+    });
+    until("a partition without any record left goes on where it was", || position(here, "rests", "gone", 0) == 10);
+    put_some(source, "gone", 0, 3);
+    until("its next records are here", || end_of(here, "gone") == 13);
+    // One of them reads on while it is copied.
+    for n in 1..=30 {
+        put_some(source, "orders", 0, 1);
+        commit(source, "reads", "orders", 0, 10 + n);
+        let at = position(here, "reads", "orders", 0);
+        assert!(at <= end_of(here, "orders"), "the position {at} is here before its records");
+    }
+    until("the group has read on", || position(here, "reads", "orders", 0) == 40);
+    commit(source, "reads", "orders", 0, 2);
+    until("it was set back", || position(here, "reads", "orders", 0) == 2);
+    // By now all groups were looked at more than once.
+    assert_eq!(position(here, "mine", "orders", 0), -1, "a group with a member here was moved");
+    assert_eq!(position(here, "beyond", "orders", 1), -1, "a position is here before its records");
+    put_some(source, "orders", 1, 24);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(position(here, "beyond", "orders", 1), -1, "a position is here before its last record");
+    put_some(source, "orders", 1, 1);
+    until("the records before the position are here", || position(here, "beyond", "orders", 1) == 25);
+}
+
+fn end_of(at: SocketAddr, name: &str) -> i64 {
+    use list_offsets_request::*;
+    let partition = ListOffsetsPartition { partition_index: 0, current_leader_epoch: -1, timestamp: -1 };
+    let topics = vec![ListOffsetsTopic { name, partitions: vec![partition] }];
+    let mut buf = Vec::new();
+    let ask = ListOffsetsRequest { replica_id: -1, topics, ..Default::default() };
+    let r: ListOffsetsResponse<'_> = call(&mut TcpStream::connect(at).unwrap(), &mut buf, &ask, 5);
+    r.topics[0].partitions[0].offset
+}
+
+#[test]
+fn the_last_positions_come_along_at_the_switch() {
+    let source = server("switch-source", Settings::default());
+    new_topic(source, "orders", 1, &[]);
+    put_some(source, "orders", 0, 100);
+    commit(source, "reads", "orders", 0, 50);
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("switch-here");
+    let _ = std::fs::remove_dir_all(&data);
+    let mut p = Program::start(&data, Some(source));
+    let begin = Instant::now();
+    while position(p.1, "reads", "orders", 0) != 50 {
+        let said = std::fs::read_to_string(&p.2).unwrap();
+        assert!(begin.elapsed().as_secs() < 30, "the first position is not here: {:?}, {said}", p.0.try_wait());
+        sleep(Duration::from_millis(10));
+    }
+    // The next look is seconds away.
+    commit(source, "reads", "orders", 0, 87);
+    unsafe { libc::kill(p.0.id() as i32, libc::SIGTERM) };
+    assert!(p.0.wait().unwrap().success());
+    drop(p);
+    let p = Program::start(&data, None);
+    assert_eq!((position(p.1, "reads", "orders", 0), end_of(p.1, "orders")), (87, 100));
+}
+
+#[test]
+fn a_position_without_records_goes_to_the_end_of_that_range() {
+    let source = server("holes-source", Settings { follower: Some("s".into()), ..Default::default() });
+    let here = server("holes-here", Settings { follower: Some("w".into()), ..Default::default() });
+    new_topic(source, "orders", 1, &[]);
+    let place = |base: i64, count: usize, keep: bool| {
+        let all: Vec<(i64, &[u8], &[u8])> = (0..count).map(|_| (now(), &b"key"[..], &b"value"[..])).collect();
+        let mut b = batch::thin(&batch::build(&all, -1, -1, -1), |_| keep);
+        b[..8].copy_from_slice(&base.to_be_bytes());
+        put(&mut TcpStream::connect(source).unwrap(), Some("s"), "orders", 0, &b);
+    };
+    for (base, count, keep) in [(0, 3, true), (3, 2, false), (5, 2, false), (7, 2, true), (9, 1, false)] {
+        place(base, count, keep);
+    }
+    let there = [("in", 1), ("before", 3), ("inside", 4), ("later", 6), ("next", 7), ("last", 9)];
+    there.iter().for_each(|(group, at)| commit(source, group, "orders", 0, *at));
+    velocior::follow::start(here, source.to_string(), "w".into(), Duration::from_millis(200)).unwrap();
+    let are = |last| {
+        let is = there.map(|(group, _)| position(here, group, "orders", 0));
+        is == [1, 7, 7, 7, 7, last]
+    };
+    until("the positions are at the next record", || are(10));
+    place(10, 2, false);
+    until("the last range has grown", || are(12));
+    place(12, 1, true);
+    until("a record has ended it", || end_of(here, "orders") == 13);
+    sleep(Duration::from_millis(500));
+    assert!(are(12));
 }

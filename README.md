@@ -66,6 +66,9 @@ continues at the confirmed position and reads from a point in time. The Java cli
 **Restrictions.** Applications that need transactions, compacted topics or encryption cannot move yet. The next step is `velocior --follow kafka-1:9092`, which
 copies without an additional tool and keeps the exact position of every group.
 
+While velocior follows, a position is copied as soon as the records before it are stored. A normal stop (`SIGTERM`) copies the last positions before the
+process ends. Two rules apply: a group that has members in velocior is not changed any more, and a group that is deleted in the source remains in velocior.
+
 **Systems with other protocols.** Applications of NATS, Pulsar and the other systems in this table need a Kafka client today. Support for their protocols is
 planned. All protocols will use the same log, so that applications can move one at a time.
 

@@ -2,6 +2,7 @@
 //! server knows of it only that batches with the secret word go where they say.
 mod copy;
 mod cut;
+mod groups;
 mod link;
 mod settings;
 
@@ -14,8 +15,8 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::*},
         mpsc::{self, Sender},
     },
     thread,
@@ -36,7 +37,7 @@ const ALTER: i16 = 0;
 pub const LOOK: Duration = Duration::from_secs(10);
 const PAUSE: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
 
-struct Following {
+pub struct Following {
     source: String,
     here: String,
     word: String,
@@ -46,6 +47,11 @@ struct Following {
     /// Partitions that were compared with the source, and those that are left out.
     compared: Mutex<HashSet<(String, i32)>>,
     left_out: Mutex<HashSet<(String, i32)>>,
+    /// Up to where the partitions are here, -1 as long as that was not compared.
+    copied: Mutex<HashMap<(String, i32), Arc<AtomicI64>>>,
+    groups: Mutex<groups::Groups>,
+    /// This server is about to stop.
+    last: AtomicBool,
     topics: AtomicUsize,
     records: AtomicU64,
     /// Partitions that have not caught up yet, and whether it was said that there are none any more.
@@ -74,14 +80,14 @@ struct Known {
 }
 
 /// `word` is the one in the settings of the server at `here`, `look` how often it asks for new topics and settings.
-pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> io::Result<()> {
+pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> io::Result<Arc<Following>> {
     let ip = match here.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
         IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
         ip => ip,
     };
     println!("Following {source}: all its topics are copied. Writing to them here has to wait until --follow is gone");
-    let f = Following {
+    let f = Arc::new(Following {
         source,
         here: SocketAddr::new(ip, here.port()).to_string(),
         word,
@@ -89,13 +95,19 @@ pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> 
         again: AtomicBool::new(false),
         compared: Default::default(),
         left_out: Default::default(),
+        copied: Default::default(),
+        groups: Default::default(),
+        last: AtomicBool::new(false),
         topics: AtomicUsize::new(0),
         records: AtomicU64::new(0),
         behind: Default::default(),
         ready: AtomicBool::new(false),
         told: Default::default(),
-    };
-    thread::Builder::new().name("follow".into()).spawn(move || f.go_on()).map(|_| ())
+    });
+    let (copy, groups) = (f.clone(), f.clone());
+    thread::Builder::new().name("follow".into()).spawn(move || copy.go_on())?;
+    thread::Builder::new().name("follow-groups".into()).spawn(move || groups.bring_groups())?;
+    Ok(f)
 }
 
 impl Following {
@@ -262,7 +274,9 @@ impl Following {
                 match r.brokers.iter().find(|b| b.node_id == p.leader_id && (0..=65535).contains(&b.port)) {
                     Some(b) => {
                         let host = if b.host.contains(':') { format!("[{}]", b.host) } else { b.host.to_string() };
-                        let part = Part::new(name.into(), p.partition_index);
+                        let copied = Arc::new(AtomicI64::new(-1));
+                        self.copied.lock().unwrap().insert(key.clone(), copied.clone());
+                        let part = Part::new(name.into(), p.partition_index, copied);
                         free.entry(format!("{host}:{}", b.port)).or_default().push(part);
                     }
                     None => missing = true,

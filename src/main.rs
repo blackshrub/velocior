@@ -15,7 +15,7 @@ Usage: velocior [options]
                         disk: once it is on disk, so that it survives a power cut
                         system: once the system has it, as in Kafka. The disk has it a moment later,
                         or some seconds later while it cannot keep up
-  --follow ADDRESS      copy all topics of the Kafka at this address, with their offsets, while it runs.
+  --follow ADDRESS      copy all topics and groups of the Kafka at this address, with their offsets, while it runs.
                         Until you start without this option, producers here are told to wait
   --threads NUMBER      threads for connections (as many as processors, at most 8)
   --version, --help";
@@ -71,13 +71,31 @@ fn main() {
     }
     let data = options.data.display().to_string();
     let word = options.settings.follower.clone();
+    let held = source.is_some().then(hold_signals);
     let address = server::start(options).unwrap_or_else(|e| stop(&e.to_string()));
     println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis());
     if let (Some(source), Some(word)) = (source, word) {
-        follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| stop(&e.to_string()));
+        let f = follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| stop(&e.to_string()));
+        if let Some(set) = held {
+            unsafe { libc::sigwait(&set, &mut 0) };
+            f.last_look(std::time::Duration::from_secs(10));
+            exit(0);
+        }
     }
     loop {
         std::thread::park();
+    }
+}
+
+/// The signals that end a program. They wait for `sigwait`, in this thread and in all that it starts from now on.
+fn hold_signals() -> libc::sigset_t {
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
     }
 }
 
