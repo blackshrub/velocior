@@ -38,9 +38,12 @@ impl Batch {
         let len = (i32::from_be_bytes(at(b, 8)) as i64)
             .checked_add(12)
             .filter(|n| (HEAD as i64..=b.len() as i64).contains(n))?;
-        let (last, count) = (i32::from_be_bytes(at(b, 23)), i32::from_be_bytes(at(b, 57)));
+        let (base, last) = (i64::from_be_bytes(at(b, 0)), i32::from_be_bytes(at(b, 23)));
+        let count = i32::from_be_bytes(at(b, 57));
+        // There has to be an offset after the last one.
+        base.checked_add(last as i64 + 1)?;
         Some(Batch {
-            base: i64::from_be_bytes(at(b, 0)),
+            base,
             len: len as u32,
             crc: u32::from_be_bytes(at(b, 17)),
             attributes: i16::from_be_bytes(at(b, 21)),
@@ -157,21 +160,23 @@ pub struct Record<'a> {
     pub value: Option<&'a [u8]>,
 }
 
-/// The records of an uncompressed batch.
+/// The records of an uncompressed batch. They end before the first one that does not fit what the batch says: its checksum is no proof of that.
 pub fn records(b: &[u8]) -> impl Iterator<Item = Record<'_>> {
     let batch = Batch::read(b).filter(|b| !b.compressed());
     let mut all = Reader::new(batch.map_or(&[], |x| &b[HEAD..x.len as usize]));
-    std::iter::from_fn(move || {
+    let read = std::iter::from_fn(move || {
         let (batch, len) = (batch?, varint(&mut all).filter(|_| all.left() > 0)?);
         let mut r = Reader::new(all.take(usize::try_from(len).ok()?).ok()?);
         r.i8().ok()?;
-        let (time, offset) = (batch.first_time.checked_add(varint(&mut r)?)?, batch.base.checked_add(varint(&mut r)?)?);
+        let time = batch.first_time.checked_add(varint(&mut r)?)?;
+        let offset = batch.base + varint(&mut r).filter(|n| (0..batch.count as i64).contains(n))?;
         let time = if batch.stamped() { batch.max_time } else { time };
         let mut text = || -> Option<Option<&[u8]>> {
             usize::try_from(varint(&mut r)?).map_or(Some(None), |n| r.take(n).ok().map(Some))
         };
         Some(Record { offset, time, key: text()?, value: text()? })
-    })
+    });
+    read.take(batch.map_or(0, |x| x.records.max(0) as usize))
 }
 
 /// The first record of a batch from `start` on that is at least as new as `time`: its offset and time. A compressed batch is not opened: the
@@ -304,5 +309,39 @@ mod tests {
     fn sequence_numbers_wrap_at_the_largest_int() {
         let b = Batch::check(&build(&[(0, b"", b"a"), (0, b"", b"b"), (0, b"", b"c")], 1, 0, i32::MAX - 1)).unwrap();
         assert_eq!(b.last_sequence(), 0);
+    }
+
+    #[test]
+    fn records_keep_to_what_the_batch_says() {
+        fn changed(b: &[u8], changes: &[(usize, &[u8])]) -> Vec<u8> {
+            let mut b = b.to_vec();
+            for (at, bytes) in changes {
+                b[*at..at + bytes.len()].copy_from_slice(bytes);
+            }
+            let crc = crc32c::crc32c(&b[COVERED..]);
+            b[17..21].copy_from_slice(&crc.to_be_bytes());
+            b
+        }
+        let three = build(&[(1, b"a", b"1"), (2, b"b", b"2"), (3, b"c", b"3")], -1, -1, -1);
+        // The header says that there is only one. What compaction leaves of it can still be read.
+        let more = changed(&three, &[(23, &0i32.to_be_bytes()), (57, &1i32.to_be_bytes())]);
+        assert_eq!(Batch::check(&more).map(|b| b.records), Ok(1));
+        assert_eq!(Batch::sound(&thin(&more, |_| true)).map(|b| b.records), Ok(1));
+        assert_eq!(records(&more).map(|r| r.offset).collect::<Vec<_>>(), [0]);
+        // The first record is at -1 or at 3, and that is in another batch.
+        for offset in [1, 6] {
+            let other = changed(&three, &[(HEAD + 3, &[offset])]);
+            assert!(Batch::check(&other).is_ok());
+            assert_eq!(records(&other).next(), None);
+        }
+    }
+
+    #[test]
+    fn the_offset_after_a_batch_is_never_too_large() {
+        let mut b = build(&[(0, b"", b"a")], -1, -1, -1);
+        for (base, end) in [(i64::MAX, None), (i64::MAX - 1, Some(i64::MAX))] {
+            b[..8].copy_from_slice(&base.to_be_bytes());
+            assert_eq!(Batch::read(&b).map(|b| b.end()), end);
+        }
     }
 }
