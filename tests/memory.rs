@@ -40,7 +40,10 @@ fn a_request_takes_no_more_memory_than_it_is_counted_with() {
             ..Default::default()
         };
         let mut w = Writer::default();
-        (w.i16(ProduceRequest::KEY), w.i16(7), w.i32(1), w.maybe_str(None, false));
+        w.i16(ProduceRequest::KEY);
+        w.i16(7);
+        w.i32(1);
+        w.maybe_str(None, false);
         ProduceRequest { topic_data: (0..topics).map(|_| topic()).collect(), ..Default::default() }.encode(&mut w, 7);
         let frame = Arc::new(Buf::copy(&w.buf));
 
