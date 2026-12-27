@@ -1,25 +1,96 @@
 <picture>
-  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/files/banner-phone-night.svg">
-  <source media="(max-width: 640px)" srcset="brand/files/banner-phone-day.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="brand/files/banner-night.svg">
-  <img src="brand/files/banner-day.svg" width="100%" alt="velocior. A fox jumps over a sleeping dog, and its tail is a punched paper tape.">
+  <source media="(max-width: 640px)" srcset="brand/files/hero-phone.svg">
+  <img src="brand/files/hero.svg" width="100%" alt="velocior. Kafka cut the log into pieces. velocior keeps it whole. Pieces of a punched tape, one for each partition, come together to one tape.">
 </picture>
 
 <p align="center">
-  <a href="https://velocior.io"><img alt="Website: velocior.io" src="https://img.shields.io/badge/website-velocior.io-b8390a"></a>
-  <a href="docs/ROADMAP.md"><img alt="Speaks the protocol of Kafka 4.4" src="https://img.shields.io/badge/speaks-Kafka%204.4-2a1210"></a>
-  <a href="Cargo.toml"><img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-c6410f"></a>
-  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/licence-Apache%202.0-8f2c0b"></a>
+  <a href="https://velocior.io"><img alt="Website: velocior.io" src="https://img.shields.io/badge/website-velocior.io-ea6a2c"></a>
+  <a href="docs/ROADMAP.md"><img alt="Speaks the protocol of Kafka 4.4" src="https://img.shields.io/badge/speaks-Kafka%204.4-1c1936"></a>
+  <a href="Cargo.toml"><img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-1c1936"></a>
+  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/licence-Apache%202.0-1c1936"></a>
 </p>
 
-**The event streaming server that takes the place of Apache Kafka: ready in 0.06 seconds, 5 MB of memory, and a confirmed record is on disk.**
+**velocior takes the place of Apache Kafka. All topics and partitions share one log, in one order, and a record is on disk before it is confirmed.**
 
-It speaks Kafka's protocol, so your clients and tools stay as they are. Change the address, and they go on. One program written in Rust, without Java and
-without a format step, and nothing to set before the first message.
-
-The name is Latin for *faster*. Say veh-LOH-see-or. The website is [velocior.io](https://velocior.io).
+Your clients and tools stay as they are: change the address, and they go on. It is one program written in Rust, without Java. It answers 31 milliseconds
+after its first start and needs 4 MB of memory while it waits.
 
 > **State:** one server, tested with Kafka's own tools, not released yet. Do not put your only copy of anything in it.
+
+## Five servers, one stream
+
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/files/five-phone-night.svg">
+  <source media="(max-width: 640px)" srcset="brand/files/five-phone-day.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="brand/files/five-night.svg">
+  <img src="brand/files/five-day.svg" width="100%" alt="Processor time: velocior 10.0 s, Kafka 21.3, Confluent 20.9, NATS 26.5, Redpanda 35.9. Memory: velocior 75 MB, Kafka 991, Confluent 998, NATS 210, Redpanda 7,262. Longest wait: velocior 0.77 ms, Kafka 3.29, Confluent 2.99, NATS 9.84, Redpanda 4.37.">
+</picture>
+
+300,000 records of 1 KB a second, 8 cores and 8 GB of memory for each server, one after the other on the same rented machine, 27 December 2026. velocior
+needed half the processor time of the next best and about a third of the memory. None of the six million records waited longer than 0.77 ms.
+
+We ran seven such tests: a steady stream, readers at the front, readers who catch up, small batches, bursts, and full speed with large and with small
+batches. velocior used the least processor time in all seven, never more than 54 percent of the next best. Over everything we measured it comes
+**first in 31 of 42 lines**.
+
+The other eleven are in the same list. When the disk is the limit, Kafka and Confluent write 4 percent more, and with batches of 4 KB NATS writes 8 percent
+more. We work on both. [All numbers and every run](bench/results/2026-12-27.md), [the script to repeat it](bench/compare.sh). Pulsar, Iggy and AutoMQ are next.
+
+## Ten systems, and what each asks you to accept
+
+From their own pages, read on 27 December 2026.
+
+| | What you accept | Here |
+| --- | --- | --- |
+| **Apache Kafka** 4.4 | A record is confirmed before it is on disk. The recommended settings ["disable application fsync entirely"](https://github.com/apache/kafka/blob/4.4/docs/operations/hardware-and-os.md) | On disk, then confirmed |
+| **Confluent Platform** | Access by role, audit logs, tiered storage and linked clusters [need a licence key](https://docs.confluent.io/platform/current/installation/license.html) | One edition, no key |
+| **Redpanda** | Free on [up to 50 cores across your organization](https://docs.redpanda.com/current/get-started/licensing/overview/). The [public repository](https://github.com/redpanda-data/redpanda) is archived | Apache License 2.0, any number of cores |
+| **NATS JetStream** | Confirms at once and flushes [every 2 minutes](https://docs.nats.io/learn/clustering/replication-and-r3). Simulated power cuts [lost 131,418 of 930,005 messages](https://jepsen.io/analyses/nats-2.12.1) | Power cuts are part of every test run, and no confirmed record may be missing |
+| **Apache Pulsar** | Brokers, bookies and a metadata store, on ["at least 6 Linux machines"](https://pulsar.apache.org/docs/next/deploy-bare-metal/) | One program |
+| **Apache Iggy** 0.10 | On one server the default can confirm messages that ["exist only in the server process's memory"](https://github.com/apache/iggy-website/blob/main/content/docs-0.10/server/durability.mdx) | A killed server loses nothing it has confirmed |
+| **WarpStream** | Its servers ask the maker's cloud before they confirm. Without that connection they ["reject the Produce request by default"](https://docs.warpstream.com/warpstream/kafka/advanced-agent-deployment-options/ripcord) | Nothing outside of your own machine |
+| **AutoMQ** | The open edition writes to object storage: ["P99 600+ milliseconds"](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features). The faster storage is in the paid one | One path, the fast one |
+| **Aeron** | The archive leaves the disk to the system, ["which may mean some data loss in the event of a power failure"](https://github.com/aeron-io/aeron/blob/1.54.4/aeron-archive/src/main/java/io/aeron/archive/Archive.java) | On disk, then confirmed |
+| **ZeroMQ** | Keeps nothing. A full queue means ["blocking or dropping sent messages"](https://github.com/zeromq/libzmq/blob/v4.3.5/doc/zmq_setsockopt.txt) | Kept for every reader who comes later |
+
+## One log, and what follows from it
+
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/files/logs-phone-night.svg">
+  <source media="(max-width: 640px)" srcset="brand/files/logs-phone-day.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="brand/files/logs-night.svg">
+  <img src="brand/files/logs-day.svg" width="100%" alt="Kafka keeps a log for every partition: six partitions, six files to flush. velocior keeps one log for all of them: six partitions, one file to flush.">
+</picture>
+
+A partition in Kafka is a folder with files of its own. That was a good way to spread work over many disks. Since then every partition has to be planned,
+moved, flushed and paid for, and no two of them share an order. velocior writes everything into one journal and sorts it later.
+
+| | Here |
+| --- | --- |
+| **One flush for all partitions**, so waiting for the disk is the default. With both servers set to flush before they confirm, velocior wrote 473 MB a second and Kafka 43 (26 December, a shared server) | Works |
+| **Back at once.** After a crash under load it answers in 0.08 to 0.15 s. Kafka took 14.4 to 15.1 s in the same test | Works |
+| **More partitions without a gap.** A group that reads new records only missed 25 of 41 with Kafka when the topic grew, and none here | Works |
+| **A copy of everything at one moment:** topics, groups and settings, while the server runs | Building |
+| **Undo.** Look at the whole server as it was before a mistake, take back what you need, and take the undo back too | Planned |
+| **No number of partitions to plan.** Add a reader, and the readers divide the log anew | Building |
+
+## What others sell is part of the one edition here
+
+There is no paid edition. We go through what others keep behind a licence key and build it in the open. One log makes most of it simpler than it is for them.
+
+| | Sold by | With one log | Here |
+| --- | --- | --- | --- |
+| Audit log | Confluent, Redpanda, Synadia, AutoMQ | Every change is an entry in the log, with its moment and its author. There is no second system to keep | Planned |
+| Restoring a topic, or everything | Redpanda, WarpStream | One order over everything, so any moment can be opened again | Planned |
+| A second cluster with the same offsets | Confluent, Redpanda, AutoMQ | The copy is the same log, so nothing has to be translated | Planned |
+| Load that spreads by itself | Confluent, Redpanda, AutoMQ | A place in the order moves without its data | Planned |
+| Old records in object storage | Confluent, Redpanda | A few large files instead of several for each partition, compacted topics too | Planned |
+| Topics as Iceberg tables | Confluent, Redpanda | Records are sorted once, and the sorted file is the table | Planned |
+| Access by role, sign-in with OIDC | Confluent, Redpanda, Synadia, AutoMQ | Rights are entries in the log, so they change for everything at the same moment | Planned |
+| Encrypted fields, and erasing one customer | Confluent | One key for each customer. Delete the key, and the records are unreadable in every copy | Planned |
+| A console in the browser | Confluent, Redpanda, Synadia, AutoMQ | In the same program, without a database of its own | Planned |
+
+The [roadmap](docs/ROADMAP.md) has the whole list, the order of the work, and a test behind every line that says "Works".
 
 ## Try it
 
@@ -35,34 +106,15 @@ echo "hello" | kafka-console-producer.sh --bootstrap-server localhost:9092 --top
 kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic greetings --from-beginning
 ```
 
-`velocior --help` fits on one screen.
+`velocior --help` fits on one screen. Kafka's lighter promise is one switch: `--confirm system`.
 
-## How fast
+## Why you can believe "confirmed"
 
-Against Apache Kafka 4.4.0 on the same shared server, 8 cores for each, 1 KB records, medians, 26 December 2026.
-
-| | velocior | Kafka |
-| --- | ---: | ---: |
-| From an empty folder to the first answer | **0.06 s** | 7.4 s |
-| Back after a crash under load | **0.12 s** | 14.6 s |
-| Memory while nothing happens | **5 MB** | 407 MB |
-| Memory at full speed | **104 MB** | 1,034 MB |
-| Written to disk before the answer, each second | **473 MB** | 43 MB |
-| Confirmed from memory (Kafka's default), short bursts, each second | **2,207 MB** | 1,688 MB |
-| The same for 30 seconds, until the drive is the limit, each second | 590 MB | **769 MB** |
-| 99 of 100 confirmed within, in those 30 seconds | 278 ms | **32 ms** |
-
-In the last two rows Kafka is ahead, and that is what we work on first. `bench/lab.sh` runs the same test against both servers.
-
-## Why the data is safe
-
-- **On disk first.** All partitions write into one journal. Records that arrive together share one write and one flush, which is why waiting for the disk costs so
-  little. Kafka's weaker and lighter promise is there too: `--confirm system`.
 - **Thousands of disasters before every change.** The real server code runs on a disk in memory, where a single number decides when the power goes, which
-  sectors of a write survive and in what order threads go on. Afterwards every record that was confirmed has to be there, once and in order.
+  sectors of a write survive and in what order threads go on. Afterwards every confirmed record has to be there, once and in order.
   `SEED=69 cargo test --test simulation` plays number 69 again.
-- **Killed for real, too.** `bench/lab.sh kill` ends the server twice under load and compares every confirmed record. `bench/lab.sh full` lets the disk run full:
-  producers wait, consumers go on, and everything continues once there is space.
+- **Killed for real, too.** `bench/lab.sh kill` ends the server twice under load and compares every confirmed record.
+- **A full disk stops nobody.** Producers wait, consumers go on, and everything continues once there is space: `bench/lab.sh full`.
 
 ## What works, and what does not yet
 
@@ -80,13 +132,15 @@ Tested so far with the tools and the Java client of Kafka 4.4. Other clients com
 
 - [velocior.io](https://velocior.io), the website
 - [How it is built](docs/DESIGN.md), and why
-- [Roadmap](docs/ROADMAP.md): what people have asked Kafka for, for years, and when it comes here
+- [Roadmap](docs/ROADMAP.md): what people have asked Kafka for, for years, what others sell, and when it comes here
 - [Benchmarks and tests](bench)
-- [The look of velocior](brand/README.md): the fox, the dog and what is on the tape
+- [The look of velocior](brand/README.md): the fox, the tape and what is written on it
 - [Found a hole?](SECURITY.md) How to report it in private
+
+The name is Latin for *faster*. Say veh-LOH-see-or.
 
 ## Licence
 
 [Apache License 2.0](LICENSE), all of it. No limit on cores, no feature behind a key.
 
-Kafka and Apache Kafka are trademarks of the Apache Software Foundation. velocior is a project of its own and has no tie to it.
+Kafka, Pulsar and Iggy are trademarks of the Apache Software Foundation. The other names belong to their owners. velocior has no tie to any of them.

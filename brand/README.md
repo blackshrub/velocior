@@ -4,6 +4,8 @@
 
 **The mark** is a fox's face, and the first letter of the name. In plain text it is `:>`.
 
+**The log is the tape.** In pieces it is Kafka, one piece for each partition. Whole it is velocior.
+
 **The fox** is the quick brown fox of the sentence every teleprinter was tested with. Its tail is the punched tape, so what you follow is always the
 tail. **The dog** is the lazy one. It is a good dog: it sleeps, it wakes up late, nobody laughs at it.
 
@@ -33,9 +35,11 @@ Say the number, then how it was measured. Short sentences and words people use a
 
 ## Files
 
-`python3 brand/build.py brand/files site/src/art` draws everything again: banners for the README (day, night, phone), the picture for link previews, avatars,
-the word, the mark, the icon, and the scenes of the website. It needs numpy and shapely. The banners move once, for two seconds, and stand still for
-people who asked their system for less motion.
+`python3 brand/build.py brand/files site/src/art` draws the picture for link previews, avatars, the word, the mark, the icon, and the scenes of the website.
+It needs numpy and shapely. `python3 brand/pictures.py` draws the pictures of the README: the tape that comes together, the chart with the numbers from
+`bench/results`, and one log against many. It needs fonttools, brotli and uharfbuzz as well.
+
+The tape comes together once, in five seconds, and is whole from the start for people who asked their system for less motion.
 
 | File | What is in it |
 | --- | --- |
@@ -45,3 +49,4 @@ people who asked their system for less motion.
 | `scene.py` | The dog, the tape along any line, the colours |
 | `run.py` | The moving scene |
 | `build.py` | Sizes and files |
+| `pictures.py` | The README: the tape in pieces, the charts |

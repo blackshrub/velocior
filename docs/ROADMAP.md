@@ -11,6 +11,17 @@ Each line says how far it is here:
 
 There are no dates. The order is the order of the work.
 
+## One log, one order
+
+velocior writes all topics and partitions into one journal. What that makes possible comes first in every release.
+
+| What you get | Elsewhere | Here |
+| --- | --- | --- |
+| Every change has its moment: a number that says how many records and changes came before it, over everything | No system we know of has an order across partitions | Building |
+| A copy of everything at one moment, beside the running server | Partition by partition, each at another moment | Building |
+| The whole server as it was before a mistake, to look at or to go back to. Going back is an entry too, so it can be undone | WarpStream sets a cluster back, with all its servers stopped and no way forward again | Planned |
+| No number of partitions to plan. The readers divide the log among them, and unchanged Kafka clients follow | Kafka ["does not currently support reducing the number of partitions"](https://github.com/apache/kafka/blob/4.4/docs/operations/basic-kafka-operations.md), and adding some moves keys to other places | Building |
+
 ## First release: one server
 
 For everyone who runs one Kafka server today, or would like to.
@@ -71,6 +82,37 @@ All of it works with the Kafka clients people already have. No new library.
 | Topics that a database can read as tables | [KIP-1008](https://cwiki.apache.org/confluence/x/XBCZE), Parquet inside of Kafka's files, is under discussion | Planned |
 
 After that: the same records through the protocols of Redis, a search engine and Postgres.
+
+## What others sell
+
+There is one edition of velocior. This is what others keep for a paid one, as their pages said on 27 December 2026:
+[Confluent](https://docs.confluent.io/platform/current/installation/license.html), [Redpanda](https://docs.redpanda.com/current/get-started/licensing/overview/),
+[AutoMQ](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features), [Synadia](https://www.synadia.com/platform) for NATS,
+[Aeron Premium](https://aeron.io/aeron-premium/). All of it is planned here, in this order.
+
+| What | Sold by | With one log | Release |
+| --- | --- | --- | --- |
+| Audit log | Confluent, Redpanda, Synadia, AutoMQ | Every change is an entry with its moment and its author | First |
+| Restoring a topic or everything, taking back a deletion | Redpanda, WarpStream | Any moment can be opened again while its records are there | First |
+| Alerts, health, who is connected | Confluent, Redpanda, Synadia, Aeron | How far a group is behind is one subtraction | First |
+| Encryption on the wire | Aeron | Kafka's own TLS | First |
+| Access by role, groups from the company's directory | Confluent, Redpanda, Synadia, AutoMQ | Rights are entries, so they change for everything at one moment, and "who could read this in March" has an answer | Second |
+| Sign-in with OIDC, single sign-on, Kerberos | Redpanda, Synadia, AutoMQ | | Second |
+| Encrypted fields, keys from a key service | Confluent, Synadia | One key for each customer: without it the records are unreadable in every copy | Second |
+| Schemas checked by the server, and rights on them | Confluent, Redpanda, Synadia | The registry is in the same log, so each record knows which schema was valid | Second |
+| A console with sign-in and roles | Confluent, Redpanda, Synadia, AutoMQ | In the same program, without a database of its own | Second |
+| A second cluster with the same offsets, there and back | Confluent, Redpanda, AutoMQ | The copy is the same log | Third |
+| Load that spreads by itself | Confluent, Redpanda, AutoMQ | A place in the order moves without its data | Third |
+| Several regions, and the leader where you want it | Confluent, Redpanda, AutoMQ | Any server takes any record, one copy crosses the zones | Third |
+| Several teams on one cluster | Confluent | An empty topic costs nothing, a team is a prefix with rights and limits | Third |
+| A standby that takes over | Aeron | See the second cluster | Third |
+| An operator for Kubernetes, Terraform | Confluent, AutoMQ | One program and one volume need little of it | Third |
+| Old records in object storage | Confluent, Redpanda | A few large files instead of several for each partition | Fourth |
+| Topics that live in object storage | Confluent, Redpanda, WarpStream | A choice for each topic that can be changed at any time | Fourth |
+| Topics as Iceberg tables | Confluent, Redpanda | Records are sorted once, and the sorted file is the table | Fourth |
+| Read-only servers beside the cluster | Redpanda | Whoever may read the files can serve them | Fourth |
+| MQTT, HTTP, more connectors | Confluent, Synadia | One more way into the same log | Later |
+| Builds for FIPS | Confluent, Redpanda, Synadia | | Later |
 
 ## Not here yet
 

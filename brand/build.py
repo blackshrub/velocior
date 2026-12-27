@@ -7,16 +7,6 @@ def picture(w, h, css, body, alt=ALT, r=0):
     clip = f'<clipPath id="c"><rect width="{w}" height="{h}" rx="{r}"/></clipPath>' if r else ''
     return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{alt}"><style>{css}</style>{clip}<g{" clip-path=" + chr(34) + "url(#c)" + chr(34) if r else ""}>{body}</g></svg>'
 def word(p, x, y, width): wm, ww = wordmark(); return svg_parts(move(wm, x, y, width/ww), {**p, 'ink': p['word']})
-def banner(p, r=24):
-    W, H = 1280, 480; at = (772, 74); k, a = .5, -6
-    line = Line([(-520, 330), (-300, 342), (-70, 366), (120, 390), (320, 396), (500, 366), (640, 280), (724, 186), (806, 138), (886, 146), root(*at, k, a)])
-    css, body = scene(p, line, 76, k, a, at, dog_svg(p, 648, 264, .83))
-    return picture(W, H, css, f'<rect width="{W}" height="{H}" fill="{p["ground"]}"/>' + body + word(p, 72, 124, 556), r=r)
-def phone(p, r=24):
-    W, H = 640, 540; at = (176, 204); k, a = .47, -6
-    line = Line([(-520, 440), (-300, 450), (-120, 460), (-20, 440), (60, 362), (120, 288), (200, 254), (286, 260), root(*at, k, a)])
-    css, body = scene(p, line, 70, k, a, at, dog_svg(p, 118, 364, .67), brush=80, root=32)
-    return picture(W, H, css, f'<rect width="{W}" height="{H}" fill="{p["ground"]}"/>' + body + word(p, 44, 78, 552), r=r)
 def social(p):
     W, H = 1280, 640; at = (742, 190); k, a = .54, -6
     line = Line([(-520, 470), (-300, 482), (-70, 506), (120, 530), (320, 536), (500, 506), (636, 410), (716, 316), (790, 270), (862, 274), root(*at, k, a)])
@@ -53,7 +43,7 @@ def site(out):
     save('../../public/tape-down.svg', tile(w, m*u, dots)); save('../../public/tape-across.svg', tile(m*u, w, [(y, x, r) for x, y, r in dots])); print('rows in the tile:', m)
 if __name__ == '__main__':
     for n, p in (('day', PALS['dusk']), ('night', PALS['night'])):
-        save(f'banner-{n}.svg', banner(p)); save(f'banner-phone-{n}.svg', phone(p)); save(f'social-{n}.svg', social(p)); save(f'avatar-{n}.svg', avatar(p))
+        save(f'social-{n}.svg', social(p)); save(f'avatar-{n}.svg', avatar(p))
         wm, ww = wordmark(); save(f'wordmark-{n}.svg', f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -48 {ww:.0f} 156" role="img" aria-label="velocior">{svg_parts(wm, {**p, "ink": p["word"]})}</svg>')
     m, n = mark(); save('mark.svg', f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 104 104" role="img" aria-label="velocior">{svg_parts([(m, "fur"), (n, "ink")], PALS["dusk"])}</svg>'); save('favicon.svg', favicon())
     if len(sys.argv) > 2: site(sys.argv[2])
