@@ -148,6 +148,9 @@ offset and reads from a point in time. The Java client is tested with the tools 
 | --- | --- | --- | --- | --- | --- |
 | kafka-clients 4.4 | confluent-kafka 2.16<br>kafka-python 3.0<br>aiokafka 0.15 | franz-go 1.22<br>Sarama 1.62<br>kafka-go 0.4 | kafkajs 2.2 | rdkafka 0.40 | Confluent.Kafka 2.16 |
 
+confluent-kafka, rdkafka and Confluent.Kafka are built on librdkafka. 103 of the tests of librdkafka run against a server, and velocior passes 94 of them. The other
+nine need compaction, transactions, access control or share groups, [listed by name](tests/librdkafka/missing.txt). Kafka 4.4 passes 97 in the same setup.
+
 ### Migration by current system
 
 Applications of NATS, Pulsar and the other systems in this table need a Kafka client today. Support for their protocols is planned. All protocols will use the
@@ -189,7 +192,8 @@ kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic greetings --
 4. **Measure the actual workload** on the intended hardware, with and without `--confirm system`.
 
 `velocior --help` lists all options. `--confirm system` acknowledges records before they are on disk, as Kafka does by default. The published benchmarks use this
-option.
+option. `--partitions 6` gives a new topic six partitions if the client names no number. The default is one, as in Kafka. With `--auto-create no`, a topic exists only
+after somebody has created it.
 
 ## Comparison with ten systems
 

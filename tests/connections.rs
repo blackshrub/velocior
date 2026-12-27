@@ -339,38 +339,62 @@ fn whoever_hangs_up_while_joining_is_not_waited_for() {
     }
 }
 
-/// A topic that is made because somebody asks for it has as many partitions as the option says.
-#[test]
-fn the_option_says_how_many_partitions_a_new_topic_has() {
-    let program = || std::process::Command::new(env!("CARGO_BIN_EXE_velocior"));
-    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("partitions");
+/// The program with these options, asked for a topic that is not there: how many partitions it has a moment later, and what the last answer says.
+fn asked_for_a_new_topic(name: &str, options: &[&str]) -> (usize, i16) {
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
-    for wrong in ["0", "-1", "many", "4000000000"] {
-        let end = program().args(["--partitions", wrong, "--help"]).output().unwrap();
-        assert_eq!(end.status.code(), Some(2), "{wrong}");
-    }
-    let mut server = program()
-        .args(["--listen", "127.0.0.1:0", "--partitions", "3", "--data"])
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
+        .args(["--listen", "127.0.0.1:0", "--data"])
         .arg(&data)
+        .args(options)
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let mut line = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut line).unwrap();
     let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
-    let mut count = 0;
-    for _ in 0..100 {
+    let mut seen = (0, 0);
+    for _ in 0..50 {
         let topics = Some(vec![topic("new")]);
         c.say(&MetadataRequest { topics, allow_auto_topic_creation: true, ..Default::default() }, 9);
-        count = c.hear::<MetadataResponse<'_>>(9).topics[0].partitions.len();
-        if count > 0 {
+        let answer = c.hear::<MetadataResponse<'_>>(9);
+        seen = (answer.topics[0].partitions.len(), answer.topics[0].error_code);
+        if seen.0 > 0 {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
     server.kill().unwrap();
     server.wait().unwrap();
-    assert_eq!(count, 3);
+    seen
+}
+
+/// A topic that is made because somebody asks for it has as many partitions as the option says.
+#[test]
+fn the_option_says_how_many_partitions_a_new_topic_has() {
+    assert_eq!(asked_for_a_new_topic("partitions", &["--partitions", "3"]), (3, 0));
+}
+
+/// Without topics on demand, a client that asks for a topic with a typing error in its name is told that it is not there.
+#[test]
+fn a_topic_is_only_made_on_demand_if_the_server_may() {
+    assert_eq!(asked_for_a_new_topic("on-demand", &["--auto-create", "yes"]), (1, 0));
+    assert_eq!(asked_for_a_new_topic("not-on-demand", &["--auto-create", "no"]), (0, 3));
+}
+
+#[test]
+fn options_with_a_wrong_value_stop_the_start() {
+    for wrong in [
+        ["--partitions", "0"],
+        ["--partitions", "-1"],
+        ["--partitions", "many"],
+        ["--partitions", "4000000000"],
+        ["--auto-create", "maybe"],
+    ] {
+        let end =
+            std::process::Command::new(env!("CARGO_BIN_EXE_velocior")).args(wrong).arg("--help").output().unwrap();
+        assert_eq!(end.status.code(), Some(2), "{wrong:?}");
+    }
 }
 
 /// Whoever asks what they may do hears the same as from Kafka without access lists.
