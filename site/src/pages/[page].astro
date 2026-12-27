@@ -5,9 +5,9 @@ import * as roadmap from '../../../docs/ROADMAP.md';
 import * as design from '../../../docs/DESIGN.md';
 
 export const getStaticPaths = () => [
-  { params: { page: 'benchmarks' }, props: { doc: results, folder: 'bench/results', title: 'velocior benchmarks: Kafka, Confluent, NATS and Redpanda on one machine', description: 'Five streaming servers, seven loads, 49 lines, and every single run. Measured on a rented machine on 27 December 2026, with the script to repeat it.' } },
-  { params: { page: 'roadmap' }, props: { doc: roadmap, folder: 'docs', title: 'velocior roadmap: what works, what is being built, what is planned', description: 'What people have asked Kafka for, for years, what others sell in paid editions, and when it comes to velocior under the Apache License 2.0.' } },
-  { params: { page: 'design' }, props: { doc: design, folder: 'docs', title: 'velocior design: one journal for all partitions', description: 'How velocior is built and why: one journal, one order over all topics, confirmed when it is on disk.' } },
+  { params: { page: 'benchmarks' }, props: { doc: results, folder: 'bench/results', title: 'Benchmark results: velocior, Kafka, Confluent, NATS and Redpanda', description: 'Five event streaming servers under the same seven loads: 49 measurements, test conditions and every individual run. Measured on 27 December 2026.' } },
+  { params: { page: 'roadmap' }, props: { doc: roadmap, folder: 'docs', title: 'Roadmap | velocior', description: 'Functions of velocior by release, with the status of each one: available, in development or planned.' } },
+  { params: { page: 'design' }, props: { doc: design, folder: 'docs', title: 'Design | velocior', description: 'Architecture of velocior: one journal for all partitions, one order across all topics, confirmation from disk.' } },
 ];
 const { doc, folder, title, description } = Astro.props;
 

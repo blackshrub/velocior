@@ -1,0 +1,3 @@
+confluent-kafka==2.16.2
+kafka-python[snappy,lz4,zstd]==3.0.13
+aiokafka[snappy,lz4,zstd]==0.15.0

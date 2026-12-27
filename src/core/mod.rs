@@ -525,9 +525,9 @@ impl Core {
         }
         let batch = Batch::read(payload).ok_or(Malformed)?;
         if let Some(p) = self.part(e.slot) {
-            p.took(&batch);
+            p.took(&batch, group.time);
             self.producers.took(e.slot, &batch, group.time, &mut self.random);
-            self.show(group.seq, e.slot, payload, &mut Vec::new());
+            self.show(group, e.slot, payload, &mut Vec::new());
         }
         Ok(())
     }
@@ -781,7 +781,7 @@ impl Core {
                     checks.push((slot, time, bytes));
                 } else {
                     // Everything it has is still in memory.
-                    let old = p.recent.iter().take_while(|s| s.max_time < time).last().map_or(0, |s| s.end);
+                    let old = p.recent.iter().take_while(|s| s.since < time).last().map_or(0, |s| s.end);
                     let many = if bytes > 0 { p.newest(t.limits.retention_bytes) } else { 0 };
                     if old.max(many) > p.start {
                         gone.push((slot, old.max(many)));
@@ -926,7 +926,7 @@ impl Core {
                 }
                 self.log.durable = e.number;
                 if e.kind == BATCH {
-                    self.show(group.seq, e.slot, bytes, &mut ready);
+                    self.show(&group, e.slot, bytes, &mut ready);
                 }
             }
         }
@@ -945,11 +945,11 @@ impl Core {
     }
 
     /// Makes a batch visible that is on disk now. The fetches that have enough with it go to `ready`.
-    fn show(&mut self, group: u64, slot: u64, bytes: &Bytes, ready: &mut Vec<u64>) {
+    fn show(&mut self, group: &Kept, slot: u64, bytes: &Bytes, ready: &mut Vec<u64>) {
         let (Some(p), Some(batch)) = (self.parts.get_mut(&slot), Batch::read(bytes)) else { return };
-        let (base, end, max_time) = (batch.base, batch.end(), batch.max_time);
-        p.recent.push_back(Span { base, end, max_time, bytes: bytes.clone() });
-        self.log.recent.push_back((group, slot));
+        let (base, end, max_time, since) = (batch.base, batch.end(), batch.max_time, batch.since(group.time));
+        p.recent.push_back(Span { base, end, max_time, since, bytes: bytes.clone() });
+        self.log.recent.push_back((group.seq, slot));
         p.durable = end;
         for id in &p.waiting {
             if let Some(w) = self.waits.get_mut(id) {

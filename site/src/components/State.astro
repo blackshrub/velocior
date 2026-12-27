@@ -1,0 +1,4 @@
+---
+const { of } = Astro.props as { of: string }; const kind = { Available: 'done', 'In development': 'part' }[of] ?? 'open';
+---
+<span class={`state ${kind}`}>{of}</span>

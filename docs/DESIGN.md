@@ -6,7 +6,7 @@ Kafka clients and tools work with it unchanged. Other protocols on the same data
 This document says how it is built and why. Parts that do not exist yet are marked *planned*. Numbers come from `bench/` and name the machine
 they were taken on.
 
-*Being built right now:* many cells and readers. Until they are here, one lock holds all decisions, and only those: the directory and the front
+*In development:* several cells and readers. Until they are available, one lock protects all decisions, and only those: the directory and the front
 work without it.
 
 ## What has to be true

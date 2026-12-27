@@ -61,6 +61,11 @@ impl Batch {
         self.base + self.count as i64
     }
 
+    /// When its age begins to count: at the latest time of its records, or when it was stored here if they have none.
+    pub fn since(&self, stored: i64) -> i64 {
+        if self.max_time < 0 { stored } else { self.max_time }
+    }
+
     pub fn last_sequence(&self) -> i32 {
         ((self.sequence as i64 + self.count as i64 - 1) & i32::MAX as i64) as i32
     }
