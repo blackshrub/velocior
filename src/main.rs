@@ -1,4 +1,9 @@
-use std::{net::SocketAddr, path::PathBuf, process::exit, time::Instant};
+use std::{
+    net::{SocketAddr, TcpListener},
+    path::PathBuf,
+    process::exit,
+    time::Instant,
+};
 use velocior::{core::Settings, memory::Memory, server};
 
 #[global_allocator]
@@ -16,6 +21,7 @@ Usage: velocior [options]
                         system: once the system has it, as in Kafka. The disk has it a moment later,
                         or some seconds later while it cannot keep up
   --threads NUMBER      threads for connections (as many as processors, at most 8)
+  --metrics ADDRESS     where /live, /ready and /metrics for Prometheus answer over HTTP (nowhere)
   --version, --help";
 
 fn main() {
@@ -27,6 +33,7 @@ fn main() {
         threads: cores.min(8),
         memory: 256 << 20,
         settings: Settings { seed: random(), run: random(), ..Default::default() },
+        metrics: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
@@ -55,6 +62,12 @@ fn main() {
             },
             "--threads" => {
                 options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number")))
+            }
+            "--metrics" => {
+                let address: SocketAddr =
+                    value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 127.0.0.1:9644")));
+                let listener = TcpListener::bind(address);
+                options.metrics = Some(listener.unwrap_or_else(|e| stop(&format!("cannot listen on {value}: {e}"))));
             }
             _ => stop(&format!("there is no option {name}, see --help")),
         }

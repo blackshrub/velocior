@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
@@ -173,6 +173,8 @@ struct Copies {
 }
 
 pub struct Disk {
+    /// How many threads wait for space.
+    pub full: AtomicUsize,
     files: Arc<dyn Files>,
     data: PathBuf,
     /// Where all chunks and segments are.
@@ -285,6 +287,7 @@ impl Disk {
         };
         let limit = files.limit().unwrap_or(1 << 30);
         let disk = Disk {
+            full: AtomicUsize::new(0),
             files,
             data: data.into(),
             log: data.join("log"),
@@ -546,9 +549,14 @@ impl Disk {
 
     /// Looks after the files of the journal for as long as the server runs, and calls `made` after each new one.
     pub fn make_ready(&self, made: impl Fn()) {
-        let (mut told, mut quiet) = (false, false);
+        let (mut told, mut quiet, mut waits) = (false, false, 0);
         loop {
-            match self.tend(quiet) {
+            let result = self.tend(quiet);
+            let full = |e: &io::Error| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded);
+            let waited = std::mem::replace(&mut waits, result.as_ref().is_err_and(full).into());
+            self.full.fetch_add(waits, Relaxed);
+            self.full.fetch_sub(waited, Relaxed);
+            match result {
                 Ok(true) => {
                     (told, quiet) = (false, false);
                     made();

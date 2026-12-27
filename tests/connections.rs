@@ -115,7 +115,8 @@ fn now() -> i64 {
 fn server(name: &str, settings: Settings) -> SocketAddr {
     let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
-    let options = Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 4, memory: 64 << 20, settings };
+    let options =
+        Options { listen: ([127, 0, 0, 1], 0).into(), data, threads: 4, memory: 64 << 20, settings, metrics: None };
     let address = start(options).unwrap();
     let mut c = Client::new(address);
     c.create(TOPIC, CLIENTS, &[]);

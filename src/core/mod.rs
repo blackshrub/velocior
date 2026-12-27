@@ -409,7 +409,7 @@ pub struct Core {
     random: Random,
     topics: Topics,
     /// What the others know about topics.
-    directory: Arc<Directory>,
+    pub directory: Arc<Directory>,
     /// By slot. A slot is one partition, for as long as the data directory exists, and the next one gets this number.
     parts: Map<u64, Box<Part>>,
     slots: u64,
