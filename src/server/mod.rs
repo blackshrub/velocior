@@ -8,6 +8,7 @@ pub mod disk;
 pub mod files;
 mod flights;
 mod identity;
+mod nap;
 mod net;
 mod pace;
 mod room;

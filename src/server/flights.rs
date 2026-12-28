@@ -81,8 +81,8 @@ impl Flights {
 
 #[cfg(all(target_os = "linux", target_endian = "little"))]
 mod kernel {
-    use crate::buf::Bytes;
-    use std::{fs, io, os::fd::AsRawFd, ptr, sync::Mutex};
+    use crate::{buf::Bytes, server::nap::Naps};
+    use std::{fs, io, os::fd::AsRawFd, ptr, sync::Mutex, time::Instant};
 
     /// So many writes can be on their way. The journal never has as many.
     const MOST: usize = 256;
@@ -119,6 +119,8 @@ mod kernel {
         context: libc::c_ulong,
         /// The kernel reads from this memory for as long as the write is on its way.
         flying: Mutex<Vec<(u64, Bytes)>>,
+        since: Instant,
+        naps: Mutex<Naps>,
     }
 
     impl Kernel {
@@ -127,7 +129,7 @@ mod kernel {
             let mut context: libc::c_ulong = 0;
             // SAFETY: the call only writes into `context`.
             let done = unsafe { libc::syscall(libc::SYS_io_setup, MOST as libc::c_uint, &mut context) } == 0;
-            done.then(|| Kernel { context, flying: Mutex::default() })
+            done.then(|| Kernel { context, flying: Mutex::default(), since: Instant::now(), naps: Mutex::default() })
         }
 
         pub fn send(&self, file: &fs::File, at: u64, bytes: Bytes, durable: bool, number: u64) -> io::Result<()> {
@@ -158,11 +160,25 @@ mod kernel {
             flying.swap_remove(i).1
         }
 
+        /// Only one thread at a time can ask for it.
         pub fn back(&self) -> Vec<(u64, io::Result<()>)> {
-            let mut over = [Over::default(); 32];
-            let (most, forever) = (over.len(), ptr::null::<libc::timespec>());
-            // SAFETY: `over` has room for as many as the call may return.
-            let n = unsafe { libc::syscall(libc::SYS_io_getevents, self.context, 1, most, over.as_mut_ptr(), forever) };
+            let (mut over, mut n, mut waits) = ([Over::default(); 32], 0, true);
+            let mut wait = |most: *const libc::timespec| {
+                // SAFETY: `over` has room for as many as the call may return, and `most` is null or lives as long as the call.
+                n = unsafe {
+                    libc::syscall(libc::SYS_io_getevents, self.context, 1, over.len(), over.as_mut_ptr(), most)
+                };
+                n == 0
+            };
+            let (mut naps, now) = (self.naps.lock().unwrap(), || self.since.elapsed());
+            naps.nap(now, None, |time| {
+                waits = wait(time);
+                waits
+            });
+            if waits {
+                wait(ptr::null());
+            }
+            naps.work(now());
             let result = |o: &Over| {
                 let len = self.landed(o.number).len() as i64;
                 let result = match o.result {

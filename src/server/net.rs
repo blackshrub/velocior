@@ -3,6 +3,7 @@
 use super::{
     Shared,
     files::pass,
+    nap::{Naps, is_quiet},
     tls::{EXTRA, RECORD, Session},
 };
 use crate::{
@@ -306,6 +307,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         bill: Bill::default(),
     };
     let mut events = Events::with_capacity(1024);
+    let mut naps = Naps::default();
     let (mut again, mut next, mut replies) = (false, 0, Vec::new());
     loop {
         let shared = net.shared.clone();
@@ -326,8 +328,14 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         } else {
             None
         };
+        if wait != Some(Duration::ZERO) {
+            naps.nap(|| shared.clock.elapsed(), wait, |time| is_quiet(&net.poll, time));
+        }
         if let Err(e) = net.poll.poll(&mut events, wait) {
             assert_eq!(e.kind(), io::ErrorKind::Interrupted, "waiting for sockets failed: {e}");
+        }
+        if !events.is_empty() {
+            naps.work(shared.clock.elapsed());
         }
         mail.state.store(AWAKE, SeqCst);
         net.front.now = shared.now();
