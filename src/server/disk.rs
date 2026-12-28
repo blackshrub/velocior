@@ -542,7 +542,12 @@ impl Disk {
         let good = !self.durable || flushed == u64::MAX;
         for number in files.split_off(&(last + 1)) {
             let path = self.path(number, Kind::Chunk);
-            if !good || self.files.size(&path)? != Some(self.size) {
+            // The last run can have sent records right from this file, and a slow client still waits for them: see `discard`.
+            let is_free = || {
+                let file = self.files.open(&path, self.durable)?;
+                Ok::<_, io::Error>(file.direct() || file.reserve(self.size, true).unwrap_or(false))
+            };
+            if !good || self.files.size(&path)? != Some(self.size) || !is_free()? {
                 self.files.remove(&path)?;
             } else if number == last + 1 {
                 files.insert(number);

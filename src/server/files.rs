@@ -57,7 +57,7 @@ pub trait Files: Send + Sync {
             file.bring(at..at + PIECE, true)
         };
         let mut begun = VecDeque::new();
-        for file in files.iter().filter(|f| f.behind() != Some(0)) {
+        for file in files {
             for at in (0..file.size()?).step_by(PIECE as usize) {
                 if begun.len() == PIECES {
                     over(begun.pop_front().unwrap())?;
@@ -108,7 +108,7 @@ pub trait File: Source {
     fn map(&self, size: u64) -> Option<Arc<Map>>;
     /// Somebody has filled a part of that memory. A real system does not have to be told, it is the same memory.
     fn filled(&self, at: u64, bytes: &[u8]) -> io::Result<()>;
-    /// So many bytes were written to it and are not on the disk yet, if the system says it.
+    /// About so many bytes were written to it and are not on the disk yet, if the system says it.
     fn behind(&self) -> Option<u64> {
         None
     }
@@ -486,7 +486,17 @@ impl File for Open {
     }
 
     fn behind(&self) -> Option<u64> {
-        self.pages(0..self.size().ok()?.div_ceil(PAGE)).map(|p| (p[1] + p[2]) * PAGE)
+        // The system looks at every page it is asked about, so for a long file these are some in each part of it.
+        const PART: u64 = PIECE / PAGE;
+        const SOME: u64 = PART / 8;
+        let all = self.size().ok()?.div_ceil(PAGE);
+        let some = if all > PART { SOME } else { PART };
+        let mut waits = 0;
+        for at in (0..all).step_by(PART as usize) {
+            let p = self.pages(at..(at + some).min(all))?;
+            waits += (p[1] + p[2]) * (PART / some);
+        }
+        Some(waits.min(all) * PAGE)
     }
 
     #[cfg(target_os = "linux")]
