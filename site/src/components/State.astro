@@ -1,4 +1,5 @@
 ---
-const { of } = Astro.props as { of: string }; const kind = { Available: 'done', 'In development': 'part' }[of] ?? 'open';
+interface Props { of: string; text?: string }
+const { of, text } = Astro.props, kind = { Available: 'done', 'In development': 'part' }[of] ?? 'open';
 ---
-<span class={`state ${kind}`}>{of}</span>
+<span class={`state ${kind}`}>{text ?? of}{text && kind !== 'done' && <span class="unseen">, {of}</span>}</span>

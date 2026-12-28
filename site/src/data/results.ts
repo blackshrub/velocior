@@ -1,6 +1,6 @@
 // The numbers of the page come from the file with the measured results, so they cannot say anything else.
 import raw from '../../../bench/results/2026-12-27.json';
-import { SERVERS } from './verdict';
+import { SERVERS } from './systems';
 
 const data = raw as unknown as Record<string, Record<string, Record<string, number>>>;
 export { SERVERS };
@@ -17,8 +17,8 @@ const TESTS = [
   { key: 'catch up', name: 'Consumers 8\u00a0s late', about: 'Constant load with consumers that start 8 seconds late' },
   { key: 'small', name: 'Small batches', about: '20.5 MB per second in batches of 16 KB' },
   { key: 'burst', name: 'Bursts', about: 'Bursts of one and a half seconds' },
-  { key: 'full', name: 'Max. throughput, 128 KB', about: 'Maximum throughput in batches of 128 KB' },
-  { key: 'full, 4 KB', name: 'Max. throughput, 4 KB', about: 'Maximum throughput in batches of 4 KB' },
+  { key: 'full', name: 'Max. throughput, 128\u00a0KB', about: 'Maximum throughput in batches of 128 KB' },
+  { key: 'full, 4 KB', name: 'Max. throughput, 4\u00a0KB', about: 'Maximum throughput in batches of 4 KB' },
 ];
 const MEASURES = [
   { key: 'processor', name: 'CPU time', about: 'seconds of CPU time', show: s },
@@ -45,9 +45,9 @@ export const board = MEASURES.map((m) => ({ name: m.name, lines: TESTS.map((t) =
 const speed = (v: number) => `${comma(v)} MB/s`, wait = (v: number) => `${comma(v)} ms`;
 export const others = [
   line('burst', 'rate', 'Throughput: bursts', 'Bursts of one and a half seconds. Value: megabytes written per second', 'Throughput, bursts', speed, true),
-  line('full', 'rate', 'Throughput: batches of 128 KB', 'Maximum throughput in batches of 128 KB. Value: megabytes written per second', 'Throughput, 128 KB', speed, true),
-  line('full, 4 KB', 'rate', 'Throughput: batches of 4 KB', 'Maximum throughput in batches of 4 KB. Value: megabytes written per second', 'Throughput, 4 KB', speed, true),
-  line('catch up', 'behind', 'Time to clear a lag of 8 seconds', 'Consumers that start 8 seconds late. Value: time until they read new records', 'Time to clear a lag of 8 s', (v) => `${v.toFixed(2)} s`),
+  line('full', 'rate', 'Throughput: batches of 128 KB', 'Maximum throughput in batches of 128 KB. Value: megabytes written per second', 'Throughput, 128\u00a0KB', speed, true),
+  line('full, 4 KB', 'rate', 'Throughput: batches of 4 KB', 'Maximum throughput in batches of 4 KB. Value: megabytes written per second', 'Throughput, 4\u00a0KB', speed, true),
+  line('catch up', 'behind', 'Time to clear a lag of 8 seconds', 'Consumers that start 8 seconds late. Value: time until they read new records', 'Time to clear a lag of 8\u00a0s', (v) => `${v.toFixed(2)} s`),
   line('start', 'first', 'Start without data', 'First start with an empty data folder. Value: time until the first answer', 'Start without data', wait),
   line('start', 'again', 'Start with data', 'Restart with the data of the previous run. Value: time until the first answer', 'Start with data', wait),
   line('start', 'idle', 'Idle memory', 'Server without load. Value: memory in use', 'Idle memory', mb),

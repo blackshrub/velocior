@@ -1,6 +1,6 @@
 ---
-// A command with a button that copies it. With a name it has a heading, and lines that begin with - and + are a change of a file.
-interface Props { text: string; name?: string; of?: string }
-const { text, name, of } = Astro.props, change = /^[-+] /m.test(text);
+// Text of a terminal. With a name it has a heading and a button that copies it, and lines that begin with - and + are a change.
+interface Props { text: string; name?: string }
+const { text, name } = Astro.props, change = /^[-+] /m.test(text);
 ---
-<div class:list={['code', { diff: change, line: !name }]}>{name && <div class="bar"><h3>{name}</h3><button type="button" class="copy" aria-label={`Copy: ${name}`}>Copy</button></div>}<pre><code>{change ? text.split('\n').map((l) => <div class={l[0] === '-' ? 'old' : 'new'}>{l.split(',').map((part, i, all) => <><span>{part}{i < all.length - 1 && ','}</span><wbr /></>)}</div>) : text}</code></pre>{!name && !change && <button type="button" class="copy" aria-label={`Copy: ${of}`}>Copy</button>}</div>
+<div class:list={['code', { diff: change, line: !name }]}>{name && <div class="bar"><h3>{name}</h3><button type="button" class="copy" aria-label={`Copy: ${name}`}>Copy</button></div>}<pre><code>{change ? text.split('\n').map((l) => <div class={l[0] === '-' ? 'old' : 'new'}>{l}</div>) : text.split('\n').map((l, i, all) => <span>{l + (i < all.length - 1 ? '\n' : '')}</span>)}</code></pre></div>

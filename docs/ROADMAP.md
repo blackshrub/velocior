@@ -10,6 +10,25 @@ release plan and the most requested issues of Apache Kafka are reviewed regularl
 
 No dates are given. A feature from the second part that is complete before the release becomes part of version 1.0.
 
+## Project status
+
+The first release is version 1.0, for production on one server and on several. It has to meet [nine criteria](#criteria-for-the-release), among them 10,000 simulated runs without
+the loss of an acknowledged record and 72 hours of continuous operation under load. Until then, velocior is suitable for evaluation and tests, and not for
+production data.
+
+| Available | Not yet available |
+| --- | --- |
+| Producing and consuming, consumer groups, idempotent producers | **Clusters and replication.** If the server fails, the service stops until it is restarted. If its drive fails, the data is lost |
+| Creating, changing and deleting topics and their configuration | **Encryption, authentication, access control.** Operate velocior only in an isolated network |
+| Adding partitions without missed records | **Transactions.** Applications that use them cannot move yet |
+| Retention by age, size or offset | **Backup while the server runs.** Stop the server before you copy its data folder |
+| Metrics for Prometheus with alert rules, and health checks | **Object storage.** All records stay on the disk of the server |
+| Container image and systemd unit, verified by one test | **Signed binaries.** velocior is built from source |
+| Copying a running Kafka with one command, and back with MirrorMaker 2 | **Compaction.** Compacted topics are accepted and keep every version |
+| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Queues (share groups), quotas, Windows, macOS** |
+
+An independent audit has not been carried out.
+
 ## Criteria for the release
 
 Version 1.0 is released when all its features are available and every criterion is met. Until then, velocior is not intended for production data.
@@ -115,7 +134,7 @@ The tools for the migration are part of the product. They include the return to 
 
 | Feature | Method | Status |
 | --- | --- | --- |
-| Applications of Kafka, Confluent, Redpanda, WarpStream and AutoMQ connect by changing the address | The protocol is the same, so the client library and the code remain unchanged. Tested with ten libraries for Java, Python, Go, Node.js, Rust and .NET | Available: `tests/clients/run.sh` |
+| Applications of Kafka, Confluent, Redpanda, WarpStream and AutoMQ connect by changing the address | The protocol is the same, so the client library and the code remain unchanged. Tested with ten libraries, among them those for Java, Python, Go, Node.js, .NET and C/C++ | Available: `tests/clients/run.sh` |
 | Kafka Connect, Kafka Streams and Confluent Schema Registry work without a change | Tested with their internal topics and after `kill -9`. Compacted topics are accepted and keep every version | Available: `tests/tools/run.sh` |
 | A running Kafka is copied with one command: `velocior --follow kafka-1:9092` | All topics with their settings, records and offsets, and the exact position of every group. At the end, velocior states whether anything is missing. Tested with Kafka 4.4 and one broker | Available: `tests/follow/run.sh` |
 | `--follow` from a source with encryption and authentication, and for selected topics | Until then, MirrorMaker 2 copies from these sources. Part of version 1.0 | Planned |

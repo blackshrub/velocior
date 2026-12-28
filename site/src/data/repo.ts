@@ -1,46 +1,33 @@
-// Tables and lists of the README and the roadmap, so that every statement is written down in one place only.
-import readme from '../../../README.md?raw';
-import roadmap from '../../../docs/ROADMAP.md?raw';
+// The names, lines and states of the features come from docs/FEATURES.md, so that they stand in one place only.
+import text from '../../../docs/FEATURES.md?raw';
 
 export const HOME = 'https://github.com/blackshrub/velocior';
-const files = { README: readme, ROADMAP: roadmap };
-type File = keyof typeof files;
+const art = import.meta.glob<string>('../../../brand/files/feature-*.svg', { eager: true, query: '?url', import: 'default' });
 
-export const inline = (text: string) => text.replace(/&(?!\w+;)/g, '&amp;').replace(/<(?!br>)/g, '&lt;')
-  .replace(/\[([^\]]+)\]\((https?:[^)]+)\)/g, '<a href="$2">$1</a>').replace(/\[([^\]]+)\]\(([^)]+)\)/g, `<a href="${HOME}/blob/main/$2">$1</a>`)
-  .replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/'/g, '’').replace(/"([^"<>]+)"(?![^<]*>)/g, '“$1”');
+/** The small picture of a feature and what it shows, for people who cannot see it. */
+const PICTURES: Record<string, [string, string]> = {
+  'Disk-First Writes': ['disk', 'First the record is on disk, then it is acknowledged.'],
+  'Crash-Tested': ['crash', '2,490 simulated crashes, 0 records lost.'],
+  'Gapless Scaling': ['gapless', 'While a topic grew from 1 to 4 partitions, velocior delivered 41 of 41 records and Kafka 16.'],
+  'Lean Core': ['lean', 'CPU time for the same load: velocior 7.4 s, Kafka 20.2 s.'],
+  'Small Footprint': ['footprint', 'Peak memory for the same load: velocior 92 MB, Kafka 1,007 MB.'],
+  'Instant Recovery': ['recovery', 'velocior answers after 0.15 s, Kafka after 15.1 s.'],
+  'Drop-In Switch': ['switch', 'Clients for Java, Python, Go, Node.js, .NET and C/C++ work.'],
+  'One-Command Migration': ['migration', '18,219 of 18,219 records identical.'],
+  'One Edition': ['edition', 'Products of other vendors are partly paid. velocior is free in all parts.'],
+};
 
-function section(file: File, heading: string): string {
-  const text = files[file], at = text.indexOf(`\n## ${heading}\n`); if (at < 0) throw new Error(`${file} has no section "${heading}"`);
-  return text.slice(at + 4, text.indexOf('\n## ', at + 4));
-}
+export interface Feature { name: string; line: string; to: string; picture?: string; alt?: string }
+const feature = ([, name, line]: RegExpMatchArray): Feature => {
+  const [file, alt] = PICTURES[name!] ?? [];
+  return { name: name!, line: line!, to: `/features#${name!.toLowerCase().replace(/ /g, '-')}`, picture: file && art[`../../../brand/files/feature-${file}.svg`], alt };
+};
+/** The features in the groups of the document. */
+export const groups = text.split('\n## ').slice(1).map((part) => ({ name: part.slice(0, part.indexOf('\n')), features: [...part.matchAll(/^### (.+)\n\n\*\*(.+?)\.\*\*/gm)].map(feature) })).filter((g) => g.features.length);
+export const features = groups.flatMap((g) => g.features);
+const missing = Object.keys(PICTURES).filter((name) => !features.some((f) => f.name === name && f.picture)); if (missing.length) throw new Error(`no feature or no picture: ${missing}`);
 
-/** The first paragraph below a smaller heading. */
-export function intro(heading: string, sub: string): string {
-  const text = section('README', heading), at = text.indexOf(`\n### ${sub}\n`); if (at < 0) throw new Error(`README, "${heading}": no heading "${sub}"`);
-  return inline(text.slice(at).split('\n\n')[1]!.replace(/\s*\n\s*/g, ' '));
-}
-
-/** Every table of a section: its heading row and its rows. */
-export function tables(file: File, heading: string): { head: string[]; rows: string[][] }[] {
-  return section(file, heading).split(/\n(?!\|)/).map((part) => part.split('\n').filter((l) => l.startsWith('|')).map((l) => l.replace(/^\||\|\s*$/g, '').split('|').map((c) => c.trim()))).filter((t) => t.length > 2)
-    .map((t) => { if (t.some((r) => r.length !== t[0]!.length)) throw new Error(`${file}, "${heading}": a row has too many or too few cells`); return { head: t[0]!, rows: t.slice(2) }; });
-}
-
-/** Bold words and what follows them. */
-export function lead(text: string) {
-  const m = text.match(/^\*\*(.+?)\*\*,?\s*(.*)$/s); if (!m) throw new Error(`no bold words: ${text}`);
-  const rest = m[2]!.replace(/\s*\n\s*/g, ' ').trim(); return { name: m[1]!.replace(/[.,:]$/, ''), text: inline(rest && (rest.charAt(0).toUpperCase() + rest.slice(1)).replace(/([^.!?:])$/, '$1.')) };
-}
-
-/** Rows that begin with bold words and end with a state. */
-export const points = (heading: string) => tables('README', heading)[0]!.rows.map(([text, state]) => ({ ...lead(text!), state: state! }));
-/** A numbered list or a list of points whose entries begin with bold words, with the code that follows an entry. */
-export const list = (heading: string) => section('README', heading).split(/\n(?=(?:\d+\.|-) \*\*)/).slice(1).map((e) => {
-  const [text, ...rest] = e.replace(/^(?:\d+\.|-) /, '').split('\n\n'), code = rest.join('\n\n').match(/^\s*```\w*\n([\s\S]*?)\n\s*```/);
-  return { ...lead(text!), code: code?.[1]!.replace(/^ {3}/gm, '') };
+/** The table of what comes next. */
+export const next = text.slice(text.indexOf('\n## Next\n')).split('\n').filter((l) => l.startsWith('| **')).map((l) => {
+  const [name, line, version, state] = l.replace(/^\| | \|$/g, '').split(' | ') as [string, string, string, string]; return { name: name.replace(/\*\*/g, ''), line, first: version === '1.0', state };
 });
-/** A paragraph that begins with these bold words, without them. */
-export function part(heading: string, name: string): string {
-  const p = section('README', heading).split('\n\n').find((t) => t.startsWith(`**${name}`)); if (!p) throw new Error(`README, "${heading}": no paragraph "${name}"`); return lead(p).text;
-}
