@@ -18,7 +18,7 @@ struct Law {
 /// Files in memory go round, and a segment has to be made of them before they are free again.
 const ROUND: Law = Law { time: 0.5, free: 0.7 };
 /// What lies in a plain file only waits for the disk. So nearly all of the room is for that.
-const PLAIN: Law = Law { time: 0.2, free: 0.06 };
+const PLAIN: Law = Law { time: 0.4, free: 0.17 };
 const CUSHION: f64 = 512e6;
 /// The speed of the disk is an average over so many seconds of its work. It does not show in less, because no disk works evenly.
 const AVERAGE: f64 = 1.0;
@@ -132,11 +132,14 @@ mod tests {
 
     #[test]
     fn it_ends_at_the_speed_of_the_disk() {
-        for (plain, all, free) in [(false, 6000.0, 512.0), (true, 6000.0, 360.0), (true, 776.0, 46.6)] {
+        for (plain, all, free) in [(false, 6000.0, 512.0), (true, 6000.0, 512.0), (true, 1000.0, 170.0)] {
             let seen = run(plain, all, 1500, |_| 500.0);
-            assert!(seen[..(all / 30.0) as usize].iter().all(|s| s.0 == 2000.0), "there is room for a burst");
+            let burst = if plain { 6 } else { 200 };
+            assert!(seen[..burst].iter().all(|s| s.0 == 2000.0), "there is room for a burst");
             let evenly = |w: &[(f64, f64)]| w[1].0 <= w[0].0 + 1.0 && w[1].0 > w[0].0 * if plain { 0.9 } else { 0.98 };
-            assert!(seen.windows(2).all(evenly), "it slows down evenly");
+            // The first look at the disk comes before it has done anything.
+            let uneven = seen.windows(2).skip(10).position(|w| !evenly(w));
+            assert_eq!(uneven.map(|i| &seen[i + 10..i + 12]), None, "it slows down evenly");
             let (speed, left) = seen[1499];
             assert!((speed - 500.0).abs() < 5.0 && (left - free).abs() < 5.0, "{speed} MB/s, {left} MB left");
         }

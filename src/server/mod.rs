@@ -128,10 +128,12 @@ const QUIET: Duration = Duration::from_secs(1);
 /// If groups go faster than the system can take them for long, they get their share in steps, and each one is so many times as long as it takes to
 /// write what waits. Clients have a limit for what they send without an answer. So in each step all that wait go first, and then the same clients go
 /// on for a while without any waiting. In shorter steps everybody would always wait equally long, and be woken up for every single request.
-const STEPS: f64 = 3.0;
-const STEP: Duration = Duration::from_millis(4);
+const STEPS: f64 = 2.3;
+const SHORT_STEP: Duration = Duration::from_micros(250);
 const LONG_STEP: Duration = Duration::from_millis(100);
-/// Steps begin short and take this part of the time that has passed. A short burst is over before some have to wait longer than others.
+/// At first a step is not longer than this, and later than this part of the time that has passed. A short burst is over before some have to wait
+/// longer than others.
+const STEP: Duration = Duration::from_millis(4);
 const SLOWLY: u32 = 32;
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
@@ -445,7 +447,7 @@ struct Share {
 
 /// How long a step is if it takes so long to write what waits, and if groups have been in steps for this long.
 fn step(waits: Duration, time: Duration) -> Duration {
-    waits.mul_f64(STEPS).min(time / SLOWLY).clamp(STEP, LONG_STEP)
+    waits.mul_f64(STEPS).min(STEP.max(time / SLOWLY)).clamp(SHORT_STEP, LONG_STEP)
 }
 
 impl Shared {
@@ -875,8 +877,10 @@ mod tests {
         let ms = Duration::from_millis;
         assert_eq!(step(ms(25), ms(100)), STEP, "a short burst is over soon");
         assert_eq!(step(ms(25), ms(640)), ms(20));
-        assert_eq!(step(ms(25), ms(60_000)), ms(75), "a third of the clients waits, and two thirds go on");
+        let evenly = "those who wait are less than half of all";
+        assert_eq!(step(ms(20), ms(60_000)), ms(46), "{evenly}");
+        assert_eq!(step(ms(1) / 2, ms(100)), ms(1) * 23 / 20, "{evenly}, and with little to write nobody waits long");
         assert_eq!(step(ms(1000), ms(60_000)), LONG_STEP, "the disk is slow");
-        assert_eq!(step(ms(0), ms(60_000)), STEP);
+        assert_eq!(step(ms(0), ms(60_000)), SHORT_STEP);
     }
 }
