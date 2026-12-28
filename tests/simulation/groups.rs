@@ -52,6 +52,8 @@ struct Member {
     /// Its requests to join since it last knew what to read, without those on connections of which the server knows that they broke. The time to ask
     /// for its part begins with the first answer to one of them, also if nobody heard that one.
     joins: Vec<u64>,
+    /// Those that it gave up. The server may get to one of them after the one that was heard, and then the next generation begins without its knowing.
+    old: Vec<u64>,
     /// What it reads.
     part: Vec<(String, i32)>,
 }
@@ -273,6 +275,7 @@ impl Groups {
             replaced: false,
             twice: false,
             joins: Vec::new(),
+            old: Vec::new(),
             part: Vec::new(),
         });
     }
@@ -290,8 +293,9 @@ impl Groups {
                 if w.random.below(50) == 0 {
                     // Its connection breaks, and it has to ask again. The server may have a new member now that nobody knows.
                     let m = &mut self.members[i];
-                    (m.state, m.twice) = (State::Out, true);
                     let number = m.waits.take().unwrap();
+                    m.old.extend((m.state == State::Joining).then_some(number));
+                    (m.state, m.twice) = (State::Out, true);
                     self.asked.remove(&number);
                     self.ghosts.push((m.group, w.now.steady + 60_000));
                     trace!("member {} of group {} breaks off request {number}", m.number, m.group);
@@ -691,6 +695,7 @@ impl Groups {
         // From then on the server waits for the next sign of life.
         let first = m.joins.iter().filter_map(|n| w.given.get(n)).fold(given, |t, g| t.min(*g));
         (m.id, m.generation, m.seen) = (r.member_id.into(), r.generation_id, first);
+        m.old.retain(|n| w.given.get(n).is_none_or(|t| *t >= given));
         let (group, leads) = (m.group, r.leader == r.member_id);
         let decides = leads && !r.skip_assignment;
         let at = self.round(group, r, w.starts, given);
@@ -820,8 +825,9 @@ impl Groups {
         }
         let known = [Error::UnknownMember.code(), Error::IllegalGeneration.code()];
         assert!(known.contains(&error), "a member hears error {error}");
+        let overtaken = error == Error::IllegalGeneration.code() && !m.old.is_empty();
         assert!(
-            m.excused(now),
+            overtaken || m.excused(now),
             "member {} of group {} is thrown out with {error}, although it was there at {} and now it is {now}",
             m.number,
             m.group,
@@ -952,6 +958,7 @@ impl Groups {
             m.doubt |= m.excused(w.now.steady);
             m.waits = None;
             m.joins.clear();
+            m.old.clear();
             if m.state != State::Stable {
                 m.state = State::Out;
             }
