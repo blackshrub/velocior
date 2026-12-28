@@ -30,6 +30,7 @@ const address = new URL(Astro.url.pathname.replace(/(.)\/$/, '$1'), Astro.site);
     <meta property="og:image:height" content="640" />
     <meta property="og:image:alt" content="velocior: Kafka-compatible event streaming with one log for all partitions. Bar chart of the CPU time of five systems under the same load." />
     <meta name="twitter:card" content="summary_large_image" />
+    {address.pathname === '/' && <script is:inline type="application/ld+json" set:html={JSON.stringify({ '@context': 'https://schema.org', '@type': 'WebSite', name: 'velocior', url: address })} />}
     <noscript><style is:inline>.copy{display:none!important}</style></noscript>
   </head>
   <body><a class="skip" href="#main">Skip to content</a><Top /><slot /><Foot /></body>
