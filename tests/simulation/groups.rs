@@ -999,10 +999,13 @@ impl Groups {
             // A partition that is gone may be made once more, and then it is a new one.
             // Only a power cut can bring back what was there before, as long as this is not on the disk.
             let seen = before + 1..=c.facts();
+            // The server may also have found an offset at its start and forgotten it since, because it is old.
+            let old = |s: &Stored| s.offset >= 0 && w.now.wall - s.time >= FORGET;
             self.offsets.retain(|p, all| {
                 let now = |s: &Stored| s.fact.is_some_and(|f| seen.contains(&f));
                 if p.0 == group && w.solid {
-                    all.retain(now);
+                    let found = all.iter().any(|s| now(s) && s.offset >= 0);
+                    all.retain(|s| now(s) || !found && old(s));
                 } else if p.0 == group {
                     all.iter_mut().filter(|s| now(s)).for_each(|s| s.life = w.starts);
                 }

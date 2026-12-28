@@ -240,13 +240,13 @@ impl World {
                 self.model.end_after(self.random.below(40), end);
             }
             self.starts += 1;
-            trace!("START {}, {:?}", self.starts, self.now);
             (self.settings.seed, self.settings.run) = (self.random.draw(), self.random.draw());
             // Another version, or other options.
             if !self.same && self.random.below(4) == 0 {
                 self.settings = shape(&mut self.random, self.settings.clone());
                 self.chunk = self.chunk.max(self.settings.chunk);
             }
+            trace!("START {}, {:?}, confirmed on the disk: {}", self.starts, self.now, self.settings.durable);
             (self.now.steady, self.flushed) = (1, 1);
             self.model.clock.store(1, Relaxed);
             let disk = Arc::new(files::Disk(self.model.clone()));
