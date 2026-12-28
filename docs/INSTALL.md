@@ -101,7 +101,8 @@ The last command prints `one`, `two` and `three`, and then `Processed a total of
 
 ## Update
 
-An update keeps the data. Before version 1.0, the format of the files can change, and a new program may then be unable to read the data of an older one.
+An update keeps the data. Before version 1.0, the format of the files can still change. A new program then refuses the data of the older one and leaves the folder as
+it is. See [Data in an older format](#data-in-an-older-format).
 
 The server ends within seconds after the signal SIGTERM, with exit code 0. `systemctl stop` and Docker send this signal. For the service, build the new program and
 run as root:
@@ -118,6 +119,28 @@ For the container, build the image again. The second command replaces the contai
 docker build -f packaging/Dockerfile -t velocior .
 docker compose -f packaging/compose.yml up -d
 ```
+
+### Data in an older format
+
+The new program ends with this message: `cannot read the data in FOLDER: an older version wrote it in another format`. Copy the data into a new folder, in the same way
+as from Kafka. Records keep their offsets, and consumer groups their positions.
+
+1. Start the older program with its folder on another port.
+
+   ```sh
+   velocior-old --listen 127.0.0.1:9192 --data /var/lib/velocior
+   ```
+
+2. Start the new program with an empty folder and the address of the older one.
+
+   ```sh
+   velocior --data /var/lib/velocior-new --follow 127.0.0.1:9192
+   ```
+
+3. Wait for the message `caught up`, stop the producers and consumers, and end the new program with Ctrl+C or `SIGTERM`. It copies the last records and reports
+   `all records are here`.
+
+4. End the older program. Start the new one again without `--follow`. Keep the old folder until the applications work.
 
 ## Remove it
 
