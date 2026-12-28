@@ -322,6 +322,11 @@ fn kind(path: &Path) -> Option<(u64, Kind)> {
     Some((number.parse().ok()?, kind))
 }
 
+/// Is it one of our files, from its last letters?
+fn is_ours(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x == "chunk" || x == "index" || x == "segment")
+}
+
 /// Reads a chunk at the start of the server. It reads ahead, because groups can be small and there can be many.
 struct Reader {
     file: Arc<dyn File>,
@@ -384,16 +389,27 @@ const FLUSHED: &str = "flushed";
 
 impl Disk {
     pub fn open(files: Arc<dyn Files>, data: &Path, shape: &Shape) -> io::Result<Disk> {
+        let log = data.join("log");
+        files.make_folder(&log)?;
+        // Without this, a folder of a version with other names would look empty, and its records would be gone without a word.
+        if files.list(&log)?.iter().any(|p| is_ours(p) && kind(p).is_none()) {
+            let why = "an older version wrote it in another format. Start that version again, and copy the data to a new folder with --follow";
+            return Err(io::Error::other(format!("cannot read the data in {}: {why}", data.display())));
+        }
         let path = data.join(FLUSHED);
         let flushed = match files.size(&path)? {
             Some(_) => {
                 let mut b = [0; 12];
-                files.look(&path)?.read(0, &mut b)?;
+                let file = files.look(&path)?;
+                file.read(0, &mut b)?;
                 let (number, crc) = b.split_at(8);
                 if crc32c::crc32c(number).to_le_bytes() != crc {
                     let why = format!("the file {} is damaged", path.display());
                     return Err(io::Error::new(io::ErrorKind::InvalidData, why));
                 }
+                // The last run can have been killed before it was on the disk. Old segments go because of it, and after a power cut nothing would count
+                // any more if the number before it came back.
+                file.sync()?;
                 u64::from_le_bytes(number.try_into().unwrap())
             }
             None => u64::MAX,
@@ -402,7 +418,7 @@ impl Disk {
             full: AtomicUsize::new(0),
             files,
             data: data.into(),
-            log: data.join("log"),
+            log,
             // More than a chunk usually has, and still no large part of the disk when there are many.
             size: if shape.durable { shape.chunk } else { shape.chunk.min(2 * shape.turn) },
             longest: shape.chunk,
@@ -425,7 +441,6 @@ impl Disk {
             signs: Arc::default(),
             ring: AtomicU64::new(0),
         };
-        disk.files.make_folder(&disk.log)?;
         // What an interrupted run left half written.
         for p in disk.files.list(&disk.log)?.iter().filter(|p| p.extension().is_some_and(|x| x == "new")) {
             disk.files.remove(p)?;

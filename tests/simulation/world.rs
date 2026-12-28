@@ -726,6 +726,10 @@ impl World {
     /// The server ends now.
     pub fn end(&mut self) {
         let end = self.any_end();
+        self.end_with(end);
+    }
+
+    pub fn end_with(&mut self, end: End) {
         self.model.end_after(0, end);
         while self.runs() && self.turn() {}
         if self.runs() {

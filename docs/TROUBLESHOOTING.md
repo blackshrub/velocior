@@ -30,6 +30,7 @@ output, all others to standard error.
 | `velocior: another server uses FOLDER` | Another server runs with this data. | Stop the other server, or choose another folder with `--data`. |
 | `velocior: cannot lock FOLDER: REASON` | The file `lock` in the folder cannot be locked, for example because the file system has no file locks. | Correct what REASON names, or choose a folder on another file system with `--data`. |
 | `velocior: cannot read the data in FOLDER: a newer version wrote it, or it is damaged. Start the newest version of velocior` | The stored state cannot be read. | If the newest version prints the same message, see [Damaged data](#damaged-data). |
+| `velocior: cannot read the data in FOLDER: an older version wrote it in another format. Start that version again, and copy the data to a new folder with --follow` | The program is newer than the format of these files. It has changed nothing. | Follow [Data in an older format](INSTALL.md#data-in-an-older-format). |
 | `velocior: the file FOLDER/flushed is damaged` | This file in the data folder does not match its checksum. | See [Damaged data](#damaged-data). |
 | `velocior: segment NUMBER is damaged: REASON` | A file with stored records is too short, or does not match its checksum. | See [Damaged data](#damaged-data). |
 | `velocior: REASON` | The system reported an error while the server read its data or started its threads. The message does not name the file. | Check the access rights of all files in the data folder, then the system log. |

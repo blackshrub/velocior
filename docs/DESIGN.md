@@ -88,8 +88,9 @@ flush per partition, so durability becomes expensive exactly when there are many
 Here every partition writes to the same log, which the source code calls the journal. Whatever arrived while the last write was on its way goes out in the next one, for all
 partitions together. The batch grows with the load by itself, so there is nothing to tune.
 
-The log is a chain of *chunks*, files of 64 MB in total, and all their blocks were written before the first use. This has a large effect. A write into fresh space makes the file system record that the space is now in use, which costs extra writes and a second flush. A write
-into used space is one single write. Measured on ext4 on a virtual SSD (`bench/disk`), each write durable:
+The log is a chain of *chunks*, each a file of 64 MB. What was in that file before has a large effect. A write into fresh space makes the file
+system record that the space is now in use, which costs extra writes and a second flush. A write into used space is one single write. Measured on
+ext4 on a virtual SSD (`bench/disk`), each write durable:
 
 | 64 KB writes | Writes/s | p50 | p99 |
 | --- | --- | --- | --- |
@@ -97,7 +98,9 @@ into used space is one single write. Measured on ext4 on a virtual SSD (`bench/d
 | Direct, fresh space, 4 at a time | 496 | 8.13 ms | 9.81 ms |
 | **Direct, used space, 4 at a time** | **1,874** | **2.06 ms** | **4.40 ms** |
 
-A thread makes the next chunks ready ahead of time, and files that are not needed any more are used again.
+A thread makes the next chunks ready ahead of time. It writes all blocks of a new file once, as long as the load leaves time for that. Under heavy
+load it does not: writes are large then, and filling the files first would be half of all that the disk has to do. The file system records the
+space together with each write instead. Files that are not needed any more are used again.
 
 What goes into one write is a *group*: the changes that one thread has made in its round, together with others that had to wait. Several writes are on
 their way at the same time, and no group waits for another one. Every change has the next number of its cell.
@@ -116,10 +119,17 @@ With `--confirm system`, a record counts once the operating system has it, as in
 last moments before a power cut may be lost. What is left then is still an unbroken beginning of every cell. A file named `flushed` says up to
 which segment everything is certainly on disk, and a start checks every checksum after it.
 
-Such a write only copies, so the network thread does it itself. A chunk then lies in several files, because the system lets only one thread at a time
-write to the same one. In the usual case a request stays on one core from the socket to the answer. A disk that cannot keep up makes the system stop every writer, for seconds at a time. The server slows down before that
-happens. The more data waits for the disk, the slower the next write goes, and a write that has to wait does so on a thread that no client
-depends on.
+Groups then go to the memory of the operating system. How they get there depends on what the last chunks were like:
+
+- **Long batches** are copied into the file of the chunk, and that file later becomes part of a segment as it is. So they are copied once and written
+  once. The server keeps only the header of such a batch. Consumers get the records from the file, and the memory of the request is free for the next
+  one.
+- **Many short batches** have to be sorted into a segment anyway. Such a group is put together right in the memory of its file, and that file never
+  has to reach the disk: a moment later its chunk is part of a segment. A few files go round like this, and only segments are written.
+
+A disk that cannot keep up makes the system stop every writer, for seconds at a time. The server does not let it come to that. It knows how much
+still waits for the disk and how fast the disk takes it, and gives out room in the log in small steps, so that every connection gets its part. A
+client that sends more than the disk can take gets its answers later. The others notice nothing.
 
 *Planned:* the durability as a setting of a topic. A topic with acknowledgement by the operating system lives in cells of its own that write to a log
 of their own, so neither kind slows down the other. A third kind stays in memory only.
@@ -128,10 +138,10 @@ of their own, so neither kind slows down the other. A third kind stays in memory
 
 A full chunk turns into a segment, and there are two ways:
 
-- **Long pieces stay.** If most records of the chunk already lie together in pieces of 32 KB or more, its files stay where they are. One small
+- **Long pieces stay.** If most records of the chunk already lie together in pieces of 32 KB or more, its file stays where it is. One small
   file is added: a sorted copy of the short pieces and an index. These records are written once.
 - **Short pieces are sorted.** With many partitions and small batches, the records are written again, each partition in one piece. The records
-  are still in memory at that point, so nothing is read back. The files of the chunk are used again for the log.
+  are still in memory at that point, so nothing is read back. The file of the chunk is used again for the log.
 
 Finding a piece costs a disk about as much time as reading 32 KB, so reading stays fast both ways, and large streams do not pay for a second
 write.
@@ -140,8 +150,9 @@ write.
 time, until the pieces are long enough. This is also the moment to keep only the newest record of each key, for topics that ask for it.
 
 - A segment never changes. It can be copied to object storage as it is.
-- A segment is deleted once all its records are expired, and its files are used again for the log. As long as one partition still needs it, the
-  whole segment stays. Giving back a part of a segment is planned. The age of a record without a time counts from when it was stored.
+- A segment is deleted once all its records are expired, and its file is used again for the log. That waits until no consumer reads it any more, and
+  until the system has let go of the pages that may still be on their way to one. As long as one partition still needs a segment, the whole
+  segment stays. Giving back a part of a segment is planned. The age of a record without a time counts from when it was stored.
 - With each segment goes the state after it: topics, groups, offsets, producers. The state is a table of keys and values. *Planned:* the thread that
   makes the segment writes only what the chunk has changed in that table, and merges old changes from time to time. No cell stops for it.
 - Starting means reading that table and the log after it. Nothing about older segments is read or kept in memory.
@@ -151,7 +162,7 @@ Work in the background goes in small steps, so that it does not get in the way o
 ### Reading
 
 A consumer is a *reader* on the network thread that has its socket. The reader knows which partitions it follows and up to where. It takes new
-records from the cell, still in memory and without copying them. At the end of a partition it leaves its number there, and the cell calls once when
+records from the cell without copying them: from the memory of the server, or right from the file where long batches already are. At the end of a partition it leaves its number there, and the cell calls once when
 more records are safe. So a question for news about ten thousand partitions costs as much as the few that have some.
 
 Older records come from segments, and only threads for old records touch those. A consumer that reads old records does not slow down the others.
