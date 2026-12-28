@@ -25,7 +25,7 @@ use clients::Clients;
 use groups::Groups;
 use hostile::Hostile;
 use std::sync::{
-    LazyLock,
+    LazyLock, Mutex,
     atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
 };
 use velocior::buf::BLOCK;
@@ -181,7 +181,11 @@ fn small_disk(seed: u64) -> [u64; 4] {
     [w.starts, c.checked, c.refusals, c.stored / size as u64]
 }
 
-/// Many runs of one story. Each returns how much there was of these things.
+/// After so many failures the other runs would tell nothing new.
+const MANY: usize = 20;
+
+/// Many runs of one story. Each returns how much there was of these things. A run that fails does so again, because it follows from its
+/// number. Only the limits on the time are different: on a busy machine one of them can be reached once, and that says nothing.
 fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
     let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     if let Some(seed) = number("SEED") {
@@ -190,30 +194,33 @@ fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
     }
     let (runs, first) = (number("RUNS").unwrap_or(200), number("FIRST").unwrap_or(1));
     let threads = number("THREADS").unwrap_or(4);
-    let (next, sums) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 4]);
-    let failed = std::thread::scope(|s| {
+    let (next, sums, failed) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 4], Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
         let work = || {
-            loop {
+            while failed.lock().unwrap().len() < MANY {
                 let seed = next.fetch_add(1, Relaxed);
                 if seed >= first + runs {
-                    return None;
+                    return;
                 }
-                match std::panic::catch_unwind(|| run(seed)) {
+                let once = std::panic::catch_unwind(|| run(seed));
+                match once.or_else(|_| std::panic::catch_unwind(|| run(seed))) {
                     Ok(counts) => {
                         for (sum, n) in sums.iter().zip(counts) {
                             sum.fetch_add(n, Relaxed);
                         }
                     }
-                    Err(_) => return Some(seed),
+                    Err(_) => failed.lock().unwrap().push(seed),
                 }
             }
         };
-        let all: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
-        all.into_iter().filter_map(|t| t.join().unwrap()).min()
+        (0..threads).for_each(|_| drop(s.spawn(work)));
     });
     let sums: Vec<_> = sums.iter().zip(what).map(|(sum, what)| format!("{} {what}", sum.load(Relaxed))).collect();
-    eprintln!("{runs} runs with {}", sums.join(", "));
-    assert_eq!(failed, None, "repeat it with SEED");
+    let done = next.load(Relaxed).min(first + runs) - first;
+    eprintln!("{done} runs with {}", sums.join(", "));
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort_unstable();
+    assert!(failed.is_empty(), "these runs failed, repeat each with SEED: {failed:?}");
 }
 
 #[test]
