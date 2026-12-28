@@ -31,7 +31,9 @@ output, all others to standard error.
 | `velocior: another server uses FOLDER` | Another server runs with this data. | Stop the other server, or choose another folder with `--data`. |
 | `velocior: cannot lock FOLDER: REASON` | The file `lock` in the folder cannot be locked, for example because the file system has no file locks. | Correct what REASON names, or choose a folder on another file system with `--data`. |
 | `velocior: cannot read the data in FOLDER: a newer version wrote it, or it is damaged. Start the newest version of velocior` | The stored state cannot be read. | If the newest version prints the same message, see [Damaged data](#damaged-data). |
-| `velocior: cannot read the data in FOLDER: an older version wrote it in another format. Start that version again, and copy the data to a new folder with --follow` | The program is newer than the format of these files. It has changed nothing. | Follow [Data in an older format](INSTALL.md#data-in-an-older-format). |
+| `velocior: cannot read the data in FOLDER: an older version wrote it in another format, or the file identity was removed. Put that file back, or start the older version again and copy the data to a new folder with --follow` | The data has no file `identity`. Versions before 1.0 did not write it. The server has changed nothing. | If somebody removed the file, copy it from a backup. Otherwise follow [Data in an older format](INSTALL.md#data-in-an-older-format). |
+| `velocior: cannot read the data in FOLDER: it has format NUMBER, and this version of velocior only knows format NUMBER` | A newer version wrote the data. The server has changed nothing. | Start the newest version of velocior. |
+| `velocior: cannot read the data in FOLDER: the file identity REASON` | The file `identity` is damaged, or its access rights are wrong. | Copy the file from a backup, or correct the access rights. |
 | `velocior: the file FOLDER/flushed is damaged` | This file in the data folder does not match its checksum. | See [Damaged data](#damaged-data). |
 | `velocior: segment NUMBER is damaged: REASON` | A file with stored records is too short, or does not match its checksum. | See [Damaged data](#damaged-data). |
 | `velocior: REASON` | The system reported an error while the server read its data or started its threads. The message does not name the file. | Check the access rights of all files in the data folder, then the system log. |
@@ -54,6 +56,8 @@ Do not delete or change anything in the data folder. Copy the whole folder to an
 | `The disk is full, so the last records are only safe while the system runs.` | With `--confirm system`, the last records are in the memory of the system and not on the disk. | Make space before the machine restarts. |
 | `Old records cannot be read: REASON` | Records for a client could not be read from the disk. The server closes this connection and goes on. | Check the disk and the system log. If REASON says `is damaged`, see [Damaged data](#damaged-data). |
 | `Old segments cannot be removed: REASON` | Records past their retention still use space. The server tries again at the next check, 5 minutes later. | Check the access rights in the data folder and the system log. |
+| `Old segments cannot be merged: REASON` | A file of which most records have expired could not be rewritten, so it still uses its whole space. No record is lost. | If REASON says `is damaged`, see [Damaged data](#damaged-data). Otherwise check the disk and the system log. |
+| `The records on disk take N bytes, and only N are allowed. The rest belongs to topics without a limit or is too new.` | Everything that `--max-log-size` may remove is gone, and the limit is still exceeded. | Give the topics without a limit a retention, or raise `--max-log-size`. |
 
 ## Messages of `--follow`
 

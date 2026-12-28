@@ -29,26 +29,27 @@ fn sync_folder(folder: &Path) -> io::Result<()> {
 /// Reads who the owner of this folder is. A new folder gets one.
 pub fn identity(folder: &Path) -> io::Result<Uuid> {
     let path = folder.join("identity");
-    let wrong = |why: String| io::Error::other(format!("{} {why}", path.display()));
+    let wrong = |why: String| io::Error::other(format!("cannot read the data in {}: {why}", folder.display()));
     let text = match fs::read_to_string(&path) {
         Err(e) if e.kind() == NotFound => {
             if fs::read_dir(folder.join("log")).is_ok_and(|mut files| files.next().is_some()) {
-                let why = "is missing, but there is data beside it. Either somebody removed it, or a version before 1.0 wrote the data";
+                let why = "an older version wrote it in another format, or the file identity was removed. Put that file back, or start the \
+                     older version again and copy the data to a new folder with --follow";
                 return Err(wrong(why.into()));
             }
             return create(folder, &path);
         }
-        text => text.map_err(|e| wrong(format!("cannot be read: {e}")))?,
+        text => text.map_err(|e| wrong(format!("the file identity cannot be read: {e}")))?,
     };
     let line = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
     match line("format ").and_then(|n| n.parse().ok()) {
         Some(FORMAT) => {}
         Some(n) => {
-            return Err(wrong(format!("names format {n}, and this version of velocior only knows format {FORMAT}")));
+            return Err(wrong(format!("it has format {n}, and this version of velocior only knows format {FORMAT}")));
         }
-        None => return Err(wrong("does not name the format of the data".into())),
+        None => return Err(wrong("the file identity does not name the format".into())),
     }
-    line("cluster ").and_then(Uuid::parse).ok_or_else(|| wrong("does not name the cluster".into()))
+    line("cluster ").and_then(Uuid::parse).ok_or_else(|| wrong("the file identity does not name the cluster".into()))
 }
 
 fn create(folder: &Path, path: &Path) -> io::Result<Uuid> {
@@ -104,7 +105,7 @@ mod tests {
         assert_ne!(identity(&first).unwrap(), a);
         fs::remove_file(&file).unwrap();
         fs::write(first.join("log/1.chunk"), "").unwrap();
-        assert!(identity(&first).unwrap_err().to_string().contains("is missing"));
+        assert!(identity(&first).unwrap_err().to_string().contains("in another format"));
         fs::remove_dir_all(folder).unwrap();
     }
 }

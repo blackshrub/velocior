@@ -122,7 +122,7 @@ quantum computers. The encryption of connections and the post-quantum key exchan
 | Container image and systemd unit | The image has 40 MB and contains no shell. Image and service run without root privileges, and systemd restarts the service after a fault. Verified by `packaging/test.sh`: the server stops within a second, and a second container returns every record of the first | Available |
 | List of connected clients | Name, version, address and use of each client, in the answer to an administrator | Planned |
 | Audit log | Every change is an entry in the log, with its position and its author | Planned |
-| Identity of each cluster | Created at the first start and stored with the data. At present every server reports the same identity, `local` | Planned |
+| Identity of each cluster | Created at the first start and stored in every segment. Clients see it, so two clusters cannot be confused | Available: `tests/connections.rs` |
 | Documented storage format | Published with test files. A second, independent reader has to agree with the server in every test run | Planned |
 | Updates in both directions | A new version writes the previous format until the administrator changes this setting, so a return remains possible. If a file contains an unknown part, the server stops with a clear message | In development: data in an older format is refused with a message, and [copied from the older version](INSTALL.md#data-in-an-older-format) |
 | Reproducible builds | The same source produces identical files. Each release has a list of its components and two signatures, one of them with ML-DSA | In development: identical files and the list are done, the signatures are not |

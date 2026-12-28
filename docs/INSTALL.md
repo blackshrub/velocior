@@ -122,7 +122,7 @@ docker compose -f packaging/compose.yml up -d
 
 ### Data in an older format
 
-The new program ends with this message: `cannot read the data in FOLDER: an older version wrote it in another format`. Copy the data into a new folder, in the same way
+The new program ends with a message that begins with `cannot read the data in FOLDER: an older version wrote it in another format`. Copy the data into a new folder, in the same way
 as from Kafka. Records keep their offsets, and consumer groups their positions.
 
 1. Start the older program with its folder on another port.

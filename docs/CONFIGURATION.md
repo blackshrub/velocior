@@ -46,8 +46,8 @@ Names, defaults and allowed values are those of Kafka 4.4.
 The server checks retention every five minutes and removes records in groups. Some records therefore stay longer than `retention.ms`, and a partition can be larger
 than `retention.bytes`.
 
-All partitions share the files on the disk. A file is deleted when no partition needs any of its records, so a topic that keeps its records for a long time can also
-hold the disk space of records that other topics have already removed.
+All partitions share the files on the disk. Once half of a file is no longer needed, the server writes the rest into a new file and deletes the old one. A topic that
+keeps its records for years therefore does not hold the disk space of the others.
 
 **Labels.** A setting whose name begins with `label.`, such as `label.owner=billing`, is a note about the topic. The server only keeps it. The name can have up to
 100 bytes after `label.`, and the value up to 1,024. Kafka does not allow such settings.
