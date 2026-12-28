@@ -92,6 +92,7 @@ All features work with existing Kafka clients.
 | Transactions, also together with a database (two-phase commit) | Transactions since 0.11. [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw) for databases is accepted and in no release | Planned |
 | Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Planned |
 | The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Available: `tests/groups/run.sh` |
+| Members with the old and with the new protocol in one group, so that applications change one after the other | Since 4.0 | Planned |
 | Queues (share groups) | Since 4.2 | Planned |
 | Queues that keep the order of records with the same key | [KIP-1414](https://cwiki.apache.org/confluence/x/t4bcGw) is a draft | Planned |
 | Queues with a longer delay after each failed attempt | [KIP-1395](https://cwiki.apache.org/confluence/x/KgeWGw) is accepted and in no release | Planned |

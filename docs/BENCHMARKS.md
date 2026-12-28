@@ -63,7 +63,8 @@ the drive, without a copy in the memory of the operating system.
 | 99% of the records meanwhile | 1.63 ms | 0.74 ms | **0.73 ms** | 18.1 ms | |
 
 Kafka and Confluent are faster here in two cases. Late consumers find their records in the memory of the operating system there, while velocior reads them from the
-drive. At maximum throughput, their slowest answers come 5 to 9 percent earlier, while velocior writes 20 percent more.
+drive. At maximum throughput, 99.9% of their answers arrive 5 to 9 percent earlier and the slowest one 18 to 19 percent earlier, while velocior writes at least
+20 percent more.
 [Individual runs](../bench/results/2026-12-28-disk.md)
 
 ## Not measured yet
