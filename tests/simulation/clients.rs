@@ -984,6 +984,7 @@ impl Clients {
     }
 
     /// Lets the server work until this request has its answer. None if it ends before.
+    #[track_caller]
     pub fn wait(&mut self, w: &mut World, number: u64) -> Option<Vec<u8>> {
         for _ in 0..1_000_000 {
             if let Some(i) = w.answers.iter().position(|a| a.0 == number) {

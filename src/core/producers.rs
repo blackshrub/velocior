@@ -101,6 +101,17 @@ impl Producers {
         p.add((b.sequence, b.count, b.base));
     }
 
+    /// Remembers which batch comes next from a producer whose first one was refused, because there was no space. Those behind it can be on their way
+    /// already, and as soon as there is space again, one of them would be taken for the first.
+    pub fn refused(&mut self, slot: u64, b: &Batch, time: i64, random: &mut Random) {
+        if b.producer >= 0 && !self.places.contains_key(&(slot, b.producer)) {
+            let mut p = Producer::new(slot, b.producer, b.epoch, time);
+            // One without records, right before it.
+            p.add((b.sequence, 0, -1));
+            self.put(p, random);
+        }
+    }
+
     /// Adds one that is not there yet.
     pub fn put(&mut self, p: Producer, random: &mut Random) {
         if self.list.len() >= self.most {
@@ -149,5 +160,21 @@ mod tests {
         all.keep(|p| p.slot == 1);
         assert_eq!((all.all().len(), all.places.len()), (1, 1));
         assert_eq!(all.check(1, &batch(7, 5)), Ok(None));
+    }
+
+    #[test]
+    fn nothing_comes_before_a_batch_that_was_refused() {
+        let (mut all, mut random) = (Producers::new(Seed(1), 100), Random(1));
+        let batch = |sequence| Batch::check(&build(&[(0, b"", b"x")], 7, 0, sequence)).unwrap();
+        // Kafka also takes any number from a producer that it does not know, because it forgets them after a while.
+        assert_eq!(all.check(1, &batch(4)), Ok(None));
+        (4..6).for_each(|n| all.refused(1, &batch(n), 0, &mut random));
+        assert_eq!(all.check(1, &batch(5)), Err(Error::OutOfOrderSequence));
+        for n in 4..6 {
+            assert_eq!(all.check(1, &batch(n)), Ok(None));
+            all.took(1, &batch(n), 0, &mut random);
+            all.refused(1, &batch(n + 1), 0, &mut random);
+            assert_eq!(all.check(1, &batch(n)), Ok(Some(0)));
+        }
     }
 }

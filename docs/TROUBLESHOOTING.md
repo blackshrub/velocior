@@ -78,7 +78,7 @@ SOURCE is the address after `--follow`. An error with a number is an error code 
 
 velocior leaves 150 to 350 MB of a disk free, and in addition 2 percent of it, at most 1 GB. With this reserve it can store offsets and settings and delete old
 records at any time. Once only the reserve is free, the server refuses new records with `KAFKA_STORAGE_ERROR`, and `/ready` answers 503. Clients send these
-records again until their time limit is over, by default after 2 minutes. Consumers continue to read.
+records again until their time limit is over, by default after 2 minutes. Consumers continue to read, also after a start with a full disk.
 
 The server then looks every 5 seconds for records past their retention, instead of every 5 minutes, and accepts new ones without a restart. If the space is
 still not enough:

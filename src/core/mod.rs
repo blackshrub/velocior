@@ -898,7 +898,10 @@ impl Core {
             self.change(&Change::Start { slot, offset });
         }
         self.clean(checks, out);
-        self.check_groups();
+        // That can wait. An answer about a group may tell nothing that is not on the disk yet, so its consumers would wait for the space too.
+        if self.space != Space::Nothing {
+            self.check_groups();
+        }
     }
 
     /// Has somebody look at these partitions in the segments, and delete the segments that nobody needs.

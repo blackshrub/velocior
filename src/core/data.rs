@@ -176,6 +176,7 @@ impl Core {
         self.spent += EVENT;
         let to = a.to;
         if self.refuses {
+            self.producers.refused(a.slot, &a.batch, self.now.wall, &mut self.random);
             return self.reply(to, Answer::Stored(Err(Error::KafkaStorageError)), out);
         }
         match self.append(a) {

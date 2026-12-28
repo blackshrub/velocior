@@ -195,7 +195,9 @@ impl Model {
 
     /// From now on the disk has only this many blocks.
     pub fn set_size(&self, blocks: usize) {
-        self.state.lock().unwrap().blocks = blocks;
+        let mut s = self.state.lock().unwrap();
+        s.was_full |= s.blocks < usize::MAX;
+        s.blocks = blocks;
     }
 
     /// Whether the disk can be full, or was it once. The server sees only after a while that it has space again.

@@ -758,11 +758,14 @@ impl Groups {
         let (of, key) = ((m.group, m.generation), key(&m.id));
         let same = |p: &BTreeMap<String, Vec<u8>>| p.get(&key).is_some_and(|a| a == r.assignment);
         let mut at = self.rounds.iter().position(|x| x.number == m.round).unwrap();
-        if self.rounds[at].plans.is_empty() {
-            // Nobody was asked to decide, so it took the place of somebody with the same name, and got back what that one had.
+        if !self.rounds[at].plans.iter().any(same) {
+            // Nobody was asked to decide, so it took the place of somebody with the same name, and got back what that one had. Or two rounds before
+            // had the same number, because crashes ended both, and the leader was in the other one.
             let old = |x: &Round| (x.group, x.generation) == of && x.plans.iter().any(same);
             let known = self.rounds.iter().rposition(old);
-            let known = known.unwrap_or_else(|| panic!("{key} is in {of:?}, and nobody was asked to decide"));
+            let known = known.unwrap_or_else(|| {
+                panic!("{key} got a part of {of:?} that nobody gave it: {:?}", decode(r.assignment))
+            });
             let (new, life) = (self.rounds[at].life, self.rounds[known].life);
             self.rounds.iter_mut().filter(|x| x.life == new).for_each(|x| x.life = life);
             let ids = std::mem::take(&mut self.rounds[at].ids);
@@ -771,11 +774,6 @@ impl Groups {
             at = known;
         }
         let round = &mut self.rounds[at];
-        assert!(
-            round.plans.iter().any(same),
-            "{key} got a part of {of:?} that nobody gave it: {:?}",
-            decode(r.assignment)
-        );
         round.plans.retain(same);
         round.fact.get_or_insert(fact);
         (m.state, m.seen, m.doubt, m.part) = (State::Stable, sent, false, decode(r.assignment));

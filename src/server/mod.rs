@@ -575,7 +575,7 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     disk.go_on(segment, journal.chunk())?;
     let first = Mark { run, span: shape.span, counts: vec![0; shape.cells as usize] };
     let (write, group) = journal::begin(journal.chunk() + 1, now.wall, &first, &mark).write(None);
-    disk.write(&write)?;
+    disk.start(write)?;
     journal.start(group);
     core.ready(now);
     Ok(Opened { disk, archive, journal, core })

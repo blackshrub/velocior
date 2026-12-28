@@ -288,6 +288,8 @@ pub struct Disk {
     flushed: AtomicU64,
     chunks: Mutex<Chunks>,
     changed: Condvar,
+    /// The first group of the run, for as long as there is no space for its file.
+    first: Mutex<Option<Write>>,
     flights: Mutex<Flights>,
     behind: Mutex<Behind>,
     written: Condvar,
@@ -439,6 +441,7 @@ impl Disk {
             flushed: AtomicU64::new(flushed),
             chunks: Mutex::default(),
             changed: Condvar::new(),
+            first: Mutex::default(),
             flights: Mutex::default(),
             behind: Mutex::default(),
             written: Condvar::new(),
@@ -572,13 +575,16 @@ impl Disk {
                 self.files.open(&self.path(last, Kind::Chunk), true)?.resize(end)?;
             }
         }
-        let next = self.open_plain(last + 1)?;
-        if !files.contains(&(last + 1)) {
-            // The first writes go to a file whose blocks were not written before, so that nobody has to wait for that.
-            chunks.fresh = self.durable.then_some(last + 1);
+        match self.open_plain(last + 1) {
+            Err(e) if is_full(&e) => {}
+            next => {
+                if !files.contains(&(last + 1)) {
+                    // The first writes go to a file whose blocks were not written before, so that nobody has to wait for that.
+                    chunks.fresh = self.durable.then_some(last + 1);
+                }
+                chunks.files.insert(last + 1, Arc::new(next?));
+            }
         }
-        self.signs.files.lock().unwrap().insert(last + 1, next.way);
-        chunks.files.insert(last + 1, Arc::new(next));
         // Nobody knows yet how much will come, unless every load counts as heavy.
         chunks.heavy = (!self.durable && self.heavy == 0.0).then(|| self.files.clock());
         // Whatever an earlier run wrote may still be on its way to the disk. More is built on it now, so all of it has to be there before anything
@@ -611,12 +617,48 @@ impl Disk {
             return Ok(());
         }
         self.flush_all(&mut behind)?;
-        self.flushed.store(u64::MAX, Relaxed);
-        if self.files.size(&self.data.join(FLUSHED))?.is_some() {
-            self.files.remove(&self.data.join(FLUSHED))?;
-            self.files.sync_folder(&self.data)?;
+        // The note says that too, or there is none. It stays, because a later run with the other promise has to write one, also when the disk is full.
+        let is_there = self.files.size(&self.data.join(FLUSHED))?.is_some();
+        if flushed < u64::MAX || !is_there {
+            self.mark(u64::MAX).or_else(|e| if is_there || !is_full(&e) { Err(e) } else { Ok(()) })?;
         }
         Ok(())
+    }
+
+    /// Begins the run with its first group. If there is no space for it, it waits until `tend` can make its file, and all other groups wait for that
+    /// file too. So the server also starts on a full disk: consumers need that, and only then can old records go.
+    pub fn start(&self, first: Write) -> io::Result<()> {
+        let number = first.place.chunk;
+        let chunk = self.chunks.lock().unwrap().files.get(&number).cloned();
+        let result = if chunk.is_some() { self.write(&first) } else { Err(io::ErrorKind::StorageFull.into()) };
+        let c = &mut *self.chunks.lock().unwrap();
+        match (result, chunk) {
+            (Ok(()), Some(chunk)) => drop(self.signs.files.lock().unwrap().insert(number, chunk.way)),
+            (Err(e), _) if !is_full(&e) => return Err(e),
+            (_, chunk) => {
+                if chunk.is_some() {
+                    self.files.remove(&self.path(number, Kind::Chunk))?;
+                }
+                (c.newest, c.since, c.fresh) = (number - 1, None, None);
+                c.files.remove(&number);
+                c.again.insert(number);
+                *self.first.lock().unwrap() = Some(first);
+            }
+        }
+        Ok(())
+    }
+
+    /// Nobody gets to know the first file of the run before its first group is in it.
+    fn lead(&self, number: u64, chunk: Chunk) -> io::Result<Chunk> {
+        let mut first = self.first.lock().unwrap();
+        if let Some(write) = first.as_ref().filter(|w| w.place.chunk == number) {
+            chunk.around.store(true, Relaxed);
+            chunk.end.store(write.len as u64, Relaxed);
+            chunk.file.gather(0, &write.pieces, self.durable)?;
+            self.wrote(write.place, &chunk);
+            *first = None;
+        }
+        Ok(chunk)
     }
 
     /// The bytes that all files of the log take.
@@ -980,6 +1022,7 @@ impl Disk {
                 _ => Ok(()),
             };
             let result = space.and_then(|_| self.make(number, old, from.is_some(), way, pause));
+            let result = result.and_then(|chunk| self.lead(number, chunk));
             // After a pause its pages are on the disk.
             let clean = |c: &Chunk| c.file.behind().is_some_and(|b| b < self.size / 4);
             let clean = from.is_some() && result.as_ref().is_ok_and(clean);

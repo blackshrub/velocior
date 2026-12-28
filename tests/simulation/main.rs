@@ -209,7 +209,10 @@ fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
                             sum.fetch_add(n, Relaxed);
                         }
                     }
-                    Err(_) => failed.lock().unwrap().push(seed),
+                    Err(_) => {
+                        eprintln!("SEED={seed} fails");
+                        failed.lock().unwrap().push(seed)
+                    }
                 }
             }
         };
