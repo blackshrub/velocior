@@ -18,21 +18,27 @@ const text = (c: Cell) => (typeof c === 'string' ? c : c[0]);
       <h1>{r.heading}</h1>
       <div class="intro">
         <p>{r.intro}</p>
-        <div class="act"><a class="button" href="/#start">Get started</a><a class="button quiet" href={HOME}>GitHub</a></div>
+        <div class="act"><a class="button" href="/install">Get started</a><a class="button quiet" href={HOME}>GitHub</a></div>
         <Status />
       </div>
       <div class="duel">
         <div>
-          <h2>Ahead in {d.won} of 49 measurements</h2>
-          <div class="dots">{d.rows.map((row) => <><span>{row.name}</span><span class="run" role="img" aria-label={`velocior is ahead in ${row.fields.filter((f) => f.rank === 'first').length} of 7`}>{row.fields.map((f) => <i class={f.rank} title={f.says}></i>)}</span></>)}</div>
-          <p class="key"><span><i class="first"></i>velocior ahead ({d.won})</span><span><i class="equal"></i>Equal, within 5% ({d.equal})</span><span><i></i>{r.name} ahead ({d.behind})</span></p>
-          <p class="note">One circle for each load. Both acknowledge before the disk write here. <a href="/#performance">Every value</a></p>
+          <h2>{r.bars.heading}</h2><p>Constant load, 307 MB per second for 20 seconds. Less is better.</p>
+          {r.bars.pairs.map((p) => <><h3>{p.name}</h3><Bars rows={p.rows} /></>)}
         </div>
         <div>
-          <h2>{r.bars.heading}</h2>
-          {r.bars.pairs.map((p) => <><h3>{p.name}</h3><Bars rows={p.rows} /></>)}
-          <p class="note">{r.bars.note} <a href="/benchmarks#disk-before-acknowledgement">Conditions</a></p>
+          <h2>Maximum throughput</h2><p>Every record on disk first. More is better.</p>
+          <h3>{r.bars.most.name}</h3><Bars rows={r.bars.most.rows} />
+          <h2 class="next">Further 49 measurements</h2><p>Acknowledged before the disk write, disk limited to 500 MB/s.</p>
+          <div class="split" aria-hidden="true"><i class="first" style={`--n:${d.won}`}></i><i style={`--n:${d.behind}`}></i><i class="equal" style={`--n:${d.equal}`}></i></div>
+          <p class="key"><span><i class="first"></i>velocior better: {d.won}</span><span><i></i>{r.name} better: {d.behind}</span><span><i class="equal"></i>Equal within 5%: {d.equal}</span></p>
+          <p class="note">{r.bars.note} <a href="/benchmarks">Conditions</a></p>
         </div>
+        <details class="all"><summary>All 49 values</summary>
+          <table><thead><tr><th></th><th scope="col">velocior</th><th scope="col">{r.name}</th></tr></thead>
+            {d.groups.map((g) => <tbody><tr><th colspan="3" scope="rowgroup">{g.name}</th></tr>{g.rows.map((v) => <tr><th scope="row">{v.name}</th><td class={v.rank === 'first' ? 'best' : ''}>{v.ours}</td><td class={v.rank === 'behind' ? 'best' : ''}>{v.theirs}</td></tr>)}</tbody>)}
+          </table>
+        </details>
       </div>
     </div></section>
 
@@ -47,13 +53,13 @@ const text = (c: Cell) => (typeof c === 'string' ? c : c[0]);
     <section id="switch"><div class="in">
       <div class="head"><h2>Switch from {r.name}</h2>{r.proof ? <p>{r.proof}</p> : <p>Applications need a Kafka client today. After version 1.0, NATS clients will connect as well, and one line will change: <code>nats://velocior:4222</code></p>}</div>
       {r.from && <Steps from={r.from} name={r.name} />}
-      <p class="ways"><a href="/migration">Migration guide</a>{r.from && <a href="/migration#the-way-back">The way back</a>}</p>
+      <p class="ways">{r.from ? <><a href="/migration#migration-in-three-steps">The three steps in detail</a><a href="/migration#the-way-back">The way back</a></> : <a href="/migration#migration-by-current-system">Migration by current system</a>}</p>
     </div></section>
 
     <section id="better"><div class="in">
       <div class="head"><h2>When {r.name} is the better choice</h2></div>
       <ul class="plain">{r.better.map((b) => <li>{b}</li>)}</ul>
-      <p class="ways"><a href="/benchmarks">All benchmarks</a><a href="/comparison">Comparison with ten systems</a><a href="/faq">Questions and answers</a></p>
+      <div class="act"><a class="button" href="/install">Get started</a><a class="button quiet" href="/migration">Migration guide</a></div>
     </div></section>
   </main>
 </Base>

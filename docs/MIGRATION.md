@@ -1,4 +1,4 @@
-# Migration from Kafka
+# Migration from Kafka, Confluent or Redpanda
 
 Kafka, Confluent, Redpanda, WarpStream and AutoMQ use the Kafka protocol. Applications keep their client library, code, topics and consumer groups. Only the address
 of the server changes, and the data is copied while the existing system remains in use.
@@ -14,8 +14,9 @@ of the server changes, and the data is copied while the existing system remains 
 
 ## Migration in three steps
 
-1. **Copy everything during operation.** Start velocior next to Kafka with the address of one of its brokers. It copies all topics with their configuration, records
-   and offsets, and the position of every consumer group. It only reads from Kafka.
+1. **Copy everything during operation.** Start velocior next to the existing system with the address of one of its brokers, for example `kafka-1:9092` or
+   `redpanda-1:9092`. It copies all topics with their configuration, records and offsets, and the position of every consumer group. It only reads there. The source
+   needs a port without TLS and sign-in, and for all others there is [MirrorMaker 2](#migration-with-mirrormaker-2).
 
    ```sh
    velocior --data /var/lib/velocior --follow kafka-1:9092

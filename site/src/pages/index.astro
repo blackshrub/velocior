@@ -78,7 +78,7 @@ const compared = (name: string) => RIVALS.find((r) => r.name === name)?.to;
 
     <section id="start"><div class="in begin">
       <div><h2>Start</h2><p>Linux, Git and Rust 1.93 or later. The build takes about two minutes, and the server listens on port 9092.</p><p>velocior has no access control yet. Run it in an isolated network.</p><p class="ways"><a href="/install">Installation</a><a href="/docs">Documentation</a></p></div>
-      <div class="tries"><Code name="Build and start" text={`git clone ${HOME}\ncd velocior\ncargo build --release\ntarget/release/velocior`} />
+      <div class="tries"><Code name="Build and start" text={`git clone ${HOME}\ncd velocior\ncargo install --locked --path .\nvelocior`} />
       <Code name="First record with kcat" text={'echo hello | kcat -b 127.0.0.1:9092 -t first -P\nkcat -b 127.0.0.1:9092 -t first -C -e'} /></div>
     </div></section>
   </main>
