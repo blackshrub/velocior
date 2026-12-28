@@ -444,6 +444,47 @@ fn a_note_that_only_the_system_had_is_certain_after_a_start() {
     assert!(count >= 5, "only {count} times the old segments were gone");
 }
 
+/// A server that waits for the disk flushes a segment, gives it its name, and flushes the names. If it is killed before the last step, only the
+/// system has the name. The next one may promise less, but it notes that all segments are on disk, and a power cut must not make that wrong.
+#[test]
+fn a_name_that_only_the_system_had_is_certain_after_a_start() {
+    let mut count = 0;
+    for mut w in (1..60).map(World::new) {
+        w.change(true);
+        w.start(true);
+        // It may have drawn others by itself.
+        if !w.durable() {
+            continue;
+        }
+        let topic = CreatableTopic { name: "names", num_partitions: 1, replication_factor: 1, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        fill(&mut w, "names", 4);
+        rest(&mut w);
+        w.end_with(End::Kill);
+        w.model.restart();
+        let (disk, id) = (files::Disk(w.model.clone()), *segments(&w).last().unwrap());
+        let name = w.model.names().into_iter().find(|p| p.ends_with(format!("{id:020}.segment")));
+        // The records of some segments stay in the files of their chunks.
+        let Some(name) = name else { continue };
+        let before = name.with_extension("new");
+        disk.rename(&name, &before).unwrap();
+        disk.sync_folder(Path::new("/data/log")).unwrap();
+        disk.rename(&before, &name).unwrap();
+
+        w.change(false);
+        w.start(true);
+        if w.durable() {
+            continue;
+        }
+        w.end_with(End::Power);
+        w.model.restart();
+        assert!(w.model.names().contains(&name), "the note says that segment {id} is on disk, but its name is gone");
+        w.start(true);
+        count += 1;
+    }
+    assert!(count >= 10, "only {count} times the next server promised less");
+}
+
 /// Somebody in a group: the id it got, and the name it gave itself.
 struct Member {
     id: String,

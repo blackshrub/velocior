@@ -278,6 +278,15 @@ impl World {
         }
     }
 
+    /// The next server has other options, and makes this promise.
+    pub fn change(&mut self, durable: bool) {
+        self.settings.durable = !durable;
+        while self.settings.durable != durable {
+            self.settings = shape(&mut self.random, self.settings.clone());
+        }
+        self.chunk = self.chunk.max(self.settings.chunk);
+    }
+
     fn any_end(&mut self) -> End {
         if self.random.below(3) == 0 { End::Kill } else { End::Power }
     }

@@ -586,6 +586,8 @@ impl Disk {
         *self.chunks.lock().unwrap() = chunks;
         if !self.durable {
             if flushed == u64::MAX {
+                // The last run waited for the disk, but it can have been killed before it had the names of its last files.
+                self.files.sync_folder(&self.log)?;
                 self.mark(segment)?;
             }
             *self.behind.lock().unwrap() = behind;
