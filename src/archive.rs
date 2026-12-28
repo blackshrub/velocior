@@ -69,6 +69,8 @@ pub trait Store: Send + Sync {
     fn read(&self, id: u64, pos: u64, out: &mut [u8]) -> io::Result<()>;
     /// The file with this part, if the system has all of the part in its memory.
     fn near(&self, id: u64, pos: u64, len: u64) -> io::Result<Option<Arc<dyn Source>>>;
+    /// Somebody will read this part soon.
+    fn expect(&self, id: u64, pos: u64, len: u64) -> io::Result<()>;
     /// Nobody begins to read from it any more. What `near` has given out can still be read for as long as somebody has it.
     fn remove(&self, id: u64) -> io::Result<()>;
 }
@@ -638,6 +640,22 @@ impl Archive {
             }
         }
         Ok(found)
+    }
+
+    /// Asks the disk for so many bytes of a partition from this offset on, and waits for nothing.
+    pub fn expect(&self, slot: u64, from: i64, mut bytes: u64) -> io::Result<()> {
+        let Some((i, segments)) = self.first(slot, |r| r.end > from)? else { return Ok(()) };
+        for &id in segments[i..].iter().take(SPAN) {
+            for (mark, end) in self.index(id)?.pieces(slot, from) {
+                let len = bytes.min(end - mark.pos);
+                self.store.expect(id, mark.pos, len)?;
+                bytes -= len;
+                if bytes == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The batches from a mark up to where the next piece begins.

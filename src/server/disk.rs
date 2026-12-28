@@ -1592,6 +1592,12 @@ impl Store for Disk {
         Ok(if file.is_near(&(at..at + len)) { Some(file) } else { None })
     }
 
+    fn expect(&self, id: u64, pos: u64, len: u64) -> io::Result<()> {
+        let at = pos % IN_CHUNK;
+        self.file(id, pos >= IN_CHUNK)?.expect(&(at..at + len));
+        Ok(())
+    }
+
     fn remove(&self, id: u64) -> io::Result<()> {
         let files: Vec<_> = self.open.lock().unwrap().extract_if(.., |o| o.0.0 == id).collect();
         if let Some((_, chunk)) = files.iter().find(|f| f.0.1) {

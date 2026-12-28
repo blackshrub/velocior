@@ -826,7 +826,10 @@ impl File for Handle {
         })
     }
 
-    fn expect(&self, _: &Range<u64>) {}
+    fn expect(&self, part: &Range<u64>) {
+        let s = self.model.state.lock().unwrap();
+        assert!(part.end <= s.nodes[&self.node].now.len() as u64, "nothing can be expected behind the end of a file");
+    }
 }
 
 impl Handle {

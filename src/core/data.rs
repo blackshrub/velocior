@@ -102,9 +102,16 @@ impl Fetched {
             let from = self.slices.len();
             self.slices.extend_from_slice(&old[p.slices.clone()]);
             while let Some(c) = read.next_if(|c| c.part == i) {
-                for slice in unless_gone(archive.read(c.slot, c.offsets, c.limit))? {
+                let mut next = c.offsets.start;
+                for slice in unless_gone(archive.read(c.slot, c.offsets.clone(), c.limit))? {
+                    next += slice.records();
                     cold.add(slice.records(), slice.len());
                     self.slices.push(slice);
+                }
+                // The next request will ask for what follows. The disk carries out many reads at the same time, so it can have that in memory by
+                // then. This is only advice: if something is wrong with these files, the next read says so.
+                if next < c.offsets.end {
+                    let _ = archive.expect(c.slot, next, c.limit as u64);
                 }
             }
             p.slices = from..self.slices.len();
