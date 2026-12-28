@@ -72,6 +72,8 @@ struct Line {
     /// The numbers of the requests on it: those that wait for an answer, and those that the server has not looked at.
     started: VecDeque<u64>,
     behind: VecDeque<(u64, Frame)>,
+    /// How many of them are over.
+    over: u64,
     /// It ends with its last answer.
     once: bool,
     /// The client is gone.
@@ -334,7 +336,7 @@ impl World {
         let peer = Peer::new("/test".into(), Default::default());
         let here = Address { connection: self.number, host: host as u64, ..Default::default() };
         let talk = Talk::new(here, Arc::new(peer));
-        let line = Line { talk, started: VecDeque::new(), behind: VecDeque::new(), once: false, gone: false };
+        let line = Line { talk, started: VecDeque::new(), behind: VecDeque::new(), over: 0, once: false, gone: false };
         if let Some(s) = &mut self.server {
             s.lines.insert(self.number, line);
         }
@@ -395,9 +397,10 @@ impl World {
             let before = l.started.len();
             while let Some((_, answer)) = l.talk.next_answer() {
                 let number = l.started.pop_front().unwrap();
+                l.over += 1;
                 if !l.gone {
                     self.answers.push((number, answer));
-                    self.given.insert(number, self.now.steady);
+                    self.given.entry(number).or_insert(self.now.steady);
                     if self.random.below(8) == 0 {
                         s.slow.insert(id);
                     }
@@ -421,6 +424,8 @@ impl World {
         let s = self.server.as_mut().unwrap();
         let id = reply.to.connection;
         let l = s.lines.get_mut(&id).expect("an answer for a connection that is not there");
+        // For the server it is given now, also if the client has to wait for it.
+        self.given.insert(l.started[(reply.to.order - l.over) as usize], self.now.steady);
         l.talk.answer(reply.to, reply.answer, &mut s.fronts[id as usize % 2]);
         self.go_on(id);
     }
