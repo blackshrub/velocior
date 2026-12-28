@@ -1,4 +1,4 @@
-//! Load for any server that speaks the Kafka protocol, and for NATS, and what the clients see of it.
+//! Load for any server that speaks the Kafka protocol, and for NATS and Iggy, and what the clients see of it.
 //!
 //! With `--rate`, every batch is due at a fixed time. Latency counts from that time and not from when the batch could be sent, so a server
 //! that stalls for a moment cannot hide it: everything that was due during the stall counts as late. Without `--rate` each producer sends as
@@ -16,11 +16,12 @@ use std::{
 };
 use velocior::protocol::{batch, messages::*, request, wire::Records};
 
+mod iggy;
 mod nats;
 
 const HELP: &str = "Usage: load [--server HOST:PORT] [--topic NAME] [--partitions N] [--producers N] [--consumers N]
             [--size BYTES] [--batch RECORDS] [--window REQUESTS] [--rate RECORDS_PER_SECOND] [--seconds N] [--warm N]
-            [--behind N] [--speaks kafka|nats|nats-fast]
+            [--behind N] [--speaks kafka|nats|nats-fast|iggy|iggy-disk]
 
   --rate 0     as fast as possible (default)
   --warm 2     seconds at the start that do not count
@@ -68,12 +69,14 @@ impl Client {
 enum Speaks {
     Kafka,
     Nats(nats::Pipe),
+    Iggy(iggy::Pipe),
 }
 
 /// The side of a producer that hears what is confirmed.
 enum Ears {
     Kafka(Client),
     Nats(nats::Ears),
+    Iggy(iggy::Ears),
 }
 
 type Values<'a> = [(i64, &'a [u8], &'a [u8])];
@@ -81,8 +84,10 @@ type Values<'a> = [(i64, &'a [u8], &'a [u8])];
 impl Speaks {
     /// The bytes of batch `i`. Making them does not count as waiting for the server.
     fn batch(&self, topic: &str, partition: usize, i: u64, values: &Values<'_>) -> Vec<u8> {
-        if let Speaks::Nats(pipe) = self {
-            return pipe.batch(partition, i, values);
+        match self {
+            Speaks::Kafka => {}
+            Speaks::Nats(pipe) => return pipe.batch(partition, i, values),
+            Speaks::Iggy(pipe) => return pipe.batch(partition, i, values),
         }
         let records = batch::build(values, -1, -1, -1);
         let topic_data = vec![produce_request::TopicProduceData {
@@ -104,6 +109,7 @@ impl Ears {
         let c = match self {
             Ears::Kafka(c) => c,
             Ears::Nats(ears) => return ears.hear(i),
+            Ears::Iggy(ears) => return ears.hear(i),
         };
         let (_, r): (_, ProduceResponse<'_>) = request::hear(c.hear()?, 7).map_err(|_| io::ErrorKind::InvalidData)?;
         let parts = r.responses.iter().flat_map(|t| &t.partition_responses);
@@ -223,7 +229,9 @@ fn main() -> io::Result<()> {
         match (name.as_str(), place, args.next()) {
             ("--server", _, Some(v)) => server = v,
             ("--topic", _, Some(v)) => topic = v,
-            ("--speaks", _, Some(v)) if ["kafka", "nats", "nats-fast"].contains(&v.as_str()) => speaks = v,
+            ("--speaks", _, Some(v)) if ["kafka", "nats", "nats-fast", "iggy", "iggy-disk"].contains(&v.as_str()) => {
+                speaks = v
+            }
             (_, Some(i), Some(v)) if v.parse::<f64>().is_ok_and(|n| n >= 0.0) => numbers[i] = v.parse().unwrap(),
             _ => {
                 eprintln!("{HELP}");
@@ -237,19 +245,21 @@ fn main() -> io::Result<()> {
         eprintln!("A record has at least 16 bytes here.");
         exit(2)
     }
-    if speaks == "kafka" {
-        let mut admin = Client::new(&server)?;
-        let new = create_topics_request::CreatableTopic {
-            name: &topic,
-            num_partitions: partitions as i32,
-            replication_factor: 1,
-            ..Default::default()
-        };
-        let create = CreateTopicsRequest { topics: vec![new], timeout_ms: 10_000, ..Default::default() };
-        admin.stream.write_all(&request::ask(&create, 5, 0, "load"))?;
-        admin.hear()?;
-    } else {
-        nats::create(&server, &topic, partitions)?;
+    match speaks.as_str() {
+        "kafka" => {
+            let mut admin = Client::new(&server)?;
+            let new = create_topics_request::CreatableTopic {
+                name: &topic,
+                num_partitions: partitions as i32,
+                replication_factor: 1,
+                ..Default::default()
+            };
+            let create = CreateTopicsRequest { topics: vec![new], timeout_ms: 10_000, ..Default::default() };
+            admin.stream.write_all(&request::ask(&create, 5, 0, "load"))?;
+            admin.hear()?;
+        }
+        "iggy" | "iggy-disk" => iggy::create(&server, &topic, partitions, speaks == "iggy-disk")?,
+        _ => nats::create(&server, &topic, partitions)?,
     }
     thread::sleep(Duration::from_millis(500));
 
@@ -272,10 +282,10 @@ fn main() -> io::Result<()> {
                     thread::sleep(Duration::from_secs_f64(behind));
                     reads.began = since(Instant::now());
                     let now = || since(Instant::now());
-                    if speaks == "kafka" {
-                        consume(server, topic, &mut reads, stop, now)?;
-                    } else {
-                        nats::consume(server, topic, &mut reads, stop, now)?;
+                    match speaks {
+                        "kafka" => consume(server, topic, &mut reads, stop, now)?,
+                        "iggy" | "iggy-disk" => iggy::consume(server, topic, &mut reads, stop, now)?,
+                        _ => nats::consume(server, topic, &mut reads, stop, now)?,
                     }
                     Ok(reads)
                 })
@@ -285,13 +295,20 @@ fn main() -> io::Result<()> {
             .map(|n| {
                 let (failed, counts, since) = (&failed, &counts, &since);
                 s.spawn(move || -> io::Result<Seen> {
-                    let (mut stream, how, mut ears) = if speaks == "kafka" {
-                        let c = Client::new(server)?;
-                        (c.stream.try_clone()?, Speaks::Kafka, Ears::Kafka(c))
-                    } else {
-                        let (stream, pipe, ears) =
-                            nats::producer(server, topic, n, partitions, count, speaks == "nats-fast")?;
-                        (stream, Speaks::Nats(pipe), Ears::Nats(ears))
+                    let (mut stream, how, mut ears) = match speaks {
+                        "kafka" => {
+                            let c = Client::new(server)?;
+                            (c.stream.try_clone()?, Speaks::Kafka, Ears::Kafka(c))
+                        }
+                        "iggy" | "iggy-disk" => {
+                            let (stream, pipe, ears) = iggy::connect(server, topic, partitions)?;
+                            (stream, Speaks::Iggy(pipe), Ears::Iggy(ears))
+                        }
+                        _ => {
+                            let (stream, pipe, ears) =
+                                nats::producer(server, topic, n, partitions, count, speaks == "nats-fast")?;
+                            (stream, Speaks::Nats(pipe), Ears::Nats(ears))
+                        }
                     };
                     // Every batch on its way has a place, and `tx` tells when it was due.
                     let (place, places) = sync_channel::<()>(window.max(1));
@@ -337,7 +354,7 @@ fn main() -> io::Result<()> {
                             (time, &b""[..], &noise[at..at + size])
                         });
                         let mut all: Vec<_> = values.collect();
-                        let one = if speaks == "kafka" { 0 } else { count - 1 };
+                        let one = if speaks.starts_with("nats") { count - 1 } else { 0 };
                         marked.copy_from_slice(all[one].2);
                         marked[..8].copy_from_slice(&due.to_be_bytes());
                         marked[8..16].copy_from_slice(&SIGN);
@@ -353,7 +370,10 @@ fn main() -> io::Result<()> {
                         if tx.send(due).is_err() {
                             break;
                         }
-                        stream.write_all(&ask)?;
+                        match &how {
+                            Speaks::Iggy(pipe) => pipe.send(ask)?,
+                            _ => stream.write_all(&ask)?,
+                        }
                     }
                     drop(tx);
                     let (all, bad) = answers.join().unwrap()?;
@@ -370,6 +390,10 @@ fn main() -> io::Result<()> {
         (sent, got)
     });
     report("produce", sent?, size, seconds);
+    let again = iggy::AGAIN.load(Relaxed);
+    if again > 0 {
+        println!("again: {again} times a batch was refused at first and sent once more");
+    }
     if consumers > 0 {
         let got = got?;
         if behind > 0.0 {

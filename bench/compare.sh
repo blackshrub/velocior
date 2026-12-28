@@ -2,7 +2,7 @@
 # The same load against velocior and the servers it takes the place of, one after the other on the same machine.
 #
 #   sudo DATA=/path/to/scratch KAFKA=/opt/kafka CONFLUENT=/opt/confluent NATS=/opt/nats/nats-server REDPANDA=/opt/redpanda \
-#        bench/compare.sh full 3 velocior kafka confluent nats
+#        IGGY=/opt/iggy/iggy-server bench/compare.sh full 3 velocior kafka confluent nats
 #
 # First the test, then how many rounds, then the servers. The order of the servers changes from round to round.
 #
@@ -19,10 +19,12 @@
 #
 # A disk that is shared with others, or that has a cache of its own, is at a different speed each time. `bench/disk.sh` makes one of an even speed.
 #
-# Servers  velocior, kafka, confluent, redpanda, nats, nats-fast (its fast batches: one answer for 128 messages)
+# Servers  velocior, kafka, confluent, redpanda, nats, nats-fast (its fast batches: one answer for 128 messages), iggy
 #          Without a word behind the name, what was confirmed can still be lost in a power cut. It survives when the process is killed, except with
-#          redpanda: its write caching confirms what only the process itself has, for up to 100 ms.
+#          redpanda: its write caching confirms what only the process itself has, for up to 100 ms. And except with
+#          iggy: with the durability it comes with (`replicated`), the end of what was confirmed can be missing after that. ":disk" is `persisted`.
 #          With ":disk" behind the name a record is on the disk before it is confirmed.
+#          The consumers of iggy ask again 1 ms after an answer without records. They do not use its other poll, which waits in the server.
 #
 # Every server runs with the settings it comes with. What had to be added is in `start` below. VELOCIOR and LOAD name the two programs of this
 # repository (default target/release), SERVER_CORES (0-7) and LOAD_CORES (8-15) keep server and load apart. DATA/run is deleted at the start.
@@ -119,6 +121,14 @@ start() {
     { echo "listen: 127.0.0.1:4222"; echo "jetstream { store_dir: \"$D/data\", max_file_store: 1TB"
       [ "$promise" = disk ] && echo "sync_interval: always"; echo "}"; } > "$D/nats.conf"
     run "$NATS" -c "$D/nats.conf" ;;
+  iggy)
+    port=8090; speaks=iggy; [ "$promise" = disk ] && speaks=iggy-disk
+    # One shard for each core. Its memory pool is 4 GB as it comes, and half of MEMORY, which is the same with 8G.
+    local cores pool=(); cores=$(taskset -c "$SERVER_CORES" nproc)
+    case ${MEMORY:-} in *G) pool=("IGGY_MEMORY_POOL_SIZE=$((${MEMORY%G} * 512)) MiB") ;; esac
+    chown -R 65534:65534 "$D"
+    run as env IGGY_PATH="$D/data" IGGY_ROOT_USERNAME=iggy IGGY_ROOT_PASSWORD=iggy IGGY_HTTP_ENABLED=false IGGY_QUIC_ENABLED=false \
+      IGGY_WEBSOCKET_ENABLED=false IGGY_SHARDING_CPU_ALLOCATION="$cores" "${pool[@]}" "$IGGY" ;;
   *) echo "unknown server: $1" >&2; exit 2 ;;
   esac
   local begin; begin=$(date +%s%N)
@@ -128,9 +138,13 @@ start() {
   done
   waited=$((($(date +%s%N) - begin) / 1000000))
 }
-# Asks which requests the server knows, as every client does first. NATS says hello by itself.
+# Asks which requests the server knows, as every client does first. NATS says hello by itself, and Iggy gets a
+# ping: 256 bytes, nearly all of them 0. Its answer is as long, of kind 8 and without an error.
 answers() {
   if [ $port = 4222 ]; then (exec 3<>/dev/tcp/127.0.0.1/$port && timeout 5 head -c 4 <&3 | grep -q INFO) 2>/dev/null
+  elif [ $port = 8090 ]; then
+    (exec 3<>/dev/tcp/127.0.0.1/$port && printf '%049d\1%010d\5%067d\1%039d\1%07d\2%019d\1%059d' 0 0 0 0 0 0 0 | tr 0 '\0' >&3 &&
+      timeout 5 head -c 256 <&3 | od -An -v -tu1 -w1 | awk 'NR == 61 {kind = $1} NR > 216 && NR < 221 {error += $1} END {exit !(NR == 256 && kind == 8 && !error)}') 2>/dev/null
   else (exec 3<>/dev/tcp/127.0.0.1/$port && printf '\0\0\0\x0a\0\x12\0\0\0\0\0\1\xff\xff' >&3 && [ "$(timeout 5 head -c 4 <&3 | wc -c)" = 4 ]) 2>/dev/null; fi
 }
 stop() { kill "${1:--9}" $P 2>/dev/null; wait $P 2>/dev/null; P=; }
