@@ -2,15 +2,16 @@
 use super::{Front, HEAVY, Parts, State};
 use crate::{
     archive::{Archive, unless_gone},
-    core::{Address, Answer, Append, Ask, Event, Found, Reply, Stored},
+    core::{Address, Answer, Append, Ask, Event, Found, Reply, Rest, Stored},
     front::Slow,
     protocol::{
-        batch::Batch,
+        batch::{self, Batch},
         error::Error,
         messages::*,
         request::{Body, Request, respond},
         wire::Uuid,
     },
+    slice::Slice,
 };
 use std::io;
 
@@ -125,7 +126,7 @@ impl Front {
 
     /// The offsets are there, but older records may hold better ones.
     pub(super) fn found(&mut self, from: Address, mut parts: Parts<Found>) -> State {
-        if !parts.results.iter().flatten().any(|f| f.older.is_some()) {
+        if !parts.results.iter().flatten().any(|f| f.rest.is_some()) {
             return self.write(from, parts.results.len() > HEAVY * self.piece, move || parts.listed());
         }
         let search = move |archive: &Archive| {
@@ -150,7 +151,14 @@ impl Front {
 
 /// Looks for a better offset in records that are not in memory any more.
 fn search(f: &mut Found, archive: &Archive) -> io::Result<()> {
-    let Some((slot, start, time)) = f.older.take() else { return Ok(()) };
+    let Some(Rest { slot, start, time, near, older }) = f.rest.take() else { return Ok(()) };
+    if !near.is_empty() {
+        let all = near.iter().map(Slice::read).collect::<io::Result<Vec<_>>>()?;
+        f.at = batch::search(&all, start, time);
+    }
+    if !older {
+        return Ok(());
+    }
     let found = if time == -3 {
         // Of two that are equally new, the one that comes first counts.
         unless_gone(archive.find_latest(slot, start))?.filter(|l| f.at.is_none_or(|at| at.1 <= l.1))

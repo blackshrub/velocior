@@ -16,10 +16,10 @@ use std::{
     time::Duration,
 };
 use velocior::{
-    archive::Source,
     buf::{BLOCK, Bytes, Map},
     hash::Random,
     server::files::{File, Files, Room},
+    slice::Source,
 };
 
 const SECTOR: usize = 512;
@@ -41,6 +41,8 @@ struct Node {
     sizes: Vec<usize>,
     /// Which of its blocks have space on the disk.
     space: Vec<bool>,
+    /// Parts that the system may still be sending to a client, right from its memory. Whoever writes there changes them on their way.
+    sent: Vec<Range<usize>>,
     /// The system knows that there is nothing in it.
     empty: bool,
     /// Those who have it in memory, and how far they have filled that.
@@ -199,11 +201,6 @@ impl Model {
         s.sure.remove(name);
     }
 
-    /// Whether the system carries out what was sent to it after the server was killed.
-    pub fn keeps(&self) -> bool {
-        self.direct
-    }
-
     /// Whether writes go on by themselves.
     pub fn flies(&self) -> bool {
         !self.state.lock().unwrap().sent.is_empty()
@@ -237,13 +234,15 @@ impl Model {
                 w.bytes.truncate(s.random.below((w.bytes.len() / SECTOR) as u64 + 1) as usize * SECTOR);
             }
             trace!("  write {} was on its way", w.number);
-            let _ = s.write(w.node, w.at, w.bytes);
+            let _ = s.write(w.node, w.at, w.bytes, w.direct);
         }
         // The system may also forget a file when it has nothing that the disk does not have.
         s.nodes.values_mut().for_each(|n| n.mark &= end != Some(End::Power) && s.random.below(10) > 0);
         if end != Some(End::Power) {
             return broken;
         }
+        // Nothing is on its way any more.
+        s.nodes.values_mut().for_each(|n| n.sent.clear());
         let mood = [0, 5, 50, 95, 100][s.random.below(5) as usize];
         trace!("  of what was not flushed, {mood} percent is there");
         // Names, folder by folder.
@@ -469,7 +468,7 @@ impl Files for Disk {
                 w.bytes.truncate(s.random.below((w.bytes.len() / SECTOR) as u64 + 1) as usize * SECTOR);
             }
             trace!("    write {} is over, failed {fails}", w.number);
-            let result = s.write(w.node, w.at, w.bytes.clone());
+            let result = s.write(w.node, w.at, w.bytes.clone(), w.direct);
             if w.durable && result.is_ok() && !fails {
                 s.make_sure(w.node, w.direct.then_some((w.at, &w.bytes)));
             }
@@ -490,14 +489,17 @@ impl State {
         for w in self.last.extract_if(.., |w| which(w.node)).collect::<Vec<_>>() {
             trace!("    write {} of the last server is over", w.number);
             if self.nodes.contains_key(&w.node) {
-                let _ = self.write(w.node, w.at, w.bytes);
+                let _ = self.write(w.node, w.at, w.bytes, w.direct);
             }
         }
     }
 
     /// Writes as much as there is space for.
-    fn write(&mut self, node: u64, at: usize, mut bytes: Vec<u8>) -> io::Result<()> {
+    fn write(&mut self, node: u64, at: usize, mut bytes: Vec<u8>, direct: bool) -> io::Result<()> {
         let n = self.nodes.get_mut(&node).unwrap();
+        // Before a direct write the system takes the pages out of its memory, and whatever is on its way keeps them.
+        let changes = !direct && n.sent.iter().any(|p| p.start < at + bytes.len() && at < p.end);
+        assert!(!changes, "records change while they are on their way to a client");
         let blocks = at / BLOCK..(at + bytes.len()).div_ceil(BLOCK);
         let none = |b: &usize| !n.space.get(*b).is_some_and(|s| *s);
         let missing = if self.full { blocks.clone().find(none) } else { None };
@@ -558,7 +560,10 @@ impl Node {
 impl Source for Handle {
     fn copy(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
         // The system does this, whatever the server does meanwhile.
-        out.copy_from_slice(&self.model.state.lock().unwrap().nodes[&self.node].now[at as usize..][..out.len()]);
+        let mut s = self.model.state.lock().unwrap();
+        let (n, part) = (s.nodes.get_mut(&self.node).unwrap(), at as usize..at as usize + out.len());
+        out.copy_from_slice(&n.now[part.clone()]);
+        n.sent.push(part);
         Ok(())
     }
 
@@ -607,6 +612,7 @@ impl File for Handle {
                 }
                 if empty {
                     (n.empty, n.filled) = (true, 0);
+                    n.sent.clear();
                     n.write(0, &vec![0; size as usize], false);
                 }
                 Ok(())
@@ -644,7 +650,7 @@ impl File for Handle {
         }
         let done = matches!(fate, Fate::Done);
         trace!("    file {} gets {} bytes at {at}, durable {durable}, done {done}", self.node, bytes.len());
-        let result = s.write(self.node, at as usize, bytes.clone());
+        let result = s.write(self.node, at as usize, bytes.clone(), self.direct);
         if !done {
             return Err(over());
         }
@@ -656,10 +662,6 @@ impl File for Handle {
             s.make_sure(self.node, self.direct.then_some((at as usize, &bytes)));
         }
         result
-    }
-
-    fn keeps(&self) -> bool {
-        self.direct
     }
 
     fn send(self: Arc<Self>, at: u64, from: Bytes, durable: bool, number: u64) -> io::Result<()> {
@@ -705,7 +707,7 @@ impl File for Handle {
         for bytes in [&bytes[..some], bytes] {
             let (mut s, fate) = self.model.call()?;
             trace!("    memory of file {}: {} bytes are there at {at}", self.node, bytes.len());
-            s.write(self.node, at as usize, bytes.to_vec())?;
+            s.write(self.node, at as usize, bytes.to_vec(), false)?;
             let n = s.nodes.get_mut(&self.node).unwrap();
             n.filled = n.filled.max(at as usize + bytes.len());
             if let Fate::Last(_) = fate {

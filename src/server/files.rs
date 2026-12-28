@@ -3,8 +3,8 @@
 pub use super::room::Room;
 use super::{crew::Crew, flights::Flights, room::Gauge};
 use crate::{
-    archive::Source,
     buf::{BLOCK, Bytes, Map},
+    slice::Source,
 };
 #[cfg(target_os = "linux")]
 use std::io::IoSlice;
@@ -104,8 +104,6 @@ pub trait File: Source {
     }
     /// Begins a write and does not wait for it. `Files::back` says when it is over.
     fn send(self: Arc<Self>, at: u64, bytes: Bytes, durable: bool, number: u64) -> io::Result<()>;
-    /// Whether the system carries out what was sent, even if this program ends at once.
-    fn keeps(&self) -> bool;
     /// The first bytes of the file as memory, if the system can do that.
     fn map(&self, size: u64) -> Option<Arc<Map>>;
     /// Somebody has filled a part of that memory. A real system does not have to be told, it is the same memory.
@@ -477,10 +475,6 @@ impl File for Open {
 
     fn send(self: Arc<Self>, at: u64, bytes: Bytes, durable: bool, number: u64) -> io::Result<()> {
         self.flights.get_or_init(|| Flights::new(self.direct)).clone().send(self, at, bytes, durable, number)
-    }
-
-    fn keeps(&self) -> bool {
-        !matches!(self.flights.get_or_init(|| Flights::new(self.direct)), Flights::Threads(_))
     }
 
     fn map(&self, size: u64) -> Option<Arc<Map>> {

@@ -35,9 +35,10 @@
 //! segment everything is on disk, and a start checks what comes after it.
 use super::files::{File, Files, Room};
 use crate::{
-    archive::{IN_CHUNK, Sink, Source, Store},
+    archive::{IN_CHUNK, Sink, Store},
     buf::{BLOCK, Buf, Bytes, Map, blocks},
     journal::{self, Job, Kept, Place, Shape, Signs, Way, Write},
+    slice::Source,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -97,8 +98,6 @@ const YOUNG: Duration = Duration::from_secs(2);
 
 struct Chunk {
     file: Arc<dyn File>,
-    /// The same file for groups that go there past the memory of the system. See `Signs::light`.
-    direct: Option<Arc<dyn File>>,
     /// How groups get into it. Up to here the disk has space for them.
     way: Way,
     space: AtomicU64,
@@ -164,8 +163,7 @@ impl Chunks {
 /// Writes that are on their way, and those that have to be done again. The last one has the number `count`.
 #[derive(Default)]
 struct Flights {
-    /// With their groups, if those do not count already.
-    all: BTreeMap<u64, (Arc<Write>, Option<Kept>)>,
+    all: BTreeMap<u64, (Arc<Write>, Kept)>,
     count: u64,
 }
 
@@ -173,8 +171,6 @@ struct Flights {
 pub enum Begun {
     /// It lies in its file, and it counts from now on.
     Over(Kept),
-    /// The system has it and will write it, whatever becomes of this program. It counts from now on, although its write is still on its way.
-    Taken(Kept),
     /// Its write is on its way, and it counts once that is over.
     Sent,
     /// It has to be done again: see `Disk::again`.
@@ -278,6 +274,8 @@ pub struct Disk {
     /// The size of a file for a chunk, and how long it can get while groups are put into its memory.
     size: u64,
     longest: u64,
+    /// Batches from so many bytes on do not stay in the memory of this program once the system has copied them.
+    long: u64,
     /// The files of the journal always have room for so many bytes in memory. A segment has about so many, and the load is heavy with so many a second.
     least: u64,
     segment: u64,
@@ -303,8 +301,6 @@ pub struct Disk {
     pub signs: Arc<Signs>,
     /// So many bytes of files can stay in memory for the next use.
     ring: AtomicU64,
-    /// The system carries out direct writes even if this program ends.
-    keeps: AtomicBool,
 }
 
 /// What a file is, from its name.
@@ -410,6 +406,7 @@ impl Disk {
             // More than a chunk usually has, and still no large part of the disk when there are many.
             size: if shape.durable { shape.chunk } else { shape.chunk.min(2 * shape.turn) },
             longest: shape.chunk,
+            long: shape.long,
             least: shape.least(),
             segment: shape.segment,
             heavy: shape.heavy as f64,
@@ -427,7 +424,6 @@ impl Disk {
             lent: Mutex::default(),
             signs: Arc::default(),
             ring: AtomicU64::new(0),
-            keeps: AtomicBool::new(false),
         };
         disk.files.make_folder(&disk.log)?;
         // What an interrupted run left half written.
@@ -449,16 +445,10 @@ impl Disk {
 
     /// Opens the file of a chunk, if there is one, for groups that get there in this way.
     fn open_chunk(&self, number: u64, way: Way) -> io::Result<Chunk> {
-        let path = self.path(number, Kind::Chunk);
-        let copies = way == Way::Copy;
-        let file = self.files.open(&path, !copies)?;
+        let file = self.files.open(&self.path(number, Kind::Chunk), way != Way::Copy)?;
         file.mark(true);
-        let direct = copies.then(|| self.files.open(&path, true)).transpose()?.filter(|f| f.direct() && f.keeps());
-        if copies {
-            self.keeps.store(direct.is_some(), Relaxed);
-        }
         let (space, end) = (AtomicU64::new(self.size), AtomicU64::new(0));
-        Ok(Chunk { file, direct, way, space, end, around: AtomicBool::new(false) })
+        Ok(Chunk { file, way, space, end, around: AtomicBool::new(false) })
     }
 
     /// A file for new groups that is not in memory. Even if there is no space for it, everybody can still read, and old records can go.
@@ -644,15 +634,20 @@ impl Disk {
                 continue;
             }
             // The last writes of a chunk can go beyond its end. If somebody can still have its memory, that has to wait.
-            if size > self.size && self.durable {
-                self.files.open(&path, true)?.resize(self.size)?;
+            let file = if self.durable { Some(self.files.open(&path, true)?) } else { None };
+            if size > self.size
+                && let Some(f) = &file
+            {
+                f.resize(self.size)?;
             }
             let mut c = self.chunks.lock().unwrap();
-            let list = match self.durable {
+            // Records that were sent right from the file can wait a while for a slow client, and until then nobody may change these pages of the
+            // system. A direct write takes them out of the file. For all others somebody has to do it first: see `tend`.
+            let list = match file.map(|f| f.direct()) {
                 _ if size < self.size => &mut c.waste,
-                true if c.spare.len() < SPARE => &mut c.spare,
-                true => &mut c.waste,
-                false => &mut c.full,
+                Some(true) if c.spare.len() < SPARE => &mut c.spare,
+                Some(true) => &mut c.waste,
+                _ => &mut c.full,
             };
             list.push(number);
         }
@@ -860,7 +855,8 @@ impl Disk {
             let result = empty();
             c = self.chunks.lock().unwrap();
             c.hand = None;
-            if result.is_ok() { &mut c.spare } else { &mut c.waste }.push(number);
+            // If the system could not take its pages out of the file, nobody may write there: see `discard`.
+            if result.unwrap_or(false) { &mut c.spare } else { &mut c.waste }.push(number);
             return Ok(true);
         }
         if let Some(number) = missing {
@@ -982,7 +978,6 @@ impl Disk {
             let disk = Some(self.signs.disk.load(Relaxed) as f64).filter(|d| *d > 0.0).unwrap_or(DISK);
             c.plain = c.files.get(&place.chunk).is_some_and(|c| c.way == Way::Copy);
             c.fast = c.plain && speed > FAST * disk;
-            self.signs.light.fetch_and(!c.fast, Relaxed);
             self.changed.notify_all();
             if c.fast {
                 drop(c);
@@ -1018,8 +1013,6 @@ impl Disk {
             // From some level on the system writes by itself, but that is too late if much comes at once.
             much = fast || room.used > LITTLE * self.size;
         }
-        let light = self.keeps.load(Relaxed) && !fast && room.used < LITTLE * self.size;
-        self.signs.light.store(light, Relaxed);
         let mut b = self.behind.lock().unwrap();
         b.much = much.then(|| b.much.unwrap_or_else(|| self.files.clock()));
         if b.much.is_some() {
@@ -1052,7 +1045,7 @@ impl Disk {
         let memory = if way == Way::Put { self.memory(&chunk, place, job.len) } else { None };
         let there = memory.is_some();
         chunk.around.fetch_or(!there, Relaxed);
-        let (write, group) = job.write(memory);
+        let (write, mut group) = job.write(memory);
         if there || way == Way::Copy {
             let done = match way {
                 Way::Copy => chunk.file.gather(place.pos, &write.pieces, false),
@@ -1061,25 +1054,20 @@ impl Disk {
             return match done {
                 Ok(()) => {
                     self.wrote(place, &chunk);
+                    if way == Way::Copy {
+                        let file: Arc<dyn Source> = chunk.file.clone();
+                        group.leave(&file, self.long);
+                    }
                     Begun::Over(group)
                 }
-                Err(e) => Begun::Failed(self.enter(write, Some(group)), e),
+                Err(e) => Begun::Failed(self.enter(write, group), e),
             };
         }
         let bytes = write.pieces[0].clone();
-        let file = chunk.direct.as_ref().unwrap_or(&chunk.file).clone();
-        // The system carries it out, whatever becomes of this program, and there is space for it.
-        let early = !self.durable && file.keeps() && place.pos + write.len as u64 <= chunk.space.load(Relaxed);
-        let (early, later) = if early { (Some(group), None) } else { (None, Some(group)) };
-        let number = self.enter(write, later);
-        match file.send(place.pos, bytes, self.durable, number) {
-            Ok(()) => early.map_or(Begun::Sent, Begun::Taken),
-            Err(e) => {
-                if early.is_some() {
-                    self.flights.lock().unwrap().all.get_mut(&number).unwrap().1 = early;
-                }
-                Begun::Failed(number, e)
-            }
+        let number = self.enter(write, group);
+        match chunk.file.clone().send(place.pos, bytes, self.durable, number) {
+            Ok(()) => Begun::Sent,
+            Err(e) => Begun::Failed(number, e),
         }
     }
 
@@ -1112,7 +1100,7 @@ impl Disk {
         part
     }
 
-    fn enter(&self, write: Write, group: Option<Kept>) -> u64 {
+    fn enter(&self, write: Write, group: Kept) -> u64 {
         let mut f = self.flights.lock().unwrap();
         f.count += 1;
         let number = f.count;
@@ -1120,14 +1108,12 @@ impl Disk {
         number
     }
 
-    fn leave(&self, number: u64) -> (Place, Option<Kept>) {
-        let (write, group) = self.flights.lock().unwrap().all.remove(&number).unwrap();
-        (write.place, group)
+    fn leave(&self, number: u64) -> Kept {
+        self.flights.lock().unwrap().all.remove(&number).unwrap().1
     }
 
-    /// Waits until some writes are over, and returns their places and the groups that count from now on. Those that have failed have to be done
-    /// again.
-    pub fn back(&self) -> Vec<Result<(Place, Option<Kept>), u64>> {
+    /// Waits until some writes are over, and returns their groups. Those that have failed have to be done again.
+    pub fn back(&self) -> Vec<Result<Kept, u64>> {
         let over = |(number, result): (u64, io::Result<()>)| {
             result.map_err(|_| number)?;
             let place = self.flights.lock().unwrap().all[&number].0.place;
@@ -1139,7 +1125,7 @@ impl Disk {
     }
 
     /// Does a write once more that has failed.
-    pub fn again(&self, number: u64) -> io::Result<(Place, Option<Kept>)> {
+    pub fn again(&self, number: u64) -> io::Result<Kept> {
         let write = self.flights.lock().unwrap().all[&number].0.clone();
         self.write(&write)?;
         Ok(self.leave(number))
@@ -1300,25 +1286,27 @@ impl Disk {
         self.discard(old)
     }
 
-    /// The segment's own file or the one of its chunk, for reading. Everybody gets the same one. So it is known whether somebody has it.
+    /// A file that is open for reading, or this one from now on. Everybody gets the same. So it is known whether somebody has it.
+    fn known(&self, which: (u64, bool), new: Option<Arc<dyn File>>) -> Option<Arc<dyn File>> {
+        let mut open = self.open.lock().unwrap();
+        let old = open.iter().position(|o| o.0 == which).map(|i| open.remove(i));
+        open.insert(0, old.or(new.map(|f| (which, f)))?);
+        let mut count = 0;
+        open.retain(|o| {
+            count += 1;
+            count <= OPEN || Arc::strong_count(&o.1) > 1
+        });
+        Some(open[0].1.clone())
+    }
+
+    /// The segment's own file or the one of its chunk, for reading.
     fn file(&self, id: u64, chunk: bool) -> io::Result<Arc<dyn File>> {
-        let known = |new: Option<Arc<dyn File>>| {
-            let mut open = self.open.lock().unwrap();
-            let old = open.iter().position(|o| o.0 == (id, chunk)).map(|i| open.remove(i));
-            open.insert(0, old.or(new.map(|f| ((id, chunk), f)))?);
-            let mut count = 0;
-            open.retain(|o| {
-                count += 1;
-                count <= OPEN || Arc::strong_count(&o.1) > 1
-            });
-            Some(open[0].1.clone())
-        };
-        if let Some(f) = known(None) {
+        if let Some(f) = self.known((id, chunk), None) {
             return Ok(f);
         }
         let look = |kind| self.files.look(&self.path(id, kind));
         let new = if chunk { look(Kind::Chunk)? } else { look(Kind::Segment).or_else(|_| look(Kind::Index))? };
-        Ok(known(Some(new)).unwrap())
+        Ok(self.known((id, chunk), Some(new)).unwrap())
     }
 }
 
@@ -1398,6 +1386,8 @@ impl Store for Disk {
             if c.index {
                 stays = Some((chunk, end));
             } else {
+                // Consumers can still get records from there.
+                self.lent.lock().unwrap().insert(number, Arc::downgrade(&chunk.file));
                 c.old.push(number);
             }
         }
@@ -1405,11 +1395,13 @@ impl Store for Disk {
         if self.durable {
             return self.discard(c.old);
         }
-        if let Some((chunk, end)) = stays
-            && chunk.file.size().is_ok_and(|s| s > end)
-        {
-            // Others can have the space that nobody has used.
-            let _ = chunk.file.resize(end);
+        if let Some((chunk, end)) = stays {
+            if chunk.file.size().is_ok_and(|s| s > end) {
+                // Others can have the space that nobody has used.
+                let _ = chunk.file.resize(end);
+            }
+            // From now on everybody reads with this one, because consumers can still get records from there.
+            self.known((id, true), Some(chunk.file.clone()));
         }
         let mut b = self.behind.lock().unwrap();
         // Until something is flushed, a power cut may take it, and then it does not matter whether it was in a chunk or in a segment. So most records

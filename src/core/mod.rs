@@ -24,6 +24,7 @@ use crate::{
         request::{Body, Request, respond},
         wire::{Malformed, Message, Reader, Writer},
     },
+    slice::Slice,
     turns::Turns,
 };
 use change::Change;
@@ -143,7 +144,7 @@ impl Settings {
             write: self.write,
             span: self.span,
             cache: self.cache,
-            long: self.long as u64 / 2,
+            long: self.long as u64,
             heavy: self.heavy,
             cells: 1,
         };
@@ -323,12 +324,23 @@ pub struct Stored {
     pub start: i64,
 }
 
-#[derive(Debug, Clone, Copy)]
 pub struct Found {
     /// An offset and its time, as far as the records in memory tell.
     pub at: Option<(i64, i64)>,
-    /// Older records may hold a better answer: the slot, its first offset, and the time to look for.
-    pub older: Option<(u64, i64, i64)>,
+    /// Where a better answer can be. Whoever looks there may have to wait for the disk.
+    pub rest: Option<Rest>,
+}
+
+/// A search by time that is not over yet.
+pub struct Rest {
+    pub slot: u64,
+    /// The first offset that can be read, and the time to look for.
+    pub start: i64,
+    pub time: i64,
+    /// The batches that decide it, if one of them is only in its file.
+    pub near: Vec<Slice>,
+    /// Older records are in segments.
+    pub older: bool,
 }
 
 impl Answer {
@@ -368,7 +380,7 @@ pub struct Out {
     pub slow: Vec<Reply>,
     pub clean: Option<Clean>,
     /// Memory that is not needed any more. To give it back takes time, so that happens outside too.
-    pub freed: Vec<Bytes>,
+    pub freed: Vec<Slice>,
 }
 
 /// Work for the archive: which partitions to check for old records, and where the records of every partition begin.
@@ -550,7 +562,7 @@ impl Core {
 
     /// Takes over one of the changes in a group that an earlier run of the server wrote.
     pub fn replay(&mut self, group: &Kept, i: u32) -> Result<(), Malformed> {
-        let (e, _, payload) = group.change(i);
+        let part @ (e, _, payload) = group.change(i);
         if e.kind != BATCH {
             self.apply(&Change::read(&mut Reader::new(payload))?);
             return Ok(());
@@ -559,7 +571,7 @@ impl Core {
         if let Some(p) = self.part(e.slot) {
             p.took(&batch, group.time);
             self.producers.took(e.slot, &batch, group.time, &mut self.random);
-            self.show(group, e.slot, payload, &mut Vec::new());
+            self.show(group, part, &mut Vec::new());
         }
         Ok(())
     }
@@ -958,14 +970,14 @@ impl Core {
         while let Some(e) = self.log.early.first_entry().filter(|e| *e.key() == self.log.durable + 1) {
             let (group, mut range) = e.remove();
             while let Some(i) = range.next() {
-                let (e, _, bytes) = group.change(i);
+                let part @ (e, ..) = group.change(i);
                 if e.number != self.log.durable + 1 {
                     self.log.early.insert(e.number, (group.clone(), i..range.end));
                     break;
                 }
                 self.log.durable = e.number;
                 if e.kind == BATCH {
-                    self.show(&group, e.slot, bytes, &mut ready);
+                    self.show(&group, part, &mut ready);
                 }
             }
         }
@@ -985,16 +997,18 @@ impl Core {
     }
 
     /// Makes a batch visible that is on disk now. The fetches that have enough with it go to `ready`.
-    fn show(&mut self, group: &Kept, slot: u64, bytes: &Bytes, ready: &mut Vec<u64>) {
-        let (Some(p), Some(batch)) = (self.parts.get_mut(&slot), Batch::read(bytes)) else { return };
-        let (base, end, max_time, since) = (batch.base, batch.end(), batch.max_time, batch.since(group.time));
-        p.recent.push_back(Span { base, end, max_time, since, bytes: bytes.clone() });
+    fn show(&mut self, group: &Kept, part: &(Entry, u32, Bytes), ready: &mut Vec<u64>) {
+        let slot = part.0.slot;
+        let (Some(p), Some(batch)) = (self.parts.get_mut(&slot), Batch::head(&part.2)) else { return };
+        let (base, end, since) = (batch.base, batch.end(), batch.since(group.time));
+        let newest = (batch.records > 0).then_some(batch.max_time);
+        p.recent.push_back(Span { base, end, newest, since, bytes: group.payload(part) });
         self.log.recent.push_back((group.seq, slot));
         p.durable = end;
         for id in &p.waiting {
             if let Some(w) = self.waits.get_mut(id) {
                 let before = w.have;
-                w.have += bytes.len();
+                w.have += part.0.len as usize;
                 if before < w.need && w.have >= w.need {
                     ready.push(*id);
                 }

@@ -10,7 +10,7 @@ mod records;
 pub mod talk;
 
 use crate::{
-    archive::{Archive, Part},
+    archive::Archive,
     buf::Bytes,
     core::{
         Address, Answer, Ask, Call, Event, Found, Now, Peer, Reply, Settings, Stored, api_versions,
@@ -24,6 +24,7 @@ use crate::{
         request::{Body, Frame, Refused, Request, respond},
         wire::Message,
     },
+    slice::Part,
 };
 use std::{hash::Hash, io, sync::Arc};
 

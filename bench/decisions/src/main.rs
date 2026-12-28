@@ -117,8 +117,7 @@ impl Bench {
         self.open.retain(|o| !matches!(o.1, State::Ready(Answer::Bytes(_))));
         self.spent[0] += begin.elapsed();
         while let Some(job) = self.journal.take(now.wall) {
-            let group = job.write(None).1;
-            self.events.extend(self.journal.done(group.place, Some(group)).map(Event::Written));
+            self.events.push(Event::Written(self.journal.done(job.write(None).1)));
         }
         match self.journal.settle() {
             Next::Nothing => {}

@@ -5,7 +5,6 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 use velocior::{
-    archive::Slice,
     core::Answer,
     protocol::{
         batch,
@@ -19,6 +18,7 @@ use velocior::{
         wire::Records,
     },
     server::files::Files,
+    slice::Slice,
 };
 
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.

@@ -32,12 +32,15 @@ fn at<const N: usize>(b: &[u8], i: usize) -> [u8; N] {
 impl Batch {
     /// Reads the header at the start of `b`. Nothing when `b` does not hold a whole batch.
     pub fn read(b: &[u8]) -> Option<Batch> {
+        Batch::head(b).filter(|x| x.len as usize <= b.len())
+    }
+
+    /// The same for somebody who only has the header of a batch that is known to be whole.
+    pub fn head(b: &[u8]) -> Option<Batch> {
         if b.len() < HEAD || b[16] != 2 {
             return None;
         }
-        let len = (i32::from_be_bytes(at(b, 8)) as i64)
-            .checked_add(12)
-            .filter(|n| (HEAD as i64..=b.len() as i64).contains(n))?;
+        let len = (i32::from_be_bytes(at(b, 8)) as i64).checked_add(12).filter(|n| *n >= HEAD as i64)?;
         let (base, last) = (i64::from_be_bytes(at(b, 0)), i32::from_be_bytes(at(b, 23)));
         let count = i32::from_be_bytes(at(b, 57));
         // There has to be an offset after the last one.
@@ -192,6 +195,12 @@ pub fn find_time(b: &[u8], start: i64, time: i64) -> Option<(i64, i64)> {
     // The one that was meant can lie before the start, and then the search goes on in the next batch.
     let deleted = head.base < start && !head.compressed();
     found.or((!deleted).then_some((head.base.max(start), head.max_time)))
+}
+
+/// The same in several batches that follow each other. With -3 it is the first of the newest records.
+pub fn search(all: &[Bytes], start: i64, time: i64) -> Option<(i64, i64)> {
+    let time = if time == -3 { all.iter().filter_map(|b| latest(b, start)).max()? } else { time };
+    all.iter().find_map(|b| find_time(b, start, time))
 }
 
 /// The latest time of the records of a batch from `start` on.

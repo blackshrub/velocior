@@ -6,9 +6,9 @@ use super::{
     directory::{Configs, Directory, Entry, NAME, Topic},
 };
 use crate::{
-    buf::Bytes,
     hash::{Map, Seed},
     protocol::{batch::Batch, error::Error, messages::*, wire::Uuid},
+    slice::Slice,
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -134,10 +134,11 @@ impl Topics {
 pub struct Span {
     pub base: i64,
     pub end: i64,
-    pub max_time: i64,
+    /// The latest time of its records, or nothing if compaction has left none of them.
+    pub newest: Option<i64>,
     /// When its age begins to count. A search by time must not see it: a batch without a time has none to find.
     pub since: i64,
-    pub bytes: Bytes,
+    pub bytes: Slice,
 }
 
 pub struct Part {

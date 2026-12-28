@@ -19,7 +19,7 @@ use velocior::{
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
-    journal::{Hand, Job, Journal, Kept, Next, Place, Way},
+    journal::{Hand, Job, Journal, Kept, Next, Way},
     protocol::{
         request::{Frame, Refused, Request, ask},
         wire::Message,
@@ -48,8 +48,8 @@ const CORE: usize = 7;
 enum Done {
     /// Whether that was a direct write.
     Begun(Begun),
-    Back(Vec<Result<(Place, Option<Kept>), u64>>),
-    Again(u64, io::Result<(Place, Option<Kept>)>),
+    Back(Vec<Result<Kept, u64>>),
+    Again(u64, io::Result<Kept>),
     Settled(Settle, io::Result<Option<u64>>),
     Cleaned(io::Result<Vec<(u64, i64)>>),
     Helped(Front, io::Result<Helped>),
@@ -497,8 +497,6 @@ impl World {
                 let (there, Load { used, most, .. }) = (s.journal.there(), s.disk.load());
                 s.put.1 = there + most.saturating_sub(used);
                 s.journal.allow(there, most.saturating_sub(used), most);
-                let light = self.model.keeps() && self.random.below(2) == 0;
-                s.journal.signs.light.store(light, Relaxed);
                 let share = (self.random.below(3) > 0).then(|| 1 << self.random.below(24));
                 if s.journal.pace(share, 1 << self.random.below(24)) {
                     continue;
@@ -632,21 +630,14 @@ impl World {
         trace!("  {:?} is done", s.tasks[&number]);
         s.tasks.remove(&number);
         let full = |e: &io::Error| e.kind() == io::ErrorKind::StorageFull;
-        let written = |(place, group)| s.journal.done(place, group).map(Event::Written);
-        let safe = |group: &Kept| {
+        let written = |group: Kept| {
             let path = format!("/data/log/{:020}.chunk", group.place.chunk);
             let safe = self.model.has_space(Path::new(&path), group.place.pos, group.len);
             assert!(safe, "a group counts, and then there may be no space for it");
+            Event::Written(s.journal.done(group))
         };
         let events = match done {
-            Done::Begun(Begun::Over(group)) => {
-                safe(&group);
-                s.journal.done(group.place, Some(group)).map(Event::Written).into_iter().collect()
-            }
-            Done::Begun(Begun::Taken(group)) => {
-                safe(&group);
-                vec![Event::Written(s.journal.taken(group))]
-            }
+            Done::Begun(Begun::Over(group)) => vec![written(group)],
             Done::Begun(Begun::Sent) => Vec::new(),
             Done::Begun(Begun::Failed(number, _)) => {
                 s.again.push(number);
@@ -655,9 +646,9 @@ impl World {
             Done::Back(writes) => {
                 let failed = writes.iter().filter_map(|w| w.as_ref().err());
                 s.again.extend(failed);
-                writes.into_iter().flatten().filter_map(written).collect()
+                writes.into_iter().flatten().map(written).collect()
             }
-            Done::Again(_, Ok(write)) => written(write).into_iter().collect(),
+            Done::Again(_, Ok(group)) => vec![written(group)],
             // The next try comes when there is space.
             Done::Again(number, Err(e)) if full(&e) => return s.again.push(number),
             Done::Again(_, Err(e)) => panic!("the journal cannot be written: {e}"),

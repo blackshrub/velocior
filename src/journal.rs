@@ -20,9 +20,10 @@ use crate::{
     archive::{Row, Settle, Snapshot},
     buf::{BLOCK, Buf, Bytes, blocks},
     protocol::{
-        batch::COVERED,
+        batch::{self, Batch, COVERED},
         wire::{Malformed, Reader, Writer},
     },
+    slice::{Part, Slice, Source},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -53,6 +54,9 @@ const ALONE: u64 = 1 << 20;
 
 /// Payloads of this size are not copied before the system does it.
 const LARGE: usize = 8 << 10;
+
+/// A batch that is shorter always stays in memory, so there is something to gain with all others.
+const LEAST: u64 = 2 * batch::HEAD as u64;
 
 /// What an entry holds.
 pub const BATCH: u8 = 1;
@@ -168,8 +172,9 @@ pub struct Kept {
     run: u64,
     /// In the order in which the writes ended.
     pub seq: u64,
-    /// Each entry with its payload, and where in the group that begins.
+    /// Each entry with its payload, and where in the group that begins. Of records that are read from the file, only the header of the batch is here.
     pub parts: Vec<(Entry, u32, Bytes)>,
+    file: Option<Arc<dyn Source>>,
     /// The parts by cell and number, and which of these belong to each cell.
     order: Vec<u32>,
     cells: Vec<(u32, Range<u32>)>,
@@ -194,7 +199,7 @@ impl Kept {
             each.push((key(&c[0]).0, at..at + c.len() as u32));
             at += c.len() as u32;
         }
-        Kept { place, len, time, run, seq: 0, parts, order, cells: each }
+        Kept { place, len, time, run, seq: 0, parts, file: None, order, cells: each }
     }
 
     /// If a run begins with this group: how that run begins, and how far the one before it had come.
@@ -202,6 +207,28 @@ impl Kept {
         // Only the server itself writes to the start of a file, so no record can pretend to be that.
         let first = self.parts.first().filter(|p| self.place.pos == 0 && p.0.kind == RUN);
         first.map(|p| beginning(self.run, &p.2)).transpose()
+    }
+
+    /// The payload of one of the parts, from wherever it is now.
+    pub fn payload(&self, (e, at, here): &(Entry, u32, Bytes)) -> Slice {
+        let Some(file) = self.file.as_ref().filter(|_| here.len() < e.len as usize) else {
+            return Slice::Here(here.clone());
+        };
+        let records = Batch::head(here).map_or(0, |b| b.end() - b.base);
+        Slice::There(Part::new(file.clone(), self.place.pos + *at as u64, e.len as usize, records))
+    }
+
+    /// The system has copied the group into this file. From there it can send batches of at least so many bytes, so they need not stay in the memory
+    /// of this program as well. The next request gets that, while the processor still has it at hand.
+    pub fn leave(&mut self, file: &Arc<dyn Source>, long: u64) {
+        let end = self.place.pos + self.len as u64;
+        let is_long = |p: &&mut (Entry, u32, Bytes)| p.0.kind == BATCH && p.0.len as u64 >= long.max(LEAST);
+        let mut parts = self.parts.iter_mut().filter(is_long).peekable();
+        // Where the system does not say what it has in its memory, whoever sends them would have to expect the disk every time.
+        if parts.peek().is_some() && file.is_near(&(end - 1..end)) {
+            parts.for_each(|p| p.2 = Bytes::from(&p.2[..batch::HEAD]));
+            self.file = Some(file.clone());
+        }
     }
 
     /// The cells with changes in this group, and where their changes are. See `change`.
@@ -556,7 +583,7 @@ pub struct Shape {
     pub span: u64,
     /// Groups stay in memory up to this many bytes once they are in a segment, for consumers that are a little behind.
     pub cache: u64,
-    /// If the changes in a chunk have so many bytes on average, its file is probably worth keeping as it is.
+    /// See `Settings::long`. If the changes in a chunk have half of it on average, its file is probably worth keeping as it is.
     pub long: u64,
     /// The load is heavy from so many bytes a second on, until it was less than half of that for some time. If the changes are short then, the files of
     /// the next chunks lie in memory and go round.
@@ -580,9 +607,6 @@ pub struct Signs {
     pub short: AtomicBool,
     /// The changes of the last chunk were long. See `Shape::long`.
     pub long: AtomicBool,
-    /// The disk keeps up. As long as it does, long groups get into files that stay with writes of their own: that is less work than to have them
-    /// copied and written later. They count as soon as the system has them, so nobody waits for the disk.
-    pub light: AtomicBool,
     /// So many bytes the disk writes in a second, or 0 if nobody knows it yet.
     pub disk: AtomicU64,
     /// Chunks whose file is there, and how groups get into it.
@@ -603,9 +627,6 @@ struct Begun {
     pos: u64,
     len: u64,
     way: Way,
-    /// Usually both happen at the same time: it is in its file, and it counts.
-    over: bool,
-    counts: bool,
 }
 
 /// A chunk that is not in a segment yet.
@@ -632,16 +653,10 @@ impl Chunk {
         self.hands + self.waiting == 0 && self.writes.is_empty()
     }
 
-    /// Something has happened to the write at this place. It is of no interest any more once it is over and its group counts.
-    fn half(&mut self, pos: u64, happened: impl Fn(&mut Begun)) -> (u64, Way) {
+    /// The write at this place is over.
+    fn over(&mut self, pos: u64) -> Begun {
         let i = self.writes.iter().position(|w| w.pos == pos).unwrap();
-        let w = &mut self.writes[i];
-        happened(w);
-        let (len, way, whole) = (w.len, w.way, w.over && w.counts);
-        if whole {
-            self.writes.remove(i);
-        }
-        (len, way)
+        self.writes.remove(i)
     }
 }
 
@@ -829,7 +844,7 @@ impl Journal {
 
     fn turn(&self, s: &mut State) {
         s.since += s.used;
-        let (long, whole) = (s.is_long(self.shape.long), s.whole(self.shape.long));
+        let (long, whole) = (s.is_long(self.shape.long / 2), s.whole(self.shape.long / 2));
         self.signs.long.store(long, Relaxed);
         // A file that can stay as it is becomes a segment of its own.
         let alone = long && (self.stays(s.chunk) || self.stays(s.chunk + 1));
@@ -854,8 +869,8 @@ impl Journal {
     /// The present chunk has as many bytes as it should. A file that stays is worth it only if it is large: every segment is another file.
     fn is_over(&self, s: &State) -> bool {
         let large = self.shape.chunk / 8 * 7;
-        s.is_whole(self.shape.long)
-            || s.used >= s.turn && (s.used >= large || !s.is_long(self.shape.long) || !self.stays(s.chunk))
+        s.is_whole(self.shape.long / 2)
+            || s.used >= s.turn && (s.used >= large || !s.is_long(self.shape.long / 2) || !self.stays(s.chunk))
     }
 
     /// Whether a segment ends with one of these chunks. Then the cells say what their state is at its end. They are over.
@@ -943,7 +958,7 @@ impl Journal {
             len
         };
         (c.waiting, c.end) = (c.waiting - 1, place.pos + len);
-        c.writes.push(Begun { pos: place.pos, len, way, over: false, counts: false });
+        c.writes.push(Begun { pos: place.pos, len, way });
         drop(s);
         self.queued.fetch_sub(group.payload, Relaxed);
         Some(close(self.run, self.shape.cells as u64, time, (place, way), group))
@@ -978,18 +993,10 @@ impl Journal {
         let c = s.of(chunk);
         let behind = c.end + if c.row > 0 && c.row + size > ROW { BLOCK as u64 } else { 0 };
         let put = way == Way::Put && behind + size <= shape.chunk;
-        // For a short group, a write of its own is more work than a copy.
-        let light = way == Way::Copy && size >= shape.long && self.signs.light.load(Relaxed);
-        let most = match small {
-            // Nobody waits for their end.
-            _ if light => 4 * shape.flights,
-            true => shape.flights.div_ceil(2),
-            false => shape.flights,
-        };
+        let most = if small { shape.flights.div_ceil(2) } else { shape.flights };
         let near = c.writes.first().is_none_or(|w| c.end <= w.pos.saturating_add(shape.span));
         let pos = if put { behind } else { c.end };
-        let flies = flights < most && flying < shape.flying && near;
-        if put || way == Way::Copy && !(light && flies) {
+        if put || way == Way::Copy {
             if !within && !std::mem::replace(&mut s.short, true) {
                 self.begun.notify_one();
             }
@@ -997,7 +1004,7 @@ impl Journal {
             let way = if put { Way::Put } else { Way::Copy };
             return (can && (put || s.copies == 0)).then_some((Place { chunk, pos }, way));
         }
-        flies.then_some((Place { chunk, pos }, Way::Write))
+        (flights < most && flying < shape.flying && near).then_some((Place { chunk, pos }, Way::Write))
     }
 
     /// Waits until there are groups. From then on it matters how much the system takes into its memory.
@@ -1044,7 +1051,7 @@ impl Journal {
         s.turn = (all / 32).clamp(self.shape.turn / 4, self.shape.turn);
         s.whole = (all / 4).min(self.shape.segment);
         // There may be no room for one more group before this is a segment.
-        if s.used > 0 && s.is_whole(self.shape.long) {
+        if s.used > 0 && s.is_whole(self.shape.long / 2) {
             self.turn(&mut s);
         }
         self.place(&mut s).is_some()
@@ -1056,21 +1063,10 @@ impl Journal {
         (s.most, s.pace, s.short) = (s.put + self.shape.least(), u64::MAX, false);
     }
 
-    /// The system has a group and will write it, whatever becomes of this program. So it counts from now on, and `done` says when it is in its file.
-    /// That can have happened already.
-    pub fn taken(&self, group: Kept) -> Arc<Kept> {
+    /// The write of this group is over. It counts from now on.
+    pub fn done(&self, group: Kept) -> Arc<Kept> {
         let mut s = self.state();
-        s.of(group.place.chunk).half(group.place.pos, |w| w.counts = true);
-        let group = self.keep(&mut s, group);
-        self.changed(&s);
-        group
-    }
-
-    /// The write at this place is over. Its group counts from now on, if there is one here: otherwise it is for `taken`.
-    pub fn done(&self, place: Place, group: Option<Kept>) -> Option<Arc<Kept>> {
-        let mut s = self.state();
-        let counts = group.is_some();
-        let (len, way) = s.of(place.chunk).half(place.pos, |w| (w.over, w.counts) = (true, w.counts || counts));
+        let Begun { len, way, .. } = s.of(group.place.chunk).over(group.place.pos);
         if way != Way::Write {
             s.there += len;
         }
@@ -1079,7 +1075,7 @@ impl Journal {
             Way::Copy => s.copies -= 1,
             _ => (s.flights, s.flying) = (s.flights - 1, s.flying - len),
         }
-        let group = group.map(|g| self.keep(&mut s, g));
+        let group = self.keep(&mut s, group);
         self.changed(&s);
         group
     }
@@ -1180,7 +1176,7 @@ impl Journal {
         assert_eq!(self.queued(), s.queue.iter().map(|g| g.payload).sum::<usize>(), "the bytes that wait");
         assert_eq!(s.chunks.iter().map(|c| c.waiting as usize).sum::<usize>(), s.queue.len(), "the groups that wait");
         let writes = |ways: &'static [Way]| {
-            let all = s.chunks.iter().flat_map(|c| &c.writes).filter(|w| !w.over && ways.contains(&w.way));
+            let all = s.chunks.iter().flat_map(|c| &c.writes).filter(|w| ways.contains(&w.way));
             (all.clone().count(), all.map(|w| w.len).sum::<u64>())
         };
         assert_eq!(writes(&[Way::Write]), (s.flights, s.flying), "the writes on their way");
@@ -1391,7 +1387,7 @@ mod tests {
         let job = journal.take(0)?;
         let seen = (job.way, job.place.chunk, job.place.pos / BLOCK as u64);
         if job.way != Way::Write {
-            journal.done(job.place, Some(job.write(None).1));
+            journal.done(job.write(None).1);
         }
         Some(seen)
     }
@@ -1526,84 +1522,10 @@ mod tests {
         let job = journal.take(0).unwrap();
         journal.audit();
         assert_eq!([next(&journal, 7), next(&journal, 8)], [None; 2]);
-        journal.done(job.place, Some(job.write(None).1));
+        journal.done(job.write(None).1);
         assert_eq!(take(&journal), Some((Way::Copy, 1, 17)), "what came meanwhile goes together");
         assert_eq!((take(&journal), next(&journal, 1)), (None, Some((Way::Copy, 1, 32))));
         journal.audit();
-    }
-
-    #[test]
-    fn only_long_groups_get_a_write_of_their_own() {
-        let journal = memory_first();
-        journal.signs.files.lock().unwrap().insert(1, Way::Copy);
-        journal.signs.light.store(true, Relaxed);
-        allow(&journal, 1 << 20, 1 << 20);
-        let way = |size: usize| {
-            let (mut hand, len) = (Hand::new(journal.clone()), size - HEAD - ENTRY);
-            let (e, b) = change(0, 1, vec![1; len]);
-            hand.group(len, 1).add(e, b);
-            hand.submit();
-            let job = journal.take(0).unwrap();
-            let (way, place, group) = (job.way, job.place, job.write(None).1);
-            journal.done(place, Some(group));
-            way
-        };
-        let long = journal.shape.long as usize;
-        assert_eq!([way(long - BLOCK), way(long)], [Way::Copy, Way::Write]);
-    }
-
-    #[test]
-    fn a_group_can_count_before_its_write_is_over() {
-        let journal = memory_first();
-        journal.signs.files.lock().unwrap().insert(1, Way::Copy);
-        journal.signs.light.store(true, Relaxed);
-        allow(&journal, 1 << 20, 1 << 20);
-        let jobs: Vec<_> = (0..9)
-            .map(|_| {
-                let (mut hand, len) = (Hand::new(journal.clone()), 200 * BLOCK - HEAD - ENTRY);
-                let (e, b) = change(0, 1, vec![1; len]);
-                hand.group(len, 1).add(e, b);
-                hand.submit();
-                journal.take(0).unwrap()
-            })
-            .collect();
-        // Nobody waits for writes, but there is a limit. The last group fills the file.
-        let ways: Vec<_> = jobs.iter().map(|j| j.way).collect();
-        assert_eq!(ways, [vec![Way::Write; 8], vec![Way::Copy]].concat());
-        journal.audit();
-        let mut halves = Vec::new();
-        for (i, job) in jobs.into_iter().enumerate() {
-            let (place, (_, group)) = (job.place, job.write(None));
-            if i == 8 {
-                assert_eq!(
-                    journal.done(place, Some(group)).unwrap().seq,
-                    6,
-                    "four others count, and the first of the run"
-                );
-            } else if i % 2 == 0 {
-                // It counts, and its write goes on.
-                journal.taken(group);
-                halves.push((place, None));
-            } else {
-                // The write was over before the thread that began it could go on.
-                assert!(journal.done(place, None).is_none());
-                halves.push((place, Some(group)));
-            }
-            journal.audit();
-        }
-        for (place, group) in halves {
-            assert_eq!(settled(&journal), [], "a group is missing in the file or in what counts");
-            match group {
-                Some(group) => drop(journal.taken(group)),
-                None => assert!(journal.done(place, None).is_none()),
-            }
-            journal.audit();
-        }
-        assert_eq!(settled(&journal), [1..=1]);
-        // The disk does not keep up any more.
-        journal.signs.light.store(false, Relaxed);
-        journal.signs.files.lock().unwrap().insert(2, Way::Copy);
-        assert_eq!(next(&journal, 200), Some((Way::Copy, 2, 0)));
     }
 
     /// Batches that came with one request of so many bytes.
@@ -1643,6 +1565,38 @@ mod tests {
         assert_eq!(kept, [(1, 1, true), (1, 2, false), (2, 1, false), (3, 1, true), (3, 2, false)]);
         let again = found(&disk, at(1, 0)).unwrap();
         assert!(again.parts.iter().zip(&group.parts).all(|(a, b)| a.1 == b.1 && a.2 == b.2));
+
+        // From the file consumers get the same, and the memory of the requests is free for the next ones.
+        for (near, there) in [(true, [(3, 1), (3, 2)].as_slice()), (false, &[])] {
+            let (mut group, file) = (group.clone(), Arc::new(Taken { all: disk.clone(), near }) as Arc<dyn Source>);
+            group.leave(&file, 9000);
+            for (p, before) in group.parts.iter().zip(&again.parts) {
+                assert!(group.payload(p).read().unwrap() == before.2, "{:?}", p.0);
+                let in_file = matches!(group.payload(p), Slice::There(_));
+                assert_eq!((in_file, p.2.whole() == batch::HEAD), [there.contains(&(p.0.slot, p.0.number)); 2].into());
+            }
+        }
+    }
+
+    /// A file after everything was written to it.
+    struct Taken {
+        all: Vec<u8>,
+        near: bool,
+    }
+
+    impl Source for Taken {
+        fn copy(&self, at: u64, out: &mut [u8]) -> io::Result<()> {
+            out.copy_from_slice(&self.all[at as usize..][..out.len()]);
+            Ok(())
+        }
+
+        fn is_near(&self, part: &Range<u64>) -> bool {
+            self.near && part.end <= self.all.len() as u64
+        }
+
+        fn file(&self) -> Option<&std::fs::File> {
+            None
+        }
     }
 
     #[test]

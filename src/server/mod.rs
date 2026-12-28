@@ -243,8 +243,7 @@ impl Shared {
 
     fn write_now(&self, job: Job) -> Option<Event> {
         match self.disk.begin(job) {
-            Begun::Over(group) => self.journal.done(group.place, Some(group)).map(Event::Written),
-            Begun::Taken(group) => Some(Event::Written(self.journal.taken(group))),
+            Begun::Over(group) => Some(Event::Written(self.journal.done(group))),
             Begun::Sent => None,
             Begun::Failed(number, _) => {
                 self.later.push(number);
@@ -259,7 +258,7 @@ impl Shared {
         loop {
             for result in self.disk.back() {
                 match result {
-                    Ok((place, group)) => events.extend(self.journal.done(place, group).map(Event::Written)),
+                    Ok(group) => events.push(Event::Written(self.journal.done(group))),
                     Err(number) => self.later.push(number),
                 }
             }
@@ -309,8 +308,8 @@ impl Shared {
     fn write_later(&self) {
         loop {
             let number = self.later.next();
-            let (place, group) = self.insist(|| self.disk.again(number));
-            self.tell(self.journal.done(place, group).map(Event::Written));
+            let group = self.insist(|| self.disk.again(number));
+            self.tell(Some(Event::Written(self.journal.done(group))));
         }
     }
 

@@ -1,10 +1,12 @@
 //! Records go in and come out.
 use super::{
-    Address, Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Stored, Timer, answer, directory::Topic,
-    look::Amount, topics::Part,
+    Address, Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Rest, Stored, Timer, answer,
+    directory::Topic,
+    look::Amount,
+    topics::{Part, Span},
 };
 use crate::{
-    archive::{Archive, Slice, unless_gone},
+    archive::{Archive, unless_gone},
     buf::Bytes,
     journal::BATCH,
     protocol::{
@@ -14,8 +16,10 @@ use crate::{
         request::{Body, respond},
         wire::{Records, Uuid, Writer},
     },
+    slice::Slice,
 };
 use std::{
+    cmp::Reverse,
     io,
     ops::Range,
     sync::{Arc, atomic::Ordering::Relaxed},
@@ -133,6 +137,23 @@ impl Fetched {
         out.extend_from_slice(&w.buf[at..]);
         out
     }
+}
+
+/// The batches in memory that decide a search by time. The headers say enough about all others.
+fn decide(part: &Part, time: i64) -> Vec<Slice> {
+    let start = part.start;
+    let live = || part.recent.iter().filter(|s| s.end > start && s.newest.is_some());
+    // Some records of the first batch can be deleted, so only a look at the others tells how new they are.
+    let mut all: Vec<&Span> = live().take(1).filter(|s| s.base < start).collect();
+    let whole = || live().filter(|s| s.base >= start);
+    if time == -3 {
+        // Of two that are equally new, the one that comes first counts.
+        all.extend(whole().min_by_key(|s| Reverse(s.newest)));
+    } else {
+        all.extend(whole().find(|s| s.newest >= Some(time)));
+        all.retain(|s| s.newest >= Some(time));
+    }
+    all.into_iter().map(|s| s.bytes.clone()).collect()
 }
 
 impl Core {
@@ -303,7 +324,7 @@ impl Core {
             if bytes + s.bytes.len() > limit && !(first && bytes == 0) {
                 break;
             }
-            found.slices.push(Slice::Here(s.bytes.clone()));
+            found.slices.push(s.bytes.clone());
             found.hot.add(s.end - s.base, s.bytes.len());
             bytes += s.bytes.len();
         }
@@ -362,25 +383,23 @@ impl Core {
 
     pub(super) fn find(&self, slot: u64, time: i64) -> Result<Found, Error> {
         let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
-        let first = part.recent.front().map_or(part.durable, |s| s.base);
-        let older = (time >= 0 || time == -3) && part.start < first;
-        Ok(Found { at: self.find_offset(part, time), older: older.then_some((slot, part.start, time)) })
-    }
-
-    /// An offset and its time, for one of the protocol's special values or for a time of day. Looks only at what is in memory.
-    fn find_offset(&self, part: &Part, time: i64) -> Option<(i64, i64)> {
-        let (start, all) = (part.start, || part.recent.iter());
-        let find = |time| all().filter(|s| s.max_time >= time).find_map(|s| batch::find_time(&s.bytes, start, time));
-        // Of one batch, some records can be deleted.
-        let latest =
-            |s: &super::topics::Span| if s.base < start { batch::latest(&s.bytes, start) } else { Some(s.max_time) };
-        match time {
+        let start = part.start;
+        let at = match time {
             -1 => Some((part.durable, -1)),
-            -2 | -4 => Some((part.start, -1)),
-            -3 => all().filter_map(latest).max().and_then(find),
-            0.. => find(time),
+            -2 | -4 => Some((start, -1)),
             _ => None,
+        };
+        if time < 0 && time != -3 {
+            return Ok(Found { at, rest: None });
         }
+        let (mut near, older) = (decide(part, time), start < part.recent.front().map_or(part.durable, |s| s.base));
+        let here = |s: &Slice| if let Slice::Here(b) = s { Some(b.clone()) } else { None };
+        let at = near.iter().map(here).collect::<Option<Vec<_>>>().map(|all| {
+            near.clear();
+            batch::search(&all, start, time)
+        });
+        let rest = (older || !near.is_empty()).then_some(Rest { slot, start, time, near, older });
+        Ok(Found { at: at.flatten(), rest })
     }
 
     /// Records before an offset go, although they are not old yet. Returns where the partition begins now. -1 stands for everything there is.

@@ -20,6 +20,7 @@ use crate::{
     buf::{Buf, Bytes},
     journal::{BATCH, Kept, Mark as Position},
     protocol::batch::{self, Batch},
+    slice::{Part, Slice, Source},
 };
 use std::{
     collections::BTreeMap,
@@ -70,84 +71,6 @@ pub trait Store: Send + Sync {
     fn near(&self, id: u64, pos: u64, len: u64) -> io::Result<Option<Arc<dyn Source>>>;
     /// Nobody begins to read from it any more. What `near` has given out can still be read for as long as somebody has it.
     fn remove(&self, id: u64) -> io::Result<()>;
-}
-
-/// A file with records.
-pub trait Source: Send + Sync {
-    fn copy(&self, at: u64, out: &mut [u8]) -> io::Result<()>;
-    /// Whether the system has all of this part in its memory.
-    fn is_near(&self, part: &Range<u64>) -> bool;
-    /// The system can send records from there.
-    fn file(&self) -> Option<&std::fs::File>;
-}
-
-/// Records that go to a client right from their file. This program never has them in its own memory.
-#[derive(Clone)]
-pub struct Part {
-    /// As long as somebody has this, the file is not used for anything else.
-    file: Arc<dyn Source>,
-    at: u64,
-    len: usize,
-    records: i64,
-}
-
-impl Part {
-    pub fn place(&self) -> (Option<&std::fs::File>, u64, usize) {
-        (self.file.file(), self.at, self.len)
-    }
-
-    pub fn skip(&mut self, n: usize) {
-        (self.at, self.len) = (self.at + n as u64, self.len - n);
-    }
-
-    #[allow(clippy::len_without_is_empty)]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Takes its first bytes off.
-    pub fn split(&mut self, n: usize) -> Part {
-        let first = Part { len: n.min(self.len), ..self.clone() };
-        self.skip(first.len);
-        first
-    }
-
-    /// Whether nobody has to wait for the disk to send so many of its bytes.
-    pub fn is_near(&self, n: usize) -> bool {
-        self.file.is_near(&(self.at..self.at + n.min(self.len) as u64))
-    }
-
-    /// For whoever cannot send them from there.
-    pub fn read(&self) -> io::Result<Bytes> {
-        let mut buf = Buf::new(self.len);
-        self.file.copy(self.at, &mut buf)?;
-        Ok(Bytes::new(&Arc::new(buf), 0, self.len))
-    }
-}
-
-/// Records on their way to a client.
-#[derive(Clone)]
-pub enum Slice {
-    Here(Bytes),
-    There(Part),
-}
-
-impl Slice {
-    #[allow(clippy::len_without_is_empty)]
-    pub fn len(&self) -> usize {
-        match self {
-            Slice::Here(b) => b.len(),
-            Slice::There(p) => p.len,
-        }
-    }
-
-    /// How many records there are.
-    pub fn records(&self) -> i64 {
-        match self {
-            Slice::Here(b) => batch::split(b).map(|(b, _)| b.end() - b.base).sum(),
-            Slice::There(p) => p.records,
-        }
-    }
 }
 
 pub trait Sink {
@@ -533,7 +456,7 @@ impl Archive {
     fn segment(&self, job: &Settle) -> io::Result<Index> {
         let (first, id) = (*job.chunks.start(), *job.chunks.end());
         let part = |s: &Spot| &job.groups[s.group as usize].parts[s.part as usize];
-        let batch = |b: &Bytes| Batch::read(b).ok_or_else(|| damaged(id, "a batch cannot be read"));
+        let batch = |b: &Bytes| Batch::head(b).ok_or_else(|| damaged(id, "a batch cannot be read"));
         let row = |s: u64| job.snapshot.table.binary_search_by_key(&s, |r| r.slot).ok().map(|i| &job.snapshot.table[i]);
         let (mut spots, mut used): (Vec<Spot>, usize) = (Vec::new(), 0);
         for (g, group) in job.groups.iter().enumerate() {
@@ -550,12 +473,12 @@ impl Archive {
             }
             let next = |a: &Spot, b: &Spot| (a.slot, a.part + 1, a.end) == (b.slot, b.part, b.base);
             for piece in spots[first..].chunk_by_mut(next) {
-                let long = piece.iter().map(|s| part(s).2.len()).sum::<usize>() >= self.long;
+                let long = piece.iter().map(|s| part(s).0.len as usize).sum::<usize>() >= self.long;
                 piece.iter_mut().for_each(|s| s.long = long);
             }
             used += group.len;
         }
-        let sum = |long: bool| spots.iter().filter(|s| s.long == long).map(|s| part(s).2.len()).sum::<usize>();
+        let sum = |long: bool| spots.iter().filter(|s| s.long == long).map(|s| part(s).0.len as usize).sum::<usize>();
         let (long, short) = (sum(true), sum(false));
         let worth = long >= used / 4 * 3;
         let keep = worth && self.store.stays(&job.chunks, used as u64);
@@ -576,17 +499,16 @@ impl Archive {
         spots.sort_unstable_by_key(|s| (s.slot, s.base));
         let mut index = Index { table: job.snapshot.table.clone(), ..Default::default() };
         for s in &spots {
-            let (_, from, bytes) = part(s);
-            let b = batch(bytes)?;
-            let place = &job.groups[s.group as usize].place;
+            let (group, one) = (&job.groups[s.group as usize], part(s));
+            let (b, place, from, len) = (batch(&one.2)?, &group.place, one.1, one.0.len as u64);
             let at = if keep && s.long {
-                IN_CHUNK + place.pos + *from as u64
+                IN_CHUNK + place.pos + from as u64
             } else if s.long && !whole.is_empty() {
-                places[(place.chunk - first) as usize] + place.pos + *from as u64
+                places[(place.chunk - first) as usize] + place.pos + from as u64
             } else {
-                sink.write(bytes)?;
-                pos += bytes.len() as u64;
-                pos - bytes.len() as u64
+                sink.write(&group.payload(one).read()?)?;
+                pos += len;
+                pos - len
             };
             if index.runs.last().is_none_or(|r| r.slot != s.slot || r.pos + r.len != at) {
                 let mark = index.marks.len() as u32;
@@ -608,7 +530,7 @@ impl Archive {
             }
             let mark = index.marks.last_mut().unwrap();
             mark.max_time = mark.max_time.max(b.max_time);
-            (run.end, run.len, run.max_time) = (b.end(), run.len + bytes.len() as u64, run.max_time.max(b.max_time));
+            (run.end, run.len, run.max_time) = (b.end(), run.len + len, run.max_time.max(b.max_time));
         }
         let counts = &job.mark.counts;
         let parts = [raw(&index.runs), raw(&index.marks), raw(&index.table), raw(counts)];
@@ -669,7 +591,7 @@ impl Archive {
                 let long = marks[first].first == offset && next <= offsets.end && to - from >= self.long as u64;
                 if long && let Some(file) = self.store.near(id, from, to - from)? {
                     let (at, len) = (from % IN_CHUNK, (to - from) as usize);
-                    found.push(Slice::There(Part { file, at, len, records: next - offset }));
+                    found.push(Slice::There(Part::new(file, at, len, next - offset)));
                     (bytes, offset) = (bytes + len, next);
                     if bytes >= limit || offset < run.end || offset >= offsets.end {
                         return Ok(found);
@@ -819,6 +741,7 @@ impl Archive {
         self.segments.read().unwrap().len()
     }
 }
+
 /// A segment can be deleted while somebody is on the way to it. Then there is nothing to find, and the client asks again.
 pub fn unless_gone<T: Default>(found: io::Result<T>) -> io::Result<T> {
     found.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(T::default()) } else { Err(e) })

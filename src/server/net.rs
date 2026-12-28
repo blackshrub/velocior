@@ -2,12 +2,12 @@
 //! requests came in.
 use super::{Shared, files::pass};
 use crate::{
-    archive::{Part, Slice},
     buf::{Buf, Bytes},
     core::{Address, Answer, Event, Peer, REQUEST, Reply},
     front::{Front, Helped, Slow, State, refused, talk::Talk},
     journal::Hand,
     protocol::request::Refused,
+    slice::{Part, Slice},
     turns::Turns,
 };
 use mio::{Events, Interest, Poll, Token, Waker, net::TcpListener, net::TcpStream};

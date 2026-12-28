@@ -213,8 +213,7 @@ mod tests {
         /// Everything that waits gets to the disk.
         fn write(&mut self) {
             while let Some(job) = self.journal.take(0) {
-                let (place, (_, group)) = (job.place, job.write(None));
-                let written = Event::Written(self.journal.done(place, Some(group)).unwrap());
+                let written = Event::Written(self.journal.done(job.write(None).1));
                 self.run(|c, out| c.handle(Now::default(), written, out));
             }
         }
