@@ -2,7 +2,7 @@
 # The same load against velocior and the servers it takes the place of, one after the other on the same machine.
 #
 #   sudo DATA=/path/to/scratch KAFKA=/opt/kafka CONFLUENT=/opt/confluent NATS=/opt/nats/nats-server REDPANDA=/opt/redpanda \
-#        IGGY=/opt/iggy/iggy-server bench/compare.sh full 3 velocior kafka confluent nats
+#        IGGY=/opt/iggy/iggy-server AUTOMQ=/opt/automq bench/compare.sh full 3 velocior kafka confluent nats
 #
 # First the test, then how many rounds, then the servers. The order of the servers changes from round to round.
 #
@@ -19,12 +19,17 @@
 #
 # A disk that is shared with others, or that has a cache of its own, is at a different speed each time. `bench/disk.sh` makes one of an even speed.
 #
-# Servers  velocior, kafka, confluent, redpanda, nats, nats-fast (its fast batches: one answer for 128 messages), iggy
+# Servers  velocior, kafka, confluent, redpanda, nats, nats-fast (its fast batches: one answer for 128 messages), iggy, automq
 #          Without a word behind the name, what was confirmed can still be lost in a power cut. It survives when the process is killed, except with
 #          redpanda: its write caching confirms what only the process itself has, for up to 100 ms. And except with
 #          iggy: with the durability it comes with (`replicated`), the end of what was confirmed can be missing after that. ":disk" is `persisted`.
 #          With ":disk" behind the name a record is on the disk before it is confirmed.
 #          The consumers of iggy ask again 1 ms after an answer without records. They do not use its other poll, which waits in the server.
+#          automq is the open source edition. It confirms a record when its object store has confirmed the object with this record. The store is
+#          SeaweedFS, which confirms before the object is on the disk. ":disk" is its option `fsync`: then the object and its entry are there.
+#          AutoMQ cannot run without a store. So both run on SERVER_CORES and share MEMORY, and processor and memory are those of both together.
+#          It answers each time a part of its log has gone up to the store. `small` has only 20 batches on the way, so it cannot keep up there: the
+#          latency grows until the end, and the test takes many times SECONDS_EACH.
 #
 # Every server runs with the settings it comes with. What had to be added is in `start` below. VELOCIOR and LOAD name the two programs of this
 # repository (default target/release), SERVER_CORES (0-7) and LOAD_CORES (8-15) keep server and load apart. DATA/run is deleted at the start.
@@ -40,7 +45,7 @@ SERVER_CORES=${SERVER_CORES:-0-7}; LOAD_CORES=${LOAD_CORES:-8-15}; SECONDS_EACH=
 full="--producers 16 --batch ${BATCH:-128}"
 disk=$(basename "$(findmnt -no SOURCE -T "$DATA")")
 ip link set lo up
-trap '[ "$P" ] && kill -9 $P 2>/dev/null' EXIT
+trap '[ "$P" ] && kill -9 $P $(store) 2>/dev/null' EXIT
 
 # Waits until the disk has nothing left to do from what ran before: written, freed, nothing on the way.
 settle() {
@@ -74,6 +79,29 @@ kafka() {
   run as "$(ls "$bin"/kafka-server-start* | head -1)" "$D/properties"
 }
 as() { setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp LOG_DIR="$D/logs" "$@"; }
+
+# AutoMQ, and the object store it keeps everything in. AUTOMQ holds both: `server` is the release of AutoMQ, `store/weed` the program of SeaweedFS.
+automq() {
+  local bin=$AUTOMQ/server/bin bucket='0@s3://ko3?region=us-east-1&endpoint=http://127.0.0.1:8333&pathStyle=true' heap=()
+  if [ ! -e "$D/properties" ]; then
+    # The settings of the release. What comes later in the file counts.
+    { cat "$AUTOMQ/server/config/kraft/server.properties"
+      printf '%s\n' controller.quorum.voters=1@127.0.0.1:9093 log.dirs="$D/kraft" listeners=PLAINTEXT://127.0.0.1:9092,CONTROLLER://127.0.0.1:9093 \
+        advertised.listeners=PLAINTEXT://127.0.0.1:9092 s3.data.buckets="$bucket" s3.ops.buckets="$bucket" s3.wal.path="$bucket"; } > "$D/properties"
+    chown -R 65534:65534 "$D"
+    as "$bin/kafka-storage.sh" format -t AAAAAAAAAAAAAAAAAAAAAQ -c "$D/properties" >> "$D/log" 2>&1
+  fi
+  # Its heap is three quarters of the machine as it comes, up to 32 GB. That does not fit into MEMORY, so there it is half of MEMORY.
+  case ${MEMORY:-} in *G) heap=("KAFKA_HEAP_OPTS=-Xmx$((${MEMORY%G} * 512))m -Xms$((${MEMORY%G} * 512))m -XX:MetaspaceSize=96m") ;; esac
+  # The store has no users, so it takes every key. AutoMQ wants to have one.
+  run as env KAFKA_S3_ACCESS_KEY=any KAFKA_S3_SECRET_KEY=any "${heap[@]}" bash -c '
+    "$1/store/weed" server -dir="$2/data" -ip=127.0.0.1 -s3 & echo $! > "$2/store"
+    until curl -s -o /dev/null -w "%{http_code}" -X PUT http://127.0.0.1:8333/ko3 | grep -qE "200|409"; do sleep 0.01; done
+    [ "$3" = disk ] && echo "fs.configure -locationPrefix=/buckets/ -fsync -apply" | "$1/store/weed" shell -master=127.0.0.1:9333
+    exec "$1/server/bin/kafka-server-start.sh" "$2/properties"' automq "$AUTOMQ" "$D" "$promise"
+}
+# The number of the store that runs beside AutoMQ. With every other server there is none.
+store() { cat "$D/store" 2>/dev/null; }
 
 # Redpanda, on all the cores of the server and with 1 GB for each, half of what it asks for in production. IO_PROPERTIES is what its own tool
 # `iotune` says about the disk.
@@ -116,6 +144,7 @@ start() {
   kafka) kafka "$KAFKA" ;;
   confluent) kafka "$CONFLUENT" ;;
   redpanda) redpanda ;;
+  automq) automq ;;
   nats | nats-fast)
     port=4222; speaks=$1
     { echo "listen: 127.0.0.1:4222"; echo "jetstream { store_dir: \"$D/data\", max_file_store: 1TB"
@@ -147,11 +176,26 @@ answers() {
       timeout 5 head -c 256 <&3 | od -An -v -tu1 -w1 | awk 'NR == 61 {kind = $1} NR > 216 && NR < 221 {error += $1} END {exit !(NR == 256 && kind == 8 && !error)}') 2>/dev/null
   else (exec 3<>/dev/tcp/127.0.0.1/$port && printf '\0\0\0\x0a\0\x12\0\0\0\0\0\1\xff\xff' >&3 && [ "$(timeout 5 head -c 4 <&3 | wc -c)" = 4 ]) 2>/dev/null; fi
 }
-stop() { kill "${1:--9}" $P 2>/dev/null; wait $P 2>/dev/null; P=; }
+# The store ends after its server, which still writes into it at the end.
+stop() {
+  local store; store=$(store)
+  kill "${1:--9}" $P 2>/dev/null; wait $P 2>/dev/null; P=
+  [ "$store" ] && { kill "${1:--9}" "$store" 2>/dev/null; while kill -0 "$store" 2>/dev/null; do sleep 0.01; done; }
+}
 
-load() { taskset -c "$LOAD_CORES" "$LOAD" --server 127.0.0.1:$port --speaks $speaks "$@"; }
-processor() { awk '{print ($14 + $15) / 100}' /proc/$P/stat; }
-memory() { awk -v what="$1" '$1 == what ":" {printf "%d", $2 / 1024}' /proc/$P/status; }
+plain_load() { taskset -c "$LOAD_CORES" "$LOAD" --server 127.0.0.1:$port --speaks $speaks "$@"; }
+# For a moment after AutoMQ has confirmed a new topic it refuses what is sent there, and the load program does not send it again. So there every load
+# gets its topic before it begins: 160 records, until none of them is refused.
+load() {
+  local topic=()
+  if [ "$server" = automq ]; then
+    topic=(--topic "load-$(date +%s%N)")
+    for _ in $(seq 100); do plain_load "${topic[@]}" --producers 16 --batch 1 --warm 0 --seconds 0.1 --rate 1600 > /dev/null 2>&1 && break; sleep 0.1; done
+  fi
+  plain_load "${topic[@]}" "$@"
+}
+processor() { awk '{used += $14 + $15} END {print used / 100}' $(printf '/proc/%s/stat ' $P $(store)); }
+memory() { awk -v what="$1" '$1 == what ":" {all += $2} END {printf "%d", all / 1024}' $(printf '/proc/%s/status ' $P $(store)); }
 
 one() {
   local server=${1%%:*}; promise=memory; [ "${1#*:}" = disk ] && promise=disk
