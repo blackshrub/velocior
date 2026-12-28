@@ -1,0 +1,31 @@
+diff --git a/test-common/test-common-runtime/src/main/java/org/apache/kafka/common/test/junit/ClusterTestExtensions.java b/test-common/test-common-runtime/src/main/java/org/apache/kafka/common/test/junit/ClusterTestExtensions.java
+index 8bb1ae1..a587a52 100644
+--- a/test-common/test-common-runtime/src/main/java/org/apache/kafka/common/test/junit/ClusterTestExtensions.java
++++ b/test-common/test-common-runtime/src/main/java/org/apache/kafka/common/test/junit/ClusterTestExtensions.java
+@@ -211,6 +211,9 @@ public class ClusterTestExtensions implements TestTemplateInvocationContextProvi
+         String baseDisplayName,
+         ClusterConfig config
+     ) {
++        if (ExternalClusterInvocationContext.SERVER != null) {
++            return new ExternalClusterInvocationContext(baseDisplayName, config);
++        }
+         return switch (type) {
+             case KRAFT -> new RaftClusterInvocationContext(baseDisplayName, config, false);
+             case CO_KRAFT -> new RaftClusterInvocationContext(baseDisplayName, config, true);
+@@ -227,7 +230,7 @@ public class ClusterTestExtensions implements TestTemplateInvocationContextProvi
+         List<TestTemplateInvocationContext> contexts = IntStream.range(0, repeatCount)
+             .mapToObj(__ -> generateClusterConfiguration(context, annot.value()).stream())
+             .flatMap(Function.identity())
+-            .flatMap(config -> config.clusterTypes().stream().map(type -> invocationContextForClusterType(type, baseDisplayName, config)))
++            .flatMap(config -> config.clusterTypes().stream().limit(ExternalClusterInvocationContext.VARIANTS).map(type -> invocationContextForClusterType(type, baseDisplayName, config)))
+             .collect(Collectors.toList());
+ 
+         if (contexts.isEmpty()) {
+@@ -303,6 +306,7 @@ public class ClusterTestExtensions implements TestTemplateInvocationContextProvi
+             .build();
+ 
+         return Arrays.stream(types)
++            .limit(ExternalClusterInvocationContext.VARIANTS)
+             .map(type -> invocationContextForClusterType(type, context.getRequiredTestMethod().getName(), config))
+             .collect(Collectors.toList());
+     }
