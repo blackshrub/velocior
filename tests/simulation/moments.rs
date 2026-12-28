@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use velocior::{
+    archive::Store,
     core::Answer,
     protocol::{
         batch,
@@ -27,6 +28,35 @@ use velocior::{
 /// Records only go here because of the limits of their own topic.
 fn world(seed: u64) -> World {
     World::new(seed).without_most()
+}
+
+/// The first try at a segment has met a full disk, and until the second one somebody has deleted records.
+#[test]
+fn a_second_try_at_a_segment_leaves_nothing_of_the_first() {
+    let mut left = 0;
+    for mut w in (1..200).map(world).filter(World::remembers).take(20) {
+        // With a ring, as the world says.
+        w.same = true;
+        w.start(true);
+        w.same = false;
+        let (disk, id) = (w.disk(), 1 << 20);
+        let ring = disk.recent.as_ref().unwrap();
+        // The first call only asks for memory.
+        ring.ring.take(1);
+        ring.tend();
+        let begin = |records: &[u8]| {
+            let mut segment = disk.create(id..=id, false, 1 << 20).unwrap();
+            segment.write(records).unwrap();
+            segment
+        };
+        drop(begin(&[1; 1 << 20]));
+        left += disk.recent(id, 0, 100).is_some() as usize;
+        begin(&[2; 5000]).close().unwrap();
+        for at in [0, 4000, 6000] {
+            assert!(disk.recent(id, at, 100).is_none_or(|b| at < 5000 && b.iter().all(|b| *b == 2)), "{at}");
+        }
+    }
+    assert!(left > 2, "the ring had the first try {left} times");
 }
 
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.

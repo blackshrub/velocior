@@ -423,7 +423,7 @@ impl Recent {
         self.find(file, at, len).is_some()
     }
 
-    /// Nobody asks for this file any more, or it begins anew.
+    /// The file begins anew. Those that are gone need no call: their numbers never come back, and `tend` clears up behind them.
     pub fn forget(&self, file: File) {
         self.files.lock().unwrap().remove(&file);
     }
@@ -571,6 +571,35 @@ mod tests {
         assert_eq!(place / ring.part, here + 2, "what was written here can be gone before it is on the disk");
         goes(here).fetch_and(!GOES, Relaxed);
         assert!(is_right(&ring.get(first, BLOCK).unwrap(), first));
+    }
+
+    #[test]
+    fn the_system_takes_no_page_that_counts_as_left() {
+        let ring = small();
+        let page = ring.start;
+        let end = AtomicBool::new(false);
+        let (mut left, mut gone, mut wrong) = (0, 0, 0);
+        std::thread::scope(|s| {
+            // MADV_PAGEOUT, as fast as it can
+            s.spawn(|| {
+                while !end.load(Relaxed) && ring.advise(0..1, 21) {
+                    std::hint::spin_loop()
+                }
+            });
+            for n in 1..=100_000 {
+                // SAFETY: only this thread uses the page.
+                unsafe { page.cast::<[u64; BLOCK / 8]>().write([n; BLOCK / 8]) };
+                assert!(ring.advise(0..1, libc::MADV_FREE));
+                // SAFETY: as above.
+                match unsafe { (is_left(page), page.cast::<[u64; BLOCK / 8]>().read_volatile()) } {
+                    (true, all) => (left, wrong) = (left + 1, wrong + (all != [n; BLOCK / 8]) as u32),
+                    (false, _) => gone += 1,
+                }
+            }
+            end.store(true, Relaxed);
+        });
+        assert!(left > 100 && gone > 100, "{left} pages were left, {gone} gone");
+        assert_eq!(wrong, 0, "so many of {left} pages went although they counted as left");
     }
 
     #[test]

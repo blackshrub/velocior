@@ -809,7 +809,6 @@ impl Disk {
     /// Files of chunks that nobody needs any more are kept for the next chunks, or can go.
     fn discard(&self, old: impl IntoIterator<Item = u64>) -> io::Result<()> {
         for number in old {
-            self.forget((number, true));
             let path = self.path(number, Kind::Chunk);
             let is_free = |c: &Chunks| {
                 c.hand == Some(number) || [&c.full, &c.ring, &c.spare, &c.waste].iter().any(|l| l.contains(&number))
@@ -1803,7 +1802,6 @@ impl Store for Disk {
     }
 
     fn remove(&self, id: u64) -> io::Result<()> {
-        [true, false].iter().for_each(|chunk| self.forget((id, *chunk)));
         let files: Vec<_> = self.open.lock().unwrap().extract_if(.., |o| o.0.0 == id).collect();
         if let Some((_, chunk)) = files.iter().find(|f| f.0.1) {
             self.lent.lock().unwrap().insert(id, Arc::downgrade(chunk));

@@ -236,6 +236,10 @@ impl World {
         self.settings.durable
     }
 
+    pub fn disk(&self) -> Arc<Disk> {
+        self.server.as_ref().unwrap().disk.clone()
+    }
+
     /// Whether the server has memory for recent records.
     pub fn remembers(&self) -> bool {
         self.settings.recent > 0 && self.durable() && self.model.direct
