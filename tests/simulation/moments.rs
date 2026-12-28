@@ -485,6 +485,44 @@ fn a_name_that_only_the_system_had_is_certain_after_a_start() {
     assert!(count >= 10, "only {count} times the next server promised less");
 }
 
+/// On a full disk the files go that an earlier run has made ahead of time. Then there is space after all, and the next chunk gets the number of one that
+/// has not gone yet.
+#[test]
+fn a_file_that_goes_does_not_take_the_next_one_with_it() {
+    let mut count = 0;
+    for mut w in (1..80).map(World::new) {
+        w.start(true);
+        let topic = CreatableTopic { name: "room", num_partitions: 1, replication_factor: 1, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        let mut all = fill(&mut w, "room", 1);
+        rest(&mut w);
+        // Its chunk waits for a segment, and that has the first claim to the space.
+        all.push(store(&mut w, "room"));
+        w.end_with(End::Kill);
+        w.model.restart();
+        w.hold(Role::Maker, true);
+        w.start(true);
+        let chunks = |w: &World| w.model.names().iter().filter(|p| p.extension().is_some_and(|x| x == "chunk")).count();
+        let (gone, before) = (w.model.gone(), chunks(&w));
+        w.model.set_size(1);
+        w.hold(Role::Maker, false);
+        while w.model.gone() == gone && w.turn() {}
+        w.model.set_size(usize::MAX);
+        count += (w.model.gone() == gone + 1 && chunks(&w) + 1 == before) as usize;
+
+        all.extend(fill(&mut w, "room", 3));
+        rest(&mut w);
+        w.end_with(End::Kill);
+        w.model.restart();
+        w.start(true);
+        let partitions = vec![FetchPartition { partition_max_bytes: 1 << 20, ..Default::default() }];
+        let topics = vec![FetchTopic { topic: "room", partitions, ..Default::default() }];
+        let number = w.send(&FetchRequest { max_bytes: 1 << 20, topics, ..Default::default() }, 11);
+        assert!(is_right(&w.hear(number), &all), "the records are gone");
+    }
+    assert!(count >= 10, "only {count} times one of the files was gone");
+}
+
 /// Somebody in a group: the id it got, and the name it gave itself.
 struct Member {
     id: String,

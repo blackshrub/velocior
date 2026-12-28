@@ -918,7 +918,8 @@ impl Disk {
             drop(unused);
             c = self.chunks.lock().unwrap();
         }
-        let missing = self.missing(&c);
+        // An earlier run can have made a file with this number ahead of time. If that one has to go, it goes first, or it would take the new one with it.
+        let missing = self.missing(&c).filter(|n| !c.waste.contains(n));
         // The next chunk can still come first, if there is a file for it.
         if (missing.is_none() || c.made > c.newest && c.ring.is_empty() && c.spare.is_empty())
             && let Some(i) = c.full.iter().position(|n| !c.memory.contains_key(n))
