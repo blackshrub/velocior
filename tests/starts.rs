@@ -38,10 +38,26 @@ fn the_options_do_not_say_where_the_journal_ends() {
     let data = folder("empty");
     assert_eq!(run(&data, 1, false, 1 << 20), 1);
     // The power went, and took with it what was in the second one.
-    fs::write(data.join("log/00000000000000000002-0.chunk"), vec![0; 300 << 10]).unwrap();
+    fs::write(data.join("log/00000000000000000002.chunk"), vec![0; 300 << 10]).unwrap();
     assert_eq!(run(&data, 2, false, 1 << 20), 2);
     // If a start could miss one of them, the next run would begin there again, and what is in it would be gone.
     assert_eq!((run(&data, 3, true, 128 << 10), run(&data, 4, false, 256 << 10)), (3, 4));
+}
+
+/// Files with names that this version does not know are not nothing: they are all records of an older one.
+#[test]
+fn a_folder_in_an_older_format_is_refused_and_stays_as_it_is() {
+    let (data, file) = (folder("older"), "log/00000000000000000001-0.chunk");
+    fs::create_dir_all(data.join("log")).unwrap();
+    fs::write(data.join(file), b"records").unwrap();
+    let now = Now { wall: 1_700_000_000_000, steady: 1 };
+    let error = open(Arc::new(files::System::default()), &data, Settings::default(), now).err().unwrap().to_string();
+    assert!(error.contains("an older version wrote it") && error.contains("--follow"), "{error}");
+    let there: Vec<_> = fs::read_dir(data.join("log")).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!((there, fs::read(data.join(file)).unwrap()), (vec![data.join(file)], b"records".to_vec()));
+    // Nothing else in this folder is ours, so it does not matter.
+    fs::rename(data.join(file), data.join("log/notes.txt")).unwrap();
+    assert_eq!(run(&data, 1, true, 1 << 20), 1);
 }
 
 /// A write that a killed server has left with the system keeps its file open.
