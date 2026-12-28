@@ -157,7 +157,7 @@ pub struct World {
     moments: BTreeMap<(u64, i64), (u64, Option<i64>)>,
     /// From when on which moments were given.
     came: Vec<(i64, u64)>,
-    /// When each group was made, by the last moment in it.
+    /// When the group of each change was made, by the moment of the change.
     made: BTreeMap<u64, i64>,
     turns: Arc<Turns>,
     /// Whether the server has the same options at every start.
@@ -359,9 +359,11 @@ impl World {
         }
         let found = self.model.aside(|| server::left(disk, &self.settings));
         let Left { settled, moment, changes, archive } = found.expect("what the start has read can be read again");
+        // Also of those that were on their way at the end. Nobody has heard of them, and they count now.
+        self.made.extend(changes.iter().map(|(e, time, _)| (e.moment, *time)));
         let old: Vec<_> = settled.into_iter().map(|(slot, bytes, at)| (at, Some((slot, bytes)))).collect();
         let new: Vec<_> =
-            changes.into_iter().map(|(e, bytes)| (e.moment, (e.kind == BATCH).then_some((e.slot, bytes)))).collect();
+            changes.into_iter().map(|(e, _, bytes)| (e.moment, (e.kind == BATCH).then_some((e.slot, bytes)))).collect();
         let (mut end, mut ends, mut seen) = (0, BTreeMap::new(), BTreeMap::new());
         for (from, mut all) in [(0, old), (moment, new)] {
             assert!(end <= from, "the last segment says that {from} comes next, but its batches end at {end}");
@@ -830,7 +832,7 @@ impl World {
             let batches = group.parts.iter().map(|p| p.0).filter(|e| e.kind == BATCH);
             self.moments.extend(batches.map(|e| ((e.slot, e.base), (e.moment, Some(group.time)))));
             let changes = group.parts.iter().map(|p| p.0).filter(|e| matches!(e.kind, BATCH | CHANGE));
-            self.made.extend(changes.map(|e| e.moment).max().map(|last| (last, group.time)));
+            self.made.extend(changes.map(|e| (e.moment, group.time)));
             Event::Written(s.journal.done(group))
         };
         let events = match done {

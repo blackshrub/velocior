@@ -622,9 +622,9 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
 pub struct Left {
     /// Every batch in the segments: its partition, its bytes and its moment.
     pub settled: Vec<(u64, crate::buf::Bytes, u64)>,
-    /// The first moment behind the segments, and every change there that counts.
+    /// The first moment behind the segments, and every change there that counts, with the time when its group was made.
     pub moment: u64,
-    pub changes: Vec<(journal::Entry, crate::buf::Bytes)>,
+    pub changes: Vec<(journal::Entry, i64, crate::buf::Bytes)>,
     pub archive: Archive,
 }
 
@@ -635,8 +635,11 @@ pub fn left(disk: &Arc<Disk>, settings: &Settings) -> io::Result<Left> {
     let strange = |_| io::Error::other("the journal cannot be read");
     let mut changes = Vec::new();
     for old in assemble(mark.clone(), disk.recover(segment, mark.span)?).map_err(strange)? {
-        let change = |(g, i): &(u32, u32)| old.groups[*g as usize].change(*i);
-        changes.extend(old.order.iter().map(change).map(|(e, _, bytes)| (*e, bytes.clone())));
+        for (g, i) in &old.order {
+            let group = &old.groups[*g as usize];
+            let (e, _, bytes) = group.change(*i);
+            changes.push((*e, group.time, bytes.clone()));
+        }
     }
     Ok(Left { settled: archive.batches()?, moment: snapshot.moment, changes, archive })
 }
