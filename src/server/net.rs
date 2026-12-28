@@ -292,10 +292,12 @@ impl Net {
         if self.poll.registry().register(&mut stream, Token(i), Interest::READABLE | Interest::WRITABLE).is_err() {
             return self.free.push(i);
         }
+        // An IPv4 client of a socket for both comes as `::ffff:a.b.c.d`.
+        let there = there.ip().to_canonical();
         let reached_at = (local.ip().to_canonical().to_string(), local.port() as i32);
-        let peer = Peer::new(format!("/{}", there.ip()), reached_at);
+        let peer = Peer::new(format!("/{there}"), reached_at);
         let connection = self.shared.connections.fetch_add(1, Relaxed);
-        let host = self.shared.host(there.ip());
+        let host = self.shared.host(there);
         let here = Address { thread: self.me, place: i as u32, connection, host, ..Default::default() };
         let connection = Connection {
             stream,
