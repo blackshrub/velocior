@@ -319,6 +319,22 @@ mod tests {
         assert!(parts(&[], 20_000).is_empty());
     }
 
+    /// Also those that do not fit into the first change of a snapshot.
+    #[test]
+    fn a_start_finds_all_rules_of_a_long_list() {
+        let all: Vec<Rule> = (0..2000).map(|n| rule(n, 100)).collect();
+        let (mut book, mut w) = (Book::default(), Writer::default());
+        book.apply(&Change::Rules { list: all.iter().map(Rule::noted).collect() }, 1);
+        book.write(&mut w);
+        assert!(w.buf.len() > 2 * PART, "{} bytes", w.buf.len());
+        let (mut again, mut r) = (Book::default(), Reader::new(&w.buf));
+        while r.left() > 0 {
+            again.apply(&Change::read(&mut r).unwrap(), 2);
+        }
+        let found = again.now.find(&Filter::default());
+        assert!(found.len() == all.len() && found == book.now.find(&Filter::default()), "{} rules", found.len());
+    }
+
     #[test]
     fn who_asks_for_nonsense_hears_what_is_wrong() {
         let good = create_acls_request::AclCreation {

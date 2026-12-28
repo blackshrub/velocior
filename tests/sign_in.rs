@@ -426,16 +426,38 @@ fn without_users_nobody_signs_in() {
 }
 
 /// An administrator says what the others may do. That counts at once, also for those who have signed in before.
-#[test]
-fn access_rules() {
-    let mut options = options("rules", Some(users() + "anna:ROLE:readers\n"));
+/// A server with access rules, on which only bo may do anything: the file with its users, anna and bo.
+fn with_rules(name: &str) -> (PathBuf, Client, Client) {
+    let mut options = options(name, Some(users() + "anna:ROLE:readers\n"));
     options.settings.admins = vec!["bo".into()];
     let file = options.users.as_ref().unwrap().path.clone();
     let server = start(options).unwrap().0;
-    let (mut anna, mut bo, mut b) = (Client::new(server), Client::new(server), Vec::new());
+    let (mut anna, mut bo) = (Client::new(server), Client::new(server));
     anna.sign_in();
     let (last, _) = bo.begin(Mechanism::Sha512, "bo", "no");
     assert_eq!(bo.say(&last).unwrap().0, 0);
+    (file, anna, bo)
+}
+
+/// A new rule: from this computer the user may do this to the resource, a kind and a name.
+fn allow(admin: &mut Client, principal: &str, resource: (i8, &str), operation: i8) {
+    let rule = create_acls_request::AclCreation {
+        resource_type: resource.0,
+        resource_name: resource.1,
+        resource_pattern_type: 3,
+        principal,
+        host: "127.0.0.1",
+        operation,
+        permission_type: 3,
+    };
+    let rule = CreateAclsRequest { creations: vec![rule] };
+    assert_eq!(admin.get::<CreateAclsResponse<'_>>(&rule, 2, &mut Vec::new()).results[0].error_code, 0);
+}
+
+#[test]
+fn access_rules() {
+    let (file, mut anna, mut bo) = with_rules("rules");
+    let mut b = Vec::new();
 
     let topic = create_topics_request::CreatableTopic { name: "orders", num_partitions: 1, ..Default::default() };
     let topic = create_topics_request::CreatableTopic { replication_factor: 1, ..topic };
@@ -455,19 +477,7 @@ fn access_rules() {
         (error, found.topics.iter().map(|t| t.name.unwrap().to_string()).collect::<Vec<_>>())
     };
     assert_eq!(look(&mut b), (NO, vec![]));
-    let mut allow = |principal| {
-        let rule = create_acls_request::AclCreation {
-            resource_type: 2,
-            resource_name: "orders",
-            resource_pattern_type: 3,
-            principal,
-            host: "127.0.0.1",
-            operation: 3,
-            permission_type: 3,
-        };
-        let rule = CreateAclsRequest { creations: vec![rule] };
-        assert_eq!(bo.get::<CreateAclsResponse<'_>>(&rule, 2, &mut Vec::new()).results[0].error_code, 0);
-    };
+    let mut allow = |principal| allow(&mut bo, principal, (2, "orders"), 3);
     let yes = (0, vec!["orders".to_string()]);
     allow("Role:readers");
     assert_eq!(look(&mut b), yes);
@@ -491,6 +501,55 @@ fn access_rules() {
     let gone = DeleteAclsRequest { filters: vec![any] };
     assert_eq!(bo.get::<DeleteAclsResponse<'_>>(&gone, 2, &mut b).filter_results[0].matching_acls.len(), 2);
     assert_eq!(look(&mut b), (NO, vec![]));
+}
+
+/// What the server says to a producer that asks for a number.
+fn producer(client: &mut Client, transactional_id: Option<&str>) -> (i16, i64) {
+    let ask = InitProducerIdRequest { transactional_id, transaction_timeout_ms: 1000, ..Default::default() };
+    let mut b = Vec::new();
+    let answer: InitProducerIdResponse = client.get(&ask, 4, &mut b);
+    (answer.error_code, answer.producer_id)
+}
+
+/// Producers in Java ask for a number by default. Whoever may write to a topic gets one, without a rule for the cluster.
+#[test]
+fn whoever_may_write_gets_a_producer_id() {
+    let (_, mut anna, mut bo) = with_rules("producers");
+    assert_eq!(producer(&mut anna, None), (31, -1));
+    allow(&mut bo, "User:anna", (2, "orders"), 3);
+    assert_eq!(producer(&mut anna, None), (31, -1), "she may only read");
+    allow(&mut bo, "User:anna", (2, "orders"), 4);
+    let (error, id) = producer(&mut anna, None);
+    assert!(error == 0 && id >= 0, "error {error}, number {id}");
+}
+
+/// A transactional id is a resource of its own, also if a group has the same name.
+#[test]
+fn a_transaction_is_not_a_group() {
+    const NO: i16 = 53;
+    let (_, mut anna, mut bo) = with_rules("transactions");
+    allow(&mut bo, "User:anna", (3, "pay"), 2);
+    assert_eq!(producer(&mut anna, Some("pay")).0, NO, "she may do everything, but to the group");
+    allow(&mut bo, "User:anna", (5, "pay"), 4);
+    assert_ne!(producer(&mut anna, Some("pay")).0, NO);
+    assert_eq!(producer(&mut anna, Some("pay-2")).0, NO);
+}
+
+/// Whoever may read a topic cannot make a group forget where it is in it, and does not hear which groups there are.
+#[test]
+fn offsets_go_only_with_a_right_for_the_group() {
+    let (_, mut anna, mut bo) = with_rules("offsets");
+    let mut delete = || {
+        let partitions = vec![offset_delete_request::OffsetDeleteRequestPartition { partition_index: 0 }];
+        let topics = vec![offset_delete_request::OffsetDeleteRequestTopic { name: "orders", partitions }];
+        let ask = OffsetDeleteRequest { group_id: "billing", topics };
+        anna.get::<OffsetDeleteResponse<'_>>(&ask, 0, &mut Vec::new()).error_code
+    };
+    allow(&mut bo, "User:anna", (2, "orders"), 3);
+    allow(&mut bo, "User:anna", (3, "billing"), 3);
+    assert_eq!(delete(), 30);
+    allow(&mut bo, "User:anna", (3, "billing"), 6);
+    assert_eq!(delete(), 69, "there is no such group");
 }
 
 /// The file of users can change while the server runs.
