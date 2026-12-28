@@ -68,10 +68,9 @@ struct Round {
     /// Everybody who was in it. An id is given out only once, so rounds with somebody in common belong to the same life of the group.
     ids: BTreeSet<String>,
     life: u64,
-    /// Who gets what, by name or id. After a crash there may be two, and only one of them can come true.
+    /// Who gets what, by name or id. There may be several if the leader had to ask again, and only one of them can come true.
     plans: Vec<BTreeMap<String, Vec<u8>>>,
-    /// After which start of the server the last plan was made, and after which somebody heard last that this generation has begun.
-    planned: u64,
+    /// After which start of the server somebody heard last that this generation has begun.
     begun: u64,
     /// When the server first told somebody of it, since its last start.
     since: i64,
@@ -708,9 +707,10 @@ impl Groups {
         let by_name = |w: &(&str, _)| (key(w.0), plan[w.0].clone());
         let round = &mut self.rounds[at];
         assert!(round.fact.is_none(), "generation {} of group {group} is decided twice", r.generation_id);
-        if round.planned != w.starts || round.plans.is_empty() {
-            round.planned = w.starts;
-            round.plans.push(who.iter().map(by_name).collect());
+        // It may have decided before, and there were other partitions then. Nobody knows which of its plans arrived.
+        let plan_by_name = who.iter().map(by_name).collect();
+        if !round.plans.contains(&plan_by_name) {
+            round.plans.push(plan_by_name);
         }
         self.sync(w, i, &plan);
     }
@@ -726,8 +726,7 @@ impl Groups {
             let (number, generation) = (self.count, r.generation_id);
             let (ids, plans) = Default::default();
             let since = given;
-            let new =
-                Round { number, group, generation, ids, life: number, plans, planned: 0, begun: 0, since, fact: None };
+            let new = Round { number, group, generation, ids, life: number, plans, begun: 0, since, fact: None };
             self.rounds.push(new);
             self.rounds.len() - 1
         });
