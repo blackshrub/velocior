@@ -5,7 +5,7 @@ interface Props { from: string; name: string }
 const { from, name } = Astro.props;
 ---
 <ol class="steps">
-  <li><h3>Copy</h3><p>{name} keeps running.</p><Code text={`velocior --follow ${from}`} /></li>
-  <li><h3>Stop the applications</h3><p>The last records follow.</p><p class="said"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="12" /><path d="M7 12.5l3.4 3.7l6.8-7.8" /></svg>All records are here</p></li>
-  <li><h3>Change the address</h3><p>The code stays the same.</p><Code text={`- ${from}\n+ velocior:9092`} /></li>
+  <li><h3>Copy</h3><p>{name} keeps running.</p><Code text={`velocior --follow ${from}`} /><p class="limit">For sources with TLS or sign-in: <a href="/migration#migration-with-mirrormaker-2">MirrorMaker 2</a></p></li>
+  <li><h3>Stop the applications</h3><p>As soon as velocior reports <code>caught up</code>.</p><p class="said"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="12" /><path d="M7 12.5l3.4 3.7l6.8-7.8" /></svg><code>all records are here</code></p></li>
+  <li><h3>Change the address</h3><p>Restart velocior without <code>--follow</code>.</p><Code text={`- ${from}\n+ velocior:9092`} /></li>
 </ol>
