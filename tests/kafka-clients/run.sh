@@ -30,7 +30,9 @@ alone=(unshare --net --pid --fork --kill-child --mount-proc)
 rm -rf "$KAFKA_TEST_FOLDER"/{logs,data-*}; mkdir -p "$KAFKA_TEST_FOLDER/logs" || exit 2
 
 # Going through the tests without running them builds everything, and gets each library that they need: later there is no network.
+# Gradle then ends with the complaint that it found no tests, because none ran.
 "${gradle[@]}" $tests --test-dry-run "${@/#/--tests=}" > "$KAFKA_TEST_FOLDER/build.log" 2>&1 ||
+  grep -q '^> No tests found for given includes' "$KAFKA_TEST_FOLDER/build.log" ||
   { tail -n 30 "$KAFKA_TEST_FOLDER/build.log"; echo "the tests cannot be built, see $KAFKA_TEST_FOLDER/build.log"; exit 2; }
 echo "built in $SECONDS s"
 
