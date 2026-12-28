@@ -389,6 +389,35 @@ fn it_goes_on_when_the_source_comes_back() {
     assert!(said.lines().count() < 6, "{said}");
 }
 
+/// Limits are for clients. The part of the server that copies is none, although it stores more than all of them.
+#[test]
+fn limits_do_not_hold_up_the_copy() {
+    let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let (data, copy) = (tmp.join("limited-source"), tmp.join("limited-copy"));
+    for d in [&data, &copy] {
+        let _ = std::fs::remove_dir_all(d);
+        std::fs::remove_file(d.with_extension("out")).ok();
+    }
+    let source = Program::start(&data, None);
+    create(source.1);
+    let p = Program::start(&copy, Some(source.1));
+    {
+        use alter_client_quotas_request::*;
+        for (entity_type, key) in [("user", "producer_byte_rate"), ("client-id", "request_percentage")] {
+            let ops = vec![OpData { key, value: 0.001f64.max((key.len() == 18) as u8 as f64), remove: false }];
+            let entries = vec![EntryData { entity: vec![EntityData { entity_type, entity_name: None }], ops }];
+            let ask = AlterClientQuotasRequest { entries, validate_only: false };
+            let (mut c, mut buf) = (TcpStream::connect(p.1).unwrap(), Vec::new());
+            assert_eq!(call::<AlterClientQuotasResponse<'_>>(&mut c, &mut buf, &ask, 1).entries[0].error_code, 0);
+        }
+    }
+    let begin = Instant::now();
+    let b = batch::build(&[(now(), b"key".as_slice(), &[1; 10_000])], -1, -1, -1);
+    (0..30).for_each(|n| put(&mut TcpStream::connect(source.1).unwrap(), None, TOPICS[0], n % PARTS, &b));
+    (0..PARTS).for_each(|index| same(source.1, p.1, TOPICS[0], index));
+    assert!(begin.elapsed() < Duration::from_secs(20), "{:?}", begin.elapsed());
+}
+
 /// Stands before a source, and can let it answer every fetch of the topic "lonely" with an error.
 #[derive(Default)]
 struct Door {

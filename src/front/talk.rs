@@ -220,11 +220,12 @@ impl Talk {
         self.hush(what, wait, front)
     }
 
-    /// Lets nothing more in for so many milliseconds. Returns how many of them the client should hear of.
+    /// Lets nothing more in for so many milliseconds. Returns how many of them the client should hear of. Nobody has to wait who is gone: only what
+    /// was on its way is left to do.
     fn hush(&mut self, what: What, wait: u64, front: &mut Front) -> u64 {
         let first = wait.min(what.longest());
         let until = front.now.steady + first as i64;
-        if first > 0 && self.quiet.is_none_or(|q| q.until < until) {
+        if first > 0 && !self.peer.is_gone() && self.quiet.is_none_or(|q| q.until < until) {
             // Bytes are counted to the end. For anything else the client can ask again after a while, and hears again that it has to wait.
             let rest = if matches!(what, What::Produce | What::Fetch) { wait - first } else { 0 };
             self.quiet = Some(Quiet { until, rest, what });
@@ -236,9 +237,8 @@ impl Talk {
     /// Time has passed, and the client may go on if it was enough.
     pub fn wake(&mut self, front: &mut Front) {
         let Some(q) = self.quiet.take_if(|q| q.until <= front.now.steady) else { return };
-        // Only a client that is still there has to wait for the rest. It is the rest of its own share: others with the same limit go on using it,
-        // and with them it could last forever.
-        if q.rest > 0 && !self.peer.is_gone() {
+        // It waits for its own share of the rest: others with the same limit go on using it, and with them it could last forever.
+        if q.rest > 0 {
             let client = self.allowance.as_ref().map_or(String::new(), |a| a.client().to_string());
             self.allow(&client, front);
             let wait = self.allowance.as_ref().map_or(0, |a| a.take(q.what, 0.0, front));
@@ -370,6 +370,7 @@ impl Talk {
             return;
         }
         self.peer.hang_up(front.now);
+        self.quiet = None;
         if !self.answers.is_empty() {
             front.events.push(Event::Gone(self.id()));
         }

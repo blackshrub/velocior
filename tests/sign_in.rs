@@ -504,6 +504,33 @@ fn access_rules() {
 }
 
 /// What the server says to a producer that asks for a number.
+/// Whoever has signed in is limited by that name, whatever the client calls itself. Only an administrator sets limits.
+#[test]
+fn limits_go_by_the_user() {
+    let (_, mut anna, mut bo) = with_rules("limits");
+    let mut b = Vec::new();
+    let entity = |name| vec![alter_client_quotas_request::EntityData { entity_type: "user", entity_name: name }];
+    let op = |rate| alter_client_quotas_request::OpData { key: "request_percentage", value: rate, remove: false };
+    let limit = |name, rate| {
+        let entries = vec![alter_client_quotas_request::EntryData { entity: entity(name), ops: vec![op(rate)] }];
+        AlterClientQuotasRequest { entries, validate_only: false }
+    };
+    const NO: i16 = 31;
+    let all = DescribeClientQuotasRequest::default();
+    let mut set = |c: &mut Client, name, rate| {
+        c.get::<AlterClientQuotasResponse<'_>>(&limit(name, rate), 1, &mut b).entries[0].error_code
+    };
+    assert_eq!(set(&mut anna, Some("anna"), 1e9), NO);
+    // Everybody else has almost nothing, which does not count for bo.
+    assert_eq!(set(&mut bo, Some("bo"), 1e9), 0);
+    assert_eq!(set(&mut bo, None, 0.0001), 0);
+    assert_eq!(anna.get::<DescribeClientQuotasResponse<'_>>(&all, 1, &mut b).error_code, NO);
+    assert_eq!(bo.get::<DescribeClientQuotasResponse<'_>>(&all, 1, &mut b).entries.unwrap().len(), 2);
+    let ask = MetadataRequest { topics: None, ..Default::default() };
+    assert_eq!(anna.get::<MetadataResponse<'_>>(&ask, 9, &mut b).throttle_time_ms, 1_000);
+    assert_eq!(bo.get::<MetadataResponse<'_>>(&ask, 9, &mut b).throttle_time_ms, 0);
+}
+
 fn producer(client: &mut Client, transactional_id: Option<&str>) -> (i16, i64) {
     let ask = InitProducerIdRequest { transactional_id, transaction_timeout_ms: 1000, ..Default::default() };
     let mut b = Vec::new();

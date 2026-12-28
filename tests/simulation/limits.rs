@@ -187,8 +187,8 @@ impl Client {
     }
 }
 
-/// Many clients share a few limits, and one has none.
-pub fn run(seed: u64) -> [u64; 3] {
+/// A world with one topic, where nothing goes wrong.
+fn calm(seed: u64) -> World {
     let mut w = World::new(seed).without_most();
     w.start(true);
     let topic = create_topics_request::CreatableTopic {
@@ -198,6 +198,41 @@ pub fn run(seed: u64) -> [u64; 3] {
         ..Default::default()
     };
     w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+    w
+}
+
+/// Somebody sets a limit that is far too low, and a client sends much more than that at once. Its answer speaks of half a minute, and it has to wait
+/// for all of the time as long as nobody sees the mistake. Then it goes on within half a minute.
+#[test]
+fn a_mistake_is_over_in_half_a_minute() {
+    for (seed, right) in [(1, None), (2, Some(1e6)), (3, Some(1.0))] {
+        let mut w = calm(seed);
+        let limit = |rate| set(&[((None, Some(Some("app"))), vec![("producer_byte_rate", rate)])]);
+        applied(&w.ask(&limit(Some(1.0)), 1));
+        let one = batch::build(&[(w.now.wall, b"", &[1; 900])], -1, -1, -1);
+        let line = w.connect(HONEST);
+        let first = w.send_as("app", line, &produce(&one), 9);
+        let answer = w.hear(first);
+        assert_eq!(hear::<ProduceResponse<'_>>(&answer, 9).unwrap().1.throttle_time_ms, 30_000);
+        let next = w.send_as("app", line, &produce(&one), 9);
+        let mut later = |w: &mut World, times| {
+            for _ in 0..times {
+                w.pass(30_000);
+                while w.turn() {}
+            }
+            w.given.contains_key(&next)
+        };
+        assert!(!later(&mut w, 10), "it had to wait for only a part of the time");
+        applied(&w.ask(&limit(right), 1));
+        assert_eq!(later(&mut w, 1), right != Some(1.0));
+        // About a thousand bytes, one in every second.
+        assert!(later(&mut w, 25), "everything is paid for, and it still has to wait");
+    }
+}
+
+/// Many clients share a few limits, and one has none.
+pub fn run(seed: u64) -> [u64; 3] {
+    let mut w = calm(seed);
     // Something for those that read.
     let one = batch::build(&[(w.now.wall, b"", &[1; 900])], -1, -1, -1);
     for _ in 0..40 {

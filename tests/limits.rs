@@ -1,7 +1,7 @@
 //! Limits for clients over real sockets: who is over the limit hears how long to wait, its connection is quiet for that long, and nobody else is.
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     time::{Duration, Instant},
 };
 use velocior::{
@@ -42,12 +42,17 @@ impl Client {
         request::hear(buf, version).expect("an answer that cannot be read").1
     }
 
-    /// Sends a batch, and returns how long the client has to wait then.
-    fn produce(&mut self, records: &[u8]) -> i32 {
+    /// Sends a batch. With `acks` 0 there is no answer.
+    fn send(&mut self, records: &[u8], acks: i16) {
         use produce_request::*;
         let partition_data = vec![PartitionProduceData { index: 0, records: Records::Here(records) }];
         let topic_data = vec![TopicProduceData { name: "t", partition_data, ..Default::default() }];
-        self.say(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 9);
+        self.say(&ProduceRequest { acks, timeout_ms: 1000, topic_data, ..Default::default() }, 9);
+    }
+
+    /// Sends a batch, and returns how long the client has to wait then.
+    fn produce(&mut self, records: &[u8]) -> i32 {
+        self.send(records, -1);
         let mut buf = Vec::new();
         let r: ProduceResponse<'_> = self.hear(9, &mut buf);
         assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
@@ -119,6 +124,10 @@ impl Client {
 }
 
 fn server(name: &str) -> SocketAddr {
+    server_with(name, None)
+}
+
+fn server_with(name: &str, metrics: Option<TcpListener>) -> SocketAddr {
     let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
     let options = Options {
@@ -129,7 +138,7 @@ fn server(name: &str) -> SocketAddr {
         threads: 2,
         memory: 64 << 20,
         settings: Settings { durable: false, chunk: 4 << 20, ..Default::default() },
-        metrics: None,
+        metrics,
     };
     let address = start(options).unwrap().0;
     assert_eq!(Client::new(address, "operator").create(&["t"], 1, 7), (vec![0], 0));
@@ -164,6 +173,56 @@ fn who_sends_too_much_is_quiet_for_a_while() {
     // A limit that is gone does not count any more.
     assert_eq!(operator.limit(Some("app"), "producer_byte_rate", None).0, 0);
     assert_eq!(Client::new(address, "app").produce(&big), 0);
+}
+
+/// Without an answer nobody can tell the client to wait. Its connection is quiet all the same.
+#[test]
+fn who_wants_no_answer_waits_too() {
+    let address = server("limits-silent");
+    let mut operator = Client::new(address, "operator");
+    assert_eq!(operator.limit(Some("app"), "producer_byte_rate", Some(500_000.0)).0, 0);
+    let (mut app, begin) = (Client::new(address, "app"), Instant::now());
+    // So large that a helper reads it: twice as much as may come at once.
+    app.send(&records(1_000_000), 0);
+    app.say(&MetadataRequest { topics: None, ..Default::default() }, 9);
+    assert_eq!(app.hear::<MetadataResponse<'_>>(9, &mut Vec::new()).throttle_time_ms, 0);
+    assert!((950..3_000).contains(&begin.elapsed().as_millis()), "{:?}", begin.elapsed());
+}
+
+/// What a client has sent before it went is stored, and its connection ends then. It does not stay for a wait that nobody needs any more.
+#[test]
+fn who_goes_leaves_nothing_behind() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let metrics = listener.local_addr().unwrap();
+    let address = server_with("limits-gone", Some(listener));
+    let mut operator = Client::new(address, "operator");
+    let mut end = || {
+        use list_offsets_request::*;
+        let partitions = vec![ListOffsetsPartition { timestamp: -1, ..Default::default() }];
+        let topics = vec![ListOffsetsTopic { name: "t", partitions }];
+        operator.say(&ListOffsetsRequest { replica_id: -1, topics, ..Default::default() }, 5);
+        operator.hear::<ListOffsetsResponse<'_>>(5, &mut Vec::new()).topics[0].partitions[0].offset
+    };
+    assert_eq!(end(), 0);
+    let mut other = Client::new(address, "operator");
+    assert_eq!(other.limit(Some("app"), "producer_byte_rate", Some(1.0)).0, 0);
+    let mut app = Client::new(address, "app");
+    assert_eq!(app.produce(&records(1_000)), 30_000);
+    (0..5).for_each(|_| app.send(&records(1_000), 0));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(end(), 1);
+    drop(app);
+    let open = || {
+        let (mut stream, mut text) = (TcpStream::connect(metrics).unwrap(), String::new());
+        stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: here\r\n\r\n").unwrap();
+        stream.read_to_string(&mut text).unwrap();
+        text.lines().find_map(|l| l.strip_prefix("velocior_connections ")).unwrap().parse::<usize>().unwrap()
+    };
+    let begin = Instant::now();
+    while (end(), open()) != (6, 2) {
+        assert!(begin.elapsed() < Duration::from_secs(10), "{} records, {} connections", end(), open());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
