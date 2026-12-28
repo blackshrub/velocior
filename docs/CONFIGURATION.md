@@ -8,7 +8,7 @@ Options apply to the whole server and are set when it starts. Topic settings app
 
 | Option | Default | Meaning | When to change it |
 | --- | --- | --- | --- |
-| `--listen ADDRESS` | `[::]:9092` | IP address and port for clients. Host names are not accepted. `[::]` stands for all addresses of the machine, `0.0.0.0` for all IPv4 addresses. Without IPv6 the default is `0.0.0.0:9092`. | To serve one network only. `127.0.0.1:9092` admits only clients on the same machine. velocior has no encryption and no access control yet. |
+| `--listen ADDRESS` | `[::]:9092` | IP address and port for clients. Host names are not accepted. `[::]` stands for all addresses of the machine, `0.0.0.0` for all IPv4 addresses. Without IPv6 the default is `0.0.0.0:9092`. | To serve one network only. `127.0.0.1:9092` admits only clients on the same machine. This port has no encryption: for clients on other machines there is `--tls`. |
 | `--advertise ADDRESS` | The address a client connected to | Host name or IP address, with port, that the server gives to clients. They use it for all further connections. Clients of the encrypted port are given the same name with the port of `--tls`. | If clients reach the server through an address that it does not know: a container with a mapped port, port forwarding or a load balancer. |
 | `--data FOLDER` | `./data` | Folder for records, offsets and settings. It is created if it does not exist. A relative path begins at the folder in which the server was started. | For every permanent installation, for example `/var/lib/velocior`. |
 | `--confirm WHEN` | `disk` | When a record counts as stored. `disk`: once it is on disk, so that it survives a power failure. `system`: once the operating system has it, as in Kafka by default. It then survives a crash of velocior, but a power failure can take the most recent records. They reach the disk a moment later, or some seconds later while the disk cannot keep up. | `system`, if this loss is acceptable and the disk limits the throughput. |
@@ -112,6 +112,38 @@ Kafka, `num.partitions` and `auto.create.topics.enable`:
 kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all
 ```
 
+## Limits for clients
+
+A client can have a limit for the bytes that it sends or reads each second, so that one application does not take the server away from the others. The limits are the
+quotas of Kafka, and `kafka-configs.sh` sets, shows and removes them:
+
+```sh
+# The application with the client ID "report" reads at most 10 MB a second
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type clients --entity-name report --add-config consumer_byte_rate=10000000
+# Every other client ID sends at most 50 MB a second
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type clients --entity-default --add-config producer_byte_rate=50000000
+# Show the limits, and remove one
+kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type clients
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type clients --entity-name report --delete-config consumer_byte_rate
+```
+
+| Limit | Meaning |
+| --- | --- |
+| `producer_byte_rate` | Bytes of records that the client sends each second |
+| `consumer_byte_rate` | Bytes of records that the client reads each second |
+| `request_percentage` | Time that the server works for the client, in percent of one processor, estimated from what each request needs |
+| `controller_mutation_rate` | Partitions that the client creates or deletes each second |
+
+A limit belongs to a client ID, to a user who has [signed in](ENCRYPTION.md#switch-on-sign-in) (`--entity-type users`), or to a client ID of a user (both). If several fit,
+the one that names the client most exactly counts, in the order of Kafka. All connections with the same limit share it.
+
+A client above its limit is told to wait, as with Kafka, and no record is refused. Only new topics and partitions are: the client gets an error and tries again by itself.
+After a silence it may send or read as much at once as in one second. With Kafka it is ten seconds in the default setting, so a client is above its limit for longer
+there.
+
+A limit counts as soon as the command ends, also for clients that are connected already, and it is still there after a restart. `tests/limits/run.sh` sets the same limits
+on Kafka and velocior, compares what the tools show and measures the speed of a producer.
+
 ## Settings of producers and consumers
 
 Clients keep their configuration. These settings work differently than with Kafka:
@@ -121,5 +153,4 @@ Clients keep their configuration. These settings work differently than with Kafk
 | `acks` | `1` and `all` mean the same: the server answers once the record counts as stored, which `--confirm` decides. |
 | `transactional.id` | The producer fails when it starts, because transactions are not available yet. |
 | `isolation.level` | `read_committed` and `read_uncommitted` return the same records, because transactions are not available yet. |
-| `group.protocol` | Only `classic` is available. With `consumer`, the consumer ends with an error. |
 | `auto.offset.reset` | `latest` does not apply to partitions that are added to a topic while a group reads it: the group begins with their first record. Kafka forgets the offsets of a group that was away for 7 days and then applies this setting. velocior keeps a committed offset for as long as the records after it. |

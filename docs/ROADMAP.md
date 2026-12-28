@@ -25,7 +25,7 @@ production data.
 | Metrics for Prometheus with alert rules, and health checks | **Object storage.** All records stay on the disk of the server |
 | Container image and systemd unit, verified by one test | **Signed binaries.** velocior is built from source |
 | Copying a running Kafka with one command, and back with MirrorMaker 2 | **Compaction.** Compacted topics are accepted and keep every version |
-| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Queues (share groups), quotas, Windows, macOS** |
+| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Queues (share groups), Windows, macOS** |
 
 An independent audit has not been carried out.
 
@@ -96,7 +96,7 @@ All features work with existing Kafka clients.
 | Queues that keep the order of records with the same key | [KIP-1414](https://cwiki.apache.org/confluence/x/t4bcGw) is a draft | Planned |
 | Queues with a longer delay after each failed attempt | [KIP-1395](https://cwiki.apache.org/confluence/x/KgeWGw) is accepted and in no release | Planned |
 | A separate topic for records that fail repeatedly | Since 4.4 | Planned |
-| Quotas for producers, consumers and requests | Since 0.9 | Planned |
+| [Limits for clients](CONFIGURATION.md#limits-for-clients): quotas for producers, consumers, requests and new partitions | Since 0.9 | Available: `tests/limits/run.sh` |
 
 ### Security
 

@@ -82,6 +82,7 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | TLS | TLS 1.3, with the settings of the clients: `tests/tls.rs` | Available |
 | SASL, client certificates | SCRAM-SHA-256, SCRAM-SHA-512 and PLAIN: `tests/sign_in.rs` | Available |
 | Access control lists | As in Kafka, changed with `kafka-acls.sh`: `tests/access` | Available |
+| Quotas | As in Kafka, for client IDs and users, changed with `kafka-configs.sh`: `tests/limits/run.sh`. Limits for the connections of an address (`connection_creation_rate`) are not supported | Available |
 | Clusters of several brokers | One velocior server takes the place of the cluster | Planned |
 
 ## Tested client libraries
