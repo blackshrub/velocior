@@ -568,15 +568,16 @@ impl Archive {
 
     // ---- Reading.
 
-    /// The first segment after which the partition satisfies `far`. That works because rows only ever grow.
-    fn first(&self, slot: u64, far: impl Fn(&Row) -> bool) -> io::Result<Option<(usize, List)>> {
+    /// Where the first segment is after which the partition satisfies `far`, and the segments it is among: behind the last one if none does. That
+    /// works because rows only ever grow. The place counts in this list only, because at any moment there can be more segments.
+    fn first(&self, slot: u64, far: impl Fn(&Row) -> bool) -> io::Result<(usize, List)> {
         let segments = self.segments.read().unwrap().clone();
         let (mut low, mut high) = (0, segments.len());
         while low < high {
             let middle = (low + high) / 2;
             if self.index(segments[middle])?.row(slot).is_some_and(&far) { high = middle } else { low = middle + 1 }
         }
-        Ok((low < segments.len()).then_some((low, segments)))
+        Ok((low, segments))
     }
 
     /// Whole batches from the one that holds the first of these offsets on: up to `limit` bytes, and at least one batch if there is any.
@@ -585,7 +586,7 @@ impl Archive {
     /// the client hears with its next request that they are gone.
     pub fn read(&self, slot: u64, offsets: Range<i64>, limit: usize) -> io::Result<Vec<Slice>> {
         let (mut found, mut bytes, mut offset) = (Vec::new(), 0, offsets.start);
-        let Some((i, segments)) = self.first(slot, |r| r.end > offset)? else { return Ok(found) };
+        let (i, segments) = self.first(slot, |r| r.end > offset)?;
         for &id in segments[i..].iter().take(SPAN) {
             let index = self.index(id)?;
             for (run, marks) in index.runs(slot) {
@@ -654,7 +655,7 @@ impl Archive {
 
     /// Asks the disk for so many bytes of a partition from this offset on, and waits for nothing.
     pub fn expect(&self, slot: u64, from: i64, mut bytes: u64) -> io::Result<()> {
-        let Some((i, segments)) = self.first(slot, |r| r.end > from)? else { return Ok(()) };
+        let (i, segments) = self.first(slot, |r| r.end > from)?;
         for &id in segments[i..].iter().take(SPAN) {
             for (mark, end) in self.index(id)?.pieces(slot, from) {
                 let len = bytes.min(end - mark.pos);
@@ -677,7 +678,7 @@ impl Archive {
 
     /// The first record from `start` on that is at least as new as `time`: its offset and time.
     pub fn find_time(&self, slot: u64, start: i64, time: i64) -> io::Result<Option<(i64, i64)>> {
-        let Some((i, segments)) = self.first(slot, |r| r.max_time >= time && r.end > start)? else { return Ok(None) };
+        let (i, segments) = self.first(slot, |r| r.max_time >= time && r.end > start)?;
         for &id in &segments[i..] {
             let index = self.index(id)?;
             for piece in index.pieces(slot, start).filter(|p| p.0.max_time >= time) {
@@ -700,7 +701,7 @@ impl Archive {
         if let Some(found) = self.find_time(slot, start, newest)? {
             return Ok(Some(found));
         }
-        let Some((i, segments)) = self.first(slot, |r| r.end > start)? else { return Ok(None) };
+        let (i, segments) = self.first(slot, |r| r.end > start)?;
         let mut latest = None;
         // From the newest on: nothing up to the end of a segment is later than its table says.
         for &id in segments[i..].iter().rev() {
@@ -725,10 +726,9 @@ impl Archive {
 
     /// The offset up to which a partition's settled records may go: those older than `time`, and those before the byte `bytes`.
     pub fn expired(&self, slot: u64, time: i64, bytes: i64) -> io::Result<i64> {
-        let segments = self.segments.read().unwrap().clone();
         let mut end = 0;
         for far in [&(|r: &Row| r.max_time >= time) as &dyn Fn(&Row) -> bool, &|r: &Row| r.bytes > bytes] {
-            let kept = self.first(slot, far)?.map_or(segments.len(), |f| f.0);
+            let (kept, segments) = self.first(slot, far)?;
             if let Some(row) =
                 kept.checked_sub(1).map(|i| self.index(segments[i])).transpose()?.and_then(|x| x.row(slot).copied())
             {
