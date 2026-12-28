@@ -46,7 +46,11 @@ const ROUND: usize = 4000;
 const CALL: usize = 8;
 const BYTES_PER_STEP: usize = 2048;
 /// The nanoseconds of a step.
-const STEP: usize = 250;
+const STEP: u128 = 250;
+/// What a turn costs besides, in steps: to wake up for it, and to pass on what was said.
+const WAY: usize = 40;
+/// A client is expected to ask again within so many milliseconds.
+const AGAIN: i64 = 100;
 /// To agree on keys takes about as long as to read so many bytes.
 const HANDSHAKE: usize = 1 << 20;
 /// A connection may have this many requests or bytes in work. After that the server reads no more from it until some are answered.
@@ -256,6 +260,29 @@ struct Net {
     front: Front,
     hand: Hand,
     scratch: Vec<u8>,
+    bill: Bill,
+}
+
+/// What the steps of a round really take. They only say who gets how much of the time, which is enough to be fair. A limit for time needs the clock.
+#[derive(Default)]
+struct Bill {
+    /// All steps of this round, and those of the connections whose time is limited, with their places.
+    all: usize,
+    timed: Vec<(usize, usize)>,
+    /// How long this thread had worked when the round began. Only a thread with such connections looks at the clock, and until this time.
+    worked: Option<Duration>,
+    until: i64,
+}
+
+impl Bill {
+    /// Notes the steps of a turn, and lets the client pay for them.
+    fn note(&mut self, i: usize, steps: usize, talk: &mut Talk) {
+        self.all += WAY + steps;
+        talk.count(steps as isize);
+        if talk.is_timed() {
+            self.timed.push((i, WAY + steps));
+        }
+    }
 }
 
 pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners: [Option<TcpListener>; 2]) {
@@ -276,6 +303,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         front,
         scratch: vec![0; SCRATCH],
         shared,
+        bill: Bill::default(),
     };
     let mut events = Events::with_capacity(1024);
     let (mut again, mut next, mut replies) = (false, 0, Vec::new());
@@ -365,6 +393,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         round.retain(|i| !net.is_queued(*i));
         round.append(&mut net.todo);
         net.take_turns(round.into_iter(), WRITE);
+        net.settle();
     }
 }
 
@@ -519,6 +548,27 @@ impl Net {
         }
     }
 
+    /// A round ends. Those whose time is limited pay for what their steps have really taken.
+    fn settle(&mut self) {
+        let (bill, now) = (&mut self.bill, self.front.now.steady);
+        let all = std::mem::take(&mut bill.all);
+        if !bill.timed.is_empty() {
+            bill.until = now + AGAIN;
+        } else if bill.until < now {
+            bill.worked = None;
+            return;
+        }
+        let worked = worked();
+        let begun = std::mem::replace(&mut bill.worked, worked);
+        let time = worked.zip(begun).map(|(worked, begun)| (worked - begun).as_nanos() / STEP);
+        let each = time.map_or(1.0, |time| time as f64 / all as f64);
+        for (i, steps) in bill.timed.drain(..) {
+            if let Some(c) = &mut self.connections[i] {
+                c.talk.count((steps as f64 * each) as isize - (steps - WAY) as isize);
+            }
+        }
+    }
+
     /// Lets connections read or write, one after the other. Usually a round has time for all of them.
     fn take_turns(&mut self, all: impl Iterator<Item = usize>, step: usize) {
         let act = if step == READ { Net::read } else { Net::write };
@@ -608,7 +658,7 @@ impl Net {
             }
         }
         let steps = self.front.spent + calls * CALL + turn / BYTES_PER_STEP;
-        c.talk.count(steps);
+        self.bill.note(i, steps, &mut c.talk);
         // The front may have answered at once.
         c.say(&self.shared, &mut self.front);
         if later {
@@ -639,7 +689,7 @@ impl Net {
     fn count(&mut self, to: Address, time: Duration) {
         let c = self.connections.get_mut(to.place as usize).and_then(|c| c.as_mut());
         if let Some(c) = c.filter(|c| c.talk.id() == to.connection) {
-            c.talk.count(time.as_nanos() as usize / STEP);
+            c.talk.count((time.as_nanos() / STEP) as isize);
         }
     }
 
@@ -726,7 +776,7 @@ impl Net {
             }
         }
         let steps = calls * CALL + turn / BYTES_PER_STEP;
-        c.talk.count(steps);
+        self.bill.note(i, steps, &mut c.talk);
         if c.ending && c.out.is_empty() && c.talk.working() == 0 {
             self.remove(i);
         } else if c.writable && !c.out.is_empty() && !c.is_loading() || !c.waits[READ] && c.can_go_on(&self.front) {
@@ -734,6 +784,20 @@ impl Net {
         }
         steps
     }
+}
+
+/// How long this thread has used a processor so far. If others have it in between, that does not count.
+#[cfg(unix)]
+fn worked() -> Option<Duration> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    (result == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+}
+
+/// Windows counts this in steps of 16 ms.
+#[cfg(not(unix))]
+fn worked() -> Option<Duration> {
+    None
 }
 
 impl Connection {

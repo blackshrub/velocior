@@ -131,7 +131,7 @@ kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type clients
 | --- | --- |
 | `producer_byte_rate` | Bytes of records that the client sends each second |
 | `consumer_byte_rate` | Bytes of records that the client reads each second |
-| `request_percentage` | Time that the server works for the client, in percent of one processor, estimated from what each request needs |
+| `request_percentage` | Time that the threads for connections work for the client, measured in percent of one processor |
 | `controller_mutation_rate` | Partitions that the client creates or deletes each second |
 
 A limit belongs to a client ID, to a user who has [signed in](ENCRYPTION.md#switch-on-sign-in) (`--entity-type users`), or to a client ID of a user (both). If several fit,

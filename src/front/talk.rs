@@ -34,7 +34,7 @@ pub struct Talk {
     /// What the client may still use. Nobody looks for that as long as there are no limits.
     allowance: Option<Box<Allowance>>,
     /// Steps that were done for the client since its last answer.
-    steps: usize,
+    steps: isize,
     quiet: Option<Quiet>,
 }
 
@@ -246,8 +246,13 @@ impl Talk {
         }
     }
 
+    /// Whether somebody has to find out how long the work for this client takes.
+    pub fn is_timed(&self) -> bool {
+        self.allowance.as_ref().is_some_and(|a| a.is_timed())
+    }
+
     /// Somebody has worked for the client.
-    pub fn count(&mut self, steps: usize) {
+    pub fn count(&mut self, steps: isize) {
         self.steps += steps;
     }
 
@@ -339,7 +344,7 @@ impl Talk {
         let State::Ready(mut answer) = w.state else { return None };
         let mut wait = w.wait;
         if let Some(a) = &self.allowance {
-            let steps = std::mem::take(&mut self.steps) + self.peer.steps.swap(0, Relaxed);
+            let steps = std::mem::take(&mut self.steps) + self.peer.steps.swap(0, Relaxed) as isize;
             let owed = a.work(steps, front);
             wait = wait.max(self.hush(What::Requests, owed, front));
         }

@@ -1,7 +1,9 @@
 //! Limits for clients over real sockets: who is over the limit hears how long to wait, its connection is quiet for that long, and nobody else is.
 use std::{
-    io::{Read, Write},
+    fs,
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use velocior::{
@@ -303,6 +305,44 @@ fn work_has_a_limit_too() {
     last.say(&DescribeClientQuotasRequest { components, strict: true }, 1);
     let found: DescribeClientQuotasResponse<'_> = last.hear(1, &mut buf);
     assert_eq!((found.entries.unwrap().len(), found.throttle_time_ms), (1, 1_000));
+}
+
+/// However many requests there are, the server works for the client as long as its limit says.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_time_for_a_client_is_measured() {
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("limits-time");
+    let _ = fs::remove_dir_all(&data);
+    // In a process of its own nothing else uses these threads.
+    let options =
+        ["--listen", "127.0.0.1:0", "--threads", "1", "--confirm", "system", "--data", data.to_str().unwrap()];
+    let mut p = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let address = line.split(' ').nth(2).unwrap().parse().unwrap();
+    let worked = || -> u64 {
+        let threads = fs::read_dir(format!("/proc/{}/task", p.id())).unwrap().map(|t| t.unwrap().path());
+        let net = threads.filter(|t| fs::read_to_string(t.join("comm")).unwrap().starts_with("net-"));
+        net.map(|t| fs::read_to_string(t.join("schedstat")).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap())
+            .sum()
+    };
+    let mut operator = Client::new(address, "operator");
+    assert_eq!(operator.create(&["t"], 1, 7), (vec![0], 0));
+    assert_eq!(operator.limit(Some("app"), "request_percentage", Some(5.0)).0, 0);
+    let (mut app, batch, mut buf) = (Client::new(address, "app"), records(100), Vec::new());
+    let mut work = |time: Duration| {
+        let (begin, before) = (Instant::now(), worked());
+        while begin.elapsed() < time {
+            (0..16).for_each(|_| app.send(&batch, -1));
+            (0..16).for_each(|_| drop(app.hear::<ProduceResponse<'_>>(9, &mut buf)));
+        }
+        (worked() - before) as f64 / begin.elapsed().as_nanos() as f64 * 100.0
+    };
+    // At first it may use as much as in one second.
+    let (first, then) = (work(Duration::from_millis(500)), work(Duration::from_millis(1500)));
+    p.kill().unwrap();
+    p.wait().unwrap();
+    assert!(first > 5.0 && then < 10.0, "{first:.1} % and {then:.1} % of a processor");
 }
 
 /// Eleven seconds' worth at once, as in Kafka. Then a new client gets an error, and an old one waits.

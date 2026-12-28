@@ -45,9 +45,14 @@ impl Allowance {
         meter.lock().unwrap().take(amount, *rate, front.now.steady as u64)
     }
 
-    /// The same for steps that somebody has worked for the client.
-    pub(super) fn work(&self, steps: usize, front: &Front) -> u64 {
+    /// The same for steps that somebody has worked for the client. They are below zero if it had paid for too many.
+    pub(super) fn work(&self, steps: isize, front: &Front) -> u64 {
         self.take(What::Requests, steps as f64 * PERCENT, front)
+    }
+
+    /// Whether the time that somebody works for the client is limited.
+    pub(super) fn is_timed(&self) -> bool {
+        self.limit(What::Requests).is_some()
     }
 
     /// So many bytes come with one answer at most: those of one second. A slow consumer gets a few records often, and not many after a minute of
