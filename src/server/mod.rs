@@ -27,6 +27,7 @@ use crate::{
 use disk::{Begun, Disk};
 use files::Files;
 use pace::Pace;
+pub use room::memory;
 use std::{
     collections::VecDeque,
     fs,
@@ -848,6 +849,9 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
         spawn(format!("settler-{i}"), |s| s.settle())?;
     }
     spawn("cleaner".into(), |s| s.remove_old())?;
+    if durable {
+        spawn("keeper".into(), |s| s.disk.keep())?;
+    }
     spawn("later".into(), |s| s.write_later())?;
     if shared.keys.is_some() {
         spawn("certificates".into(), |s| s.keys.iter().for_each(|k| k.watch()))?;

@@ -253,6 +253,17 @@ Record batches are stored exactly as the producer sent them, compressed or not. 
 
 The server takes memory in the normal pages of the system. Huge pages looked faster in short tests, but the first touch of one makes the system reorganise its memory first, and a request of 76 bytes then took 150 ms.
 
+The memory for recent records (`src/recent.rs`) is different. Records go to the disk without a copy in the page cache, so a consumer that is a little
+behind would have to wait for the disk. That is why every group for the disk is put together in a ring of memory and stays there until newer records
+need its place.
+
+- **Nobody who writes waits for memory.** A helper gets the next parts of the ring ahead of time, as huge pages. If none is ready, the group takes
+  normal memory, and its records are read from the disk later.
+- **The memory is only borrowed.** Whatever nobody uses at the moment is offered to the operating system (`MADV_FREE`). It takes this memory page by
+  page when a program or container needs some, without a swap file and without a word to the server.
+- **A page that was taken is never read as records.** Such a page is empty. Before the server uses a page again, it writes one word to it, the same that
+  was there. From then on the system leaves the page alone, and only then the server looks whether it is empty. In that case the records come from the disk.
+
 ## How it is tested
 
 - **Simulation** (`tests/simulation`). The real cells, the real code for files and segments and the real order of requests on a connection run on

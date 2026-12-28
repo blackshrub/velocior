@@ -119,6 +119,8 @@ pub trait Store: Send + Sync {
     /// How much of the disk goes free with this segment.
     fn takes(&self, id: u64) -> io::Result<u64>;
     fn read(&self, id: u64, pos: u64, out: &mut [u8]) -> io::Result<()>;
+    /// The same, if all of the part is in memory anyway.
+    fn recent(&self, id: u64, pos: u64, len: u64) -> Option<Bytes>;
     /// The file with this part, if the system has all of the part in its memory.
     fn near(&self, id: u64, pos: u64, len: u64) -> io::Result<Option<Arc<dyn Source>>>;
     /// Somebody will read this part soon.
@@ -538,6 +540,8 @@ pub struct Archive {
     /// What consumers got from here since the start. Whoever has read an answer adds it once, so producers never touch this.
     pub sent_records: AtomicU64,
     pub sent_bytes: AtomicU64,
+    /// So many of these bytes came from the memory for recent records.
+    pub sent_recent: AtomicU64,
 }
 
 /// What `Archive::merge` has done.
@@ -701,8 +705,8 @@ impl Old {
 impl Archive {
     fn new(store: Arc<dyn Store>, list: List, (long, large): (usize, u64), cluster: Uuid) -> Archive {
         let (segments, made, cache, tally) = (RwLock::new(list), Mutex::default(), Mutex::default(), Mutex::default());
-        let (sent_records, sent_bytes) = Default::default();
-        Archive { store, segments, made, cache, tally, long, large, cluster, sent_records, sent_bytes }
+        let (sent_records, sent_bytes, sent_recent) = Default::default();
+        Archive { store, segments, made, cache, tally, long, large, cluster, sent_records, sent_bytes, sent_recent }
     }
 
     /// `sizes`: from how many bytes on a piece is long, and how large a merged segment gets.
@@ -1025,10 +1029,16 @@ impl Archive {
                     last => (marks[last].pos, marks[last].first),
                 };
                 let long = marks[first].first == offset && next <= offsets.end && to - from >= self.long as u64;
-                if long && let Some(file) = self.store.near(id, from, to - from)? {
-                    let (at, len) = (from % IN_CHUNK, (to - from) as usize);
-                    found.push(Slice::There(Part::new(file, at, len, next - offset)));
-                    (bytes, offset) = (bytes + len, next);
+                let here = if long { self.store.recent(id, from, to - from).map(Slice::Here) } else { None };
+                let there = match here {
+                    None if long => self.store.near(id, from, to - from)?.map(|file| {
+                        Slice::There(Part::new(file, from % IN_CHUNK, (to - from) as usize, next - offset))
+                    }),
+                    here => here,
+                };
+                if let Some(slice) = there {
+                    (bytes, offset) = (bytes + slice.len(), next);
+                    found.push(slice);
                     if bytes >= limit || offset < run.end || offset >= offsets.end {
                         return Ok(found);
                     }
@@ -1037,7 +1047,10 @@ impl Archive {
                 // Often there is only a little left at the end, and the next batch is too long for that.
                 if bytes > 0 && marks[first].first == offset {
                     let mut start = [0; 12];
-                    self.store.read(id, from, &mut start)?;
+                    match self.store.recent(id, from, 12) {
+                        Some(b) => start.copy_from_slice(&b),
+                        None => self.store.read(id, from, &mut start)?,
+                    }
                     if batch::length(&start) > limit - bytes {
                         return Ok(found);
                     }
@@ -1045,10 +1058,16 @@ impl Archive {
                 // The last byte that is worth reading is known, too.
                 let last = first + 1 + marks[first + 1..].partition_point(|m| m.pos < most);
                 let to = marks.get(last).map_or(run.pos + run.len, |m| m.pos);
-                let mut buf = Buf::new((to - from) as usize);
-                self.store.read(id, from, &mut buf)?;
+                let all = match self.store.recent(id, from, to - from) {
+                    Some(b) => b,
+                    None => {
+                        let mut buf = Buf::new((to - from) as usize);
+                        self.store.read(id, from, &mut buf)?;
+                        Bytes::new(&Arc::new(buf), 0, (to - from) as usize)
+                    }
+                };
                 let (mut start, mut len, mut full) = (0, 0, false);
-                for (b, one) in batch::split(&buf) {
+                for (b, one) in batch::split(&all) {
                     if b.end() <= offset {
                         start += one.len();
                         continue;
@@ -1061,7 +1080,7 @@ impl Archive {
                     offset = b.end();
                 }
                 if len > 0 {
-                    found.push(Slice::Here(Bytes::new(&Arc::new(buf), start, len)));
+                    found.push(Slice::Here(all.part(start, len)));
                     bytes += len;
                 } else if !full {
                     return Err(damaged(id, "a run does not hold what the index says"));
@@ -1530,6 +1549,10 @@ mod tests {
             // Nobody may read behind the end.
             out.copy_from_slice(&file[(pos % IN_CHUNK) as usize..][..out.len()]);
             Ok(())
+        }
+
+        fn recent(&self, _: u64, _: u64, _: u64) -> Option<Bytes> {
+            None
         }
 
         fn near(&self, _: u64, _: u64, _: u64) -> io::Result<Option<Arc<dyn Source>>> {

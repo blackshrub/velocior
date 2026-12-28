@@ -114,14 +114,16 @@ fn is_right(bytes: &[u8], sent: &[Vec<u8>]) -> bool {
 /// A client can take its time to read an answer. Until then its records can become too old, and their file is used for new ones.
 #[test]
 fn records_on_their_way_outlast_their_file() {
-    // How a file gets its next use depends on the promise and on the file system. How often each kind had its turn, and how often it was the file of
-    // a chunk.
+    // How a file gets its next use depends on the promise and on the file system, and with the memory for recent records it is that memory. How often
+    // each kind had its turn, and how often all of them came right from there: from the file of a chunk, or from this memory.
     let mut kinds: BTreeMap<_, (usize, usize)> = BTreeMap::new();
-    for mut w in (1..).map(world) {
-        let count = kinds.entry((w.durable(), w.model.direct)).or_default();
-        if count.0 == 8 {
-            if kinds.len() == 4 && kinds.values().all(|c| c.0 == 8) {
-                break;
+    let enough = |c: &(usize, usize)| c.0 >= 8 && c.1 >= 2;
+    for mut w in (1..1000).map(world) {
+        let remembers = w.remembers();
+        let count = kinds.entry((w.durable(), w.model.direct, remembers)).or_default();
+        if enough(count) {
+            if kinds.len() == 5 && kinds.values().all(enough) {
+                return;
             }
             continue;
         }
@@ -143,13 +145,16 @@ fn records_on_their_way_outlast_their_file() {
                 w.pass(1);
             }
         }
-        let is_there =
-            |a: &Answer| matches!(a, Answer::Fetched(f) if f.slices().iter().any(|s| matches!(s, Slice::There(_))));
+        let stays_there = |s: &Slice| match s {
+            Slice::There(_) => true,
+            Slice::Here(b) => b.place().is_some(),
+        };
+        let is_there = |a: &Answer| matches!(a, Answer::Fetched(f) if f.slices().iter().any(stays_there));
         let stays = w.model.names().iter().any(|p| p.extension().is_some_and(|x| x == "index"));
         // Some of them have it by then, or all. Then the system may still be sending it.
         let some = count.0 % 2 == 0;
         count.0 += 1;
-        count.1 += (stays && w.answers.iter().all(|a| is_there(&a.1))) as usize;
+        count.1 += ((stays || remembers) && w.answers.iter().all(|a| is_there(&a.1))) as usize;
 
         asked.retain(|n| some && w.random.below(2) == 0 || !is_right(&w.hear(*n), &all));
         w.hold(Role::Cleaner, false);
@@ -165,7 +170,7 @@ fn records_on_their_way_outlast_their_file() {
             is_right(&w.hear(number), &all);
         }
     }
-    assert!(kinds.values().all(|c| c.1 >= 2), "how often they came right from the file of a chunk: {kinds:?}");
+    panic!("how often they came right from there: {kinds:?}");
 }
 
 /// In a power cut a file system can lose the name of a segment and still have that of a later one. Nothing behind such a gap counts.

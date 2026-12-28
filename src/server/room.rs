@@ -71,6 +71,13 @@ impl Gauge {
     }
 }
 
+/// So much memory the server can get: all that the machine has, or what its memory group may use.
+pub fn memory() -> Option<u64> {
+    let all = number(&fs::read_to_string("/proc/meminfo").ok()?, "MemTotal:")? * 1024.0;
+    let limits = Group::own().into_iter().flat_map(|g| g.limits).map(|l| l.0);
+    Some(limits.fold(all, f64::min) as u64)
+}
+
 /// `machine` is what the system tells about all memory. `group` is the same about that of the memory group, and how much more it can get.
 fn room(limits: &Limits, machine: &str, group: Option<(String, f64)>) -> Option<Room> {
     let all = |name| Some(number(machine, name)? * 1024.0);

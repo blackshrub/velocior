@@ -22,6 +22,9 @@ No. velocior is one program, without a Java runtime, ZooKeeper or a separate met
 
 4 MB without load, and 82 MB at 307 MB per second. Kafka used 1,002 MB for the same load. [Benchmarks](BENCHMARKS.md#disk-before-acknowledgement)
 
+In addition, velocior borrows up to a quarter of the memory of the machine for the records that were written last. Tools such as `top` count this
+memory, but the operating system takes it back as soon as another program needs it. The option `--recent-memory` sets the limit.
+
 ## Can an acknowledged record be lost?
 
 A crash of the program, the system or the power supply does not lose it, because it is on disk before it is acknowledged. In

@@ -38,6 +38,7 @@ use crate::{
     archive::{IN_CHUNK, Sink, Store, TURN, last_chunk},
     buf::{BLOCK, Buf, Bytes, Map},
     journal::{self, Job, Kept, Place, Shape, Signs, Space, Way, Write},
+    recent::{self, Recent},
     slice::Source,
 };
 use std::{
@@ -95,6 +96,9 @@ const FREE: u64 = 8;
 const LARGE: usize = 64 << 10;
 /// A flush leaves chunks out that were not written to before this time. A moment later they would be gone, and the disk had their records twice.
 const YOUNG: Duration = Duration::from_secs(2);
+/// Between two looks at the memory for recent records, while somebody uses it and otherwise.
+const SOON: Duration = Duration::from_millis(100);
+const LATER: Duration = Duration::from_secs(1);
 
 struct Chunk {
     file: Arc<dyn File>,
@@ -312,6 +316,10 @@ pub struct Disk {
     pub signs: Arc<Signs>,
     /// So many bytes of files can stay in memory for the next use.
     ring: AtomicU64,
+    /// What went directly to the disk, for consumers that are a little behind.
+    pub recent: Option<Recent>,
+    /// The records of the last chunk went into another file, in another order. Then nobody will ask for the file of the next one either.
+    sorted: AtomicBool,
 }
 
 /// What a file is, from its name.
@@ -467,6 +475,8 @@ impl Disk {
             lent: Mutex::default(),
             signs: Arc::default(),
             ring: AtomicU64::new(0),
+            recent: Recent::new(shape.recent),
+            sorted: AtomicBool::new(false),
         };
         // What an interrupted run left half written.
         for p in disk.files.list(&disk.log)?.iter().filter(|p| p.extension().is_some_and(|x| x == "new")) {
@@ -799,6 +809,7 @@ impl Disk {
     /// Files of chunks that nobody needs any more are kept for the next chunks, or can go.
     fn discard(&self, old: impl IntoIterator<Item = u64>) -> io::Result<()> {
         for number in old {
+            self.forget((number, true));
             let path = self.path(number, Kind::Chunk);
             let is_free = |c: &Chunks| {
                 c.hand == Some(number) || [&c.full, &c.ring, &c.spare, &c.waste].iter().any(|l| l.contains(&number))
@@ -1272,9 +1283,11 @@ impl Disk {
     pub fn begin(&self, job: Job) -> Begun {
         let (place, way) = (job.place, job.way);
         let chunk = self.chunk(place, job.len as u64);
-        let memory = if way == Way::Put { self.memory(&chunk, place, job.len) } else { None };
-        let there = memory.is_some();
+        let in_file = if way == Way::Put { self.memory(&chunk, place, job.len) } else { None };
+        let there = in_file.is_some();
         chunk.around.fetch_or(!there, Relaxed);
+        let recent = way == Way::Write && chunk.file.direct() && !self.sorted.load(Relaxed);
+        let memory = in_file.or_else(|| self.recent.as_ref().filter(|_| recent)?.ring.take(job.len));
         let (write, mut group) = job.write(memory);
         if there || way == Way::Copy {
             let done = match way {
@@ -1294,10 +1307,36 @@ impl Disk {
             };
         }
         let bytes = write.pieces[0].clone();
+        self.remember((place.chunk, true), place.pos, bytes.place(), bytes.len());
         let number = self.enter(write, group);
         match chunk.file.clone().send(place.pos, bytes, self.durable, number) {
             Ok(()) => Begun::Sent,
             Err(e) => Begun::Failed(number, e),
+        }
+    }
+
+    /// These bytes of a file lie in the ring, if they have a place there.
+    fn remember(&self, file: recent::File, at: u64, place: Option<u64>, len: usize) {
+        if let (Some(recent), Some(place)) = (&self.recent, place) {
+            recent.put(file, at, (place, len));
+        }
+    }
+
+    /// Memory for what goes to a file, in the ring if somebody may soon ask for it.
+    fn buffer(&self, len: usize, recent: bool) -> Buf {
+        let ring = self.recent.as_ref().filter(|_| recent).map(|r| &r.ring);
+        ring.and_then(|r| r.take(len)).unwrap_or_else(|| Buf::new(len))
+    }
+
+    fn forget(&self, file: recent::File) {
+        self.recent.iter().for_each(|r| r.forget(file));
+    }
+
+    /// Looks after the memory for recent records until the server ends.
+    pub fn keep(&self) {
+        let Some(recent) = &self.recent else { return };
+        loop {
+            recent.ring.wait(if recent.tend() { SOON } else { LATER });
         }
     }
 
@@ -1579,8 +1618,12 @@ impl Store for Disk {
             return Err(e);
         }
         let pieces = if file.direct() && !self.durable { PIECES } else { 1 };
-        let buf = Buf::new(pieces * STEP);
-        Ok(Box::new(Growing { disk: self, path, file, chunks, index, pieces, buf, have: 0, at: 0 }))
+        self.sorted.store(!index, Relaxed);
+        // An earlier try may have written something else.
+        self.forget((*chunks.end(), false));
+        let recent = file.direct();
+        let buf = self.buffer(pieces * STEP, recent);
+        Ok(Box::new(Growing { disk: self, path, file, chunks, index, pieces, recent, buf, have: 0, at: 0 }))
     }
 
     fn whole(&self, chunk: u64) -> Option<Bytes> {
@@ -1706,8 +1749,8 @@ impl Store for Disk {
         // Nobody reads these records now, so they do not take the memory of others.
         let file = self.files.open(&path, true)?;
         file.reserve(size, false)?;
-        let buf = Buf::new(STEP);
-        Ok(Box::new(Growing { disk: self, path, file, chunks: id..=id, index: false, pieces: 1, buf, have: 0, at: 0 }))
+        let (index, recent, buf, chunks) = (false, false, Buf::new(STEP), id..=id);
+        Ok(Box::new(Growing { disk: self, path, file, chunks, index, pieces: 1, recent, buf, have: 0, at: 0 }))
     }
 
     fn commit_merged(&self, id: u64) -> io::Result<bool> {
@@ -1742,18 +1785,25 @@ impl Store for Disk {
         self.file(id, pos >= IN_CHUNK)?.read(pos % IN_CHUNK, out)
     }
 
+    fn recent(&self, id: u64, pos: u64, len: u64) -> Option<Bytes> {
+        self.recent.as_ref()?.get((id, pos >= IN_CHUNK), pos % IN_CHUNK, len)
+    }
+
     fn near(&self, id: u64, pos: u64, len: u64) -> io::Result<Option<Arc<dyn Source>>> {
         let (file, at) = (self.file(id, pos >= IN_CHUNK)?, pos % IN_CHUNK);
         Ok(if file.is_near(&(at..at + len)) { Some(file) } else { None })
     }
 
     fn expect(&self, id: u64, pos: u64, len: u64) -> io::Result<()> {
-        let at = pos % IN_CHUNK;
-        self.file(id, pos >= IN_CHUNK)?.expect(&(at..at + len));
+        let (in_chunk, at) = (pos >= IN_CHUNK, pos % IN_CHUNK);
+        if !self.recent.as_ref().is_some_and(|r| r.has((id, in_chunk), at, len)) {
+            self.file(id, in_chunk)?.expect(&(at..at + len));
+        }
         Ok(())
     }
 
     fn remove(&self, id: u64) -> io::Result<()> {
+        [true, false].iter().for_each(|chunk| self.forget((id, *chunk)));
         let files: Vec<_> = self.open.lock().unwrap().extract_if(.., |o| o.0.0 == id).collect();
         if let Some((_, chunk)) = files.iter().find(|f| f.0.1) {
             self.lent.lock().unwrap().insert(id, Arc::downgrade(chunk));
@@ -1778,6 +1828,8 @@ struct Growing<'a> {
     index: bool,
     /// How many are written at the same time.
     pieces: usize,
+    /// Consumers may soon ask for these records.
+    recent: bool,
     buf: Buf,
     have: usize,
     at: u64,
@@ -1801,6 +1853,15 @@ impl Growing<'_> {
     fn put_buf(&self, len: usize) -> io::Result<()> {
         self.put(&pieces(self.at, &self.buf[..len]).collect::<Vec<_>>())
     }
+
+    /// The first bytes of the buffer are in the file now.
+    fn go_on(&mut self) {
+        if self.recent {
+            self.disk.remember((*self.chunks.end(), false), self.at, self.buf.place(), self.have);
+            self.buf = self.disk.buffer(self.buf.len(), true);
+        }
+        (self.at, self.have) = (self.at + self.have as u64, 0);
+    }
 }
 
 /// Where each piece of these bytes goes.
@@ -1823,7 +1884,7 @@ impl Sink for Growing<'_> {
             (self.have, bytes) = (self.have + n, &bytes[n..]);
             if self.have == self.buf.len() {
                 self.put_buf(self.have)?;
-                (self.at, self.have) = (self.at + self.have as u64, 0);
+                self.go_on();
                 if self.disk.durable && self.at.is_multiple_of(FLUSH) {
                     self.file.sync()?;
                 }
@@ -1858,6 +1919,7 @@ impl Sink for Growing<'_> {
             )?;
         }
         let size = self.at + self.have as u64;
+        self.disk.remember((*self.chunks.end(), false), self.at, self.buf.place(), self.have);
         // An earlier try can have left more.
         if self.file.size()? != size {
             self.file.resize(size)?;

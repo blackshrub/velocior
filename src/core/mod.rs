@@ -88,6 +88,8 @@ pub struct Settings {
     pub write: usize,
     pub span: u64,
     pub cache: u64,
+    /// Bytes of memory for what went directly to the disk, for consumers that are a little behind. The system may take it back at any time.
+    pub recent: u64,
     /// Batches of a partition that lie next to each other are a long piece from this many bytes on. Finding a piece costs a disk about as much
     /// time as reading this many bytes.
     pub long: usize,
@@ -134,6 +136,7 @@ impl Default for Settings {
             write: 1 << 20,
             span: 8 << 20,
             cache: 64 << 20,
+            recent: 256 << 20,
             long: 32 << 10,
             heavy: 60_000_000,
             queue: 2 << 20,
@@ -182,6 +185,7 @@ impl Settings {
             write: self.write,
             span: self.span,
             cache: self.cache,
+            recent: self.recent,
             long: self.long as u64,
             heavy: self.heavy,
             queue: self.queue as u64,
@@ -198,6 +202,8 @@ impl Settings {
             segment: self.chunk / 2,
             chunks: self.chunks * 64,
             cache: self.cache / 8,
+            // The system has everything in its own memory already.
+            recent: 0,
             span: u64::MAX,
             ..shape
         }

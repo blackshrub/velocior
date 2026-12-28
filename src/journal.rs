@@ -611,6 +611,8 @@ pub struct Shape {
     pub span: u64,
     /// Groups stay in memory up to this many bytes once they are in a segment, for consumers that are a little behind.
     pub cache: u64,
+    /// See `Settings::recent`.
+    pub recent: u64,
     /// See `Settings::long`. If the changes in a chunk have half of it on average, its file is probably worth keeping as it is.
     pub long: u64,
     /// The load is heavy from so many bytes a second on, until it was less than half of that for some time. If the changes are short then, the files of

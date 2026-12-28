@@ -153,15 +153,17 @@ fn the_numbers_are_what_clients_did() {
         "velocior_records_out_total 5",
         &format!("velocior_bytes_in_total {bytes}"),
         &format!("velocior_bytes_out_total {bytes}"),
+        r#"velocior_old_bytes_out_total{from="memory"} 0"#,
+        r#"velocior_old_bytes_out_total{from="disk"} 0"#,
         "velocior_connections 1",
         concat!("velocior_build_info{version=\"", env!("CARGO_PKG_VERSION"), "\"} 1"),
     ] {
         assert!(text.lines().any(|l| l == line), "this is missing: {line}");
     }
-    // Eight numbers of each partition, two of each offset, and 16 more. None is missing where a question ended, and none is there twice.
+    // Eight numbers of each partition, two of each offset, and 19 more. None is missing where a question ended, and none is there twice.
     let numbers: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
     let names: BTreeSet<_> = numbers.iter().map(|l| l.rsplit_once(' ').unwrap().0).collect();
-    assert_eq!((numbers.len(), names.len()), (10 * 600 + 16, 10 * 600 + 16));
+    assert_eq!((numbers.len(), names.len()), (10 * 600 + 19, 10 * 600 + 19));
     let value = |name| text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<u64>().ok()).unwrap();
     // The first files are there already, but nothing beyond them.
     let settings = Settings::default();

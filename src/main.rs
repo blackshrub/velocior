@@ -36,6 +36,9 @@ Usage: velocior [options]
                         or some seconds later while it cannot keep up
   --max-log-size SIZE   how much of the disk all topics together may take, as in 800GB or 80% (no limit). Then the
                         oldest records are removed first, except those of topics without any retention
+  --recent-memory SIZE  memory for the records that were written last, as in 8GB or 10%, so that consumers that are a
+                        little behind do not wait for the disk (25%). Other programs get it as soon as they need it. With
+                        0 there is none
   --follow ADDRESS      copy all topics and groups of the Kafka at this address, with their offsets, while it runs.
                         Until you start without this option, producers here are told to wait
   --partitions NUMBER   partitions of a topic when nobody says how many (1)
@@ -69,7 +72,7 @@ fn main() {
         settings: Settings { seed: random(), run: random(), ..Default::default() },
         metrics: None,
     };
-    let (mut source, mut chosen, mut most, mut metrics) = (None, false, None, None::<SocketAddr>);
+    let (mut source, mut chosen, mut most, mut recent, mut metrics) = (None, false, None, None, None::<SocketAddr>);
     let (mut tls, mut cert, mut key, mut client_ca) = (None, None, None, None);
     let address =
         |value: &str| value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")));
@@ -127,6 +130,7 @@ fn main() {
                 _ => wrong(),
             },
             "--max-log-size" => most = Some(value),
+            "--recent-memory" => recent = Some(value),
             "--threads" => {
                 options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number")))
             }
@@ -143,6 +147,15 @@ fn main() {
         Some(_) => stop("--max-log-size has to be 1GB or more"),
         None => stop(&format!("--max-log-size does not accept {text}, but for example 800GB, 1.5TiB or 80%")),
     });
+    let text = recent.unwrap_or("25%".into());
+    options.settings.recent = match size(&text, server::memory) {
+        _ if text == "0" => 0,
+        Some(size) if size >= 100_000_000 => size,
+        // Nobody has asked for this much.
+        size if text == "25%" => size.unwrap_or(0),
+        Some(_) => stop("--recent-memory has to be 100MB or more, or 0 for none"),
+        None => stop(&format!("--recent-memory does not accept {text}, but for example 8GB, 1.5GiB or 10%")),
+    };
     let patience = Duration::from_secs(10);
     options.tls = match (tls, cert, key) {
         (Some(listen), Some(cert), Some(key)) => Some(Tls { listen, cert, key, client_ca, look, patience }),
@@ -215,12 +228,12 @@ fn hold_signals() -> libc::sigset_t {
     }
 }
 
-/// A number of bytes with its unit, or a share of the disk.
-fn size(text: &str, disk: impl Fn() -> Option<u64>) -> Option<u64> {
+/// A number of bytes with its unit, or a share of all there are.
+fn size(text: &str, all: impl Fn() -> Option<u64>) -> Option<u64> {
     let unit = text.find(|c: char| !c.is_ascii_digit() && c != '.')?;
     let number: f64 = text[..unit].parse().ok()?;
     let one = match &text[unit..] {
-        "%" if number <= 100.0 => disk()? as f64 / 100.0,
+        "%" if number <= 100.0 => all()? as f64 / 100.0,
         "MB" => 1e6,
         "GB" => 1e9,
         "TB" => 1e12,

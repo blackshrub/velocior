@@ -236,6 +236,11 @@ impl World {
         self.settings.durable
     }
 
+    /// Whether the server has memory for recent records.
+    pub fn remembers(&self) -> bool {
+        self.settings.recent > 0 && self.durable() && self.model.direct
+    }
+
     /// The largest batch that has a place in the journal.
     pub fn batch(&self) -> usize {
         self.settings.batch()
@@ -651,8 +656,21 @@ impl World {
         self.begin();
     }
 
+    /// The memory for recent records is looked after, and the system may take some of it.
+    fn keep(&mut self) {
+        let Some(recent) = self.server.as_ref().and_then(|s| s.disk.recent.as_ref()) else { return };
+        if self.random.below(4) == 0 {
+            recent.tend();
+        }
+        if self.random.below(20) == 0 {
+            let part = 1 + self.random.below(8);
+            recent.ring.lose(|| self.random.below(part) == 0);
+        }
+    }
+
     /// Gives work to every thread that has nothing to do.
     fn begin(&mut self) {
+        self.keep();
         loop {
             let s = self.server.as_mut().unwrap();
             while let Some(j) = s.journal.take(self.now.wall) {
@@ -1052,6 +1070,7 @@ fn shape(random: &mut Random, settings: Settings) -> Settings {
         write: 4096 << random.below(6),
         span: 4096 << random.below(8),
         cache: [0, 64 << 10, 1 << 20][random.below(3) as usize],
+        recent: [0, 256 << 10, 1 << 20, 4 << 20][random.below(4) as usize],
         long: [1, 500, 5000, 32 << 10, 32 << 10, 1 << 20][random.below(6) as usize],
         // Short batches go through files that lie in memory, nearly always or hardly ever.
         heavy: [0, 0, 60_000_000][random.below(3) as usize],

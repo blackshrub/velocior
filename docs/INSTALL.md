@@ -11,7 +11,7 @@ may do everything, so it should be reachable only from machines that you trust. 
 | --- | --- |
 | System | Linux on x86-64 or ARM64. The ready programs of version 1.0 will need glibc 2.34 or later: Debian 12, Ubuntu 22.04, RHEL 9 and newer versions. |
 | Disk | A local disk with ext4 or XFS, and at least 2 GB more space than the records that you keep. The log reserves 256 MB at the first start. Old records are deleted in whole files, and every partition keeps the file with its newest records. |
-| Memory | Up to 256 MB for the records that velocior keeps in memory, and in addition what the connections need. The compose file and the unit for systemd set no limit. If you set one, choose it well above 256 MB. |
+| Memory | Up to 256 MB for the records that velocior keeps in memory, and in addition what the connections need. The compose file and the unit for systemd set no limit. If you set one, choose it well above 256 MB. In addition, velocior borrows up to a quarter of the memory for recent records. The operating system takes it back when it is needed elsewhere. |
 | Network | TCP port 9092 for clients. |
 
 ## Build from source

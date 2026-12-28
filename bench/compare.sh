@@ -223,8 +223,11 @@ load() {
   fi
   plain_load "${topic[@]}" "$@"
 }
-processor() { awk '{used += $14 + $15} END {print used / 100}' $(printf '/proc/%s/stat ' $P $(store)); }
-memory() { awk -v what="$1" '$1 == what ":" {all += $2} END {printf "%d", all / 1024}' $(printf '/proc/%s/status ' $P $(store)); }
+processor() { awk '{used += $14 + $15} END {print used / 100}' $(each stat); }
+# Without what the system can take back at any moment (`LazyFree`). It does not count either what it keeps of the files that the others read and write.
+memory() { awk -v what="$1" '$1 == what ":" {all += $2} $1 == "LazyFree:" {all -= $2} END {printf "%d", all / 1024}' $(each status) $(each smaps_rollup); }
+lent() { awk '$1 == "LazyFree:" {all += $2} END {if (all > 1024) printf " and %d MB on loan", all / 1024}' $(each smaps_rollup); }
+each() { printf "/proc/%s/$1 " $P $(store); }
 
 one() {
   local server=${1%%:*}; promise=memory; [ "${1#*:}" = disk ] && promise=disk
@@ -252,7 +255,7 @@ one() {
     said="$said, first answer after $waited ms" ;;
   esac
   local used; used=$(echo "$(processor) - $before" | bc)
-  echo "$said" | sed "s/^produce: //; s/^/$test $1 | /; \$s/\$/ | processor $used s, most memory $(memory VmHWM) MB, load of the machine $(cut -d' ' -f1 /proc/loadavg)/"
+  echo "$said" | sed "s/^produce: //; s/^/$test $1 | /; \$s/\$/ | processor $used s, most memory $(memory VmHWM) MB$(lent), load of the machine $(cut -d' ' -f1 /proc/loadavg)/"
   stop; rm -rf "$D"
 }
 

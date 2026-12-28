@@ -36,6 +36,7 @@ to. Prometheus reads its settings again after the signal `SIGHUP`.
 | Will the disk last a day? | `predict_linear(velocior_disk_free_bytes[6h], 24 * 3600)` | It is below 0. | Make the disk larger, or lower the retention of the largest topics. |
 | Which topics receive the most? | `topk(5, sum by (topic) (rate(velocior_partition_bytes_in_total[1h])))` | The disk fills up. | Lower their retention before the disk is full. |
 | Do consumers keep up? | `kafka_consumergroup_lag_sum` | It rises for 15 minutes. | Start more members, up to one for each partition. |
+| Do consumers that are behind wait for the disk? | `rate(velocior_old_bytes_out_total{from="disk"}[5m])` | It stays high while a group should catch up. | Raise `--recent-memory`, if the machine has memory to spare. |
 | Does every group have members? | `kafka_consumergroup_members` | It is 0 for a group in use. | Start the programs of this group. |
 | Do records arrive? | `rate(velocior_records_in_total[5m])` | It is 0 while producers run. | Read the errors that the producers report. |
 | Do clients keep their connections? | `velocior_connections` | It rises all the time. | Find the program that opens one for each request. |
@@ -56,6 +57,8 @@ server runs. In Prometheus, `rate()` turns them into values per second.
 | `velocior_records_out_total` | counter | Records sent to consumers since the start. |
 | `velocior_bytes_in_total` | counter | Bytes of records stored since the start. |
 | `velocior_bytes_out_total` | counter | Bytes of records sent to consumers since the start. |
+| `velocior_old_bytes_out_total` | counter | Bytes sent to consumers that were behind. The label `from` is `memory` for records from the memory of `--recent-memory`, and `disk` for all others. |
+| `velocior_recent_memory_bytes` | gauge | How much of that memory is in use. |
 | `velocior_connections` | gauge | Open connections of clients. |
 | `velocior_disk_full` | gauge | 1 while new records are refused because the disk is full, otherwise 0. |
 | `velocior_log_bytes` | gauge | Bytes that the log takes on the disk. |

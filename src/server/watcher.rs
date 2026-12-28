@@ -59,6 +59,8 @@ enum Family {
     RecordsOut,
     BytesIn,
     BytesOut,
+    OldBytesOut,
+    Recent,
     Connections,
     Brokers,
     Broker,
@@ -99,6 +101,14 @@ const FAMILIES: [(&str, &str); Version as usize + 1] = [
     ("velocior_records_out_total", "Records sent to consumers since the start"),
     ("velocior_bytes_in_total", "Bytes of records stored since the start"),
     ("velocior_bytes_out_total", "Bytes of records sent to consumers since the start"),
+    (
+        "velocior_old_bytes_out_total",
+        "Bytes of older records sent to consumers, from the memory for recent records or from the disk",
+    ),
+    (
+        "velocior_recent_memory_bytes",
+        "Memory for recent records that is in use. Other programs get it when they need it",
+    ),
     ("velocior_connections", "Open connections of clients"),
     ("kafka_brokers", "Servers that belong together"),
     ("kafka_broker_info", "The number and the address of a server"),
@@ -397,7 +407,11 @@ impl Report {
                 text.line(RecordsIn, &[], t.stored.records);
                 text.line(RecordsOut, &[], t.sent.records + old.sent_records.load(Relaxed));
                 text.line(BytesIn, &[], t.stored.bytes);
-                text.line(BytesOut, &[], t.sent.bytes + old.sent_bytes.load(Relaxed));
+                let (recent, all) = (old.sent_recent.load(Relaxed), old.sent_bytes.load(Relaxed));
+                text.line(BytesOut, &[], t.sent.bytes + all);
+                text.line(OldBytesOut, &[("from", "memory")], recent);
+                text.line(OldBytesOut, &[("from", "disk")], all.saturating_sub(recent));
+                text.line(Recent, &[], server.disk.recent.as_ref().map_or(0, |r| r.ring.used()));
                 text.line(Connections, &[], server.open.load(Relaxed));
                 text.line(Brokers, &[], 1);
                 if let Some(address) = &server.advertised {

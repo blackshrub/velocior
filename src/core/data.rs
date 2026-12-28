@@ -107,7 +107,7 @@ impl Fetched {
     pub fn fill(&mut self, archive: &Archive) -> io::Result<()> {
         let mut read = std::mem::take(&mut self.cold).into_iter().peekable();
         let old = std::mem::take(&mut self.slices);
-        let mut cold = Amount::default();
+        let (mut cold, mut recent) = (Amount::default(), 0);
         for (i, p) in self.parts.iter_mut().enumerate() {
             let from = self.slices.len();
             self.slices.extend_from_slice(&old[p.slices.clone()]);
@@ -116,6 +116,8 @@ impl Fetched {
                 for slice in unless_gone(archive.read(c.slot, c.offsets.clone(), c.limit))? {
                     next += slice.records();
                     cold.add(slice.records(), slice.len());
+                    recent +=
+                        if matches!(&slice, Slice::Here(b) if b.place().is_some()) { slice.len() as u64 } else { 0 };
                     self.slices.push(slice);
                 }
                 // The next request will ask for what follows. The disk carries out many reads at the same time, so it can have that in memory by
@@ -128,6 +130,7 @@ impl Fetched {
         }
         archive.sent_records.fetch_add(cold.records, Relaxed);
         archive.sent_bytes.fetch_add(cold.bytes, Relaxed);
+        archive.sent_recent.fetch_add(recent, Relaxed);
         Ok(())
     }
 

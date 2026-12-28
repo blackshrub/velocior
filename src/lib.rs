@@ -7,6 +7,7 @@ pub mod hash;
 pub mod journal;
 pub mod memory;
 pub mod protocol;
+pub mod recent;
 pub mod server;
 pub mod slice;
 mod turns;

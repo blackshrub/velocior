@@ -1,5 +1,6 @@
 //! Memory for requests and for what goes to the disk. Larger pieces start at a disk block, which direct disk access needs, and are kept for
-//! the next use instead of going back to the system. A piece can also be a part of a file.
+//! the next use instead of going back to the system. A piece can also be a part of a file, or of the ring in `recent`.
+use crate::recent::Ring;
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
     ops::{Deref, DerefMut},
@@ -31,8 +32,17 @@ unsafe impl Send for Start {}
 pub struct Buf {
     start: NonNull<u8>,
     len: usize,
-    /// The file that it is a part of. Without one the memory belongs to it alone.
-    map: Option<Arc<Map>>,
+    owner: Owner,
+}
+
+/// Whose memory it is.
+enum Owner {
+    Itself,
+    File {
+        _map: Arc<Map>,
+    },
+    /// And the place there.
+    Ring(Arc<Ring>, u64),
 }
 
 /// A file as memory: whatever is put there is in the file.
@@ -105,7 +115,7 @@ impl Map {
             let _ = advice;
             false
         };
-        made.then(|| Buf { start, len, map: Some(self.clone()) })
+        made.then(|| Buf { start, len, owner: Owner::File { _map: self.clone() } })
     }
 
     /// Nobody has a part of it any more, so all of it can be given out again.
@@ -203,7 +213,7 @@ impl Buf {
                 NonNull::new(p).unwrap_or_else(|| handle_alloc_error(layout))
             }
         };
-        Buf { start, len, map: None }
+        Buf { start, len, owner: Owner::Itself }
     }
 
     pub fn copy(b: &[u8]) -> Buf {
@@ -211,12 +221,28 @@ impl Buf {
         buf.copy_from_slice(b);
         buf
     }
+
+    /// A piece of the ring. It gives the place back when it goes.
+    ///
+    /// # Safety
+    /// The bytes lie in the ring, and nobody else changes them or takes them away as long as this is there. If somebody else reads them, nobody may
+    /// write here.
+    pub unsafe fn of_ring(start: NonNull<u8>, len: usize, ring: Arc<Ring>, place: u64) -> Buf {
+        Buf { start, len, owner: Owner::Ring(ring, place) }
+    }
+
+    /// Where it lies in the ring, if it does.
+    pub fn place(&self) -> Option<u64> {
+        if let Owner::Ring(_, place) = &self.owner { Some(*place) } else { None }
+    }
 }
 
 impl Drop for Buf {
     fn drop(&mut self) {
-        if self.map.is_some() {
-            return;
+        match &self.owner {
+            Owner::Itself => {}
+            Owner::File { .. } => return,
+            Owner::Ring(ring, place) => return ring.give_back(*place, self.len),
         }
         let layout = layout(self.len);
         if let Some(f) = kept(self.len)
@@ -267,6 +293,17 @@ impl Bytes {
     pub fn new(buf: &Arc<Buf>, at: usize, len: usize) -> Bytes {
         assert!(at + len <= buf.len);
         Bytes { buf: buf.clone(), at: at as u32, len: len as u32 }
+    }
+
+    /// A part of this part.
+    pub fn part(&self, at: usize, len: usize) -> Bytes {
+        assert!(at + len <= self.len as usize);
+        Bytes::new(&self.buf, self.at as usize + at, len)
+    }
+
+    /// Where it lies in the ring, if it does.
+    pub fn place(&self) -> Option<u64> {
+        self.buf.place().map(|p| p + self.at as u64)
     }
 
     /// Bytes in the whole buffer. All of them stay in memory because of this part.
