@@ -98,8 +98,10 @@ impl Front {
             None if heavy => request.work(),
             None => self.directory.count(),
         };
-        let (settings, directory) = (self.settings.clone(), self.directory.clone());
-        self.write(from, work > HEAVY * self.piece, move || {
+        let (settings, directory, heavy) = (self.settings.clone(), self.directory.clone(), work > HEAVY * self.piece);
+        // What a helper does is counted there.
+        self.spent += if heavy { 0 } else { work };
+        self.write(from, heavy, move || {
             let found = found.unwrap_or_else(|| match wanted(&settings, &request) {
                 Some(list) => sought(list, permit.pass(), creates, |name, id| directory.find(name, id)),
                 None => all(&directory, permit.pass()),

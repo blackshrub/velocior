@@ -471,7 +471,7 @@ impl Shared {
                 eprintln!("Old records cannot be read: {e}");
                 Helped::Answer(Reply { to, answer: Answer::Close })
             });
-            self.mail[to.thread as usize].post(|p| p.helped.push(done));
+            self.mail[to.thread as usize].post(|p| p.helped.push((done, begin.elapsed())));
             self.leave(front.slow.drain(..));
             let spent = begin.elapsed().as_micros() as u64;
             pool.0.lock().unwrap().charge_to(to.host, to.connection, spent);

@@ -104,6 +104,15 @@ pub enum Helped {
     Checked(Reply, Option<String>),
 }
 
+impl Helped {
+    pub fn to(&self) -> Address {
+        match self {
+            Helped::Answer(r) | Helped::Checked(r, _) => r.to,
+            Helped::Begun(to, ..) | Helped::Loaded(to, _) => *to,
+        }
+    }
+}
+
 /// How far the answer to a request is.
 pub enum State {
     Ready(Answer),

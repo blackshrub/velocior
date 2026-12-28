@@ -45,6 +45,8 @@ const TURN: usize = 4 << 20;
 const ROUND: usize = 4000;
 const CALL: usize = 8;
 const BYTES_PER_STEP: usize = 2048;
+/// The nanoseconds of a step.
+const STEP: usize = 250;
 /// To agree on keys takes about as long as to read so many bytes.
 const HANDSHAKE: usize = 1 << 20;
 /// A connection may have this many requests or bytes in work. After that the server reads no more from it until some are answered.
@@ -73,7 +75,8 @@ const CALLED: u8 = 2;
 pub struct Post {
     pub replies: Vec<Reply>,
     /// In the order they came. A request begins before there is any reply to it.
-    pub helped: Vec<Helped>,
+    /// How long each of them has taken counts for the client.
+    pub helped: Vec<(Helped, Duration)>,
     /// New connections, and whether they are encrypted.
     streams: Vec<(TcpStream, bool)>,
 }
@@ -330,7 +333,8 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         }
         if let Some(post) = post {
             post.streams.into_iter().for_each(|(s, secure)| net.add(s, secure));
-            for h in post.helped {
+            for (h, time) in post.helped {
+                net.count(h.to(), time);
                 match h {
                     Helped::Answer(r) => net.place(r),
                     Helped::Begun(to, state, events) => net.begun(to, *state, events),
@@ -629,6 +633,14 @@ impl Net {
     /// Puts an answer in its place in the order of the connection.
     fn place(&mut self, r: Reply) {
         self.with(r.to, |talk, front| talk.answer(r.to, r.answer, front));
+    }
+
+    /// A helper has worked for a client.
+    fn count(&mut self, to: Address, time: Duration) {
+        let c = self.connections.get_mut(to.place as usize).and_then(|c| c.as_mut());
+        if let Some(c) = c.filter(|c| c.talk.id() == to.connection) {
+            c.talk.count(time.as_nanos() as usize / STEP);
+        }
     }
 
     /// A helper knows whether a password is right.

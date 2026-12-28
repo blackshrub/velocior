@@ -91,11 +91,21 @@ impl Client {
 
     /// Sets a limit for all clients with a name. Returns the error.
     fn limit(&mut self, client: Option<&str>, key: &str, rate: Option<f64>) -> (i16, String) {
+        self.limit_or_try(client, key, rate, false)
+    }
+
+    fn limit_or_try(
+        &mut self,
+        client: Option<&str>,
+        key: &str,
+        rate: Option<f64>,
+        validate_only: bool,
+    ) -> (i16, String) {
         use alter_client_quotas_request::*;
         let entity = vec![EntityData { entity_type: "client-id", entity_name: client }];
         let ops = vec![OpData { key, value: rate.unwrap_or(0.0), remove: rate.is_none() }];
         let entries = vec![EntryData { entity, ops }];
-        self.say(&AlterClientQuotasRequest { entries, validate_only: false }, 1);
+        self.say(&AlterClientQuotasRequest { entries, validate_only }, 1);
         let mut buf = Vec::new();
         let r: AlterClientQuotasResponse<'_> = self.hear(1, &mut buf);
         (r.entries[0].error_code, r.entries[0].error_message.unwrap_or("").into())
@@ -262,6 +272,37 @@ fn work_has_a_limit_too() {
     assert_eq!(waits, [1_000; 2]);
     assert!((900..5_000).contains(&begin.elapsed().as_millis()), "{:?}", begin.elapsed());
     assert_eq!(ask(&mut operator), 0);
+    // Most work is not done where the connection is. This limit is enough to read a request, and not to look at a thousand topics.
+    let names: Vec<String> = (0..1_000).map(|n| format!("many-{n}")).collect();
+    assert_eq!(operator.create(&names.iter().map(|n| &**n).collect::<Vec<_>>(), 1, 7).1, 0);
+    assert_eq!(operator.limit(Some("web"), "request_percentage", Some(0.01)).0, 0);
+    let mut web = Client::new(address, "web");
+    web.say(&MetadataRequest { topics: Some(vec![]), ..Default::default() }, 9);
+    assert_eq!(web.hear::<MetadataResponse<'_>>(9, &mut Vec::new()).throttle_time_ms, 0);
+    let wait = ask(&mut web);
+    assert!(wait > 300, "{wait} ms");
+    // Such a long list is made by a helper.
+    assert_eq!(operator.create(&["large"], 20_000, 7), (vec![0], 0));
+    assert_eq!(operator.limit(Some("shop"), "request_percentage", Some(0.01)).0, 0);
+    let wait = ask(&mut Client::new(address, "shop"));
+    assert!(wait > 300, "{wait} ms");
+    // The core has to look through all limits, to find one of them.
+    let names: Vec<String> = (0..8_000).map(|n| format!("client-{n}")).collect();
+    let entry = |name| alter_client_quotas_request::EntryData {
+        entity: vec![alter_client_quotas_request::EntityData { entity_type: "client-id", entity_name: Some(name) }],
+        ops: vec![alter_client_quotas_request::OpData { key: "producer_byte_rate", value: 1e9, remove: false }],
+    };
+    let entries = names.iter().map(|n| entry(&**n)).collect();
+    operator.say(&AlterClientQuotasRequest { entries, validate_only: false }, 1);
+    let mut buf = Vec::new();
+    assert!(operator.hear::<AlterClientQuotasResponse<'_>>(1, &mut buf).entries.iter().all(|e| e.error_code == 0));
+    assert_eq!(operator.limit(Some("last"), "request_percentage", Some(0.01)).0, 0);
+    let (entity_type, name) = ("client-id", Some("last"));
+    let components = vec![describe_client_quotas_request::ComponentData { entity_type, match_type: 0, r#match: name }];
+    let mut last = Client::new(address, "last");
+    last.say(&DescribeClientQuotasRequest { components, strict: true }, 1);
+    let found: DescribeClientQuotasResponse<'_> = last.hear(1, &mut buf);
+    assert_eq!((found.entries.unwrap().len(), found.throttle_time_ms), (1, 1_000));
 }
 
 /// Eleven seconds' worth at once, as in Kafka. Then a new client gets an error, and an old one waits.
@@ -301,6 +342,10 @@ fn an_operator_sees_what_counts_and_what_is_wrong() {
     let nobody: [&str; 0] = [];
     assert_eq!(c.limits(&[("client-id", 2, None), ("user", 2, None)], true).unwrap(), nobody);
     assert_eq!(c.limits(&[("ip", 2, None)], false).unwrap(), nobody);
+    // Somebody only wants to know whether that would be right.
+    assert_eq!(c.limit_or_try(Some("app"), produce, None, true).0, 0);
+    assert_eq!(c.limit_or_try(Some("web"), produce, Some(1.0), true).0, 0);
+    assert_eq!(c.limits(&[], false).unwrap().len(), 2);
     // What makes no sense.
     assert_eq!(c.limits(&[("client-id", 2, None), ("client-id", 1, None)], false), Err(42));
     assert_eq!(c.limits(&[("client-id", 0, None)], false), Err(42));

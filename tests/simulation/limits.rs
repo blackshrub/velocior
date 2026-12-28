@@ -215,7 +215,7 @@ fn a_mistake_is_over_in_half_a_minute() {
         let answer = w.hear(first);
         assert_eq!(hear::<ProduceResponse<'_>>(&answer, 9).unwrap().1.throttle_time_ms, 30_000);
         let next = w.send_as("app", line, &produce(&one), 9);
-        let mut later = |w: &mut World, times| {
+        let later = |w: &mut World, times| {
             for _ in 0..times {
                 w.pass(30_000);
                 while w.turn() {}
