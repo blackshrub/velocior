@@ -194,6 +194,28 @@ impl Index {
     }
 }
 
+/// The indexes of segments, the last one that somebody needed first.
+#[derive(Default)]
+struct Cache(Vec<(u64, Arc<Index>)>);
+
+impl Cache {
+    fn get(&mut self, id: u64) -> Option<Arc<Index>> {
+        let at = self.0.iter().position(|c| c.0 == id)?;
+        self.0[..=at].rotate_right(1);
+        Some(self.0[0].1.clone())
+    }
+
+    /// Those that nobody needed for the longest time go when there is too much.
+    fn put(&mut self, id: u64, index: Arc<Index>) {
+        self.0.insert(0, (id, index));
+        let mut bytes = 0;
+        self.0.retain(|c| {
+            bytes += c.1.bytes();
+            bytes <= CACHE || c.0 == id
+        });
+    }
+}
+
 struct Foot {
     /// How many chunks it was made of.
     chunks: u32,
@@ -280,8 +302,7 @@ pub struct Archive {
     segments: RwLock<List>,
     /// Segments that are complete, but do not count yet: by their first chunk, with the last one.
     made: Mutex<BTreeMap<u64, (u64, Arc<Index>)>>,
-    /// Recently used first.
-    cache: Mutex<Vec<(u64, Arc<Index>)>>,
+    cache: Mutex<Cache>,
     /// See `Settings::long`.
     long: usize,
     /// What consumers got from here since the start. Whoever has read an answer adds it once, so producers never touch this.
@@ -395,22 +416,11 @@ impl Archive {
     }
 
     fn index(&self, id: u64) -> io::Result<Arc<Index>> {
-        {
-            let mut cache = self.cache.lock().unwrap();
-            if let Some(i) = cache.iter().position(|c| c.0 == id) {
-                let hit = cache.remove(i);
-                cache.insert(0, hit);
-                return Ok(cache[0].1.clone());
-            }
+        if let Some(index) = self.cache.lock().unwrap().get(id) {
+            return Ok(index);
         }
         let index = Arc::new(self.load(id, &self.foot(id)?)?.0);
-        let mut cache = self.cache.lock().unwrap();
-        cache.insert(0, (id, index.clone()));
-        let mut bytes = 0;
-        cache.retain(|c| {
-            bytes += c.1.bytes();
-            bytes <= CACHE || c.0 == id
-        });
+        self.cache.lock().unwrap().put(id, index.clone());
         Ok(index)
     }
 
@@ -447,7 +457,7 @@ impl Archive {
             };
             let result = self.store.commit(id);
             if result.is_ok() {
-                self.cache.lock().unwrap().insert(0, (id, index));
+                self.cache.lock().unwrap().put(id, index);
                 let mut segments = self.segments.write().unwrap();
                 segments.ids = Arc::new(segments.iter().copied().chain([id]).collect());
             }
@@ -752,7 +762,7 @@ impl Archive {
         while Arc::get_mut(&mut readers).is_none() {
             self.store.wait();
         }
-        self.cache.lock().unwrap().retain(|c| !gone.contains(&c.0));
+        self.cache.lock().unwrap().0.retain(|c| !gone.contains(&c.0));
         gone.iter().try_for_each(|id| self.store.remove(*id))?;
         Ok(gone.len())
     }
@@ -765,4 +775,27 @@ impl Archive {
 /// A segment can be deleted while somebody is on the way to it. Then there is nothing to find, and the client asks again.
 pub fn unless_gone<T: Default>(found: io::Result<T>) -> io::Result<T> {
     found.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(T::default()) } else { Err(e) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that runs for months writes many segments, and maybe nobody ever asks for one that it has to read again.
+    #[test]
+    fn the_indexes_in_memory_do_not_grow_with_the_segments() {
+        let large = |tenths| {
+            Arc::new(Index { table: vec![Row::default(); tenths * CACHE / 10 / size_of::<Row>()], ..Index::default() })
+        };
+        let mut cache = Cache::default();
+        for id in 1..=100 {
+            cache.put(id, large(1));
+            assert!(cache.get(1).is_some(), "it was needed just before");
+        }
+        let ids = |cache: &Cache| cache.0.iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(ids(&cache), [&[1], &(92..=100).rev().collect::<Vec<_>>()[..]].concat());
+        // Whoever needs one gets it, however large it is.
+        cache.put(101, large(11));
+        assert_eq!(ids(&cache), [101]);
+    }
 }
