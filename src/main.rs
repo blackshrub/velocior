@@ -2,7 +2,8 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     path::PathBuf,
     process::exit,
-    time::Instant,
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 use velocior::{core::Settings, follow, memory::Memory, server};
 
@@ -24,7 +25,7 @@ Usage: velocior [options]
                         Until you start without this option, producers here are told to wait
   --partitions NUMBER   partitions of a topic when nobody says how many (1)
   --auto-create yes|no  whether a topic is made when a client asks for one that is not there (yes)
-  --threads NUMBER      threads for connections (as many as processors, at most 8)
+  --threads NUMBER      threads for connections (as many as processors, at most 4)
   --metrics ADDRESS     where /live, /ready and /metrics for Prometheus answer over HTTP (nowhere)
   --version, --help";
 
@@ -34,7 +35,7 @@ fn main() {
     let mut options = server::Options {
         listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9092)),
         data: PathBuf::from("data"),
-        threads: cores.min(8),
+        threads: cores.min(4),
         memory: 256 << 20,
         settings: Settings { seed: random(), run: random(), ..Default::default() },
         metrics: None,
@@ -101,15 +102,33 @@ fn main() {
     let data = options.data.display().to_string();
     let word = options.settings.follower.clone();
     let ends = hold_signals();
+    let ready = say_that_it_takes_long(begin, data.clone());
     let address = server::start(options).unwrap_or_else(|e| fail(&e.to_string()));
+    drop(ready);
     println!("Ready on {address} after {} ms, data in {data}", begin.elapsed().as_millis());
     let follower = source.zip(word).map(|(source, word)| {
         follow::start(address, source, word, follow::LOOK).unwrap_or_else(|e| fail(&e.to_string()))
     });
     unsafe { libc::sigwait(&ends, &mut 0) };
     // What was acknowledged is where `--confirm` says already, so a server without a source has nothing to finish.
-    let finished = follower.is_none_or(|f| f.finish(std::time::Duration::from_secs(10)));
+    let finished = follower.is_none_or(|f| f.finish(Duration::from_secs(10)));
     exit(if finished { 0 } else { 1 });
+}
+
+/// Until the answer is dropped, a line after one second and then every ten seconds. A start waits for the disk, and that can be busy with other programs.
+fn say_that_it_takes_long(begin: Instant, data: String) -> mpsc::Sender<()> {
+    let (ready, wait) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut time = Duration::from_secs(1);
+        while wait.recv_timeout(time) == Err(mpsc::RecvTimeoutError::Timeout) {
+            eprintln!(
+                "Still starting after {} s: waiting for the disk with the data in {data}",
+                begin.elapsed().as_secs()
+            );
+            time = Duration::from_secs(10);
+        }
+    });
+    ready
 }
 
 /// Asks for `::1`, because `[::]` can still be taken where a setting of the system has switched IPv6 off, and then `--follow` would not

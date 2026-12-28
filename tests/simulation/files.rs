@@ -207,8 +207,8 @@ impl Model {
     /// Whether these bytes of a file have their place, however full the disk is.
     pub fn has_space(&self, path: &Path, at: u64, len: usize) -> bool {
         let (s, at) = (self.state.lock().unwrap(), at as usize);
-        let blocks = s.nodes[&s.names[path]].space.get(at / BLOCK..(at + len).div_ceil(BLOCK));
-        blocks.is_some_and(|b| b.iter().all(|b| *b))
+        let space = s.names.get(path).and_then(|n| s.nodes[n].space.get(at / BLOCK..(at + len).div_ceil(BLOCK)));
+        space.is_some_and(|b| b.iter().all(|b| *b))
     }
 
     /// How many files were deleted so far.

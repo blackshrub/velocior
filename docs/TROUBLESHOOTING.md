@@ -19,6 +19,7 @@ output, all others to standard error.
 | Message | Meaning | What to do |
 | --- | --- | --- |
 | `Ready on ADDRESS after N ms, data in FOLDER` | Clients can connect. | Nothing. |
+| `Still starting after N s: waiting for the disk with the data in FOLDER` | The server reads its data and flushes them. A disk that other programs keep busy can take seconds for it. | Wait. If it happens at every start, `iostat -x` shows how busy the disk is. |
 | `velocior: there is no option NAME, see --help` | The option does not exist. | Compare it with the list of `velocior --help`. |
 | `velocior: NAME needs a value` | Nothing follows the last option. | Add its value. |
 | `velocior: NAME does not accept VALUE` | The option exists, but this value is not allowed. | Choose a value from [Configuration](CONFIGURATION.md). |

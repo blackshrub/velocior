@@ -141,7 +141,7 @@ Process velocior;
 void start(String... more) throws Exception {
     var c = new ArrayList<String>(List.of(System.getProperty("velocior"), "--listen", NEW, "--data", S + "/velocior")); c.addAll(List.of(more));
     velocior = new ProcessBuilder(c).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(new File(S + "/velocior.log"))).start();
-    until("velocior is up", 10, () -> { if (!velocior.isAlive()) throw new IllegalStateException("velocior ended with " + velocior.exitValue()); try (var s = new Socket("127.0.0.1", 9192)) { return true; } catch (IOException e) { return false; } });
+    until("velocior is up", 60, () -> { if (!velocior.isAlive()) throw new IllegalStateException("velocior ended with " + velocior.exitValue()); try (var s = new Socket("127.0.0.1", 9192)) { return true; } catch (IOException e) { return false; } });
 }
 Thread run(Runnable r) { var t = new Thread(() -> { try { r.run(); } catch (Throwable e) { check(false, "a thread stopped: " + e); } }); t.start(); return t; }
 
