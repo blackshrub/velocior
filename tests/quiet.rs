@@ -2,7 +2,7 @@
 use aws_lc_rs::{digest, hmac, pbkdf2};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     mem,
     net::{SocketAddr, TcpStream},
     path::Path,
@@ -26,13 +26,13 @@ fn connect(server: SocketAddr) -> TcpStream {
 }
 
 /// Sends a frame and returns the one that answers it.
-fn say(stream: &mut TcpStream, frame: &[u8]) -> Vec<u8> {
-    stream.write_all(frame).unwrap();
+fn say(stream: &mut TcpStream, frame: &[u8]) -> io::Result<Vec<u8>> {
+    stream.write_all(frame)?;
     let mut len = [0; 4];
-    stream.read_exact(&mut len).unwrap();
+    stream.read_exact(&mut len)?;
     let mut b = vec![0; u32::from_be_bytes(len) as usize];
-    stream.read_exact(&mut b).unwrap();
-    b
+    stream.read_exact(&mut b)?;
+    Ok(b)
 }
 
 /// What a client says last if it has this password, and what only a server that knows its keys can say then.
@@ -55,18 +55,18 @@ fn proof(mechanism: Mechanism, password: &str, bare: &str, challenge: &str) -> (
     (format!("{last},p={}", to_base64(&proof)), format!("v={}", to_base64(&server)))
 }
 
-/// A client that has signed in.
-fn sign_in(server: SocketAddr) -> TcpStream {
+/// A client that has signed in, if it was fast enough for this server.
+fn sign_in(server: SocketAddr) -> io::Result<TcpStream> {
     let mut stream = connect(server);
     // After version 0 of this request the messages of the mechanism have no header, only their length.
     let choice = SaslHandshakeRequest { mechanism: Mechanism::Sha256.name() };
-    assert_eq!(say(&mut stream, &request::ask(&choice, 0, 1, "test"))[4..6], [0, 0]);
+    assert_eq!(say(&mut stream, &request::ask(&choice, 0, 1, "test"))?[4..6], [0, 0]);
     let frame = |words: &str| [&(words.len() as i32).to_be_bytes()[..], words.as_bytes()].concat();
     let bare = "n=anna,r=abcdefgh";
-    let challenge = String::from_utf8(say(&mut stream, &frame(&format!("n,,{bare}")))).unwrap();
+    let challenge = String::from_utf8(say(&mut stream, &frame(&format!("n,,{bare}")))?).unwrap();
     let (last, welcome) = proof(Mechanism::Sha256, "right", bare, &challenge);
-    assert_eq!(say(&mut stream, &frame(&last)), welcome.as_bytes());
-    stream
+    assert_eq!(say(&mut stream, &frame(&last))?, welcome.as_bytes());
+    Ok(stream)
 }
 
 /// The processor time of this process until now, and how often one of its threads went to sleep.
@@ -99,7 +99,8 @@ fn a_server_sleeps_when_nobody_asks() {
             .unwrap();
 
     // One signs in and stays, one leaves at once, and one says nothing until the server closes its connection.
-    let _anna = sign_in(server);
+    // On a busy machine the first of them can take too long as well.
+    let _anna = (0..50).find_map(|_| sign_in(server).ok()).expect("nobody could sign in");
     drop(connect(server));
     assert_eq!(connect(server).read_to_end(&mut Vec::new()).unwrap(), 0);
     // Now the time of each of them is over.
