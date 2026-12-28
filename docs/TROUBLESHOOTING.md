@@ -91,5 +91,8 @@ kafka-configs.sh --bootstrap-server localhost:9092 --alter --topic orders --add-
 
 2. Or enlarge the file system, or delete files of other programs on it. Do not delete files in the data folder.
 
+To prevent this, start the server with `--max-log-size 80%`. All topics together then stay below that share of the disk, and the oldest records are deleted
+first.
+
 Records are deleted in whole segments of up to 64 MB, and every partition keeps the segment with its newest records.
 [Monitoring](MONITORING.md) shows how to see a day ahead that the disk will be full.

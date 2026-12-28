@@ -184,7 +184,8 @@ time, until the pieces are long enough. This is also the moment to keep only the
   until the system has let go of the pages that may still be on their way to one. The age of a record without a time counts from when it was stored.
 - A topic that is kept for years does not hold back the expired records of all others. As soon as half of a segment is not needed any more, the rest
   moves into a merged segment, together with that of its neighbours. What has to be written for that is never more than what becomes free. Eight or
-  more small segments beside each other are merged too. The state after a merged segment is the one after the last of those it stands for, and its
+  more small segments beside each other are merged too. With `--max-log-size` the oldest segments give up their records in the same way, except those of topics
+  that have no limit of their own. The state after a merged segment is the one after the last of those it stands for, and its
   file gets its name only after everything is on disk that was decided before.
 - With each segment goes the state after it: topics, groups, offsets, producers. The state is a table of keys and values. *Planned:* the thread that
   makes the segment writes only what the chunk has changed in that table, and merges old changes from time to time. No cell stops for it.
