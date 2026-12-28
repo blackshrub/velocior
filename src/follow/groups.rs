@@ -82,7 +82,7 @@ fn place(here: &mut Link, p: &Part, from: i64, end: i64) -> io::Result<(i64, boo
 impl Groups {
     /// Brings every position here whose records are here until then. Whether none is missing.
     pub fn look(&mut self, f: &Following, until: Instant, last: bool) -> io::Result<bool> {
-        let mut here = Link::new(&f.here)?;
+        let mut here = Link::home(&f.here, &f.word)?;
         let mine = list(&mut here)?.map_err(|e| wrong(format!("the groups here cannot be listed (error {e})")))?;
         self.written.retain(|g, _| mine.contains_key(g));
         self.alone.retain(|g| mine.contains_key(g));

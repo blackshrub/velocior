@@ -111,6 +111,9 @@ impl Core {
         member: &str,
     ) -> Result<(members::Reply, u64), Error> {
         check(r, call.request.version)?;
+        let pass = self.pass(call);
+        pass.group(Action::Read, r.group_id)?;
+        r.subscribed_topic_names.iter().flatten().try_for_each(|name| pass.topic(Action::Describe, name))?;
         let (now, joins) = (self.now.steady, r.member_epoch == 0);
         // Its member may already have said something newer on another connection. Whoever leaves does not wait for the answer.
         if call.peer.is_gone() && r.member_epoch > LEAVES {
@@ -139,11 +142,15 @@ impl Core {
         let (id, _) = self.groups.get_key_value(r.group_id).unwrap();
         let id = id.clone();
         let g = self.groups.get_mut(&id).unwrap();
-        let last = Some(self.topics.last);
+        // New rules can change which topics a pattern finds.
+        let last = Some(self.topics.last.max(self.rules.changed));
         let known = std::mem::replace(&mut g.shared.topics, last) == last;
         let c = g.share();
         if !known || r.subscribed_topic_names.is_some() || pattern.is_some() {
-            let found = |p: &str| (p.to_string(), self.patterns.names(p).map(String::from).collect());
+            // As in Kafka, a pattern finds what the member may see whose request led to this look.
+            let pass = Pass::new(&call.peer, self.settings.guarded().then_some(&*self.rules.now));
+            let seen = |name: &&str| pass.may(Action::Describe, Kind::Topic, name);
+            let found = |p: &str| (p.to_string(), self.patterns.names(p).filter(seen).map(String::from).collect());
             let matches: BTreeMap<String, BTreeSet<String>> =
                 c.patterns().into_iter().chain(pattern).map(found).collect();
             let mut names = c.topics();
@@ -270,12 +277,18 @@ impl Core {
                 |(id, partitions)| TopicPartitions { topic_id: id, topic_name: name(&self.topics, id), partitions };
             Assignment { topic_partitions: all.into_iter().map(topic).collect() }
         };
-        let (mut groups, mut count) = (Vec::new(), 0);
+        let (mut groups, mut count, pass) = (Vec::new(), 0, self.pass(call));
         for id in &r.group_ids {
-            let Some(c) = self.groups.get(*id).and_then(Group::consumers) else {
-                let e = Error::GroupIdNotFound;
+            let refused = |e: Error| {
                 let (error_code, error_message) = (e.code(), e.message());
-                groups.push(DescribedGroup { error_code, error_message, group_id: id, ..Default::default() });
+                DescribedGroup { error_code, error_message, group_id: id, ..Default::default() }
+            };
+            if let Err(e) = pass.group(Action::Describe, id) {
+                groups.push(refused(e));
+                continue;
+            }
+            let Some(c) = self.groups.get(*id).and_then(Group::consumers) else {
+                groups.push(refused(Error::GroupIdNotFound));
                 continue;
             };
             let members = c.each().map(|(m, target)| {
@@ -295,7 +308,15 @@ impl Core {
                     ..Default::default()
                 }
             });
-            let members = members.collect();
+            let members: Vec<_> = members.collect();
+            // The names of topics that the client may not see must not come out here either.
+            let assigned = members.iter().flat_map(|m| [&m.assignment, &m.target_assignment]);
+            if let Err(e) = (assigned.flat_map(|a| &a.topic_partitions))
+                .try_for_each(|t| pass.topic(Action::Describe, t.topic_name))
+            {
+                groups.push(refused(e));
+                continue;
+            }
             groups.push(DescribedGroup {
                 group_id: id,
                 group_state: c.state(),
@@ -303,7 +324,7 @@ impl Core {
                 assignment_epoch: c.epoch(),
                 assignor_name: UNIFORM,
                 members,
-                authorized_operations: operation::allowed(r.include_authorized_operations, operation::GROUP),
+                authorized_operations: pass.actions(r.include_authorized_operations, Kind::Group, id),
                 ..Default::default()
             });
         }

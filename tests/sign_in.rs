@@ -211,6 +211,14 @@ impl Client {
         assert_eq!(self.say(&last), Some((0, welcome)));
     }
 
+    /// Asks for something and reads the answer.
+    fn get<'a, 'b, M: Message<'a>>(&mut self, message: &impl Message<'b>, version: i16, bytes: &'a mut Vec<u8>) -> M {
+        self.ask(message, version);
+        self.heard += 1;
+        *bytes = self.hear().unwrap();
+        request::hear(bytes, version).unwrap().1
+    }
+
     /// Something that has nothing to do with the sign-in.
     fn list(&mut self) -> Vec<u8> {
         self.frame(&MetadataRequest::default(), 4)
@@ -412,6 +420,77 @@ fn without_users_nobody_signs_in() {
     assert_eq!(c.choose(BOTH[0]), offer(34, &[]));
     c.ask(&MetadataRequest::default(), 4);
     assert!(c.answer().is_some());
+    // Where nobody is an administrator there are no rules.
+    let any = DescribeAclsRequest { resource_type_filter: 1, operation: 1, permission_type: 1, ..Default::default() };
+    assert_eq!(c.get::<DescribeAclsResponse<'_>>(&any, 2, &mut Vec::new()).error_code, 54);
+}
+
+/// An administrator says what the others may do. That counts at once, also for those who have signed in before.
+#[test]
+fn access_rules() {
+    let mut options = options("rules", Some(users() + "anna:ROLE:readers\n"));
+    options.settings.admins = vec!["bo".into()];
+    let file = options.users.as_ref().unwrap().path.clone();
+    let server = start(options).unwrap().0;
+    let (mut anna, mut bo, mut b) = (Client::new(server), Client::new(server), Vec::new());
+    anna.sign_in();
+    let (last, _) = bo.begin(Mechanism::Sha512, "bo", "no");
+    assert_eq!(bo.say(&last).unwrap().0, 0);
+
+    let topic = create_topics_request::CreatableTopic { name: "orders", num_partitions: 1, ..Default::default() };
+    let topic = create_topics_request::CreatableTopic { replication_factor: 1, ..topic };
+    let create = CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() };
+    const NO: i16 = 29;
+    assert_eq!(anna.get::<CreateTopicsResponse<'_>>(&create, 5, &mut b).topics[0].error_code, NO);
+    assert_eq!(bo.get::<CreateTopicsResponse<'_>>(&create, 5, &mut b).topics[0].error_code, 0);
+
+    let part = fetch_request::FetchPartition { partition_max_bytes: 1000, ..Default::default() };
+    let topic = fetch_request::FetchTopic { topic: "orders", partitions: vec![part], ..Default::default() };
+    let fetch = FetchRequest { topics: vec![topic], max_bytes: 1000, ..Default::default() };
+    // What reading ends with, and which topics there are for her.
+    let mut look = |b: &mut Vec<u8>| {
+        let error = anna.get::<FetchResponse<'_>>(&fetch, 11, b).responses[0].partitions[0].error_code;
+        let all = MetadataRequest { topics: None, ..Default::default() };
+        let found: MetadataResponse<'_> = anna.get(&all, 9, b);
+        (error, found.topics.iter().map(|t| t.name.unwrap().to_string()).collect::<Vec<_>>())
+    };
+    assert_eq!(look(&mut b), (NO, vec![]));
+    let mut allow = |principal| {
+        let rule = create_acls_request::AclCreation {
+            resource_type: 2,
+            resource_name: "orders",
+            resource_pattern_type: 3,
+            principal,
+            host: "127.0.0.1",
+            operation: 3,
+            permission_type: 3,
+        };
+        let rule = CreateAclsRequest { creations: vec![rule] };
+        assert_eq!(bo.get::<CreateAclsResponse<'_>>(&rule, 2, &mut Vec::new()).results[0].error_code, 0);
+    };
+    let yes = (0, vec!["orders".to_string()]);
+    allow("Role:readers");
+    assert_eq!(look(&mut b), yes);
+    // She loses the role, but not her connection.
+    fs::write(&file, users()).unwrap();
+    let begin = Instant::now();
+    while look(&mut b) == yes {
+        assert!(begin.elapsed() < Duration::from_secs(20), "she still has the role");
+    }
+    allow("User:anna");
+    assert_eq!(look(&mut b), yes);
+    let any = delete_acls_request::DeleteAclsFilter {
+        resource_type_filter: 1,
+        resource_name_filter: None,
+        pattern_type_filter: 1,
+        principal_filter: None,
+        host_filter: None,
+        operation: 1,
+        permission_type: 1,
+    };
+    let gone = DeleteAclsRequest { filters: vec![any] };
+    assert_eq!(bo.get::<DeleteAclsResponse<'_>>(&gone, 2, &mut b).filter_results[0].matching_acls.len(), 2);
+    assert_eq!(look(&mut b), (NO, vec![]));
 }
 
 /// The file of users can change while the server runs.

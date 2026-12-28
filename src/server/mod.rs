@@ -16,7 +16,7 @@ mod watcher;
 
 use crate::{
     archive::{Archive, Merge},
-    core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings, directory::Directory},
+    core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings, directory::Directory, pass::Roles},
     front::{Front, Helped, Slow},
     hash::Seed,
     journal::{self, Hand, Job, Journal, Mark, Next, Space, Way, assemble},
@@ -34,7 +34,7 @@ use std::{
     net::{IpAddr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{
             AtomicBool, AtomicI64, AtomicU64, AtomicUsize,
             Ordering::{Relaxed, SeqCst},
@@ -664,11 +664,12 @@ fn read_secret(data: &Path, files: &dyn Files) -> io::Result<[u8; 32]> {
     }
 }
 
-/// Those who may sign in now. Whoever has done so stays, whatever the file says later.
+/// Those who may sign in now. Whoever has done so stays, whatever the file says later, but its roles change with the file.
 struct Guests {
     file: UserFile,
     secret: [u8; 32],
     now: Arc<Mutex<Arc<Users>>>,
+    roles: Arc<Roles>,
     hasher: RandomState,
     seen: u64,
 }
@@ -677,12 +678,15 @@ impl Guests {
     fn new(file: UserFile, secret: [u8; 32]) -> Result<Guests, String> {
         let (hasher, text) = (RandomState::new(), file.read());
         let seen = hasher.hash_one(&text);
-        Ok(Guests { now: Arc::new(Mutex::new(file.users(text, &secret)?)), file, secret, hasher, seen })
+        let users = file.users(text, &secret)?;
+        let roles = Arc::new(RwLock::new(users.roles.clone()));
+        Ok(Guests { now: Arc::new(Mutex::new(users)), roles, file, secret, hasher, seen })
     }
 
     fn watch(&self) {
         let take = |text| {
             let users = self.file.users(text, &self.secret)?;
+            *self.roles.write().unwrap() = users.roles.clone();
             *self.now.lock().unwrap() = users;
             Ok(())
         };
@@ -713,10 +717,11 @@ fn watch<F: Hash>(
         thread::sleep(look);
         let files = read();
         let now = hasher.hash_one(&files);
-        if std::mem::replace(&mut seen, now) != now
-            && let Err(why) = take(files)
-        {
-            eprintln!("The new {what} is not used, and the one from before stays: {why}.");
+        if std::mem::replace(&mut seen, now) != now {
+            match take(files) {
+                Ok(()) => println!("The new {what} counts from now on."),
+                Err(why) => eprintln!("The new {what} is not used, and the one from before stays: {why}."),
+            }
         }
     }
 }
@@ -749,8 +754,11 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
     let started = watcher::Started::default();
     // Before the journal is read, because that can take long.
     let watcher = metrics.map(|listener| watcher::start(listener, started.clone())).transpose()?;
-    let users =
-        users.map(|file| Guests::new(file, read_secret(&data, &*files)?).map_err(io::Error::other)).transpose()?;
+    let wrong = |e| io::Error::other(format!("--users {e}"));
+    let users = users.map(|file| Guests::new(file, read_secret(&data, &*files)?).map_err(wrong)).transpose()?;
+    for name in settings.admins.iter().filter(|name| users.as_ref().is_some_and(|u| !u.now.lock().unwrap().has(name))) {
+        eprintln!("--admin {name}: there is no such user yet, so it takes a line for {name} in the file of users.");
+    }
     let Opened { disk, archive, journal, core } = open(files, &data, settings, now(clock))?;
     let bind = |address: SocketAddr, option| {
         mio::net::TcpListener::bind(address).map_err(with(format!("cannot listen on {address} for {option}")))
@@ -762,7 +770,9 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
         (0..threads.max(1)).map(|_| net::Mail::new()).collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
     let front = |poll| {
         let mut front = core.front(PIECE);
-        front.users = users.as_ref().map(|u| u.now.clone());
+        if let Some(u) = &users {
+            (front.users, front.roles) = (Some(u.now.clone()), u.roles.clone());
+        }
         (front, poll)
     };
     let fronts: Vec<_> = polls.into_iter().map(front).collect();

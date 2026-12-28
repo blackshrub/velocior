@@ -1,6 +1,8 @@
 //! Records go in and come out.
 use super::{
-    Address, Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Rest, Stored, Timer, answer,
+    Address, Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Rest, Stored, Timer,
+    access::{Action, Kind},
+    answer,
     directory::Topic,
     look::Amount,
     topics::{Part, Span},
@@ -236,16 +238,18 @@ impl Core {
     }
 
     pub(super) fn init_producer(&mut self, call: &Call, r: &InitProducerIdRequest<'_>, out: &mut Out) {
-        let message = if r.transactional_id.is_some() {
-            InitProducerIdResponse {
-                error_code: Error::InvalidRequest.code(),
-                producer_id: -1,
-                producer_epoch: -1,
-                ..Default::default()
-            }
-        } else {
-            InitProducerIdResponse { producer_id: self.producer_id(), producer_epoch: 0, ..Default::default() }
+        let pass = self.pass(call);
+        let refused = match r.transactional_id {
+            Some(id) if !pass.may(Action::Write, Kind::Transaction, id) => Some(Error::TransactionNotAllowed),
+            Some(_) => Some(Error::InvalidRequest),
+            None if pass.some_topic(Action::Write) => None,
+            None => pass.cluster(Action::IdempotentWrite).err(),
         };
+        let (error_code, producer_id, producer_epoch) = match refused {
+            Some(e) => (e.code(), -1, -1),
+            None => (0, self.producer_id(), 0),
+        };
+        let message = InitProducerIdResponse { error_code, producer_id, producer_epoch, ..Default::default() };
         let answer = answer(call, &message);
         self.reply(call.from, answer, out);
     }
@@ -282,9 +286,10 @@ impl Core {
             cold: Vec::new(),
         };
         let (mut slots, mut bytes, mut failed) = (Vec::with_capacity(count), 0, false);
+        let pass = self.pass(call);
         for t in &r.topics {
             let first = found.parts.len();
-            let topic = self.topics.find(t.topic, t.topic_id);
+            let topic = pass.check(Action::Read, t.topic, self.topics.find(t.topic, t.topic_id));
             for p in &t.partitions {
                 let from = found.slices.len();
                 let mut one = Place { index: p.partition, error: Error::None, high: -1, start: -1, slices: from..from };

@@ -31,6 +31,9 @@ errors! {
     UnknownMember = 25, "The group does not know this member.";
     InvalidSessionTimeout = 26, "The session timeout is outside the allowed range.";
     RebalanceInProgress = 27, "The group is rebalancing, so the member has to join again.";
+    TopicNotAllowed = 29, "This user may not do this to the topic.";
+    GroupNotAllowed = 30, "This user may not do this to the group.";
+    ClusterNotAllowed = 31, "This user may not do this to the server.";
     InvalidTimestamp = 32, "The time of the record is outside the range the topic accepts.";
     UnsupportedSaslMechanism = 33, "The server does not offer this way to sign in.";
     IllegalSaslState = 34, "The request does not fit into the sign-in at this point.";
@@ -44,6 +47,8 @@ errors! {
     PolicyViolation = 44, "The topic keeps the last record of each key, so nothing can be cut off.";
     OutOfOrderSequence = 45, "The producer skipped a sequence number.";
     InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
+    TransactionNotAllowed = 53, "This user may not use this transactional id.";
+    NoRules = 54, "The server runs without --admin, so it has no access rules.";
     KafkaStorageError = 56, "The disk has no space for more records at the moment.";
     SaslAuthenticationFailed = 58, "The sign-in failed. Check the user name, the password and the mechanism.";
     NonEmptyGroup = 68, "The group still has members.";

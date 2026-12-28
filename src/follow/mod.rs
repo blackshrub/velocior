@@ -139,7 +139,8 @@ impl Following {
     /// Copies as long as the source answers: gives every partition to the thread of the server that leads it, and looks again and again
     /// whether something is new.
     fn round(&self, known: &mut Known) -> io::Result<()> {
-        let (mut there, mut here, mut buf) = (Link::new(&self.source)?, Link::new(&self.here)?, Vec::new());
+        let (mut there, mut here, mut buf) =
+            (Link::new(&self.source)?, Link::home(&self.here, &self.word)?, Vec::new());
         there.say(&ApiVersionsRequest::default(), 0)?;
         let r: ApiVersionsResponse<'_> = there.hear(&mut buf, 0)?;
         let speaks =

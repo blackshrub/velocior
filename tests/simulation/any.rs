@@ -25,6 +25,9 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         20 => p.ask::<DeleteTopicsRequest>(),
         21 => p.ask::<DeleteRecordsRequest>(),
         22 => p.ask::<InitProducerIdRequest>(),
+        29 => p.ask::<DescribeAclsRequest>(),
+        30 => p.ask::<CreateAclsRequest>(),
+        31 => p.ask::<DeleteAclsRequest>(),
         32 => p.ask::<DescribeConfigsRequest>(),
         33 => p.ask::<AlterConfigsRequest>(),
         36 => p.ask::<SaslAuthenticateRequest>(),
@@ -62,6 +65,9 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         20 => check::<DeleteTopicsResponse>(bytes, version),
         21 => check::<DeleteRecordsResponse>(bytes, version),
         22 => check::<InitProducerIdResponse>(bytes, version),
+        29 => check::<DescribeAclsResponse>(bytes, version),
+        30 => check::<CreateAclsResponse>(bytes, version),
+        31 => check::<DeleteAclsResponse>(bytes, version),
         32 => check::<DescribeConfigsResponse>(bytes, version),
         33 => check::<AlterConfigsResponse>(bytes, version),
         36 => check::<SaslAuthenticateResponse>(bytes, version),
@@ -466,6 +472,60 @@ impl<'a> Any<'a> for init_producer_id_request::InitProducerIdRequest<'a> {
             enable2_pc: p.bool(),
             keep_prepared_txn: p.bool(),
         }
+    }
+}
+
+impl<'a> Any<'a> for describe_acls_request::DescribeAclsRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            resource_type_filter: p.number("resource_type_filter") as i8,
+            resource_name_filter: p.maybe(|p| p.str("DescribeAclsRequest", "resource_name_filter")),
+            pattern_type_filter: p.number("pattern_type_filter") as i8,
+            principal_filter: p.maybe(|p| p.str("DescribeAclsRequest", "principal_filter")),
+            host_filter: p.maybe(|p| p.str("DescribeAclsRequest", "host_filter")),
+            operation: p.number("operation") as i8,
+            permission_type: p.number("permission_type") as i8,
+        }
+    }
+}
+
+impl<'a> Any<'a> for create_acls_request::AclCreation<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            resource_type: p.number("resource_type") as i8,
+            resource_name: p.str("AclCreation", "resource_name"),
+            resource_pattern_type: p.number("resource_pattern_type") as i8,
+            principal: p.str("AclCreation", "principal"),
+            host: p.str("AclCreation", "host"),
+            operation: p.number("operation") as i8,
+            permission_type: p.number("permission_type") as i8,
+        }
+    }
+}
+
+impl<'a> Any<'a> for create_acls_request::CreateAclsRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { creations: p.list(|p| Any::any(p)) }
+    }
+}
+
+impl<'a> Any<'a> for delete_acls_request::DeleteAclsFilter<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            resource_type_filter: p.number("resource_type_filter") as i8,
+            resource_name_filter: p.maybe(|p| p.str("DeleteAclsFilter", "resource_name_filter")),
+            pattern_type_filter: p.number("pattern_type_filter") as i8,
+            principal_filter: p.maybe(|p| p.str("DeleteAclsFilter", "principal_filter")),
+            host_filter: p.maybe(|p| p.str("DeleteAclsFilter", "host_filter")),
+            operation: p.number("operation") as i8,
+            permission_type: p.number("permission_type") as i8,
+        }
+    }
+}
+
+impl<'a> Any<'a> for delete_acls_request::DeleteAclsRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { filters: p.list(|p| Any::any(p)) }
     }
 }
 

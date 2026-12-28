@@ -1,7 +1,7 @@
 //! Who may do what. The rules mean the same as the access control lists of Apache Kafka, so that a cluster that moves
-//! here can bring its own. This is only the logic: requests and storage are the work of others.
+//! here can bring its own. This is only the logic: `rules` has the requests, and `pass` the questions about a client.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// The kind of thing a rule is about. The numbers here and below are those of the Kafka protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -47,7 +47,7 @@ pub enum Action {
 }
 
 impl Action {
-    const LIST: [Self; 14] = [
+    pub(super) const LIST: [Self; 14] = [
         Self::All,
         Self::Read,
         Self::Write,
@@ -92,7 +92,7 @@ pub struct Rule {
     pub name: Box<str>,
     /// The rule is for all names that begin with `name`.
     pub prefix: bool,
-    /// A whole principal like `User:anna`. `User:*` stands for everybody.
+    /// A whole principal like `User:anna`, or `Role:readers` for all who have this role. `User:*` stands for everybody.
     pub user: Box<str>,
     /// An address. `*` stands for every host.
     pub host: Box<str>,
@@ -102,8 +102,9 @@ pub struct Rule {
 }
 
 impl Rule {
-    fn is_for(&self, user: &str, host: &str) -> bool {
-        (&*self.user == user || &*self.user == "User:*") && (&*self.host == host || &*self.host == "*")
+    fn is_for(&self, who: &Who) -> bool {
+        let user = &*self.user == who.user || &*self.user == "User:*" || who.roles.contains(&self.user);
+        user && (&*self.host == who.host || &*self.host == "*")
     }
 
     fn covers(&self, name: &str) -> bool {
@@ -164,18 +165,25 @@ impl Filter {
     }
 }
 
-/// May this user, coming from this host, do this to the thing with this name?
+/// Who wants to do something, and from where.
+#[derive(Clone, Copy, Debug)]
+pub struct Who<'a> {
+    pub user: &'a str,
+    pub roles: &'a [Box<str>],
+    pub host: &'a str,
+}
+
+/// May this client do this to the thing with this name?
 #[derive(Clone, Copy, Debug)]
 pub struct Question<'a> {
-    pub user: &'a str,
-    pub host: &'a str,
+    pub who: &'a Who<'a>,
     pub action: Action,
     pub kind: Kind,
     pub name: &'a str,
 }
 
 /// The rules for one kind of thing. Every list is sorted, so that a rule is quickly found again.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shelf {
     literal: HashMap<Box<str>, Vec<Rule>>,
     prefix: HashMap<Box<str>, Vec<Rule>>,
@@ -202,10 +210,11 @@ impl Shelf {
     }
 }
 
-#[derive(Default)]
+/// A copy shares what has not changed since, so that everybody who asks can have one.
+#[derive(Clone, Default)]
 pub struct Rules {
     /// The place is the number of the kind, so the first two stay empty.
-    kinds: [Shelf; 8],
+    kinds: [Arc<Shelf>; 8],
     len: usize,
     version: u64,
 }
@@ -213,7 +222,7 @@ pub struct Rules {
 impl Rules {
     /// False when the rule was there already.
     pub fn add(&mut self, rule: Rule) -> bool {
-        let Shelf { literal, prefix, lengths } = &mut self.kinds[rule.kind as usize];
+        let Shelf { literal, prefix, lengths } = Arc::make_mut(&mut self.kinds[rule.kind as usize]);
         let list = if rule.prefix { prefix } else { literal }.entry(rule.name.clone()).or_default();
         let Err(place) = list.binary_search(&rule) else { return false };
         if rule.prefix {
@@ -228,34 +237,31 @@ impl Rules {
         true
     }
 
-    /// Returns the rules that are gone, sorted.
-    pub fn remove(&mut self, filter: &Filter) -> Vec<Rule> {
-        let mut gone = Vec::new();
-        for shelf in &mut self.kinds {
-            for lists in [&mut shelf.literal, &mut shelf.prefix] {
-                lists.retain(|_, list| {
-                    gone.extend(list.extract_if(.., |rule| filter.finds(rule)));
-                    !list.is_empty()
-                });
-            }
+    /// False when there was no such rule.
+    pub fn remove(&mut self, rule: &Rule) -> bool {
+        let Shelf { literal, prefix, lengths } = Arc::make_mut(&mut self.kinds[rule.kind as usize]);
+        let lists = if rule.prefix { prefix } else { literal };
+        let Some(list) = lists.get_mut(&rule.name) else { return false };
+        let Ok(place) = list.binary_search(rule) else { return false };
+        list.remove(place);
+        if list.is_empty() {
+            lists.remove(&rule.name);
         }
-        for rule in gone.iter().filter(|rule| rule.prefix) {
-            let lengths = &mut self.kinds[rule.kind as usize].lengths;
+        if rule.prefix {
             let at = lengths.partition_point(|(length, _)| *length < rule.name.len());
             lengths[at].1 -= 1;
             if lengths[at].1 == 0 {
                 lengths.remove(at);
             }
         }
-        self.len -= gone.len();
-        self.version += u64::from(!gone.is_empty());
-        gone.sort_unstable();
-        gone
+        self.len -= 1;
+        self.version += 1;
+        true
     }
 
     /// Returns the rules sorted.
     pub fn find(&self, filter: &Filter) -> Vec<Rule> {
-        let rules = self.kinds.iter().flat_map(Shelf::all);
+        let rules = self.kinds.iter().flat_map(|shelf| shelf.all());
         let mut found: Vec<Rule> = rules.filter(|rule| filter.finds(rule)).cloned().collect();
         found.sort_unstable();
         found
@@ -276,11 +282,11 @@ impl Rules {
 
     /// Without any rule the answer is no.
     pub fn allows(&self, question: &Question) -> bool {
-        let Question { user, host, action, kind, name } = *question;
+        let Question { who, action, kind, name } = *question;
         let shelf = &self.kinds[kind as usize];
         let mut allowed = false;
         for rule in shelf.named(name).iter().chain(shelf.named("*")).chain(shelf.beginnings(name)) {
-            if !rule.is_for(user, host) {
+            if !rule.is_for(who) {
                 continue;
             }
             if rule.allow {
@@ -292,11 +298,11 @@ impl Rules {
         allowed
     }
 
-    /// Is there at least one thing of this kind to which this user may do this? As in Kafka, no action brings another
+    /// Is there at least one thing of this kind to which this client may do this? As in Kafka, no action brings another
     /// one along here: a rule for Read is enough to describe that topic, but it does not count when Describe is asked.
-    pub fn allows_some(&self, user: &str, host: &str, action: Action, kind: Kind) -> bool {
+    pub fn allows_some(&self, who: &Who, action: Action, kind: Kind) -> bool {
         let shelf = &self.kinds[kind as usize];
-        let fits = |rule: &Rule| rule.action.includes(action) && rule.is_for(user, host);
+        let fits = |rule: &Rule| rule.action.includes(action) && rule.is_for(who);
         let allows = |rule: &Rule| rule.allow && fits(rule);
         let denies = |rule: &Rule| !rule.allow && fits(rule);
         let every = shelf.named("*");
@@ -320,7 +326,7 @@ mod tests {
 
     const KINDS: [Kind; 2] = [Kind::Topic, Kind::Group];
     const NAMES: [&str; 4] = ["a", "ab", "abé", "*"];
-    const USERS: [&str; 3] = ["User:anna", "User:ben", "User:*"];
+    const USERS: [&str; 5] = ["User:anna", "User:ben", "User:*", "Role:readers", "Role:writers"];
     const HOSTS: [&str; 3] = ["10.0.0.1", "10.0.0.2", "*"];
     const ACTIONS: [Action; 8] = [All, Read, Write, Delete, Alter, Describe, DescribeConfigs, AlterConfigs];
 
@@ -338,7 +344,7 @@ mod tests {
 
     #[test]
     fn rules_mean_what_they_mean_in_kafka() {
-        // Anna asks from 10.0.0.1, always about a topic.
+        // Anna, who is a reader, asks from 10.0.0.1, always about a topic.
         let cases: &[(&[&str], &str, bool)] = &[
             (&[], "Read orders", false),
             (&["allow User:anna 10.0.0.1 Read literal orders"], "Read orders", true),
@@ -361,6 +367,14 @@ mod tests {
                 true,
             ),
             (&["allow User:anna * Read literal orders", "deny User:ben * Read literal orders"], "Read orders", true),
+            (&["allow Role:readers * Read literal orders"], "Read orders", true),
+            (&["allow Role:writers * Read literal orders"], "Read orders", false),
+            (&["allow User:readers * Read literal orders"], "Read orders", false),
+            (
+                &["allow User:anna * Read literal orders", "deny Role:readers * Read literal orders"],
+                "Read orders",
+                false,
+            ),
         ];
         for (lines, asked, answer) in cases {
             let mut rules = Rules::default();
@@ -378,7 +392,8 @@ mod tests {
             }
             let (action, name) = asked.split_once(' ').unwrap();
             let action = called(action);
-            let question = Question { user: "User:anna", host: "10.0.0.1", action, kind: Kind::Topic, name };
+            let who = Who { user: "User:anna", roles: &["Role:readers".into()], host: "10.0.0.1" };
+            let question = Question { who: &who, action, kind: Kind::Topic, name };
             assert_eq!(rules.allows(&question), *answer, "{asked} with {lines:?}");
         }
     }
@@ -445,10 +460,14 @@ mod tests {
     fn compare(rules: &Rules, plain: &[Rule], random: &mut Random, names: &[String]) {
         for _ in 0..4 {
             let (user, host) = (pick(random, &USERS[..2]), pick(random, &HOSTS[..2]));
+            let roles: Vec<Box<str>> =
+                USERS[3..].iter().filter(|_| random.below(2) == 0).map(|r| (*r).into()).collect();
+            let who = Who { user, roles: &roles, host };
             let (action, kind) = (pick(random, &ACTIONS), pick(random, &KINDS));
-            let question = Question { user, host, action, kind, name: draw_name(random, names) };
+            let question = Question { who: &who, action, kind, name: draw_name(random, names) };
             let mut about: Vec<&Rule> = plain.iter().filter(|rule| rule.kind == kind).collect();
-            about.retain(|rule| [user, "User:*"].contains(&&*rule.user) && [host, "*"].contains(&&*rule.host));
+            about.retain(|rule| [user, "User:*"].contains(&&*rule.user) || roles.contains(&rule.user));
+            about.retain(|rule| [host, "*"].contains(&&*rule.host));
             let exact = |rule: &Rule| [action, All].contains(&rule.action);
             let implied = |rule: &Rule| match rule.action {
                 Read | Write | Delete | Alter => action == Describe,
@@ -466,7 +485,7 @@ mod tests {
                     let fits = |allow| about.iter().any(|rule| rule.allow == allow && covers(rule, name));
                     fits(true) && !fits(false)
                 });
-            assert_eq!(rules.allows_some(user, host, action, kind), some, "{question:?} with {plain:?}");
+            assert_eq!(rules.allows_some(&who, action, kind), some, "{question:?} with {plain:?}");
         }
     }
 
@@ -495,14 +514,18 @@ mod tests {
             hit.sort();
             let before = rules.version();
             assert_eq!(rules.find(&filter), hit, "{filter:?}");
-            assert_eq!(rules.remove(&filter), hit, "{filter:?}");
+            assert!(
+                hit.iter().all(|rule| rules.remove(rule)) && !hit.iter().any(|rule| rules.remove(rule)),
+                "{filter:?}"
+            );
             assert_eq!((rules.len(), rules.version() > before), (rest.len(), !hit.is_empty()));
             compare(&rules, &rest, &mut random, &names);
 
             // Nothing stays behind, above all no length that every later question would have to try.
-            assert_eq!(rules.remove(&Filter::default()).len(), rest.len());
-            let bare =
-                |shelf: &Shelf| shelf.all().count() + shelf.lengths.len() + shelf.literal.len() + shelf.prefix.len();
+            assert!(rules.find(&Filter::default()).iter().all(|rule| rules.remove(rule)));
+            let bare = |shelf: &Arc<Shelf>| {
+                shelf.all().count() + shelf.lengths.len() + shelf.literal.len() + shelf.prefix.len()
+            };
             assert!(rules.is_empty() && rules.kinds.iter().map(bare).sum::<usize>() == 0);
         }
     }

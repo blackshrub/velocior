@@ -610,7 +610,7 @@ impl Net {
     fn checked(&mut self, r: Reply, name: Option<String>) {
         match name {
             Some(name) => self.with(r.to, |talk, front| {
-                talk.signed_in(name);
+                talk.signed_in(name, front);
                 talk.answer(r.to, r.answer, front);
             }),
             None => self.front.late.push(r),

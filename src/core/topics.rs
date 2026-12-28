@@ -1,9 +1,12 @@
 //! The home: topics, and the requests that create, change and delete them. What it has decided appears in the directory once it is safe.
 use super::{
-    Address, Answer, Call, Core, Out, answer,
+    Address, Answer, Call, Core, Out,
+    access::Action,
+    answer,
     change::Change,
     configs::{self, Limits},
     directory::{Configs, Directory, Entry, NAME, Topic},
+    pass::Pass,
 };
 use crate::{
     hash::{Map, Seed},
@@ -246,9 +249,10 @@ impl Core {
         ))
     }
 
-    fn plan(&self, t: &create_topics_request::CreatableTopic<'_>) -> Result<u32, Refusal> {
+    fn plan(&self, pass: Pass<'_>, t: &create_topics_request::CreatableTopic<'_>) -> Result<u32, Refusal> {
         let node = self.settings.node;
         let bad = |e: Error, text: &str| Err((e, text.to_string()));
+        pass.create(t.name).map_err(|e| (e, e.text().to_string()))?;
         if !allowed(t.name) {
             return bad(Error::InvalidTopic, Error::InvalidTopic.text());
         }
@@ -316,7 +320,7 @@ impl Core {
                         Err((Error::InvalidRequest, "The request names this topic twice.".to_string())),
                     );
                 }
-                match self.plan(t) {
+                match self.plan(self.pass(call), t) {
                     Ok(count) if !r.validate_only => {
                         let own = t.configs.iter().filter_map(|c| Some((c.name, c.value?))).collect();
                         (self.new_topic(t.name, count, own), Ok(count))
@@ -325,13 +329,20 @@ impl Core {
                 }
             })
             .collect();
+        let pass = self.pass(call);
         let topics = r
             .topics
             .iter()
             .zip(&results)
             .map(|(t, (id, result))| {
                 let base = CreatableTopicResult { name: t.name, topic_id: *id, ..Default::default() };
+                let shown = pass.topic(Action::DescribeConfigs, t.name);
                 match result {
+                    // Whoever may create a topic does not have to be somebody who may see how it is set.
+                    Ok(_) if shown.is_err() => {
+                        let topic_config_error_code = Error::TopicNotAllowed.code();
+                        CreatableTopicResult { topic_config_error_code, configs: None, ..base }
+                    }
                     Ok(count) => CreatableTopicResult {
                         num_partitions: *count as i32,
                         replication_factor: 1,
@@ -369,7 +380,7 @@ impl Core {
             let plan = if twice.contains(t.name) {
                 Err((Error::InvalidRequest, "The request names this topic twice.".to_string()))
             } else {
-                self.plan_more(t)
+                self.plan_more(self.pass(call), t)
             };
             if let (Ok((id, old)), false) = (&plan, r.validate_only) {
                 let (id, old, more) = (*id, *old, (t.count - *old) as u32);
@@ -389,8 +400,13 @@ impl Core {
     }
 
     /// Which topic gets more partitions, and how many it has.
-    fn plan_more(&self, t: &create_partitions_request::CreatePartitionsTopic<'_>) -> Result<(Uuid, i32), Refusal> {
-        let topic = self.topics.find(t.name, Uuid::ZERO).map_err(|e| (e, e.text().to_string()))?;
+    fn plan_more(
+        &self,
+        pass: Pass<'_>,
+        t: &create_partitions_request::CreatePartitionsTopic<'_>,
+    ) -> Result<(Uuid, i32), Refusal> {
+        let topic = pass.check(Action::Alter, t.name, self.topics.find(t.name, Uuid::ZERO));
+        let topic = topic.map_err(|e| (e, e.text().to_string()))?;
         let old = topic.count() as i32;
         let more = t.count.saturating_sub(old);
         if more <= 0 {
@@ -416,7 +432,8 @@ impl Core {
         let mut responses = Vec::new();
         let mut waiting = Vec::new();
         for (name, id) in named {
-            let found = self.topics.find(name.unwrap_or(""), id).map(|t| {
+            let found = self.topics.find(name.unwrap_or(""), id);
+            let found = self.pass(call).delete(name.unwrap_or(""), found).map(|t| {
                 t.slots().filter_map(|s| self.parts.get(&s)).for_each(|p| waiting.extend(&p.waiting));
                 (t.id, t.name.clone())
             });

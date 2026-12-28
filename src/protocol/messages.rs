@@ -23,6 +23,9 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (20, "DeleteTopics", 1, 6, 4),
     (21, "DeleteRecords", 0, 2, 2),
     (22, "InitProducerId", 0, 5, 2),
+    (29, "DescribeAcls", 1, 3, 2),
+    (30, "CreateAcls", 1, 3, 2),
+    (31, "DeleteAcls", 1, 3, 2),
     (32, "DescribeConfigs", 1, 4, 4),
     (33, "AlterConfigs", 0, 2, 2),
     (36, "SaslAuthenticate", 0, 2, 2),
@@ -49,16 +52,22 @@ macro_rules! every_message {
             ConsumerGroupDescribeResponse,
             ConsumerGroupHeartbeatRequest,
             ConsumerGroupHeartbeatResponse,
+            CreateAclsRequest,
+            CreateAclsResponse,
             CreatePartitionsRequest,
             CreatePartitionsResponse,
             CreateTopicsRequest,
             CreateTopicsResponse,
+            DeleteAclsRequest,
+            DeleteAclsResponse,
             DeleteGroupsRequest,
             DeleteGroupsResponse,
             DeleteRecordsRequest,
             DeleteRecordsResponse,
             DeleteTopicsRequest,
             DeleteTopicsResponse,
+            DescribeAclsRequest,
+            DescribeAclsResponse,
             DescribeClusterRequest,
             DescribeClusterResponse,
             DescribeConfigsRequest,
@@ -1261,6 +1270,204 @@ pub mod consumer_group_heartbeat_response {
     }
 }
 
+pub use create_acls_request::CreateAclsRequest;
+pub mod create_acls_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AclCreation<'a> {
+        /// The type of the resource.
+        pub resource_type: i8,
+        /// The resource name for the ACL.
+        pub resource_name: &'a str,
+        /// The pattern type for the ACL.
+        pub resource_pattern_type: i8,
+        /// The principal for the ACL.
+        pub principal: &'a str,
+        /// The host for the ACL.
+        pub host: &'a str,
+        /// The operation type for the ACL (read, write, etc.).
+        pub operation: i8,
+        /// The permission type for the ACL (allow, deny, etc.).
+        pub permission_type: i8,
+    }
+    impl Default for AclCreation<'_> {
+        fn default() -> Self {
+            Self {
+                resource_type: 0,
+                resource_name: "",
+                resource_pattern_type: 3,
+                principal: "",
+                host: "",
+                operation: 0,
+                permission_type: 0,
+            }
+        }
+    }
+    impl<'a> AclCreation<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.resource_type = r.i8()?;
+            s.resource_name = r.str(compact)?;
+            s.resource_pattern_type = r.i8()?;
+            s.principal = r.str(compact)?;
+            s.host = r.str(compact)?;
+            s.operation = r.i8()?;
+            s.permission_type = r.i8()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i8(self.resource_type);
+            w.str(self.resource_name, compact);
+            w.i8(self.resource_pattern_type);
+            w.str(self.principal, compact);
+            w.str(self.host, compact);
+            w.i8(self.operation);
+            w.i8(self.permission_type);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CreateAclsRequest<'a> {
+        /// The ACLs that we want to create.
+        pub creations: Vec<AclCreation<'a>>,
+    }
+    impl Default for CreateAclsRequest<'_> {
+        fn default() -> Self {
+            Self { creations: Vec::new() }
+        }
+    }
+    impl<'a> CreateAclsRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.creations = r.list(compact, |r| Ok(AclCreation::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.list(Some(&self.creations[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for CreateAclsRequest<'a> {
+        const KEY: i16 = 30;
+        const VERSIONS: (i16, i16) = (1, 3);
+        const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use create_acls_response::CreateAclsResponse;
+pub mod create_acls_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AclCreationResult<'a> {
+        /// The result error, or zero if there was no error.
+        pub error_code: i16,
+        /// The result message, or null if there was no error.
+        pub error_message: Option<&'a str>,
+    }
+    impl Default for AclCreationResult<'_> {
+        fn default() -> Self {
+            Self { error_code: 0, error_message: Some("") }
+        }
+    }
+    impl<'a> AclCreationResult<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CreateAclsResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The results for each ACL creation.
+        pub results: Vec<AclCreationResult<'a>>,
+    }
+    impl Default for CreateAclsResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, results: Vec::new() }
+        }
+    }
+    impl<'a> CreateAclsResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.results = r.list(compact, |r| Ok(AclCreationResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.list(Some(&self.results[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for CreateAclsResponse<'a> {
+        const KEY: i16 = 30;
+        const VERSIONS: (i16, i16) = (1, 3);
+        const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
 pub use create_partitions_request::CreatePartitionsRequest;
 pub mod create_partitions_request {
     use super::*;
@@ -1862,6 +2069,281 @@ pub mod create_topics_response {
     }
 }
 
+pub use delete_acls_request::DeleteAclsRequest;
+pub mod delete_acls_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DeleteAclsFilter<'a> {
+        /// The resource type.
+        pub resource_type_filter: i8,
+        /// The resource name, or null to match any resource name.
+        pub resource_name_filter: Option<&'a str>,
+        /// The pattern type.
+        pub pattern_type_filter: i8,
+        /// The principal filter, or null to accept all principals.
+        pub principal_filter: Option<&'a str>,
+        /// The host filter, or null to accept all hosts.
+        pub host_filter: Option<&'a str>,
+        /// The ACL operation.
+        pub operation: i8,
+        /// The permission type.
+        pub permission_type: i8,
+    }
+    impl Default for DeleteAclsFilter<'_> {
+        fn default() -> Self {
+            Self {
+                resource_type_filter: 0,
+                resource_name_filter: Some(""),
+                pattern_type_filter: 3,
+                principal_filter: Some(""),
+                host_filter: Some(""),
+                operation: 0,
+                permission_type: 0,
+            }
+        }
+    }
+    impl<'a> DeleteAclsFilter<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.resource_type_filter = r.i8()?;
+            s.resource_name_filter = r.maybe_str(compact)?;
+            s.pattern_type_filter = r.i8()?;
+            s.principal_filter = r.maybe_str(compact)?;
+            s.host_filter = r.maybe_str(compact)?;
+            s.operation = r.i8()?;
+            s.permission_type = r.i8()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i8(self.resource_type_filter);
+            w.maybe_str(self.resource_name_filter, compact);
+            w.i8(self.pattern_type_filter);
+            w.maybe_str(self.principal_filter, compact);
+            w.maybe_str(self.host_filter, compact);
+            w.i8(self.operation);
+            w.i8(self.permission_type);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DeleteAclsRequest<'a> {
+        /// The filters to use when deleting ACLs.
+        pub filters: Vec<DeleteAclsFilter<'a>>,
+    }
+    impl Default for DeleteAclsRequest<'_> {
+        fn default() -> Self {
+            Self { filters: Vec::new() }
+        }
+    }
+    impl<'a> DeleteAclsRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.filters = r.list(compact, |r| Ok(DeleteAclsFilter::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.list(Some(&self.filters[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DeleteAclsRequest<'a> {
+        const KEY: i16 = 31;
+        const VERSIONS: (i16, i16) = (1, 3);
+        const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use delete_acls_response::DeleteAclsResponse;
+pub mod delete_acls_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DeleteAclsFilterResult<'a> {
+        /// The error code, or 0 if the filter succeeded.
+        pub error_code: i16,
+        /// The error message, or null if the filter succeeded.
+        pub error_message: Option<&'a str>,
+        /// The ACLs which matched this filter.
+        pub matching_acls: Vec<DeleteAclsMatchingAcl<'a>>,
+    }
+    impl Default for DeleteAclsFilterResult<'_> {
+        fn default() -> Self {
+            Self { error_code: 0, error_message: Some(""), matching_acls: Vec::new() }
+        }
+    }
+    impl<'a> DeleteAclsFilterResult<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.matching_acls = r.list(compact, |r| Ok(DeleteAclsMatchingAcl::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.list(Some(&self.matching_acls[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DeleteAclsMatchingAcl<'a> {
+        /// The deletion error code, or 0 if the deletion succeeded.
+        pub error_code: i16,
+        /// The deletion error message, or null if the deletion succeeded.
+        pub error_message: Option<&'a str>,
+        /// The ACL resource type.
+        pub resource_type: i8,
+        /// The ACL resource name.
+        pub resource_name: &'a str,
+        /// The ACL resource pattern type.
+        pub pattern_type: i8,
+        /// The ACL principal.
+        pub principal: &'a str,
+        /// The ACL host.
+        pub host: &'a str,
+        /// The ACL operation.
+        pub operation: i8,
+        /// The ACL permission type.
+        pub permission_type: i8,
+    }
+    impl Default for DeleteAclsMatchingAcl<'_> {
+        fn default() -> Self {
+            Self {
+                error_code: 0,
+                error_message: Some(""),
+                resource_type: 0,
+                resource_name: "",
+                pattern_type: 3,
+                principal: "",
+                host: "",
+                operation: 0,
+                permission_type: 0,
+            }
+        }
+    }
+    impl<'a> DeleteAclsMatchingAcl<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.resource_type = r.i8()?;
+            s.resource_name = r.str(compact)?;
+            s.pattern_type = r.i8()?;
+            s.principal = r.str(compact)?;
+            s.host = r.str(compact)?;
+            s.operation = r.i8()?;
+            s.permission_type = r.i8()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.i8(self.resource_type);
+            w.str(self.resource_name, compact);
+            w.i8(self.pattern_type);
+            w.str(self.principal, compact);
+            w.str(self.host, compact);
+            w.i8(self.operation);
+            w.i8(self.permission_type);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DeleteAclsResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The results for each filter.
+        pub filter_results: Vec<DeleteAclsFilterResult<'a>>,
+    }
+    impl Default for DeleteAclsResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, filter_results: Vec::new() }
+        }
+    }
+    impl<'a> DeleteAclsResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.filter_results = r.list(compact, |r| Ok(DeleteAclsFilterResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.list(Some(&self.filter_results[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DeleteAclsResponse<'a> {
+        const KEY: i16 = 31;
+        const VERSIONS: (i16, i16) = (1, 3);
+        const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
 pub use delete_groups_request::DeleteGroupsRequest;
 pub mod delete_groups_request {
     use super::*;
@@ -2453,6 +2935,232 @@ pub mod delete_topics_response {
         const KEY: i16 = 20;
         const VERSIONS: (i16, i16) = (1, 6);
         const FLEXIBLE: i16 = 4;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_acls_request::DescribeAclsRequest;
+pub mod describe_acls_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeAclsRequest<'a> {
+        /// The resource type.
+        pub resource_type_filter: i8,
+        /// The resource name, or null to match any resource name.
+        pub resource_name_filter: Option<&'a str>,
+        /// The resource pattern to match.
+        pub pattern_type_filter: i8,
+        /// The principal to match, or null to match any principal.
+        pub principal_filter: Option<&'a str>,
+        /// The host to match, or null to match any host.
+        pub host_filter: Option<&'a str>,
+        /// The operation to match.
+        pub operation: i8,
+        /// The permission type to match.
+        pub permission_type: i8,
+    }
+    impl Default for DescribeAclsRequest<'_> {
+        fn default() -> Self {
+            Self {
+                resource_type_filter: 0,
+                resource_name_filter: Some(""),
+                pattern_type_filter: 3,
+                principal_filter: Some(""),
+                host_filter: Some(""),
+                operation: 0,
+                permission_type: 0,
+            }
+        }
+    }
+    impl<'a> DescribeAclsRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.resource_type_filter = r.i8()?;
+            s.resource_name_filter = r.maybe_str(compact)?;
+            s.pattern_type_filter = r.i8()?;
+            s.principal_filter = r.maybe_str(compact)?;
+            s.host_filter = r.maybe_str(compact)?;
+            s.operation = r.i8()?;
+            s.permission_type = r.i8()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i8(self.resource_type_filter);
+            w.maybe_str(self.resource_name_filter, compact);
+            w.i8(self.pattern_type_filter);
+            w.maybe_str(self.principal_filter, compact);
+            w.maybe_str(self.host_filter, compact);
+            w.i8(self.operation);
+            w.i8(self.permission_type);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeAclsRequest<'a> {
+        const KEY: i16 = 29;
+        const VERSIONS: (i16, i16) = (1, 3);
+        const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_acls_response::DescribeAclsResponse;
+pub mod describe_acls_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AclDescription<'a> {
+        /// The ACL principal.
+        pub principal: &'a str,
+        /// The ACL host.
+        pub host: &'a str,
+        /// The ACL operation.
+        pub operation: i8,
+        /// The ACL permission type.
+        pub permission_type: i8,
+    }
+    impl Default for AclDescription<'_> {
+        fn default() -> Self {
+            Self { principal: "", host: "", operation: 0, permission_type: 0 }
+        }
+    }
+    impl<'a> AclDescription<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.principal = r.str(compact)?;
+            s.host = r.str(compact)?;
+            s.operation = r.i8()?;
+            s.permission_type = r.i8()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.str(self.principal, compact);
+            w.str(self.host, compact);
+            w.i8(self.operation);
+            w.i8(self.permission_type);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeAclsResource<'a> {
+        /// The resource type.
+        pub resource_type: i8,
+        /// The resource name.
+        pub resource_name: &'a str,
+        /// The resource pattern type.
+        pub pattern_type: i8,
+        /// The ACLs.
+        pub acls: Vec<AclDescription<'a>>,
+    }
+    impl Default for DescribeAclsResource<'_> {
+        fn default() -> Self {
+            Self { resource_type: 0, resource_name: "", pattern_type: 3, acls: Vec::new() }
+        }
+    }
+    impl<'a> DescribeAclsResource<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.resource_type = r.i8()?;
+            s.resource_name = r.str(compact)?;
+            s.pattern_type = r.i8()?;
+            s.acls = r.list(compact, |r| Ok(AclDescription::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i8(self.resource_type);
+            w.str(self.resource_name, compact);
+            w.i8(self.pattern_type);
+            w.list(Some(&self.acls[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeAclsResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// The error message, or null if there was no error.
+        pub error_message: Option<&'a str>,
+        /// Each Resource that is referenced in an ACL.
+        pub resources: Vec<DescribeAclsResource<'a>>,
+    }
+    impl Default for DescribeAclsResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, error_code: 0, error_message: Some(""), resources: Vec::new() }
+        }
+    }
+    impl<'a> DescribeAclsResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 2;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.resources = r.list(compact, |r| Ok(DescribeAclsResource::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 2;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.list(Some(&self.resources[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeAclsResponse<'a> {
+        const KEY: i16 = 29;
+        const VERSIONS: (i16, i16) = (1, 3);
+        const FLEXIBLE: i16 = 2;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)

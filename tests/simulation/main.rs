@@ -18,12 +18,14 @@ mod follow;
 mod groups;
 mod hostile;
 mod moments;
+mod rules;
 mod turns;
 mod world;
 
 use clients::Clients;
 use groups::Groups;
 use hostile::Hostile;
+use rules::Guard;
 use std::sync::{
     LazyLock, Mutex,
     atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
@@ -40,14 +42,15 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 static CLOCK: AtomicI64 = AtomicI64::new(0);
 
 /// One life of a server, with everything that happens to it.
-fn run(seed: u64) -> [u64; 7] {
+fn run(seed: u64) -> [u64; 8] {
     let mut w = World::new(seed);
     // In some runs the disk is full of records sooner or later, and nothing may be lost by that either.
     if w.random.below(4) == 0 {
         w.model.set_size(w.chunk() / BLOCK * (8 + w.random.below(60) as usize));
     }
-    let (mut c, mut g, mut h) = (Clients::new(&mut w), Groups::new(), Hostile::new());
+    let (mut c, mut g, mut h, mut guard) = (Clients::new(&mut w), Groups::new(), Hostile::new(), Guard::new(&mut w));
     w.start(true);
+    guard.begin(&mut w);
     let mut steps = 0;
     // In some runs there are only producers, in others consumers do most of the work.
     let social = [0, 10, 25][w.random.below(3) as usize];
@@ -61,6 +64,9 @@ fn run(seed: u64) -> [u64; 7] {
         steps += 1;
         if w.random.below(100) < evil {
             h.act(&mut w, &c);
+        }
+        if steps % 8 == 0 {
+            guard.act(&mut w, &c);
         }
         match w.random.below(100) {
             0..60 => drop(w.turn()),
@@ -98,6 +104,7 @@ fn run(seed: u64) -> [u64; 7] {
             g.hear(&mut w, &mut c);
             c.hear(&mut w);
             h.hear(&mut w);
+            guard.hear(&mut w);
             // Some answers come too late for those who asked.
             w.answers.retain(|a| g.asks(a.0) || c.asks(a.0));
             let news = c.facts() > before || std::mem::replace(&mut gone, w.model.gone()) < w.model.gone();
@@ -111,6 +118,7 @@ fn run(seed: u64) -> [u64; 7] {
             c.disconnect(&w);
             g.disconnect(&w);
             h.disconnect();
+            guard.disconnect();
             let unsure = w.start(false);
             let certain = c.lost(unsure);
             g.lost(c.expected, certain);
@@ -118,6 +126,7 @@ fn run(seed: u64) -> [u64; 7] {
             if w.runs() {
                 g.check(&mut w, &mut c);
             }
+            guard.check(&mut w, &mut c, unsure);
         }
     }
     w.model.go_on();
@@ -126,17 +135,20 @@ fn run(seed: u64) -> [u64; 7] {
     w.retry();
     c.settle(&mut w);
     g.settle(&mut w, &mut c);
+    guard.settle(&mut w);
     h.leave(&mut w);
     g.leave_all(&mut w);
     c.leave(&mut w);
     g.gone(&mut w, &mut c);
     // The next start finds the moments of everything that is left.
     w.end();
+    guard.disconnect();
     while !w.runs() {
-        w.start(true);
+        let unsure = w.start(true);
+        guard.check(&mut w, &mut c, unsure);
     }
     c.check_order(&w);
-    [w.starts, w.crashes, c.checked, g.commits, h.answers, w.merges, w.full]
+    [w.starts, w.crashes, c.checked, g.commits, h.answers, w.merges, w.full, guard.answers]
 }
 
 /// Much more is sent than the disk can take, and every partition may only keep a little. Nobody helps the server, so it has to make room by itself, every
@@ -240,10 +252,20 @@ fn runs<const N: usize>(run: fn(u64) -> [u64; N], what: [&str; N]) -> (u64, [u64
 
 #[test]
 fn nothing_that_was_promised_is_ever_lost() {
-    let what = ["starts", DEFAULT, "batches", "offsets", "hostile requests", "merges", "times too much of all topics"];
+    let what = [
+        "starts",
+        DEFAULT,
+        "batches",
+        "offsets",
+        "hostile requests",
+        "merges",
+        "times too much of all topics",
+        "questions about access",
+    ];
     let (runs, sums) = runs(run, what);
     assert!(runs < 100 || sums[5] > runs, "old segments were only merged {} times", sums[5]);
     assert!(runs < 100 || sums[6] > runs / 10, "the limit for all topics was only passed {} times", sums[6]);
+    assert!(runs < 100 || sums[7] > runs * 10, "only {} questions about access were answered", sums[7]);
 }
 
 #[test]

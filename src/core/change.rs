@@ -14,7 +14,7 @@ macro_rules! plain {
         fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> { r.$t() }
     })* };
 }
-plain!(bool i16 i32 u32 i64 u64);
+plain!(bool i8 i16 i32 u32 i64 u64);
 
 impl Code<'_> for Uuid {
     fn put(&self, w: &mut Writer) {
@@ -125,6 +125,9 @@ changes! {
     10 Consumer { group: &'a str, epoch: i32, member: Consumer<'a> }
     /// The epoch of such a group, and who left it at this time.
     11 NoConsumer { group: &'a str, epoch: i32, time: i64, id: Option<&'a str> }
+    /// Rules that say who may do what. Each is there once, however often it comes.
+    12 Rules { list: Vec<Rule<'a>> }
+    13 NoRules { list: Vec<Rule<'a>> }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
     22 Slots { next: u64 }
     /// Only in a snapshot. The batches are first sequence, number of records and first offset.
@@ -132,6 +135,8 @@ changes! {
 }
 
 records! {
+    /// Kind, action and the other fields as in `access`.
+    Rule { kind: i8, name: &'a str, prefix: bool, user: &'a str, host: &'a str, action: i8, allow: bool }
     /// Its epoch is -2 while its place waits for it. The partitions are those that it may read, and those that it has to give back.
     Consumer {
         id: &'a str,
@@ -220,6 +225,17 @@ mod tests {
             Change::Producer { slot: 1, id: 5, epoch: 2, time: 3, batches: vec![(0, 10, 500), (10, 1, 510)] },
             Change::Consumer { group: "g", epoch: 7, member: consumer },
             Change::NoConsumer { group: "g", epoch: 8, time: 1, id: Some("m-1") },
+            Change::Rules {
+                list: vec![Rule {
+                    kind: 2,
+                    name: "a",
+                    prefix: true,
+                    user: "User:anna",
+                    host: "*",
+                    action: 3,
+                    allow: false,
+                }],
+            },
         ];
         for c in all {
             let b = c.bytes();

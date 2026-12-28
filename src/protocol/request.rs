@@ -51,6 +51,7 @@ bodies! {
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
     DescribeQuorum DescribeQuorumRequest, DescribeCluster DescribeClusterRequest,
     ConsumerGroupHeartbeat ConsumerGroupHeartbeatRequest, ConsumerGroupDescribe ConsumerGroupDescribeRequest,
+    DescribeAcls DescribeAclsRequest, CreateAcls CreateAclsRequest, DeleteAcls DeleteAclsRequest,
     SaslHandshake SaslHandshakeRequest, SaslAuthenticate SaslAuthenticateRequest,
 }
 

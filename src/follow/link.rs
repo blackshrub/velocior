@@ -1,5 +1,9 @@
 //! A connection as a client has it: questions go out, their answers come back in the same order.
-use crate::protocol::{request, wire::Message};
+use crate::protocol::{
+    messages::{SaslHandshakeRequest, SaslHandshakeResponse},
+    request,
+    wire::Message,
+};
 use std::{
     io::{self, ErrorKind::*, Read, Write},
     net::{TcpStream, ToSocketAddrs},
@@ -34,6 +38,15 @@ impl Link {
             }
         }
         Err(last)
+    }
+
+    /// To the server of this process itself. If its clients have to sign in, `word` does that here, see `Talk::begin`. If not, it answers that
+    /// there is nothing to sign in to.
+    pub fn home(address: &str, word: &str) -> io::Result<Link> {
+        let (mut link, mut buf) = (Link::new(address)?, Vec::new());
+        link.say(&SaslHandshakeRequest { mechanism: word }, 1)?;
+        link.hear::<SaslHandshakeResponse<'_>>(&mut buf, 1)?;
+        Ok(link)
     }
 
     pub fn say<'a>(&mut self, message: &impl Message<'a>, version: i16) -> io::Result<()> {

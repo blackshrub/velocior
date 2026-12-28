@@ -82,11 +82,13 @@ impl Tls {
             }
         };
         let mut config = config.with_single_cert(chain, key).map_err(|e| {
-            format!(
-                "the key in {} cannot be used with the certificate in {}: {e}",
-                self.key.display(),
-                self.cert.display()
-            )
+            let (key, cert) = (self.key.display(), self.cert.display());
+            match e {
+                rustls::Error::InconsistentKeys(_) => {
+                    format!("the key in {key} does not belong to the certificate in {cert}")
+                }
+                _ => format!("the key in {key} cannot be used with the certificate in {cert}: {e}"),
+            }
         })?;
         // Whoever comes back shows a ticket, so the server does not have to remember anybody. Each new certificate has its own keys for them.
         config.ticketer = Ticketer::new().map_err(|e| e.to_string())?;

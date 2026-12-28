@@ -2,7 +2,7 @@
 use super::{Front, HEAVY, Parts, State};
 use crate::{
     archive::{Archive, unless_gone},
-    core::{Address, Answer, Append, Ask, Event, Found, Reply, Rest, Stored},
+    core::{Address, Answer, Append, Ask, Event, Found, Peer, Reply, Rest, Stored, access::Action, pass::Pass},
     front::Slow,
     protocol::{
         batch::{self, Batch},
@@ -19,7 +19,7 @@ impl Front {
     // ---- Produce.
 
     /// Begins with the batches of a request, as far as there is time and the core has not too many of them already.
-    pub(super) fn produce(&mut self, to: Address, state: &mut State) {
+    pub(super) fn produce(&mut self, to: Address, peer: &Peer, state: &mut State) {
         let State::Produce(parts) = state else { return };
         let Parts { request, results, left } = parts;
         let mut untaken = request.untaken();
@@ -27,13 +27,14 @@ impl Front {
         let (now, largest) = (self.now.wall, self.settings.batch());
         let follower = self.settings.follower.as_deref();
         let placed = follower.is_some() && r.transactional_id == follower;
+        let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules));
         let mut begun = results.len();
         'all: for t in &r.topic_data {
             if begun >= t.partition_data.len() {
                 begun -= t.partition_data.len();
                 continue;
             }
-            let topic = self.topics.find(t.name, t.topic_id);
+            let topic = pass.check(Action::Write, t.name, self.topics.find(t.name, t.topic_id));
             for p in &t.partition_data[std::mem::take(&mut begun)..] {
                 if self.spent >= self.share || *left - untaken >= self.piece {
                     break 'all;
@@ -61,6 +62,8 @@ impl Front {
                 };
                 self.spent += 2 + batch.as_ref().map_or(0, |b| b.1.len() / 2048);
                 let result = match batch {
+                    // Who may not write here learns nothing else.
+                    _ if matches!(topic, Err(Error::TopicNotAllowed)) => Err(Error::TopicNotAllowed),
                     _ if !(-1..=1).contains(&r.acks) => Err(Error::InvalidRequiredAcks),
                     // Clients take it as "not yet" and go on asking.
                     _ if follower.is_some() && !placed => Err(Error::NotLeaderOrFollower),
@@ -93,13 +96,18 @@ impl Front {
     fn ask_each<'a, T>(
         &mut self,
         from: Address,
+        peer: &Peer,
+        action: Action,
         topics: impl Iterator<Item = (&'a str, Vec<(i32, i64)>)>,
         only_if: fn(&crate::core::configs::Limits) -> Result<(), Error>,
         kind: fn(Vec<(u32, u64, i64)>) -> Ask,
     ) -> (Vec<Result<T, Error>>, usize) {
         let (mut results, mut asked) = (Vec::new(), Vec::new());
+        let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules));
         for (name, partitions) in topics {
-            let topic = self.topics.find(name, Uuid::ZERO).and_then(|t| only_if(&t.limits).map(|_| t));
+            let topic = pass
+                .check(action, name, self.topics.find(name, Uuid::ZERO))
+                .and_then(|t| only_if(&t.limits).map(|_| t));
             for (partition, value) in partitions {
                 let slot = topic
                     .as_ref()
@@ -115,11 +123,11 @@ impl Front {
         (results, asked.len())
     }
 
-    pub(super) fn list_offsets(&mut self, from: Address, request: Request) -> State {
+    pub(super) fn list_offsets(&mut self, from: Address, peer: &Peer, request: Request) -> State {
         let Body::ListOffsets(r) = request.body() else { unreachable!() };
         let topics =
             r.topics.iter().map(|t| (t.name, t.partitions.iter().map(|p| (p.partition_index, p.timestamp)).collect()));
-        let (results, left) = self.ask_each(from, topics, |_| Ok(()), Ask::Find);
+        let (results, left) = self.ask_each(from, peer, Action::Describe, topics, |_| Ok(()), Ask::Find);
         let parts = Parts { request, results, left };
         if left == 0 { self.found(from, parts) } else { State::List(parts) }
     }
@@ -137,13 +145,13 @@ impl Front {
         State::Whole
     }
 
-    pub(super) fn delete_records(&mut self, from: Address, request: Request) -> State {
+    pub(super) fn delete_records(&mut self, from: Address, peer: &Peer, request: Request) -> State {
         let Body::DeleteRecords(r) = request.body() else { unreachable!() };
         let topics =
             r.topics.iter().map(|t| (t.name, t.partitions.iter().map(|p| (p.partition_index, p.offset)).collect()));
         // Of a topic that keeps the last record of each key, nothing can be cut off.
         let only_if = |limits: &crate::core::configs::Limits| limits.delete.then_some(()).ok_or(Error::PolicyViolation);
-        let (results, left) = self.ask_each(from, topics, only_if, Ask::Cut);
+        let (results, left) = self.ask_each(from, peer, Action::Delete, topics, only_if, Ask::Cut);
         let parts = Parts { request, results, left };
         if left == 0 { State::Ready(parts.cut()) } else { State::Cut(parts) }
     }

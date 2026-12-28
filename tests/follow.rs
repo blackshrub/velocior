@@ -15,6 +15,7 @@ use std::{
 use velocior::{
     core::Settings,
     follow,
+    front::{scram::Mechanism, users::new_line},
     protocol::{
         batch,
         messages::*,
@@ -96,19 +97,29 @@ struct Program(Child, SocketAddr, PathBuf);
 
 impl Program {
     fn start(data: &Path, source: Option<SocketAddr>) -> Program {
+        Program::start_at(Program::place(), data, source)
+    }
+
+    /// An address that is free.
+    fn place() -> SocketAddr {
         // Below the ports that the system gives out: nobody else gets this one before the program starts, or while it is away.
         static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(20_000);
         let mut ports = std::iter::repeat_with(|| NEXT.fetch_add(1, Relaxed));
         let port = ports.find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap();
-        Program::start_at(([127, 0, 0, 1], port).into(), data, source)
+        ([127, 0, 0, 1], port).into()
     }
 
     fn start_at(address: SocketAddr, data: &Path, source: Option<SocketAddr>) -> Program {
+        Program::start_with(address, data, source, &[])
+    }
+
+    fn start_with(address: SocketAddr, data: &Path, source: Option<SocketAddr>, options: &[&str]) -> Program {
         let out = data.with_extension("out");
         let file = std::fs::File::options().create(true).append(true).open(&out).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_velocior"));
         c.args(["--listen", &address.to_string(), "--threads", "2", "--data"])
             .arg(data)
+            .args(options)
             .stdout(file)
             .stderr(Stdio::inherit());
         if let Some(source) = source {
@@ -642,4 +653,31 @@ fn a_position_without_records_goes_to_the_end_of_that_range() {
     until("a record has ended it", || end_of(here, "orders") == 13);
     sleep(Duration::from_millis(500));
     assert!(are(12));
+}
+
+/// Whoever copies has a word of its own to sign in with, so the clients of the copy need a name and rules from the first moment on.
+#[test]
+fn a_copy_can_ask_everybody_else_for_a_name() {
+    let source = server("open", Settings::default());
+    new_topic(source, "orders", 2, &[]);
+    (0..2).for_each(|index| put_some(source, "orders", index, 50));
+    commit(source, "app", "orders", 1, 7);
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("closed");
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::remove_file(data.with_extension("out")).ok();
+    let users = data.with_extension("users");
+    std::fs::write(&users, new_line("bo", Mechanism::Sha256, "right")).unwrap();
+    let options = ["--users", users.to_str().unwrap(), "--admin", "bo"];
+    let mut p = Program::start_with(Program::place(), &data, Some(source), &options);
+    until("it has caught up", || std::fs::read_to_string(&p.2).unwrap().contains("caught up with 1 topic"));
+    let mut c = TcpStream::connect(p.1).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    c.write_all(&request::ask(&MetadataRequest::default(), 4, 1, "test")).unwrap();
+    assert!(!matches!(c.read(&mut [0; 4]), Ok(1..)), "somebody without a name got an answer");
+    let (all, said) = p.end();
+    assert!(all && said.contains("all records are here"), "{said}");
+    drop(p);
+    let p = Program::start(&data, None);
+    (0..2).for_each(|index| same(source, p.1, "orders", index));
+    assert_eq!(position(p.1, "app", "orders", 1), 7);
 }

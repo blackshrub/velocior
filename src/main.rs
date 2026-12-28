@@ -27,7 +27,8 @@ Usage: velocior [options]
                         asks for a password and prints the line that NAME needs in the file of users
 
   --listen ADDRESS      where to listen ([::]:9092, every address of the machine)
-  --advertise ADDRESS   the address clients are told to use (the one they connected to)
+  --advertise ADDRESS   the address clients are told to use (the one they connected to). Those who came encrypted are
+                        told the same name with the port of --tls
   --data FOLDER         where the data goes (./data)
   --confirm WHEN        when a record counts as stored (disk)
                         disk: once it is on disk, so that it survives a power cut
@@ -43,9 +44,12 @@ Usage: velocior [options]
   --cert FILE           the certificate for them, followed by those that vouch for it (PEM)
   --key FILE            the key of that certificate (PEM)
   --client-ca FILE      clients there have to show a certificate that is signed by one of these (PEM)
-  --users FILE          clients have to sign in (SCRAM-SHA-256 or SCRAM-SHA-512) as somebody in this file, which has
-                        lines like NAME:SCRAM-SHA-256:8192:SALT:STOREDKEY:SERVERKEY. A change counts within a minute,
-                        and whoever has signed in before stays connected
+  --users FILE          clients have to sign in as somebody in this file, with SCRAM-SHA-256 or SCRAM-SHA-512, and those
+                        who came encrypted also with PLAIN. The command above prints a line for it, and a line like
+                        NAME:ROLE:readers gives a role. A change counts within a minute, and whoever has signed in
+                        before stays connected
+  --admin NAME          this user may do everything, and may be given more than once. All others then need an access
+                        rule for what they do, as kafka-acls.sh makes them. Needs --users
   --threads NUMBER      threads for connections (as many as processors, at most 4)
   --metrics ADDRESS     where /live, /ready and /metrics for Prometheus answer over HTTP (nowhere)
   --version, --help";
@@ -63,7 +67,7 @@ fn main() {
         settings: Settings { seed: random(), run: random(), ..Default::default() },
         metrics: None,
     };
-    let (mut source, mut chosen, mut most) = (None, false, None);
+    let (mut source, mut chosen, mut most, mut metrics) = (None, false, None, None::<SocketAddr>);
     let (mut tls, mut cert, mut key, mut client_ca) = (None, None, None, None);
     let address =
         |value: &str| value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")));
@@ -89,9 +93,10 @@ fn main() {
             "--client-ca" => client_ca = Some(PathBuf::from(value)),
             "--advertise" => match value.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), p.parse().ok()?))) {
                 Some(a) => options.settings.advertised = Some(a),
-                None => wrong(),
+                None => stop(&format!("--advertise does not accept {value}, but for example kafka.example.com:9092")),
             },
             "--users" => options.users = Some(UserFile { path: value.into(), look, patience: Duration::from_secs(30) }),
+            "--admin" => options.settings.admins.push(value),
             "--data" => options.data = value.into(),
             "--confirm" => match value.as_str() {
                 "disk" => options.settings.durable = true,
@@ -119,11 +124,9 @@ fn main() {
                 options.threads = value.parse().unwrap_or_else(|_| stop(&format!("{value} is not a number")))
             }
             "--metrics" => {
-                let address: SocketAddr =
+                let address =
                     value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 127.0.0.1:9308")));
-                let listener = TcpListener::bind(address)
-                    .unwrap_or_else(|e| fail(&format!("cannot listen on {value} for --metrics: {e}")));
-                options.metrics = Some(listener);
+                metrics = Some(address);
             }
             _ => stop(&format!("there is no option {name}, see --help")),
         }
@@ -140,9 +143,15 @@ fn main() {
         (None, None, None) if client_ca.is_none() => None,
         _ => stop("--cert, --key and --client-ca need --tls"),
     };
+    if options.settings.guarded() && options.users.is_none() {
+        stop("--admin needs --users")
+    }
     if !chosen && !has_ipv6() {
         options.listen.set_ip(Ipv4Addr::UNSPECIFIED.into());
     }
+    options.metrics = metrics.map(|address| {
+        TcpListener::bind(address).unwrap_or_else(|e| fail(&format!("cannot listen on {address} for --metrics: {e}")))
+    });
     let data = options.data.display().to_string();
     let word = options.settings.follower.clone();
     let ends = hold_signals();

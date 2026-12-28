@@ -3,9 +3,13 @@
 //! `NAME:SCRAM-SHA-256:8192:SALT:STOREDKEY:SERVERKEY`
 //!
 //! The salt and the keys are base64. The fields are counted from the right, so a name may hold a colon.
+//!
+//! `NAME:ROLE:readers`
+//!
+//! gives a user a role. It takes one line for each.
 use super::scram::{FEWEST_ITERATIONS, Keys, Mechanism, User, from_base64, is_name, random, to_base64};
 use aws_lc_rs::{constant_time::verify_slices_are_equal, hkdf, hmac};
-use std::{fmt, num::NonZeroU32};
+use std::{collections::HashMap, fmt, num::NonZeroU32};
 
 /// What new lines get.
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(8192).unwrap();
@@ -29,6 +33,8 @@ pub struct Users {
     secret: hmac::Key,
     /// For each mechanism, in the order of their digests.
     all: [Vec<Entry>; Mechanism::ALL.len()],
+    /// Those who have a role, for `core::pass::Roles`.
+    pub roles: HashMap<Box<str>, Vec<Box<str>>>,
 }
 
 struct Entry {
@@ -40,14 +46,24 @@ struct Entry {
 impl Users {
     /// Reads the whole file or nothing: with half of it, somebody would be locked out and nobody would know why.
     pub fn read(file: &[u8], secret: &[u8; 32]) -> Result<Users, Bad> {
-        let mut users = Users { secret: hmac::Key::new(hmac::HMAC_SHA256, secret), all: Default::default() };
+        let secret = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        let mut users = Users { secret, all: Default::default(), roles: Default::default() };
+        let mut roles = Vec::new();
         let text = file.strip_suffix(b"\n").unwrap_or(file);
         if text.is_empty() {
             return Err(Bad { line: 1, why: "there is no user in the file" });
         }
         for (line, bytes) in (1..).zip(text.split(|b| *b == b'\n')) {
             let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-            let entry = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8").and_then(entry);
+            let text = std::str::from_utf8(bytes).map_err(|_| Bad { line, why: "it is not UTF-8" })?;
+            // No key is as short as this word.
+            if let Some((name, role)) =
+                text.rsplit_once(':').and_then(|(l, role)| Some((l.strip_suffix(":ROLE")?, role)))
+            {
+                roles.push((line, name, role));
+                continue;
+            }
+            let entry = entry(text);
             let (name, keys) = entry.map_err(|why| Bad { line, why })?;
             let digest = users.digest(keys.mechanism, name);
             users.all[keys.mechanism as usize].push(Entry { digest, line, keys });
@@ -58,7 +74,20 @@ impl Users {
                 return Err(Bad { line: two[1].line, why: "this name has a line for this mechanism already" });
             }
         }
+        for (line, name, role) in roles {
+            if !users.has(name) {
+                return Err(Bad { line, why: "there is no line with a password for the user of this role" });
+            }
+            if !is_name(role) {
+                return Err(Bad { line, why: "a role cannot be empty, begin with # or hold control characters" });
+            }
+            users.roles.entry(format!("User:{name}").into()).or_default().push(format!("Role:{role}").into());
+        }
         Ok(users)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        Mechanism::ALL.iter().any(|m| self.look_up(*m, name).known)
     }
 
     /// Who has this name. For a name that does not exist it is a user that looks real: always with the same salt, and with the length and the
@@ -214,6 +243,11 @@ mod tests {
             (format!("{good} "), "a key"),
             (good[..good.len() - 1].into(), "a key"),
             (with("bob", Sha256, 5000, 8), "this name has a line"),
+            ("HIDDEN:ROLE:readers".into(), "there is no line"),
+            ("ROLE:readers".into(), "it is not NAME"),
+            ("bob:ROLE:".into(), "a role"),
+            ("bob:ROLE:#readers".into(), "a role"),
+            ("bob:role:readers".into(), "it is not NAME"),
         ] {
             let file = [&with("bob", Sha256, 4096, 16), &long, &line, &with("carl", Sha256, 4096, 16)]
                 .map(|l| l.as_str())
@@ -225,6 +259,23 @@ mod tests {
         for (file, line) in [(&b""[..], 1), (b"\n", 1), (b"\n\n", 1), (&[good.as_bytes(), b"\n\xff:x"].concat(), 2)] {
             assert_eq!(Users::read(file, SECRET).err().map(|b| b.line), Some(line));
         }
+    }
+
+    #[test]
+    fn roles_are_in_the_file_too() {
+        let users = with("a:b", Sha512, 4096, 16);
+        let file = format!(
+            "ann:ROLE:readers\n{}\n{users}\na:b:ROLE:x:ROLE:y\nann:ROLE:the office",
+            with("ann", Sha256, 4096, 16)
+        );
+        assert_eq!(Users::read(file.as_bytes(), SECRET).err().map(|b| b.line), Some(4));
+        let users = read(&file.replace("x:ROLE:", ""));
+        let of = |name: &str| users.roles.get(name).map_or(Vec::new(), |r| r.iter().map(|r| &**r).collect());
+        assert_eq!(
+            [of("User:ann"), of("User:a:b"), of("ann")],
+            [vec!["Role:readers", "Role:the office"], vec!["Role:y"], vec![]]
+        );
+        assert!(users.has("ann") && users.has("a:b") && !users.has("a"));
     }
 
     /// Nobody can find out by asking which names there are.

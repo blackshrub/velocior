@@ -6,17 +6,17 @@ use crate::{
     turns::Turns,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
     ops::Range,
     path::Path,
-    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex, RwLock, atomic::Ordering::Relaxed},
     time::Duration,
 };
 use velocior::{
     archive::{Archive, Merge, Settle},
     buf::{BLOCK, Buf, Bytes},
-    core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
+    core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings, pass::User},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
     journal::{BATCH, CHANGE, Hand, Job, Journal, Kept, Next, Way},
@@ -68,6 +68,15 @@ const DAY: i64 = 86_400_000;
 /// The machines that clients run on.
 pub const HONEST: usize = 0;
 pub const HOSTILE: usize = 1;
+pub const GUEST: usize = 2;
+/// Who works there, if the server has access rules. The first one is an administrator.
+pub const USERS: [&str; 3] = ["User:admin", "User:evil", "User:guest"];
+
+pub fn user(host: usize) -> User {
+    let name: Box<str> = USERS[host].into();
+    let roles = HashMap::from([(USERS[GUEST].into(), vec!["Role:visitors".into()])]);
+    User { name, admin: host == HONEST, roles: Arc::new(RwLock::new(roles)) }
+}
 
 /// One connection.
 struct Line {
@@ -422,7 +431,12 @@ impl World {
 
     /// Sends a request on a connection of its own. The answer comes later, with the number that is returned.
     pub fn send<'a, M: Message<'a>>(&mut self, message: &M, version: i16) -> u64 {
-        let line = self.connect(HONEST);
+        self.send_from(HONEST, message, version)
+    }
+
+    /// Sends a request from one of the machines, on a connection of its own.
+    pub fn send_from<'a, M: Message<'a>>(&mut self, host: usize, message: &M, version: i16) -> u64 {
+        let line = self.connect(host);
         if let Some(l) = self.line(line) {
             l.once = true;
         }
@@ -466,6 +480,9 @@ impl World {
     pub fn connect(&mut self, host: usize) -> u64 {
         self.number += 1;
         let peer = Peer::new("/test".into(), Default::default());
+        if self.settings.guarded() {
+            peer.user.set(user(host)).unwrap();
+        }
         let here = Address { connection: self.number, host: host as u64, ..Default::default() };
         let talk = Talk::new(here, Arc::new(peer), false);
         let line = Line { talk, started: VecDeque::new(), behind: VecDeque::new(), over: 0, once: false, gone: false };

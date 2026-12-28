@@ -1,5 +1,5 @@
 //! Topic settings: the names Kafka knows, their defaults, which values are allowed, and the requests that show and change them.
-use super::{Call, Core, Out, answer, change::Change, directory::Configs, topics::twice};
+use super::{Call, Core, Out, access::Action, answer, change::Change, directory::Configs, topics::twice};
 use crate::protocol::{error::Error, messages::*, wire::Uuid};
 use Kind::*;
 
@@ -203,6 +203,7 @@ impl Core {
     /// Gives a topic new settings. `plan` gets the old ones, and says which there will be or what is wrong.
     fn configure(
         &mut self,
+        call: &Call,
         kind: i8,
         name: &str,
         check_only: bool,
@@ -211,12 +212,14 @@ impl Core {
         match kind {
             OF_TOPIC => {}
             OF_SERVER => {
+                self.pass(call).cluster(Action::AlterConfigs).map_err(|e| (e, e.text().to_string()))?;
                 let text = "The settings of the server are given when it starts and cannot change while it runs.";
                 return Err((Error::InvalidRequest, text.into()));
             }
             n => return Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),
         }
-        let topic = self.topics.find(name, Uuid::ZERO).map_err(|e| (e, e.text().to_string()))?;
+        let topic = self.pass(call).check(Action::AlterConfigs, name, self.topics.find(name, Uuid::ZERO));
+        let topic = topic.map_err(|e| (e, e.text().to_string()))?;
         let (id, new) = (topic.id, plan(self.topics.configs(topic.id).map_or(&[], |c| &c[..]))?);
         if let Option::Some(problem) = new.iter().find_map(|(name, value)| check(name, value)) {
             return Err((Error::InvalidConfig, problem));
@@ -234,7 +237,7 @@ impl Core {
         let mut results = Vec::new();
         for x in &r.resources {
             let new = |c: &alter_configs_request::AlterableConfig<'_>| Option::Some((c.name.into(), c.value?.into()));
-            let result = self.configure(x.resource_type, x.resource_name, r.validate_only, |_| {
+            let result = self.configure(call, x.resource_type, x.resource_name, r.validate_only, |_| {
                 Ok(x.configs.iter().filter_map(new).collect())
             });
             results.push((x.resource_type, x.resource_name, result));
@@ -257,7 +260,7 @@ impl Core {
             let result = if twice_there.contains(&(x.resource_type, x.resource_name)) {
                 Err((Error::InvalidRequest, "The request names this resource twice.".to_string()))
             } else {
-                self.configure(x.resource_type, x.resource_name, r.validate_only, |old| {
+                self.configure(call, x.resource_type, x.resource_name, r.validate_only, |old| {
                     let mut new = old.to_vec();
                     let twice = twice(x.configs.iter().map(|c| c.name));
                     for c in &x.configs {

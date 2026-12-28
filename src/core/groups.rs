@@ -17,16 +17,19 @@ mod consumers;
 pub mod patterns;
 
 use super::{
-    Answer, Asked, At, Call, Core, Out, Peer, Timer, answer,
+    Answer, Asked, At, Call, Core, Out, Peer, Timer,
+    access::{Action, Kind},
+    answer,
     change::{self, Change},
+    directory::Topic,
     members,
+    pass::{CLUSTER, Pass},
     topics::Topics,
 };
 use crate::buf::Bytes;
 use crate::protocol::{
     error::Error,
     messages::*,
-    operation,
     wire::{Reader, Uuid, Writer},
 };
 use std::{
@@ -469,6 +472,7 @@ impl Core {
     fn join(&mut self, call: &Call, r: &JoinGroupRequest<'_>, out: &mut Out) -> Result<(), (Error, Arc<str>)> {
         let given: Arc<str> = r.member_id.into();
         let no = |e: Error| (e, given.clone());
+        self.pass(call).group(Action::Read, r.group_id).map_err(no)?;
         if r.group_id.is_empty() {
             return Err(no(Error::InvalidGroupId));
         }
@@ -771,6 +775,7 @@ impl Core {
 
     fn sync(&mut self, call: &Call, r: &SyncGroupRequest<'_>, out: &mut Out) -> Result<(), Error> {
         let (now, asked) = (self.now.steady, call.asked());
+        self.pass(call).group(Action::Read, r.group_id)?;
         let g = self.groups.get_mut(r.group_id).ok_or(Error::UnknownMember)?;
         g.knows(r.member_id, r.group_instance_id)?;
         if r.generation_id != g.generation {
@@ -850,7 +855,8 @@ impl Core {
     // ---- Staying and leaving.
 
     pub(super) fn heartbeat(&mut self, call: &Call, r: &HeartbeatRequest<'_>, out: &mut Out) {
-        let error = self.alive(r).err().unwrap_or(Error::None);
+        let allowed = self.pass(call).group(Action::Read, r.group_id);
+        let error = allowed.and_then(|_| self.alive(r)).err().unwrap_or(Error::None);
         let answer = answer(call, &HeartbeatResponse { error_code: error.code(), ..Default::default() });
         self.reply(call.from, answer, out);
     }
@@ -905,6 +911,10 @@ impl Core {
 
     pub(super) fn leave_group(&mut self, call: &Call, r: &LeaveGroupRequest<'_>, out: &mut Out) {
         use {leave_group_request::MemberIdentity, leave_group_response::*};
+        if let Err(e) = self.pass(call).group(Action::Read, r.group_id) {
+            let answer = answer(call, &LeaveGroupResponse { error_code: e.code(), ..Default::default() });
+            return self.reply(call.from, answer, out);
+        }
         let one = [MemberIdentity { member_id: r.member_id, ..Default::default() }];
         // Older versions name one member and get one error.
         let several = call.request.version >= 3;
@@ -1081,11 +1091,14 @@ impl Core {
 
     pub(super) fn commit_offsets(&mut self, call: &Call, r: &OffsetCommitRequest<'_>, out: &mut Out) {
         use offset_commit_response::*;
-        let allowed = self.may_commit(call.request.version, r);
+        let group = self.pass(call).group(Action::Read, r.group_id);
+        let allowed = group.and_then(|_| self.may_commit(call.request.version, r));
+        let pass = self.pass(call);
         let (mut list, mut count, mut changes) = (Vec::new(), 0, Vec::new());
         let mut topics = Vec::new();
         for t in &r.topics {
-            let topic = self.topics.find(t.name, t.topic_id).map(|x| (x.id, x.count() as usize));
+            let found = || pass.check(Action::Read, t.name, self.topics.find(t.name, t.topic_id));
+            let topic = group.and_then(|_| found()).map(|x| (x.id, x.count() as usize));
             let (mut answers, mut good) = (Vec::with_capacity(t.partitions.len()), Vec::new());
             for p in &t.partitions {
                 let note = p.committed_metadata.unwrap_or("");
@@ -1155,7 +1168,8 @@ impl Core {
 
     pub(super) fn fetch_offsets(&mut self, call: &Call, r: &OffsetFetchRequest<'_>, out: &mut Out) {
         use offset_fetch_response::*;
-        let topics = &self.topics;
+        let (topics, pass) = (&self.topics, self.pass(call));
+        let may_see = |name: &str| pass.may(Action::Describe, Kind::Topic, name);
         let mut count = 0;
         let message = if call.request.version >= 8 {
             let groups = r.groups.iter().map(|asked| {
@@ -1163,16 +1177,18 @@ impl Core {
                 // Only a member of the new kind of group says who it is.
                 let known = |c: &members::Members| c.may_store(asked.member_id.unwrap_or(""), asked.member_epoch);
                 let names_itself = asked.member_id.is_some() || asked.member_epoch >= 0;
-                let refused = g.and_then(Group::consumers).filter(|_| names_itself).and_then(|c| known(c).err());
+                let refused = || g.and_then(Group::consumers).filter(|_| names_itself).and_then(|c| known(c).err());
+                let refused = pass.group(Action::Describe, asked.group_id).err().or_else(refused);
                 if let Some(e) = refused {
                     let (group_id, error_code) = (asked.group_id, e.code());
                     return OffsetFetchResponseGroup { group_id, error_code, ..Default::default() };
                 }
                 let topics = match &asked.topics {
-                    None => g.map_or(Vec::new(), |g| all_offsets(topics, g)),
+                    None => g.map_or(Vec::new(), |g| all_offsets(topics, g, may_see)),
                     Some(list) => {
                         let one = |t: &offset_fetch_request::OffsetFetchRequestTopics<'_>| {
-                            some_offsets(topics, g, t.name, t.topic_id, &t.partition_indexes)
+                            let topic = pass.check(Action::Describe, t.name, topics.find(t.name, t.topic_id));
+                            some_offsets(g, topic, &t.partition_indexes)
                         };
                         let named = |t| (one(t), t);
                         let all = list.iter().map(named).map(|(partitions, t)| OffsetFetchResponseTopics {
@@ -1189,15 +1205,17 @@ impl Core {
             OffsetFetchResponse { groups: groups.collect(), ..Default::default() }
         } else {
             let g = self.groups.get(r.group_id);
+            let refused = pass.group(Action::Describe, r.group_id);
             let list: Vec<(&str, Vec<_>)> = match &r.topics {
-                None => g
-                    .map_or(Vec::new(), |g| all_offsets(topics, g))
+                None => (g.filter(|_| refused.is_ok()))
+                    .map_or(Vec::new(), |g| all_offsets(topics, g, may_see))
                     .into_iter()
                     .map(|t| (t.name, t.partitions))
                     .collect(),
                 Some(t) => {
                     let one = |t: &offset_fetch_request::OffsetFetchRequestTopic<'_>| {
-                        some_offsets(topics, g, t.name, Uuid::ZERO, &t.partition_indexes)
+                        let topic = || pass.check(Action::Describe, t.name, topics.find(t.name, Uuid::ZERO));
+                        some_offsets(g, refused.and_then(|_| topic()), &t.partition_indexes)
                     };
                     t.iter().map(|t| (t.name, one(t))).collect()
                 }
@@ -1218,7 +1236,8 @@ impl Core {
                         .collect(),
                 }
             });
-            OffsetFetchResponse { topics: topics.collect(), ..Default::default() }
+            let error_code = refused.err().map_or(0, |e| e.code());
+            OffsetFetchResponse { topics: topics.collect(), error_code, ..Default::default() }
         };
         let asked = r.groups.iter().map(|g| g.group_id).chain([r.group_id]);
         let after = asked.map(|g| self.group_based_on(g)).max().unwrap_or(0).max(self.topics.deleted);
@@ -1229,8 +1248,9 @@ impl Core {
 
     pub(super) fn delete_offsets(&mut self, call: &Call, r: &OffsetDeleteRequest<'_>, out: &mut Out) {
         use offset_delete_response::*;
-        let group = self.groups.get(r.group_id);
+        let (group, pass) = (self.groups.get(r.group_id), self.pass(call));
         let error = match group {
+            _ if !pass.may(Action::Delete, Kind::Group, r.group_id) => Error::GroupNotAllowed,
             None => Error::GroupIdNotFound,
             // What members of another kind read is not known.
             Some(g) if g.phase != Phase::Empty && g.kind != CONSUMER => Error::NonEmptyGroup,
@@ -1240,24 +1260,20 @@ impl Core {
         // The topics that members may still be reading.
         let reads = group.filter(|g| !g.is_empty()).map(Group::topics);
         for t in r.topics.iter().filter(|_| error == Error::None) {
-            let topic = self.topics.named(t.name);
-            let read = topic.is_some() && reads.as_ref().is_some_and(|r| r.as_ref().is_none_or(|r| r.contains(t.name)));
+            let topic = pass.check(Action::Read, t.name, self.topics.find(t.name, Uuid::ZERO));
+            let read = topic.is_ok() && reads.as_ref().is_some_and(|r| r.as_ref().is_none_or(|r| r.contains(t.name)));
             let check = |p: &offset_delete_request::OffsetDeleteRequestPartition| {
                 let error = match topic {
-                    Some(x) if (0..x.count() as i32).contains(&p.partition_index) => {
-                        if read {
-                            Error::GroupSubscribedToTopic
-                        } else {
-                            Error::None
-                        }
-                    }
-                    _ => Error::UnknownTopicOrPartition,
+                    Err(e) => e,
+                    Ok(x) if !(0..x.count() as i32).contains(&p.partition_index) => Error::UnknownTopicOrPartition,
+                    Ok(_) if read => Error::GroupSubscribedToTopic,
+                    Ok(_) => Error::None,
                 };
                 OffsetDeleteResponsePartition { partition_index: p.partition_index, error_code: error.code() }
             };
             let partitions: Vec<_> = t.partitions.iter().map(check).collect();
             let good: Vec<i32> = partitions.iter().filter(|p| p.error_code == 0).map(|p| p.partition_index).collect();
-            if let Some(x) = topic
+            if let Ok(x) = topic
                 && !good.is_empty()
             {
                 list.push((x.id, good));
@@ -1296,10 +1312,14 @@ impl Core {
         use list_groups_response::*;
         let kind = |g: &Group| if g.consumers().is_some() { "Consumer" } else { "Classic" };
         let wanted = |list: &[&str], x: &str| list.is_empty() || list.iter().any(|l| l.eq_ignore_ascii_case(x));
+        // Whoever may look at the server sees all groups.
+        let pass = self.pass(call);
+        let all = pass.may(Action::Describe, Kind::Cluster, CLUSTER);
         let mut groups: Vec<_> = self
             .groups
             .iter()
             .filter(|(_, g)| wanted(&r.states_filter, g.state()) && wanted(&r.types_filter, kind(g)))
+            .filter(|(id, _)| all || pass.may(Action::Describe, Kind::Group, id))
             .map(|(id, g)| ListedGroup {
                 group_id: id,
                 protocol_type: &g.kind,
@@ -1315,8 +1335,12 @@ impl Core {
 
     pub(super) fn describe_groups(&mut self, call: &Call, r: &DescribeGroupsRequest<'_>, out: &mut Out) {
         use describe_groups_response::*;
-        let mut groups = Vec::new();
+        let (mut groups, pass, asked) = (Vec::new(), self.pass(call), r.include_authorized_operations);
         for id in &r.groups {
+            if let Err(e) = pass.group(Action::Describe, id) {
+                groups.push(DescribedGroup { error_code: e.code(), group_id: id, ..Default::default() });
+                continue;
+            }
             let Some(g) = self.groups.get(*id).filter(|g| g.consumers().is_none()) else {
                 // Before there was an error for it, a group that does not exist was called dead.
                 let error = if call.request.version >= 6 { Error::GroupIdNotFound } else { Error::None };
@@ -1325,6 +1349,7 @@ impl Core {
                     error_message: error.message(),
                     group_id: id,
                     group_state: "Dead",
+                    authorized_operations: pass.actions(asked && error == Error::None, Kind::Group, id),
                     ..Default::default()
                 });
                 continue;
@@ -1344,7 +1369,7 @@ impl Core {
                 protocol_type: &g.kind,
                 protocol_data: protocol,
                 members: members.collect(),
-                authorized_operations: operation::allowed(r.include_authorized_operations, operation::GROUP),
+                authorized_operations: pass.actions(asked, Kind::Group, id),
                 ..Default::default()
             });
         }
@@ -1358,6 +1383,7 @@ impl Core {
         let (mut results, mut after) = (Vec::new(), 0);
         for id in &r.groups_names {
             let error = match self.groups.get(*id) {
+                _ if !self.pass(call).may(Action::Delete, Kind::Group, id) => Error::GroupNotAllowed,
                 None => {
                     after = after.max(self.groups_gone);
                     Error::GroupIdNotFound
@@ -1434,27 +1460,29 @@ fn one<'a>(partition: i32, o: &'a Offset) -> offset_fetch_response::OffsetFetchR
     }
 }
 
-/// Every offset that a group has.
-fn all_offsets<'a>(topics: &'a Topics, g: &'a Group) -> Vec<offset_fetch_response::OffsetFetchResponseTopics<'a>> {
+/// Every offset that a group has, except in topics that the client may not see.
+fn all_offsets<'a>(
+    topics: &'a Topics,
+    g: &'a Group,
+    may_see: impl Fn(&str) -> bool,
+) -> Vec<offset_fetch_response::OffsetFetchResponseTopics<'a>> {
     let all: Vec<_> = g.offsets.iter().collect();
     let topic = |t: &[(&(Uuid, i32), &'a Offset)]| offset_fetch_response::OffsetFetchResponseTopics {
         name: name(topics, t[0].0.0),
         topic_id: t[0].0.0,
         partitions: t.iter().map(|(at, o)| one(at.1, o)).collect(),
     };
-    all.chunk_by(|a, b| a.0.0 == b.0.0).map(topic).collect()
+    all.chunk_by(|a, b| a.0.0 == b.0.0).map(topic).filter(|t| may_see(t.name)).collect()
 }
 
 fn some_offsets<'a>(
-    topics: &Topics,
     g: Option<&'a Group>,
-    topic: &str,
-    id: Uuid,
+    topic: Result<&Topic, Error>,
     partitions: &[i32],
 ) -> Vec<offset_fetch_response::OffsetFetchResponsePartitions<'a>> {
-    let topic = topics.find(topic, id).map(|t| t.id);
+    let topic = topic.map(|t| t.id);
     // Asking for an id that does not exist is an error, asking for a name is not.
-    let error_code = if topic == Err(Error::UnknownTopicId) { Error::UnknownTopicId.code() } else { 0 };
+    let error_code = topic.err().filter(|e| *e != Error::UnknownTopicOrPartition).map_or(0, |e| e.code());
     let find = |p: &i32| match topic.ok().and_then(|t| g?.offsets.get(&(t, *p))) {
         Some(o) => one(*p, o),
         None => offset_fetch_response::OffsetFetchResponsePartitions {

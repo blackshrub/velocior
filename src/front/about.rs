@@ -1,15 +1,17 @@
 //! Requests about the server and its topics. All that they need is in the directory.
-use super::{Front, HEAVY, State};
+use super::{Front, HEAVY, Permit, State};
 use crate::{
     core::{
-        Address, Answer, Ask, Event, Peer, Settings, allowed, api_versions,
+        Address, Answer, Ask, Event, Peer, Settings,
+        access::{self, Action},
+        allowed, api_versions,
         configs::{self, DEFAULT, GIVEN_AT_START, Kind, OF_SERVER, OF_TOPIC, Shown},
         directory::{Directory, Entry, Topic},
+        pass::{CLUSTER, Pass},
     },
     protocol::{
         error::Error,
         messages::*,
-        operation,
         request::{Body, Request, respond},
         wire::{Message, Uuid},
     },
@@ -36,12 +38,13 @@ fn wanted<'a>(settings: &Settings, request: &'a Request) -> Option<Vec<(&'a str,
     Some(Front::once(settings, list.iter().map(|t| (t.name.unwrap_or(""), t.topic_id))))
 }
 
-/// All there are, one after the other, so that nobody who creates a topic has to wait.
-fn all(directory: &Directory) -> Vec<Sought> {
+/// All that the client may see, collected in steps, so that nobody who creates a topic has to wait.
+fn all(directory: &Directory, pass: Pass<'_>) -> Vec<Sought> {
     let mut all: Vec<Arc<Topic>> = Vec::new();
     loop {
         let next = directory.after(all.last().map_or("", |t| &t.name), 1000);
         if next.is_empty() {
+            all.retain(|t| pass.topic(Action::Describe, &t.name).is_ok());
             return all.into_iter().map(Ok).collect();
         }
         all.extend(next);
@@ -50,15 +53,18 @@ fn all(directory: &Directory) -> Vec<Sought> {
 
 impl Front {
     pub(super) fn about(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
-        let (settings, directory, peer) = (self.settings.clone(), self.directory.clone(), peer.clone());
+        let (settings, directory, permit) = (self.settings.clone(), self.directory.clone(), self.permit(peer));
         let (heavy, now) = (request.work() > HEAVY * self.piece, self.now.wall);
         self.write(from, heavy, move || match request.body() {
             Body::DescribeCluster(r) => {
-                answer(&request, &describe_cluster(&settings, &peer, &settings.cluster.to_string(), &r.0))
+                answer(&request, &describe_cluster(&settings, &permit, &settings.cluster.to_string(), &r.0))
             }
-            Body::DescribeQuorum(r) => answer(&request, &describe_quorum(&settings, &peer, directory.safe(), now, r)),
-            Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &peer, r)),
-            Body::DescribeConfigs(r) => describe_configs(&settings, &directory, &request, r),
+            Body::DescribeQuorum(r) => match permit.pass().cluster(Action::Describe) {
+                Ok(()) => answer(&request, &describe_quorum(&settings, &permit.peer, directory.safe(), now, r)),
+                Err(e) => answer(&request, &DescribeQuorumResponse { error_code: e.code(), ..Default::default() }),
+            },
+            Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &permit, r)),
+            Body::DescribeConfigs(r) => describe_configs(&settings, &directory, permit.pass(), &request, r),
             _ => answer(&request, &api_versions(0)),
         })
     }
@@ -66,9 +72,14 @@ impl Front {
     /// `create`: topics that are not there may still have to be created.
     pub(super) fn metadata(&mut self, from: Address, peer: &Arc<Peer>, request: Request, create: bool) -> State {
         let Body::Metadata(r) = request.body() else { unreachable!() };
+        let permit = self.permit(peer);
         let (heavy, topics) = (request.work() > HEAVY * self.piece, &mut self.topics);
-        if create && self.settings.auto_create && (request.version < 4 || r.allow_auto_topic_creation) {
-            let missing = |t: &(&str, Uuid)| t.1 == Uuid::ZERO && allowed(t.0) && topics.find(t.0, t.1).is_err();
+        let creates = self.settings.auto_create && (request.version < 4 || r.allow_auto_topic_creation);
+        if create && creates {
+            let pass = permit.pass();
+            let may = |name: &str| pass.topic(Action::Describe, name).and_then(|_| pass.create(name)).is_ok();
+            let missing =
+                |t: &(&str, Uuid)| t.1 == Uuid::ZERO && allowed(t.0) && topics.find(t.0, t.1).is_err() && may(t.0);
             let named = wanted(&self.settings, &request).into_iter().flatten();
             let missing: Vec<Box<str>> = named.filter(missing).map(|t| t.0.into()).collect();
             if !missing.is_empty() {
@@ -81,30 +92,43 @@ impl Front {
         }
         // Whoever asks for few topics may still ask for many partitions, and these are found quickly here.
         let found = wanted(&self.settings, &request).filter(|_| !heavy);
-        let found = found.map(|list| sought(list, |name, id| topics.find(name, id).cloned()));
+        let found = found.map(|list| sought(list, permit.pass(), creates, |name, id| topics.find(name, id).cloned()));
         let work = match &found {
             Some(list) => list.iter().map(|t| 1 + t.as_ref().map_or(0, |t| t.count() as usize)).sum(),
             None if heavy => request.work(),
             None => self.directory.count(),
         };
-        let (settings, directory, peer) = (self.settings.clone(), self.directory.clone(), peer.clone());
+        let (settings, directory) = (self.settings.clone(), self.directory.clone());
         self.write(from, work > HEAVY * self.piece, move || {
             let found = found.unwrap_or_else(|| match wanted(&settings, &request) {
-                Some(list) => sought(list, |name, id| directory.find(name, id)),
-                None => all(&directory),
+                Some(list) => sought(list, permit.pass(), creates, |name, id| directory.find(name, id)),
+                None => all(&directory, permit.pass()),
             });
-            answer(&request, &describe(&settings, &peer, &settings.cluster.to_string(), &request, &found))
+            answer(&request, &describe(&settings, &permit, &settings.cluster.to_string(), &request, &found))
         })
     }
 }
 
-fn sought(list: Vec<(&str, Uuid)>, mut find: impl FnMut(&str, Uuid) -> Result<Arc<Topic>, Error>) -> Vec<Sought> {
-    list.into_iter().map(|(name, id)| find(name, id).map_err(|e| (name.into(), id, e))).collect()
+/// `creates`: a topic that is not there would have been created for somebody who may do that.
+fn sought(
+    list: Vec<(&str, Uuid)>,
+    pass: Pass<'_>,
+    creates: bool,
+    mut find: impl FnMut(&str, Uuid) -> Result<Arc<Topic>, Error>,
+) -> Vec<Sought> {
+    let one = |(name, id): (&str, Uuid)| {
+        let mut found = pass.check(Action::Describe, name, find(name, id));
+        if creates && allowed(name) && found.as_ref().is_err_and(|e| *e == Error::UnknownTopicOrPartition) {
+            found = pass.create(name).and(found);
+        }
+        found.map_err(|e| (name.into(), id, e))
+    };
+    list.into_iter().map(one).collect()
 }
 
 fn describe<'a>(
     settings: &'a Settings,
-    peer: &'a Peer,
+    permit: &'a Permit,
     cluster_id: &'a str,
     request: &Request,
     topics: &'a [Sought],
@@ -112,7 +136,7 @@ fn describe<'a>(
     use metadata_response::*;
     let Body::Metadata(r) = request.body() else { unreachable!() };
     let (on_topic, on_cluster) = (r.include_topic_authorized_operations, r.include_cluster_authorized_operations);
-    let node = settings.node;
+    let (node, pass) = (settings.node, permit.pass());
     let one = |partition_index| MetadataResponsePartition {
         partition_index,
         leader_id: node,
@@ -126,7 +150,7 @@ fn describe<'a>(
             name: Some(&t.name),
             topic_id: t.id,
             partitions: (0..t.count() as i32).map(one).collect(),
-            topic_authorized_operations: operation::allowed(on_topic, operation::TOPIC),
+            topic_authorized_operations: pass.actions(on_topic, access::Kind::Topic, &t.name),
             ..Default::default()
         },
         Err((name, topic_id, e)) => {
@@ -140,31 +164,31 @@ fn describe<'a>(
             }
         }
     });
-    let (host, port) = address(settings, peer);
+    let (host, port) = address(settings, &permit.peer);
     MetadataResponse {
         brokers: vec![MetadataResponseBroker { node_id: node, host, port, rack: None }],
         cluster_id: Some(cluster_id),
         controller_id: node,
         topics: topics.collect(),
-        cluster_authorized_operations: operation::allowed(on_cluster, operation::CLUSTER),
+        cluster_authorized_operations: pass.actions(on_cluster, access::Kind::Cluster, CLUSTER),
         ..Default::default()
     }
 }
 
 fn describe_cluster<'a>(
     settings: &'a Settings,
-    peer: &'a Peer,
+    permit: &'a Permit,
     cluster_id: &'a str,
     r: &DescribeClusterRequest,
 ) -> DescribeClusterResponse<'a> {
     use describe_cluster_response::*;
     let asked = r.include_cluster_authorized_operations;
-    let (host, port) = address(settings, peer);
+    let (host, port) = address(settings, &permit.peer);
     DescribeClusterResponse {
         cluster_id,
         controller_id: settings.node,
         brokers: vec![DescribeClusterBroker { broker_id: settings.node, host, port, ..Default::default() }],
-        cluster_authorized_operations: operation::allowed(asked, operation::CLUSTER),
+        cluster_authorized_operations: permit.pass().actions(asked, access::Kind::Cluster, CLUSTER),
         ..Default::default()
     }
 }
@@ -221,22 +245,41 @@ fn describe_quorum<'a>(
     }
 }
 
+/// What the key of a coordinator is. The other kind is a transactional id.
+const GROUP: i8 = 0;
+
 /// One server is the coordinator of every group.
 fn find_coordinator<'a>(
     settings: &'a Settings,
-    peer: &'a Peer,
+    permit: &'a Permit,
     r: &FindCoordinatorRequest<'a>,
 ) -> FindCoordinatorResponse<'a> {
     use find_coordinator_response::*;
-    let ((host, port), node_id) = (address(settings, peer), settings.node);
-    let one = |key| Coordinator { key, node_id, host, port, ..Default::default() };
+    let ((host, port), node_id) = (address(settings, &permit.peer), settings.node);
+    let kind = if r.key_type == GROUP { access::Kind::Group } else { access::Kind::Transaction };
+    let refused = |key| match permit.pass().may(Action::Describe, kind, key) {
+        true => None,
+        false if r.key_type == GROUP => Some(Error::GroupNotAllowed),
+        false => Some(Error::TransactionNotAllowed),
+    };
+    let one = |key| match refused(key) {
+        None => Coordinator { key, node_id, host, port, ..Default::default() },
+        Some(e) => Coordinator { key, node_id: -1, port: -1, error_code: e.code(), ..Default::default() },
+    };
     let coordinators = Front::once(settings, r.coordinator_keys.iter().copied()).into_iter().map(one).collect();
-    FindCoordinatorResponse { node_id, host, port, coordinators, ..Default::default() }
+    // Older versions ask about one, which has a place of its own.
+    match refused(r.key).filter(|_| r.coordinator_keys.is_empty()) {
+        None => FindCoordinatorResponse { node_id, host, port, coordinators, ..Default::default() },
+        Some(e) => {
+            FindCoordinatorResponse { node_id: -1, port: -1, error_code: e.code(), coordinators, ..Default::default() }
+        }
+    }
 }
 
 fn describe_configs(
     settings: &Settings,
     directory: &Directory,
+    pass: Pass<'_>,
     request: &Request,
     r: &DescribeConfigsRequest<'_>,
 ) -> Answer {
@@ -259,11 +302,14 @@ fn describe_configs(
     ];
     let resources = r.resources.iter().map(|x| (x.resource_type, x.resource_name, x.configuration_keys.as_deref()));
     let resources = Front::once(settings, resources);
-    let entry = |x: &(i8, &str, _)| (x.0 == OF_TOPIC).then(|| directory.entry(x.1, Uuid::ZERO));
+    let named = |name: &str| pass.topic(Action::DescribeConfigs, name).and_then(|_| directory.entry(name, Uuid::ZERO));
+    let entry = |x: &(i8, &str, _)| (x.0 == OF_TOPIC).then(|| named(x.1));
+    let may = pass.cluster(Action::DescribeConfigs);
     let topics: Vec<Option<Result<Entry, Error>>> = resources.iter().map(entry).collect();
     let found = resources.iter().zip(&topics).map(|(x, topic)| match (x.0, topic) {
         (_, Some(Ok((_, set)))) => Ok(configs::of_topic(set)),
         (_, Some(Err(e))) => Err((*e, e.text().to_string())),
+        (OF_SERVER, _) if may.is_err() => Err((Error::ClusterNotAllowed, Error::ClusterNotAllowed.text().into())),
         (OF_SERVER, _) if x.1.is_empty() || x.1 == node => Ok(server.to_vec()),
         (OF_SERVER, _) => Err((Error::InvalidRequest, format!("There is no server {}.", x.1))),
         (n, _) => Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),

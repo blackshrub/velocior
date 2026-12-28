@@ -14,8 +14,3 @@ pub const TOPIC: i32 = READ | WRITE | CREATE | DELETE | ALTER | DESCRIBE | DESCR
 pub const CLUSTER: i32 =
     CREATE | ALTER | DESCRIBE | CLUSTER_ACTION | DESCRIBE_CONFIGS | ALTER_CONFIGS | IDEMPOTENT_WRITE;
 pub const GROUP: i32 = READ | DELETE | DESCRIBE | DESCRIBE_CONFIGS | ALTER_CONFIGS;
-
-/// For whoever asks what they may do. There are no access lists yet, so it is everything that is possible.
-pub fn allowed(asked: bool, possible: i32) -> i32 {
-    if asked { possible } else { i32::MIN }
-}

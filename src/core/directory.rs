@@ -2,7 +2,7 @@
 //!
 //! The home decides about topics. Once a change is safe it appears here, so nothing that can be read here is ever taken back. All threads read
 //! it without asking a cell.
-use super::configs::Limits;
+use super::{access::Rules, configs::Limits};
 use crate::{
     hash::{Map, Seed},
     protocol::{error::Error, wire::Uuid},
@@ -37,6 +37,12 @@ pub struct Topic {
     runs: Vec<(u32, u64)>,
     /// Another one has taken its place, or the topic is gone.
     old: AtomicBool,
+}
+
+impl AsRef<Topic> for Topic {
+    fn as_ref(&self) -> &Topic {
+        self
+    }
 }
 
 impl Topic {
@@ -99,12 +105,16 @@ pub struct Directory {
     tables: RwLock<Tables>,
     /// So many changes are on disk with everything before them, counted from the start of the server.
     safe: AtomicU64,
+    /// Who may do what, and the version of these rules.
+    rules: RwLock<Arc<Rules>>,
+    version: AtomicU64,
 }
 
 impl Directory {
     pub fn new(seed: Seed) -> Directory {
         let tables = Tables { names: BTreeMap::new(), ids: Map::with_hasher(seed), partitions: 0 };
-        Directory { tables: RwLock::new(tables), safe: AtomicU64::new(0) }
+        let (tables, safe) = (RwLock::new(tables), AtomicU64::new(0));
+        Directory { tables, safe, rules: Default::default(), version: AtomicU64::new(0) }
     }
 
     /// A topic is new, or has changed.
@@ -143,6 +153,19 @@ impl Directory {
     pub fn after(&self, name: &str, most: usize) -> Vec<Arc<Topic>> {
         let t = self.tables.read().unwrap();
         t.names.range::<str, _>((Excluded(name), Unbounded)).take(most).map(|e| e.1.0.clone()).collect()
+    }
+
+    pub(super) fn set_rules(&self, rules: Arc<Rules>) {
+        let version = rules.version();
+        *self.rules.write().unwrap() = rules;
+        self.version.store(version, Release);
+    }
+
+    /// Replaces the rules that a thread has with those that count now. If they are the same, this touches nothing that others change.
+    pub fn renew(&self, rules: &mut Arc<Rules>) {
+        if rules.version() != self.version.load(Acquire) {
+            *rules = self.rules.read().unwrap().clone();
+        }
     }
 
     pub(super) fn set_safe(&self, changes: u64) {

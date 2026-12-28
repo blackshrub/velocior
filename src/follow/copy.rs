@@ -83,7 +83,7 @@ struct Copy<'a> {
 
 /// Copies the partitions that come in, until the round is over or none of them is left.
 pub fn run(all: &Following, address: &str, inbox: Receiver<Vec<Part>>, news: &Sender<News>) -> io::Result<()> {
-    let (here, there) = (Link::new(&all.here)?, Link::new(address)?);
+    let (here, there) = (Link::home(&all.here, &all.word)?, Link::new(address)?);
     let mut c = Copy { all, here, there, inbox, news, order: vec![], parts: vec![], find: HashMap::new() };
     let mut buf = Vec::new();
     c.begin()?;

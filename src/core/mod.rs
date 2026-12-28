@@ -11,8 +11,10 @@ mod groups;
 pub mod look;
 #[allow(dead_code, reason = "the server does not answer the new heartbeat yet")]
 mod members;
+pub mod pass;
 mod producers;
 pub mod quota;
+mod rules;
 mod topics;
 
 use crate::{
@@ -35,6 +37,7 @@ use change::Change;
 pub use data::Fetched;
 use directory::Directory;
 use look::{Look, Seen, Traffic};
+use pass::{Pass, User};
 use producers::{Producer, Producers};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -97,6 +100,8 @@ pub struct Settings {
     pub check: i64,
     /// All topics together may take so much of the disk. Then the oldest records go, except those of topics without any limit.
     pub most: Option<u64>,
+    /// The users who may do everything. If there are any, all others may do only what a rule allows.
+    pub admins: Vec<String>,
     /// How much work is done in one go, in steps of about a quarter of a microsecond. After that the results go out and new events come in.
     pub slice: u64,
 }
@@ -127,12 +132,18 @@ impl Default for Settings {
             most_producers: 200_000,
             check: 300_000,
             most: None,
+            admins: Vec::new(),
             slice: 4000,
         }
     }
 }
 
 impl Settings {
+    /// Whether there are rules about who may do what.
+    pub fn guarded(&self) -> bool {
+        !self.admins.is_empty()
+    }
+
     /// The largest batch: it has to fit into a chunk.
     pub fn batch(&self) -> usize {
         self.shape().chunk as usize - journal::length(1, 0)
@@ -211,7 +222,7 @@ pub struct Peer {
     /// Its connection is encrypted.
     pub secure: bool,
     /// Who has signed in. Stays empty if nobody has to.
-    pub user: std::sync::OnceLock<String>,
+    pub user: std::sync::OnceLock<User>,
     /// When the connection ended. From then on nobody waits for answers.
     end: AtomicI64,
 }
@@ -507,6 +518,8 @@ pub struct Core {
     names: BTreeSet<Arc<str>>,
     /// The entry in the journal that last removed a group.
     groups_gone: u64,
+    /// Who may do what.
+    rules: rules::Book,
     log: Log,
     /// Answers that wait until the journal has reached an entry. The second number keeps those for the same entry in order.
     held: BTreeMap<(u64, u64), Held>,
@@ -554,6 +567,7 @@ impl Core {
             groups: Map::with_hasher(seed),
             names: BTreeSet::new(),
             groups_gone: 0,
+            rules: Default::default(),
             log: Log::default(),
             hand: Hand::new(journal),
             held: BTreeMap::new(),
@@ -623,6 +637,7 @@ impl Core {
                 .write(&mut w);
         }
         self.write_groups(&mut w);
+        self.rules.write(&mut w);
         Snapshot { table, changes: w.buf, moment: self.log.moment }
     }
 
@@ -655,6 +670,7 @@ impl Core {
         self.now = now;
         self.log.chunk = self.hand.journal.chunk();
         self.topics.publish(u64::MAX, &self.directory);
+        self.rules.publish(u64::MAX, &self.directory);
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
     }
@@ -906,6 +922,9 @@ impl Core {
             Body::DeleteGroups(r) => self.delete_groups(&call, r, out),
             Body::ConsumerGroupHeartbeat(r) => self.consumer_heartbeat(&call, r, out),
             Body::ConsumerGroupDescribe(r) => self.describe_consumers(&call, r, out),
+            Body::DescribeAcls(r) => self.describe_rules(&call, r, out),
+            Body::CreateAcls(r) => self.create_rules(&call, r, out),
+            Body::DeleteAcls(r) => self.delete_rules(&call, r, out),
             Body::Produce(_)
             | Body::ListOffsets(_)
             | Body::DeleteRecords(_)
@@ -918,6 +937,11 @@ impl Core {
             | Body::SaslHandshake(_)
             | Body::SaslAuthenticate(_) => unreachable!("the front takes care of these"),
         }
+    }
+
+    /// What this client may do.
+    fn pass<'a>(&'a self, call: &'a Call) -> Pass<'a> {
+        Pass::new(&call.peer, self.settings.guarded().then_some(&*self.rules.now))
     }
 
     /// For an answer that tells nothing the journal could still lose.
@@ -1087,6 +1111,7 @@ impl Core {
                 }
             }
             Change::Slots { next } => self.slots = self.slots.max(*next),
+            Change::Rules { .. } | Change::NoRules { .. } => self.rules.apply(change, entry),
             Change::Producer { slot, id, epoch, time, batches } => {
                 let mut p = Producer::new(*slot, *id, *epoch, *time);
                 batches.iter().for_each(|b| p.add(*b));
@@ -1135,6 +1160,7 @@ impl Core {
         }
         // Before anybody hears that a topic exists, everybody can know it.
         self.topics.publish(self.log.durable, &self.directory);
+        self.rules.publish(self.log.durable, &self.directory);
         self.directory.set_safe(self.log.durable);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {

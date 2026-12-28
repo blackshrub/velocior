@@ -16,8 +16,11 @@ use crate::{
     archive::Archive,
     buf::Bytes,
     core::{
-        Address, Answer, Ask, Call, Event, Found, Now, Peer, Reply, Settings, Stored, api_versions,
+        Address, Answer, Ask, Call, Event, Found, Now, Peer, Reply, Settings, Stored,
+        access::Rules,
+        api_versions,
         directory::{Directory, Lately},
+        pass::{Pass, Roles},
     },
     hash::Map,
     protocol::{
@@ -44,6 +47,8 @@ pub struct Front {
     settings: Arc<Settings>,
     directory: Arc<Directory>,
     topics: Lately,
+    /// Who may do what, as it was at the last request.
+    rules: Arc<Rules>,
     /// How much work the core gets at once, in steps of about a quarter of a microsecond.
     piece: usize,
     /// The work done since the thread that has it set this to zero, and after how much somebody else has a turn.
@@ -55,6 +60,7 @@ pub struct Front {
     pub slow: Vec<Slow>,
     /// Those who may sign in now. Without them nobody has to.
     pub users: Option<Arc<Mutex<Arc<users::Users>>>>,
+    pub roles: Arc<Roles>,
     /// The answers to sign-ins that failed. They wait a while, and with them the connections end.
     pub late: Vec<Reply>,
 }
@@ -108,6 +114,18 @@ pub enum State {
     Topics(Arc<Peer>, Request, usize),
 }
 
+/// What one client may do, for as long as somebody works on its request.
+pub struct Permit {
+    peer: Arc<Peer>,
+    rules: Option<Arc<Rules>>,
+}
+
+impl Permit {
+    fn pass(&self) -> Pass<'_> {
+        Pass::new(&self.peer, self.rules.as_deref())
+    }
+}
+
 /// A request that names many things, and what the core said about each of them.
 pub struct Parts<T> {
     request: Request,
@@ -148,18 +166,20 @@ pub struct Pieces {
 impl Front {
     pub fn new(settings: Arc<Settings>, directory: Arc<Directory>, piece: usize) -> Front {
         let topics = Lately::new(directory.clone(), settings.hashes());
-        let (events, slow, users, late) = Default::default();
+        let (events, slow, users, roles, late) = Default::default();
         Front {
             now: Now::default(),
             settings,
             directory,
             topics,
+            rules: Default::default(),
             piece,
             spent: 0,
             share: piece,
             events,
             slow,
             users,
+            roles,
             late,
         }
     }
@@ -224,10 +244,17 @@ impl Front {
         all.filter(|x| seen.insert(*x, ()).is_none()).collect()
     }
 
+    fn permit(&self, peer: &Arc<Peer>) -> Permit {
+        Permit { peer: peer.clone(), rules: self.settings.guarded().then(|| self.rules.clone()) }
+    }
+
     /// Starts to work on a request.
     pub fn begin(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
         if peer.is_gone() && request.is_only_for_sender() {
             return State::Ready(Answer::Nothing);
+        }
+        if self.settings.guarded() {
+            self.directory.renew(&mut self.rules);
         }
         let steps = request.work();
         self.spent += 4 + if request.key == ProduceRequest::KEY { steps / 4 } else { steps };
@@ -235,11 +262,11 @@ impl Front {
             Body::Produce(_) => {
                 let left = request.untaken();
                 let mut state = State::Produce(Parts { request, results: Vec::with_capacity(left), left });
-                self.produce(from, &mut state);
+                self.produce(from, peer, &mut state);
                 state
             }
-            Body::ListOffsets(_) => self.list_offsets(from, request),
-            Body::DeleteRecords(_) => self.delete_records(from, request),
+            Body::ListOffsets(_) => self.list_offsets(from, peer, request),
+            Body::DeleteRecords(_) => self.delete_records(from, peer, request),
             Body::Metadata(_) => self.metadata(from, peer, request, true),
             Body::ApiVersions(_)
             | Body::DescribeCluster(_)

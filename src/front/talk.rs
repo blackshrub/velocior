@@ -4,7 +4,7 @@ use super::{
     sign_in::{Outcome, SignIn},
 };
 use crate::{
-    core::{Address, Answer, Event, Peer, Reply},
+    core::{Address, Answer, Event, Peer, Reply, pass::User},
     protocol::{
         error::Error,
         messages::SaslAuthenticateRequest,
@@ -83,8 +83,9 @@ impl Talk {
     }
 
     /// The client has the right password.
-    pub fn signed_in(&mut self, name: String) {
-        let _ = self.peer.user.set(name);
+    pub fn signed_in(&mut self, name: String, front: &Front) {
+        let admin = front.settings.admins.contains(&name);
+        let _ = self.peer.user.set(User { name: format!("User:{name}").into(), admin, roles: front.roles.clone() });
     }
 
     /// Whether the last request can begin or go on. `quiet` says that all answers until now are sent.
@@ -124,7 +125,7 @@ impl Talk {
         }
         let Some(next) = self.next.take() else {
             let to = Address { order: self.asked - 1, ..self.here };
-            return front.produce(to, &mut self.answers.back_mut().unwrap().state);
+            return front.produce(to, &self.peer, &mut self.answers.back_mut().unwrap().state);
         };
         let to = Address { order: self.asked, ..self.here };
         let (kind, bytes, state) = match next {
@@ -151,6 +152,11 @@ impl Talk {
         }
         match r.body() {
             Body::ApiVersions(_) => front.begin(to, &self.peer, r),
+            // Nobody outside of this process knows the word, so this is the part of the server that copies from another one.
+            Body::SaslHandshake(h) if front.settings.follower.as_deref() == Some(h.mechanism) => {
+                let _ = self.peer.user.set(User { admin: true, ..Default::default() });
+                State::Ready(sign_in::answer(&r, Ok(""), Vec::new()))
+            }
             Body::SaslHandshake(h) => {
                 let result = self.sign_in.choose(r.version, h.mechanism);
                 State::Ready(sign_in::answer(&r, result.map(|()| ""), self.sign_in.offer()))
@@ -174,7 +180,7 @@ impl Talk {
         match self.sign_in.go_on(message, &users) {
             Ok(Outcome::More(text)) => State::Ready(answer(Ok(&text))),
             Ok(Outcome::Welcome(w)) => {
-                self.signed_in(w.name);
+                self.signed_in(w.name, front);
                 State::Ready(answer(Ok(&w.message)))
             }
             // Until there is an answer, nothing that came after it is even looked at: nobody knows yet what it means.
