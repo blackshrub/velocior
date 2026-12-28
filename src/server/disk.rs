@@ -955,11 +955,11 @@ impl Disk {
                 let soon = number <= c.newest + 1 || self.signs.hurry.load(Relaxed);
                 (!self.is_loaded(&c)).then_some(if soon { Duration::ZERO } else { PAUSE })
             };
-            // The space for the next segment is not for a new file. Without that segment nothing could go.
+            // The space for the next segment is not for the next chunk. Without that segment nothing could go. If there is too little for both, a file
+            // that nobody needs is worth more as space.
+            let own = if old.is_some() { self.size } else { 0 };
             let space = match self.files.space(&self.log) {
-                Some((free, _)) if old.is_none() && free < self.size + self.whole() => {
-                    Err(io::ErrorKind::StorageFull.into())
-                }
+                Some((free, _)) if free + own < self.size + self.whole() => Err(io::ErrorKind::StorageFull.into()),
                 _ => Ok(()),
             };
             let result = space.and_then(|_| self.make(number, old, from.is_some(), way, pause));
@@ -988,6 +988,11 @@ impl Disk {
                     c = self.chunks.lock().unwrap();
                     c.spare.extend(old.filter(|n| *n == number));
                     // Whatever nobody needs can make room for it.
+                    if e.kind() == io::ErrorKind::StorageFull {
+                        let c = &mut *c;
+                        c.waste.append(&mut c.spare);
+                        c.waste.extend(c.full.extract_if(.., |n| !c.memory.contains_key(n)));
+                    }
                     if c.waste.is_empty() {
                         return Err(e);
                     }
@@ -1013,6 +1018,26 @@ impl Disk {
         if self.durable {
             self.files.wait(BREAK);
         }
+        Ok(true)
+    }
+
+    /// Whatever is accepted already comes before files for what may come. If there is no space for it, the last file goes that was made ahead of time.
+    /// False if there is none.
+    pub fn give_back(&self) -> io::Result<bool> {
+        let mut c = self.chunks.lock().unwrap();
+        let last = {
+            let mut files = self.signs.files.lock().unwrap();
+            let last = files.last_key_value().map_or(0, |f| *f.0);
+            if last <= self.signs.at.load(Relaxed).max(c.newest) {
+                return Ok(false);
+            }
+            files.remove(&last);
+            last
+        };
+        c.again.insert(last);
+        // The space comes back when nobody has the file any more. And its name has to be gone before there is a new one.
+        drop((c.files.remove(&last), c.memory.remove(&last)));
+        self.files.remove(&self.path(last, Kind::Chunk))?;
         Ok(true)
     }
 

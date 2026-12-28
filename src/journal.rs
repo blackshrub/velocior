@@ -613,6 +613,8 @@ pub struct Signs {
     pub disk: AtomicU64,
     /// Chunks whose file is there, and how groups get into it.
     pub files: Mutex<BTreeMap<u64, Way>>,
+    /// The last one of them that was asked for. While nobody has locked the list, the files after it can go again.
+    pub at: AtomicU64,
     space: AtomicU8,
 }
 
@@ -1015,7 +1017,12 @@ impl Journal {
         if chunk > s.segment + shape.chunks || !before {
             return None;
         }
-        let way = *self.signs.files.lock().unwrap().get(&chunk)?;
+        let way = {
+            let files = self.signs.files.lock().unwrap();
+            let way = *files.get(&chunk)?;
+            self.signs.at.fetch_max(chunk, Relaxed);
+            way
+        };
         let within = s.put + size <= s.pace;
         let can = within && s.put + size <= s.most || s.needs(chunk);
         let c = s.of(chunk);

@@ -291,10 +291,20 @@ impl Shared {
                 Err(e) => self.check(e),
             }
             self.disk.full.fetch_add(usize::from(i == 0), Relaxed);
-            self.look_for_space();
-            thread::sleep(Duration::from_secs(1));
+            self.wait_for_space();
         }
         unreachable!()
+    }
+
+    /// Waits a bit until there may be space for something that is accepted already, unless some can be made at once.
+    fn wait_for_space(&self) {
+        match self.disk.give_back() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => self.check(e),
+        }
+        self.look_for_space();
+        thread::sleep(Duration::from_secs(1));
     }
 
     /// Whether somebody waits for space on the disk.
@@ -480,8 +490,7 @@ impl Shared {
                 }
                 self.disk.full.fetch_add(1 - waits, Relaxed);
                 waits = 1;
-                self.look_for_space();
-                thread::sleep(Duration::from_secs(1));
+                self.wait_for_space();
             };
             self.disk.full.fetch_sub(waits, Relaxed);
             last.into_iter().for_each(|id| self.journal.settled(id));

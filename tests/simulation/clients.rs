@@ -279,6 +279,9 @@ impl Clients {
 
     fn grow(&mut self, w: &mut World) {
         use create_partitions_request::*;
+        if self.most.is_some() {
+            return; // the disk of such a story has room for one segment of each topic
+        }
         let Some(id) = self.any_topic(w) else { return };
         let t = self.topics.get_mut(&id).unwrap();
         (0..1 + w.random.below(3)).for_each(|_| t.asked.push((self.facts, w.now.wall)));
