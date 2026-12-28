@@ -1,5 +1,5 @@
 //! Requests about the server and its topics. All that they need is in the directory.
-use super::{Front, HEAVY, Permit, State};
+use super::{Front, HEAVY, Permit, State, users::Users};
 use crate::{
     core::{
         Address, Answer, Ask, Event, Peer, Settings,
@@ -16,7 +16,7 @@ use crate::{
         wire::{Message, Uuid},
     },
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// A topic, or the name and id of one that is not there.
 type Sought = Result<Arc<Topic>, (Box<str>, Uuid, Error)>;
@@ -54,7 +54,13 @@ fn all(directory: &Directory, pass: Pass<'_>) -> Vec<Sought> {
 impl Front {
     pub(super) fn about(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
         let (settings, directory, permit) = (self.settings.clone(), self.directory.clone(), self.permit(peer));
-        let (heavy, now) = (request.work() > HEAVY * self.piece, self.now.wall);
+        let users =
+            matches!(request.body(), Body::DescribeUserScramCredentials(_)).then_some(self.users.as_ref()).flatten();
+        let users = users.map(|u| u.lock().unwrap().clone());
+        let more = users.as_ref().map_or(0, |u| u.count());
+        let (heavy, now) = (request.work() + more > HEAVY * self.piece, self.now.wall);
+        // What a helper does is counted there.
+        self.spent += if heavy { 0 } else { more };
         self.write(from, heavy, move || match request.body() {
             Body::DescribeCluster(r) => {
                 answer(&request, &describe_cluster(&settings, &permit, &settings.cluster.to_string(), &r.0))
@@ -62,6 +68,15 @@ impl Front {
             Body::DescribeQuorum(r) => match permit.pass().cluster(Action::Describe) {
                 Ok(()) => answer(&request, &describe_quorum(&settings, &permit.peer, directory.safe(), now, r)),
                 Err(e) => answer(&request, &DescribeQuorumResponse { error_code: e.code(), ..Default::default() }),
+            },
+            Body::DescribeUserScramCredentials(r) => match permit.pass().cluster(Action::Describe) {
+                Ok(()) => answer(&request, &describe_users(users.as_deref(), r)),
+                Err(e) => {
+                    let (error_code, error_message) = (e.code(), Some(e.text()));
+                    let refused =
+                        DescribeUserScramCredentialsResponse { error_code, error_message, ..Default::default() };
+                    answer(&request, &refused)
+                }
             },
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &permit, r)),
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, permit.pass(), &request, r),
@@ -193,6 +208,43 @@ fn describe_cluster<'a>(
         cluster_authorized_operations: permit.pass().actions(asked, access::Kind::Cluster, CLUSTER),
         ..Default::default()
     }
+}
+
+/// Who may sign in with a password, and how. Nobody can, if the server was started without a file of users.
+fn describe_users<'a>(
+    users: Option<&'a Users>,
+    r: &DescribeUserScramCredentialsRequest<'a>,
+) -> DescribeUserScramCredentialsResponse<'a> {
+    use describe_user_scram_credentials_response::*;
+    let all = users.map(Users::list).unwrap_or_default();
+    let one = |user: &'a str, twice: bool| {
+        let found = all.get(user).filter(|_| !twice);
+        let error = match found {
+            Some(_) => Error::None,
+            None if twice => Error::DuplicateResource,
+            None => Error::ResourceNotFound,
+        };
+        let info = |(mechanism, iterations): &(_, u32)| CredentialInfo {
+            // Kafka counts from one: 0 is a mechanism that it does not know.
+            mechanism: *mechanism as i8 + 1,
+            iterations: *iterations as i32,
+        };
+        DescribeUserScramCredentialsResult {
+            user,
+            error_code: error.code(),
+            error_message: (error != Error::None).then_some(error.text()),
+            credential_infos: found.into_iter().flatten().map(info).collect(),
+        }
+    };
+    let results = match r.users.as_ref().filter(|u| !u.is_empty()) {
+        None => all.keys().map(|name| one(name, false)).collect(),
+        Some(asked) => {
+            let mut times = HashMap::new();
+            asked.iter().for_each(|u| *times.entry(u.name).or_insert(0) += 1);
+            asked.iter().filter_map(|u| Some(one(u.name, times.remove(u.name)? > 1))).collect()
+        }
+    };
+    DescribeUserScramCredentialsResponse { results, ..Default::default() }
 }
 
 /// Where Kafka keeps what its controllers have decided. Nobody can read it here: that is a part of the journal.

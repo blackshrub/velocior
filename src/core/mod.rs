@@ -972,6 +972,7 @@ impl Core {
             | Body::FindCoordinator(_)
             | Body::DescribeCluster(_)
             | Body::DescribeQuorum(_)
+            | Body::DescribeUserScramCredentials(_)
             | Body::DescribeConfigs(_)
             | Body::SaslHandshake(_)
             | Body::SaslAuthenticate(_) => unreachable!("the front takes care of these"),

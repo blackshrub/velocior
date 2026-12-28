@@ -58,6 +58,7 @@ bodies! {
     ConsumerGroupHeartbeat ConsumerGroupHeartbeatRequest, ConsumerGroupDescribe ConsumerGroupDescribeRequest,
     DescribeAcls DescribeAclsRequest, CreateAcls CreateAclsRequest, DeleteAcls DeleteAclsRequest,
     DescribeClientQuotas DescribeClientQuotasRequest, AlterClientQuotas AlterClientQuotasRequest,
+    DescribeUserScramCredentials DescribeUserScramCredentialsRequest,
     SaslHandshake SaslHandshakeRequest, SaslAuthenticate SaslAuthenticateRequest,
 }
 
@@ -165,6 +166,7 @@ impl Request {
                 | DescribeCluster(_)
                 | ListGroups(_)
                 | DescribeQuorum(_)
+                | DescribeUserScramCredentials(_)
         );
         reads || describes || matches!(self.body, JoinGroup(_) | Heartbeat(_) | InitProducerId(_) | ApiVersions(_))
     }
@@ -366,7 +368,7 @@ mod tests {
             InitProducerIdResponse, DescribeAclsResponse, CreateAclsResponse, DeleteAclsResponse, DescribeConfigsResponse,
             AlterConfigsResponse, CreatePartitionsResponse, DeleteGroupsResponse, IncrementalAlterConfigsResponse,
             OffsetDeleteResponse, DescribeClientQuotasResponse, AlterClientQuotasResponse, DescribeClusterResponse,
-            ConsumerGroupHeartbeatResponse, ConsumerGroupDescribeResponse,
+            ConsumerGroupHeartbeatResponse, ConsumerGroupDescribeResponse, DescribeUserScramCredentialsResponse,
         );
         keys.sort();
         let mut offered: Vec<i16> = APIS.iter().map(|a| a.0).collect();

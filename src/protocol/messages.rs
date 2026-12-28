@@ -35,6 +35,7 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (47, "OffsetDelete", 0, 0, 32767),
     (48, "DescribeClientQuotas", 0, 1, 1),
     (49, "AlterClientQuotas", 0, 1, 1),
+    (50, "DescribeUserScramCredentials", 0, 0, 0),
     (55, "DescribeQuorum", 0, 2, 0),
     (60, "DescribeCluster", 0, 2, 0),
     (68, "ConsumerGroupHeartbeat", 0, 1, 0),
@@ -82,6 +83,8 @@ macro_rules! every_message {
             DescribeGroupsResponse,
             DescribeQuorumRequest,
             DescribeQuorumResponse,
+            DescribeUserScramCredentialsRequest,
+            DescribeUserScramCredentialsResponse,
             FetchRequest,
             FetchResponse,
             FindCoordinatorRequest,
@@ -4924,6 +4927,223 @@ pub mod describe_quorum_response {
     impl<'a> Message<'a> for DescribeQuorumResponse<'a> {
         const KEY: i16 = 55;
         const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_user_scram_credentials_request::DescribeUserScramCredentialsRequest;
+pub mod describe_user_scram_credentials_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeUserScramCredentialsRequest<'a> {
+        /// The users to describe, or null/empty to describe all users.
+        pub users: Option<Vec<UserName<'a>>>,
+    }
+    impl Default for DescribeUserScramCredentialsRequest<'_> {
+        fn default() -> Self {
+            Self { users: Some(Vec::new()) }
+        }
+    }
+    impl<'a> DescribeUserScramCredentialsRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.users = r.maybe_list(compact, |r| Ok(UserName::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(self.users.as_deref(), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct UserName<'a> {
+        /// The user name.
+        pub name: &'a str,
+    }
+    impl Default for UserName<'_> {
+        fn default() -> Self {
+            Self { name: "" }
+        }
+    }
+    impl<'a> UserName<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.name = r.str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.name, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeUserScramCredentialsRequest<'a> {
+        const KEY: i16 = 50;
+        const VERSIONS: (i16, i16) = (0, 0);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_user_scram_credentials_response::DescribeUserScramCredentialsResponse;
+pub mod describe_user_scram_credentials_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct CredentialInfo {
+        /// The SCRAM mechanism.
+        pub mechanism: i8,
+        /// The number of iterations used in the SCRAM credential.
+        pub iterations: i32,
+    }
+    impl Default for CredentialInfo {
+        fn default() -> Self {
+            Self { mechanism: 0, iterations: 0 }
+        }
+    }
+    impl CredentialInfo {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.mechanism = r.i8()?;
+            s.iterations = r.i32()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i8(self.mechanism);
+            w.i32(self.iterations);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeUserScramCredentialsResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The message-level error code, 0 except for user authorization or infrastructure issues.
+        pub error_code: i16,
+        /// The message-level error message, if any.
+        pub error_message: Option<&'a str>,
+        /// The results for descriptions, one per user.
+        pub results: Vec<DescribeUserScramCredentialsResult<'a>>,
+    }
+    impl Default for DescribeUserScramCredentialsResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, error_code: 0, error_message: Some(""), results: Vec::new() }
+        }
+    }
+    impl<'a> DescribeUserScramCredentialsResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.results = r.list(compact, |r| Ok(DescribeUserScramCredentialsResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.list(Some(&self.results[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeUserScramCredentialsResult<'a> {
+        /// The user name.
+        pub user: &'a str,
+        /// The user-level error code.
+        pub error_code: i16,
+        /// The user-level error message, if any.
+        pub error_message: Option<&'a str>,
+        /// The mechanism and related information associated with the user's SCRAM credentials.
+        pub credential_infos: Vec<CredentialInfo>,
+    }
+    impl Default for DescribeUserScramCredentialsResult<'_> {
+        fn default() -> Self {
+            Self { user: "", error_code: 0, error_message: Some(""), credential_infos: Vec::new() }
+        }
+    }
+    impl<'a> DescribeUserScramCredentialsResult<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.user = r.str(compact)?;
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.credential_infos = r.list(compact, |r| Ok(CredentialInfo::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.user, compact);
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.list(Some(&self.credential_infos[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeUserScramCredentialsResponse<'a> {
+        const KEY: i16 = 50;
+        const VERSIONS: (i16, i16) = (0, 0);
         const FLEXIBLE: i16 = 0;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {

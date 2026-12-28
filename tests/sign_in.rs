@@ -538,6 +538,33 @@ fn producer(client: &mut Client, transactional_id: Option<&str>) -> (i16, i64) {
     (answer.error_code, answer.producer_id)
 }
 
+/// `kafka-configs.sh --describe --entity-type users` asks for this after the limits, and shows none of them if there is no answer.
+#[test]
+fn an_operator_sees_who_may_sign_in() {
+    let (_, mut anna, mut bo) = with_rules("users");
+    let mut b = Vec::new();
+    let mut ask = |c: &mut Client, names: Option<&[&str]>| {
+        let users =
+            names.map(|n| n.iter().map(|name| describe_user_scram_credentials_request::UserName { name }).collect());
+        let r = DescribeUserScramCredentialsRequest { users };
+        let r: DescribeUserScramCredentialsResponse<'_> = c.get(&r, 0, &mut b);
+        let one = |u: &describe_user_scram_credentials_response::DescribeUserScramCredentialsResult<'_>| {
+            assert_eq!(u.error_message.is_some(), u.error_code != 0);
+            let how: Vec<_> = u.credential_infos.iter().map(|c| (c.mechanism, c.iterations)).collect();
+            (u.user.to_string(), u.error_code, how)
+        };
+        (r.error_code, r.results.iter().map(one).collect::<Vec<_>>())
+    };
+    let (error, all) = ask(&mut bo, None);
+    assert_eq!((error, all.len()), (0, 2), "{all:?}");
+    assert_eq!(ask(&mut bo, Some(&[])).1, all);
+    assert!(all.iter().all(|u| u.1 == 0 && !u.2.is_empty()), "{all:?}");
+    let (_, some) = ask(&mut bo, Some(&["bo", "anna", "nobody", "bo"]));
+    assert_eq!(some.iter().map(|u| (&*u.0, u.1)).collect::<Vec<_>>(), [("bo", 92), ("anna", 0), ("nobody", 91)]);
+    assert_eq!(some[1], all[0]);
+    assert_eq!(ask(&mut anna, None), (31, Vec::new()));
+}
+
 /// Producers in Java ask for a number by default. Whoever may write to a topic gets one, without a rule for the cluster.
 #[test]
 fn whoever_may_write_gets_a_producer_id() {

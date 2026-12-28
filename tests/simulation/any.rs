@@ -37,6 +37,7 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         47 => p.ask::<OffsetDeleteRequest>(),
         48 => p.ask::<DescribeClientQuotasRequest>(),
         49 => p.ask::<AlterClientQuotasRequest>(),
+        50 => p.ask::<DescribeUserScramCredentialsRequest>(),
         55 => p.ask::<DescribeQuorumRequest>(),
         60 => p.ask::<DescribeClusterRequest>(),
         68 => p.ask::<ConsumerGroupHeartbeatRequest>(),
@@ -79,6 +80,7 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         47 => check::<OffsetDeleteResponse>(bytes, version),
         48 => check::<DescribeClientQuotasResponse>(bytes, version),
         49 => check::<AlterClientQuotasResponse>(bytes, version),
+        50 => check::<DescribeUserScramCredentialsResponse>(bytes, version),
         55 => check::<DescribeQuorumResponse>(bytes, version),
         60 => check::<DescribeClusterResponse>(bytes, version),
         68 => check::<ConsumerGroupHeartbeatResponse>(bytes, version),
@@ -689,6 +691,18 @@ impl<'a> Any<'a> for alter_client_quotas_request::EntryData<'a> {
 impl<'a> Any<'a> for alter_client_quotas_request::OpData<'a> {
     fn any(p: &mut Pool<'a>) -> Self {
         Self { key: p.str("OpData", "key"), value: p.number("value") as f64, remove: p.bool() }
+    }
+}
+
+impl<'a> Any<'a> for describe_user_scram_credentials_request::DescribeUserScramCredentialsRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { users: p.maybe(|p| p.list(|p| Any::any(p))) }
+    }
+}
+
+impl<'a> Any<'a> for describe_user_scram_credentials_request::UserName<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { name: p.str("UserName", "name") }
     }
 }
 

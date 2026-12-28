@@ -290,6 +290,7 @@ impl Front {
             Body::ApiVersions(_)
             | Body::DescribeCluster(_)
             | Body::DescribeQuorum(_)
+            | Body::DescribeUserScramCredentials(_)
             | Body::FindCoordinator(_)
             | Body::DescribeConfigs(_) => self.about(from, peer, request),
             // Nobody has to sign in, or this client has done it.

@@ -9,7 +9,11 @@
 //! gives a user a role. It takes one line for each.
 use super::scram::{FEWEST_ITERATIONS, Keys, Mechanism, User, from_base64, is_name, random, to_base64};
 use aws_lc_rs::{constant_time::verify_slices_are_equal, hkdf, hmac};
-use std::{collections::HashMap, fmt, num::NonZeroU32};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    num::NonZeroU32,
+};
 
 /// What new lines get.
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(8192).unwrap();
@@ -39,6 +43,7 @@ pub struct Users {
 
 struct Entry {
     digest: [u8; 32],
+    name: Box<str>,
     line: usize,
     keys: Keys,
 }
@@ -66,7 +71,7 @@ impl Users {
             let entry = entry(text);
             let (name, keys) = entry.map_err(|why| Bad { line, why })?;
             let digest = users.digest(keys.mechanism, name);
-            users.all[keys.mechanism as usize].push(Entry { digest, line, keys });
+            users.all[keys.mechanism as usize].push(Entry { digest, name: name.into(), line, keys });
         }
         for list in &mut users.all {
             list.sort_by_key(|e| e.digest);
@@ -88,6 +93,20 @@ impl Users {
 
     pub fn has(&self, name: &str) -> bool {
         Mechanism::ALL.iter().any(|m| self.look_up(*m, name).known)
+    }
+
+    /// How many lines with a password there are.
+    pub fn count(&self) -> usize {
+        self.all.iter().map(Vec::len).sum()
+    }
+
+    /// Everybody who may sign in, with the mechanisms and their iterations.
+    pub fn list(&self) -> BTreeMap<&str, Vec<(Mechanism, u32)>> {
+        let mut all = BTreeMap::<_, Vec<_>>::new();
+        for e in self.all.iter().flatten() {
+            all.entry(&*e.name).or_default().push((e.keys.mechanism, e.keys.iterations.get()));
+        }
+        all
     }
 
     /// Who has this name. For a name that does not exist it is a user that looks real: always with the same salt, and with the length and the
