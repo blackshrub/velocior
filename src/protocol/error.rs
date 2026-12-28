@@ -58,6 +58,7 @@ errors! {
     FencedInstanceId = 82, "Another member took over this group instance id.";
     GroupSubscribedToTopic = 86, "Consumers in this group still read from the topic.";
     InvalidRecord = 87, "The record batch is not valid.";
+    ThrottlingQuotaExceeded = 89, "This client changes more partitions than it may. It has to wait a while.";
     UnknownTopicId = 100, "This topic id does not exist.";
     FencedMemberEpoch = 110, "The group knows this member with another epoch. It has to give up its partitions and join again.";
     UnreleasedInstanceId = 111, "Another member still uses this group instance id.";

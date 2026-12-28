@@ -40,6 +40,8 @@ pub(super) struct Wait {
 pub struct Fetched {
     version: i16,
     correlation: i32,
+    /// The client has to wait for so many milliseconds until it asks again.
+    pub wait: i32,
     committed: bool,
     topics: Vec<(Option<Arc<str>>, Uuid, Range<usize>)>,
     parts: Vec<Place>,
@@ -47,6 +49,11 @@ pub struct Fetched {
     /// How much `slices` holds from memory.
     hot: Amount,
     cold: Vec<Cold>,
+}
+
+/// So many bytes of records may be in the answer.
+fn most(call: &Call, r: &FetchRequest<'_>) -> usize {
+    (r.max_bytes.max(0) as usize).min(call.peer.most.load(Relaxed))
 }
 
 /// Records that have to come from a segment, and for which part of the answer.
@@ -92,7 +99,8 @@ impl Fetched {
         for (r, t) in responses.iter_mut().zip(&self.topics) {
             r.topic = t.0.as_deref().unwrap_or("");
         }
-        respond(&FetchResponse { responses, ..Default::default() }, self.version, self.correlation)
+        let response = FetchResponse { throttle_time_ms: self.wait, responses, ..Default::default() };
+        respond(&response, self.version, self.correlation)
     }
 
     /// Gets the records that are not in memory any more.
@@ -278,6 +286,7 @@ impl Core {
         let mut found = Fetched {
             version: call.request.version,
             correlation: call.request.correlation,
+            wait: 0,
             committed: r.isolation_level == 1,
             topics: Vec::with_capacity(r.topics.len()),
             parts: Vec::with_capacity(count),
@@ -285,7 +294,7 @@ impl Core {
             hot: Amount::default(),
             cold: Vec::new(),
         };
-        let (mut slots, mut bytes, mut failed) = (Vec::with_capacity(count), 0, false);
+        let (mut slots, mut bytes, mut done) = (Vec::with_capacity(count), 0, false);
         let pass = self.pass(call);
         for t in &r.topics {
             let first = found.parts.len();
@@ -303,7 +312,7 @@ impl Core {
                             one.error = Error::OffsetOutOfRange;
                             one.high = -1;
                         } else {
-                            let left = (r.max_bytes.max(0) as usize).saturating_sub(bytes);
+                            let left = most(call, r).saturating_sub(bytes);
                             let limit = left.min(p.partition_max_bytes.max(0) as usize);
                             if p.fetch_offset < part.recent.front().map_or(part.durable, |s| s.base) {
                                 if limit > 0 || bytes == 0 {
@@ -316,43 +325,47 @@ impl Core {
                                     bytes += limit.max(1);
                                 }
                             } else {
-                                bytes += self.collect(part, p.fetch_offset, limit, bytes == 0, &mut found);
+                                let (more, full) = self.collect(part, p.fetch_offset, limit, bytes == 0, &mut found);
+                                bytes += more;
+                                // Nothing that comes later would still fit.
+                                done |= full && limit == left;
                                 one.slices.end = found.slices.len();
                             }
                         }
                     }
                     Err(e) => one.error = e,
                 }
-                failed |= one.error != Error::None;
+                done |= one.error != Error::None;
                 found.parts.push(one);
             }
             let name = (found.version < 13).then(|| topic.map_or_else(|_| t.topic.into(), |x| x.name.clone()));
             found.topics.push((name, t.topic_id, first..found.parts.len()));
         }
-        (found, bytes, slots, failed)
+        (found, bytes, slots, done)
     }
 
-    /// Adds the batches from `offset` on, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck.
-    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, found: &mut Fetched) -> usize {
+    /// Adds the batches from `offset` on, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck. Returns
+    /// how many bytes that are, and whether the next batch did not fit.
+    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, found: &mut Fetched) -> (usize, bool) {
         let mut bytes = 0;
         let start = part.recent.partition_point(|s| s.end <= offset);
         for s in part.recent.range(start..) {
             if bytes + s.bytes.len() > limit && !(first && bytes == 0) {
-                break;
+                return (bytes, true);
             }
             found.slices.push(s.bytes.clone());
             found.hot.add(s.end - s.base, s.bytes.len());
             bytes += s.bytes.len();
         }
-        bytes
+        (bytes, false)
     }
 
     pub(super) fn fetch(&mut self, call: Call, out: &mut Out) {
         let Body::Fetch(r) = call.request.body() else { return };
-        let (found, bytes, slots, failed) = self.look(&call, r);
-        let need = r.min_bytes.min(r.max_bytes).max(0) as usize;
+        let (found, bytes, slots, done) = self.look(&call, r);
+        let need = most(&call, r).min(r.min_bytes.max(0) as usize);
         let wait = r.max_wait_ms;
-        if failed || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.is_gone() {
+        if done || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.is_gone() {
             return self.fetched(call.from, found, out);
         }
         let timer = self.timer(wait as i64, Timer::Fetch(self.counter + 1));

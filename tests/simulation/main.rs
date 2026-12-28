@@ -17,6 +17,7 @@ mod files;
 mod follow;
 mod groups;
 mod hostile;
+mod limits;
 mod moments;
 mod rules;
 mod turns;
@@ -25,6 +26,7 @@ mod world;
 use clients::Clients;
 use groups::Groups;
 use hostile::Hostile;
+use limits::Operator;
 use rules::Guard;
 use std::sync::{
     LazyLock, Mutex,
@@ -42,7 +44,7 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 static CLOCK: AtomicI64 = AtomicI64::new(0);
 
 /// One life of a server, with everything that happens to it.
-fn run(seed: u64) -> [u64; 8] {
+fn run(seed: u64) -> [u64; 9] {
     let mut w = World::new(seed);
     // In some runs the disk is full of records sooner or later, and nothing may be lost by that either.
     if w.random.below(4) == 0 {
@@ -51,6 +53,7 @@ fn run(seed: u64) -> [u64; 8] {
     let (mut c, mut g, mut h, mut guard) = (Clients::new(&mut w), Groups::new(), Hostile::new(), Guard::new(&mut w));
     w.start(true);
     guard.begin(&mut w);
+    let mut operator = Operator::new(&mut w);
     let mut steps = 0;
     // In some runs there are only producers, in others consumers do most of the work.
     let social = [0, 10, 25][w.random.below(3) as usize];
@@ -67,6 +70,7 @@ fn run(seed: u64) -> [u64; 8] {
         }
         if steps % 8 == 0 {
             guard.act(&mut w, &c);
+            operator.act(&mut w);
         }
         match w.random.below(100) {
             0..60 => drop(w.turn()),
@@ -105,6 +109,7 @@ fn run(seed: u64) -> [u64; 8] {
             c.hear(&mut w);
             h.hear(&mut w);
             guard.hear(&mut w);
+            operator.hear(&mut w);
             // Some answers come too late for those who asked.
             w.answers.retain(|a| g.asks(a.0) || c.asks(a.0));
             let news = c.facts() > before || std::mem::replace(&mut gone, w.model.gone()) < w.model.gone();
@@ -119,6 +124,7 @@ fn run(seed: u64) -> [u64; 8] {
             g.disconnect(&w);
             h.disconnect();
             guard.disconnect();
+            operator.disconnect();
             let unsure = w.start(false);
             let certain = c.lost(unsure);
             g.lost(c.expected, certain);
@@ -127,6 +133,7 @@ fn run(seed: u64) -> [u64; 8] {
                 g.check(&mut w, &mut c);
             }
             guard.check(&mut w, &mut c, unsure);
+            operator.check(&mut w, &mut c, unsure);
         }
     }
     w.model.go_on();
@@ -136,6 +143,7 @@ fn run(seed: u64) -> [u64; 8] {
     c.settle(&mut w);
     g.settle(&mut w, &mut c);
     guard.settle(&mut w);
+    operator.settle(&mut w);
     h.leave(&mut w);
     g.leave_all(&mut w);
     c.leave(&mut w);
@@ -143,12 +151,14 @@ fn run(seed: u64) -> [u64; 8] {
     // The next start finds the moments of everything that is left.
     w.end();
     guard.disconnect();
+    operator.disconnect();
     while !w.runs() {
         let unsure = w.start(true);
         guard.check(&mut w, &mut c, unsure);
+        operator.check(&mut w, &mut c, unsure);
     }
     c.check_order(&w);
-    [w.starts, w.crashes, c.checked, g.commits, h.answers, w.merges, w.full, guard.answers]
+    [w.starts, w.crashes, c.checked, g.commits, h.answers, w.merges, w.full, guard.answers, operator.changes]
 }
 
 /// Much more is sent than the disk can take, and every partition may only keep a little. Nobody helps the server, so it has to make room by itself, every
@@ -261,11 +271,18 @@ fn nothing_that_was_promised_is_ever_lost() {
         "merges",
         "times too much of all topics",
         "questions about access",
+        "changes of limits",
     ];
     let (runs, sums) = runs(run, what);
     assert!(runs < 100 || sums[5] > runs, "old segments were only merged {} times", sums[5]);
     assert!(runs < 100 || sums[6] > runs / 10, "the limit for all topics was only passed {} times", sums[6]);
     assert!(runs < 100 || sums[7] > runs * 10, "only {} questions about access were answered", sums[7]);
+}
+
+#[test]
+fn everybody_gets_what_the_limits_say() {
+    let (runs, sums) = runs(limits::run, ["requests", "of them after a wait", "seconds"]);
+    assert!(runs < 100 || sums[1] > sums[0] / 4, "only {} requests of {} had to wait", sums[1], sums[0]);
 }
 
 #[test]

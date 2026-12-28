@@ -1,25 +1,22 @@
 //! How much a client may send and read. The meaning is that of the client quotas of Apache Kafka.
 //! `Limits` knows which limit counts for a client, and `Meters` how much of it is used up.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
-/// How many seconds' worth a client may have at once after it was silent.
-pub const SPARE: f64 = 1.0;
-
-/// No client is told to wait longer than this, in milliseconds. What it owes beyond that stays on its meter.
-pub const LONGEST: u64 = 30_000;
-
-/// What a limit is about.
+/// What a limit is about. The numbers are on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum What {
     /// Bytes that the client sends, per second.
-    Produce,
+    Produce = 1,
     /// Bytes that the client reads, per second.
-    Fetch,
+    Fetch = 2,
     /// Time that the server works for the client, in percent of one thread.
-    Requests,
+    Requests = 3,
     /// Partitions that the client creates or deletes, per second.
-    Changes,
+    Changes = 4,
 }
 
 impl What {
@@ -37,6 +34,36 @@ impl What {
 
     pub fn from_name(name: &str) -> Option<What> {
         What::ALL.into_iter().find(|what| what.name() == name)
+    }
+
+    pub fn from_number(number: i8) -> Option<What> {
+        What::ALL.into_iter().find(|what| *what as i8 == number)
+    }
+
+    /// How many seconds' worth a client may have at once after it was silent.
+    fn spare(self) -> f64 {
+        match self {
+            // Whoever sets up an application makes all its topics at once, and then none for months. Kafka allows as much.
+            What::Changes => 11.0,
+            _ => 1.0,
+        }
+    }
+
+    /// How many seconds a client pays at most for what it had, however much that was.
+    fn memory(self) -> f64 {
+        match self {
+            // One of its connections can have caused work for minutes, and another one has to say that its consumers are still there.
+            What::Requests => 10.0,
+            _ => f64::INFINITY,
+        }
+    }
+
+    /// No client waits longer than this at a time, in milliseconds.
+    pub fn longest(self) -> u64 {
+        match self {
+            What::Requests => 1_000,
+            _ => 30_000,
+        }
     }
 }
 
@@ -63,17 +90,20 @@ pub struct Key {
 }
 
 /// An `Option<Part>` that only borrows the name: not named, the default, or a name. It sorts the same way.
-type Borrowed<'a> = Option<Option<&'a str>>;
+pub type Borrowed<'a> = Option<Option<&'a str>>;
 
-fn borrowed(part: &Option<Part>) -> Borrowed<'_> {
+pub fn borrowed(part: &Option<Part>) -> Borrowed<'_> {
     part.as_ref().map(|part| match part {
         Part::Default => None,
         Part::Name(name) => Some(&**name),
     })
 }
 
+/// A limit that is set, or taken away if it has no rate.
+pub type News = (Entity, What, Option<f64>);
+
 /// All limits that are set.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Limits {
     /// Sorted, so that a search needs no copy of the names. Limits are read all the time and hardly ever change.
     list: Vec<(Entity, What, f64)>,
@@ -81,24 +111,38 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Sets a limit, or takes it away with `None`. Says whether anything changed. A limit for nobody is refused, and
-    /// so is a rate that is not above zero, because a debt would never be paid with it.
-    pub fn set(&mut self, entity: Entity, what: What, rate: Option<f64>) -> bool {
-        let nobody = entity.user.is_none() && entity.client.is_none();
-        if nobody || rate.is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
-            return false;
-        }
-        let place = self.place(borrowed(&entity.user), borrowed(&entity.client), what);
-        match (place, rate) {
-            (Ok(at), Some(rate)) if self.list[at].2 != rate => self.list[at].2 = rate,
-            (Ok(at), None) => {
-                self.list.remove(at);
+    /// Sets limits and takes others away. Says whether anything changed. A limit for nobody is left out, and so is a rate that is not above zero,
+    /// because a debt would never be paid with it.
+    pub fn change(&mut self, mut news: Vec<News>) -> bool {
+        news.retain(|(entity, _, rate)| {
+            (entity.user.is_some() || entity.client.is_some()) && rate.is_none_or(|rate| rate.is_finite() && rate > 0.0)
+        });
+        // Of several about the same one the last counts.
+        news.reverse();
+        news.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        news.dedup_by(|a, b| (&a.0, a.1) == (&b.0, b.1));
+        let mut old = std::mem::take(&mut self.list).into_iter().peekable();
+        let (mut list, mut changed) = (Vec::with_capacity(old.len() + news.len()), false);
+        for (entity, what, rate) in news {
+            while let Some(limit) = old.next_if(|l| (&l.0, l.1) < (&entity, what)) {
+                list.push(limit);
             }
-            (Err(at), Some(rate)) => self.list.insert(at, (entity, what, rate)),
-            _ => return false,
+            let before = old.next_if(|l| (&l.0, l.1) == (&entity, what)).map(|l| l.2);
+            changed |= before != rate;
+            list.extend(rate.map(|rate| (entity, what, rate)));
         }
-        self.version += 1;
-        true
+        list.extend(old);
+        self.list = list;
+        self.version += changed as u64;
+        changed
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
     }
 
     /// All limits, in an order that does not depend on when they were set.
@@ -137,7 +181,9 @@ impl Limits {
 
 /// What may still go under one limit. Times are milliseconds. The clock should only run forward: if it goes back, the
 /// meter stands still until the clock is where it was.
+#[derive(Debug)]
 pub struct Meter {
+    what: What,
     /// Below zero it is a debt that the client has to wait for.
     left: f64,
     at: u64,
@@ -147,48 +193,54 @@ pub struct Meter {
 
 impl Meter {
     /// A new meter is full, so that nobody waits for the first request.
-    pub fn new(rate: f64, now: u64) -> Meter {
-        Meter { left: rate * SPARE, at: now, rate }
+    pub fn new(what: What, rate: f64, now: u64) -> Meter {
+        Meter { what, left: rate * what.spare(), at: now, rate }
     }
 
-    /// Takes the amount and says how many milliseconds the client has to wait until it is paid for. Nothing is
-    /// refused, because a request that is larger than a full meter would never get through. An amount of 0 only asks.
+    /// Takes the amount and says how many milliseconds pass until it is paid for. Nothing is refused, because a request
+    /// that is larger than a full meter would never get through. An amount of 0 only asks.
     pub fn take(&mut self, amount: f64, rate: f64, now: u64) -> u64 {
         self.rate = rate;
-        self.left = self.left_at(now) - amount;
+        self.left = (self.left_at(now) - amount).max(-rate * self.what.memory());
         // Not simply `now`: a clock that goes back would pay for the same time twice.
         self.at = self.at.max(now);
         // Without a debt this is not above zero, and as a `u64` it becomes 0.
-        let wait = (-self.left * 1_000.0 / rate).ceil() as u64;
-        wait.min(LONGEST)
+        (-self.left * 1_000.0 / rate).ceil() as u64
     }
 
     fn left_at(&self, now: u64) -> f64 {
         let passed = now.saturating_sub(self.at) as f64;
-        (self.left + passed * self.rate / 1_000.0).min(self.rate * SPARE)
+        (self.left + passed * self.rate / 1_000.0).min(self.rate * self.what.spare())
     }
 
     fn is_full(&self, now: u64) -> bool {
-        self.left_at(now) >= self.rate * SPARE
+        self.left_at(now) >= self.rate * self.what.spare()
     }
 }
 
-/// The meters of all clients that have a limit.
+/// The meters of all clients that have a limit. A connection keeps those that it needs, so that it has to find them only once.
 #[derive(Default)]
-pub struct Meters(HashMap<(What, Key), Meter>);
+pub struct Meters {
+    all: HashMap<(What, Key), Arc<Mutex<Meter>>>,
+    /// How many were left when somebody last looked for those that nobody needs.
+    kept: usize,
+}
 
 impl Meters {
-    /// `Meter::take` on the meter of this key.
-    pub fn take(&mut self, what: What, key: Key, amount: f64, rate: f64, now: u64) -> u64 {
-        self.0.entry((what, key)).or_insert_with(|| Meter::new(rate, now)).take(amount, rate, now)
+    pub fn get(&mut self, what: What, key: Key, rate: f64, now: u64) -> Arc<Mutex<Meter>> {
+        if self.all.len() >= 2 * self.kept.max(32) {
+            self.tidy(now);
+        }
+        self.all.entry((what, key)).or_insert_with(|| Arc::new(Mutex::new(Meter::new(what, rate, now)))).clone()
     }
 
-    /// Removes every meter that is full again. It means the same as no meter, and clients that come only once would
-    /// fill the memory with them.
-    pub fn tidy(&mut self, now: u64) {
-        self.0.retain(|_, meter| !meter.is_full(now));
+    /// Removes every meter that is full again and that no connection has. It means the same as no meter, and clients that
+    /// come only once would fill the memory with them.
+    fn tidy(&mut self, now: u64) {
+        self.all.retain(|_, meter| Arc::strong_count(meter) > 1 || !meter.lock().unwrap().is_full(now));
         // The table would stay as large as it was in the largest crowd.
-        self.0.shrink_to(self.0.len() * 2);
+        self.all.shrink_to(self.all.len() * 2);
+        self.kept = self.all.len();
     }
 }
 
@@ -212,6 +264,15 @@ mod tests {
         Key { user: part(user), client: part(client) }
     }
 
+    /// Takes from the meter of a key that may use 1,000 a second.
+    fn take(meters: &mut Meters, what: What, key: Key, amount: f64, now: u64) -> u64 {
+        meters.get(what, key, 1_000.0, now).lock().unwrap().take(amount, 1_000.0, now)
+    }
+
+    fn set(limits: &mut Limits, entity: Entity, what: What, rate: Option<f64>) -> bool {
+        limits.change(vec![(entity, what, rate)])
+    }
+
     #[test]
     fn the_nearest_entity_counts() {
         let order = [
@@ -226,16 +287,16 @@ mod tests {
         ];
         let mut limits = Limits::default();
         // These never count: they are for somebody else or about something else.
-        limits.set(entity("ann", "web"), What::Fetch, Some(77.0));
-        limits.set(entity("bob", "app"), What::Fetch, Some(88.0));
-        limits.set(entity("ann", "app"), What::Produce, Some(99.0));
+        set(&mut limits, entity("ann", "web"), What::Fetch, Some(77.0));
+        set(&mut limits, entity("bob", "app"), What::Fetch, Some(88.0));
+        set(&mut limits, entity("ann", "app"), What::Produce, Some(99.0));
         // The last one first, so that the order of setting them cannot be the answer.
         for (at, (entity, _)) in order.iter().enumerate().rev() {
-            assert!(limits.set(entity.clone(), What::Fetch, Some(at as f64 + 1.0)));
+            assert!(set(&mut limits, entity.clone(), What::Fetch, Some(at as f64 + 1.0)));
         }
         for (at, (entity, key)) in order.into_iter().enumerate() {
             assert_eq!(limits.find(What::Fetch, "ann", "app"), Some((key, at as f64 + 1.0)));
-            assert!(limits.set(entity, What::Fetch, None));
+            assert!(set(&mut limits, entity, What::Fetch, None));
         }
         assert_eq!(limits.find(What::Fetch, "ann", "app"), None);
         assert_eq!(limits.find(What::Produce, "ann", "app"), Some((key("ann", "app"), 99.0)));
@@ -244,8 +305,8 @@ mod tests {
     #[test]
     fn who_shares_a_meter() {
         let mut limits = Limits::default();
-        limits.set(entity("*", ""), What::Produce, Some(1.0));
-        limits.set(entity("", "*"), What::Fetch, Some(1.0));
+        set(&mut limits, entity("*", ""), What::Produce, Some(1.0));
+        set(&mut limits, entity("", "*"), What::Fetch, Some(1.0));
         let of = |what, user, client| limits.find(what, user, client).unwrap().0;
         // Under a limit for users each user has a meter, and all clients of the user share it.
         assert_ne!(of(What::Produce, "ann", "app"), of(What::Produce, "bob", "app"));
@@ -255,25 +316,25 @@ mod tests {
         assert_eq!(of(What::Fetch, "ann", "app"), of(What::Fetch, "bob", "app"));
         // A debt from sending does not hold up reading.
         let mut meters = Meters::default();
-        assert_eq!(meters.take(What::Produce, key("ann", ""), 5_000.0, 1_000.0, 0), 4_000);
-        assert_eq!(meters.take(What::Produce, key("ann", ""), 0.0, 1_000.0, 0), 4_000);
-        assert_eq!(meters.take(What::Fetch, key("ann", ""), 0.0, 1_000.0, 0), 0);
+        assert_eq!(take(&mut meters, What::Produce, key("ann", ""), 5_000.0, 0), 4_000);
+        assert_eq!(take(&mut meters, What::Produce, key("ann", ""), 0.0, 0), 4_000);
+        assert_eq!(take(&mut meters, What::Fetch, key("ann", ""), 0.0, 0), 0);
     }
 
     #[test]
     fn only_a_change_counts_as_one() {
         let mut limits = Limits::default();
         for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert!(!limits.set(entity("ann", ""), What::Fetch, Some(rate)));
+            assert!(!set(&mut limits, entity("ann", ""), What::Fetch, Some(rate)));
         }
-        assert!(!limits.set(entity("", ""), What::Fetch, Some(1.0)));
-        assert!(!limits.set(entity("ann", ""), What::Fetch, None));
+        assert!(!set(&mut limits, entity("", ""), What::Fetch, Some(1.0)));
+        assert!(!set(&mut limits, entity("ann", ""), What::Fetch, None));
         assert_eq!((limits.version(), limits.all().count()), (0, 0));
 
-        assert!(limits.set(entity("ann", ""), What::Fetch, Some(1.0)));
-        assert!(!limits.set(entity("ann", ""), What::Fetch, Some(1.0)));
-        assert!(limits.set(entity("ann", ""), What::Fetch, Some(2.0)));
-        assert!(limits.set(entity("*", "app"), What::Produce, Some(3.0)));
+        assert!(set(&mut limits, entity("ann", ""), What::Fetch, Some(1.0)));
+        assert!(!set(&mut limits, entity("ann", ""), What::Fetch, Some(1.0)));
+        assert!(set(&mut limits, entity("ann", ""), What::Fetch, Some(2.0)));
+        assert!(set(&mut limits, entity("*", "app"), What::Produce, Some(3.0)));
         assert_eq!(limits.version(), 3);
         let all: Vec<_> = limits.all().collect();
         assert_eq!(all, [(&entity("*", "app"), What::Produce, 3.0), (&entity("ann", ""), What::Fetch, 2.0)]);
@@ -281,6 +342,33 @@ mod tests {
         let names = ["producer_byte_rate", "consumer_byte_rate", "request_percentage", "controller_mutation_rate"];
         assert_eq!(names.map(What::from_name), What::ALL.map(Some));
         assert_eq!(What::from_name("byte_rate"), None);
+        assert_eq!([1, 2, 3, 4].map(What::from_number), What::ALL.map(Some));
+        assert_eq!([0, 5, -1].map(What::from_number), [None; 3]);
+    }
+
+    /// Many changes at once lead to the same limits as one after the other.
+    #[test]
+    fn a_long_list_of_changes() {
+        let mut random = Random(5);
+        let (mut limits, mut slow) = (Limits::default(), std::collections::BTreeMap::new());
+        for _ in 0..300 {
+            let one = |_| {
+                let name = |n: u64| ["", "*", "ann", "bob", "cid"][n as usize % 5];
+                let what = What::ALL[random.draw() as usize % 4];
+                let rate = (!random.draw().is_multiple_of(3)).then(|| 1.0 + (random.draw() % 9) as f64);
+                (entity(name(random.draw() >> 8), name(random.draw() >> 8)), what, rate)
+            };
+            let news: Vec<News> = (0..1 + limits.len() % 7).map(one).collect();
+            for (entity, what, rate) in news.iter().filter(|n| n.0 != entity("", "")).cloned() {
+                match rate {
+                    Some(rate) => slow.insert((entity, what), rate),
+                    None => slow.remove(&(entity, what)),
+                };
+            }
+            limits.change(news);
+            assert!(limits.all().eq(slow.iter().map(|((entity, what), rate)| (entity, *what, *rate))));
+        }
+        assert!(limits.len() > 20);
     }
 
     #[test]
@@ -294,9 +382,11 @@ mod tests {
                 while now < TIME {
                     let amount = rate * largest * (random.draw() as f64 / u64::MAX as f64);
                     sent += amount;
-                    let most = rate * (now as f64 / 1_000.0 + SPARE) + amount;
+                    let most = rate * (now as f64 / 1_000.0 + 1.0) + amount;
                     assert!(sent <= most * (1.0 + 1e-9), "{sent} instead of {most} after {now} ms at {rate}");
-                    now += meters.take(What::Produce, key("ann", "app"), amount, rate, now);
+                    let meter = meters.get(What::Produce, key("ann", "app"), rate, now);
+                    now += meter.lock().unwrap().take(amount, rate, now);
+                    drop(meter);
                     // It may come at any time and must not give anything away.
                     meters.tidy(now);
                 }
@@ -308,7 +398,7 @@ mod tests {
 
     #[test]
     fn a_clock_that_goes_back_adds_nothing() {
-        let mut meter = Meter::new(1_000.0, 10_000);
+        let mut meter = Meter::new(What::Fetch, 1_000.0, 10_000);
         assert_eq!(meter.take(1_500.0, 1_000.0, 10_000), 500);
         for now in [10_000, 4_000, 9_999, 10_000] {
             assert_eq!(meter.take(0.0, 1_000.0, now), 500);
@@ -319,18 +409,27 @@ mod tests {
 
     #[test]
     fn a_huge_request_is_paid_for_afterwards() {
-        let mut meter = Meter::new(1_000.0, 0);
-        assert_eq!(meter.take(100_000.0, 1_000.0, 0), LONGEST);
-        assert_eq!(meter.take(0.0, 1_000.0, 30_000), LONGEST);
+        let mut meter = Meter::new(What::Fetch, 1_000.0, 0);
+        assert_eq!(meter.take(100_000.0, 1_000.0, 0), 99_000);
+        assert_eq!(meter.take(0.0, 1_000.0, 30_000), 69_000);
         assert_eq!(meter.take(0.0, 1_000.0, 90_000), 9_000);
         assert_eq!(meter.take(0.0, 1_000.0, 99_000), 0);
         // An hour of silence is not worth more than a second.
         assert_eq!(meter.take(1_500.0, 1_000.0, 3_600_000), 500);
+        // Work is forgotten after a while, whatever it was.
+        let mut meter = Meter::new(What::Requests, 5.0, 0);
+        assert_eq!(meter.take(6.0, 5.0, 0), 200);
+        assert_eq!(meter.take(1e9, 5.0, 0), 10_000);
+        assert_eq!(meter.take(1.0, 5.0, 9_900), 300);
+        // Many topics can be made at once, after a long time without any.
+        let mut meter = Meter::new(What::Changes, 2.0, 0);
+        assert_eq!(meter.take(22.0, 2.0, 0), 0);
+        assert_eq!(meter.take(1.0, 2.0, 0), 500);
     }
 
     #[test]
     fn a_new_rate_counts_at_once() {
-        let mut meter = Meter::new(1_000.0, 0);
+        let mut meter = Meter::new(What::Fetch, 1_000.0, 0);
         // Of the 1,000 that were left only 100 stay.
         assert_eq!(meter.take(150.0, 100.0, 0), 500);
         // The debt of 50 stays too, but it is paid faster.
@@ -338,23 +437,30 @@ mod tests {
     }
 
     #[test]
-    fn only_full_meters_are_removed() {
+    fn only_meters_that_nobody_needs_are_removed() {
         let mut meters = Meters::default();
-        assert_eq!(meters.take(What::Fetch, key("ann", ""), 3_000.0, 1_000.0, 0), 2_000);
-        assert_eq!(meters.take(What::Fetch, key("bob", ""), 500.0, 1_000.0, 0), 0);
+        let (fetch, names) = (What::Fetch, ["ann", "bob"].map(|name| key(name, "")));
+        assert_eq!(take(&mut meters, fetch, names[0].clone(), 3_000.0, 0), 2_000);
+        assert_eq!(take(&mut meters, fetch, names[1].clone(), 500.0, 0), 0);
         meters.tidy(499);
-        assert_eq!(meters.0.len(), 2);
+        assert_eq!(meters.all.len(), 2);
         meters.tidy(500);
-        assert_eq!(meters.0.len(), 1);
-        assert_eq!(meters.take(What::Fetch, key("ann", ""), 0.0, 1_000.0, 500), 1_500);
+        assert_eq!(meters.all.len(), 1);
+        assert_eq!(take(&mut meters, fetch, names[0].clone(), 0.0, 500), 1_500);
         meters.tidy(2_999);
-        assert_eq!(meters.0.len(), 1);
-        // An amount of 0 leaves a new meter full. After a crowd the memory is free again.
-        assert_eq!(meters.take(What::Fetch, key("cid", ""), 0.0, 1_000.0, 3_000), 0);
-        for name in 0..10_000 {
-            meters.take(What::Fetch, key("", &name.to_string()), 0.0, 1_000.0, 3_000);
-        }
+        assert_eq!(meters.all.len(), 1);
+        // A connection has it, so whoever comes later has to get the same one.
+        let mine = meters.get(fetch, names[0].clone(), 1_000.0, 3_000);
         meters.tidy(3_000);
-        assert_eq!((meters.0.len(), meters.0.capacity()), (0, 0));
+        assert_eq!(mine.lock().unwrap().take(1_500.0, 1_000.0, 3_000), 500);
+        assert_eq!(take(&mut meters, fetch, names[0].clone(), 0.0, 3_000), 500);
+        drop(mine);
+        // After a crowd the memory is free again.
+        for name in 0..10_000 {
+            take(&mut meters, fetch, key("", &name.to_string()), 0.0, 4_000);
+            assert!(meters.all.len() <= 65, "{} meters", meters.all.len());
+        }
+        meters.tidy(4_500);
+        assert_eq!((meters.all.len(), meters.all.capacity()), (0, 0));
     }
 }

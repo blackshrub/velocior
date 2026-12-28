@@ -128,6 +128,8 @@ changes! {
     /// Rules that say who may do what. Each is there once, however often it comes.
     12 Rules { list: Vec<Rule<'a>> }
     13 NoRules { list: Vec<Rule<'a>> }
+    /// How much clients may send and read, as in `quota`.
+    14 Limits { list: Vec<Limit<'a>> }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
     22 Slots { next: u64 }
     /// Only in a snapshot. The batches are first sequence, number of records and first offset.
@@ -135,6 +137,9 @@ changes! {
 }
 
 records! {
+    /// What changes for one entity. A part that it does not name is an empty list, and in the other ones `None` is the default. The rates have
+    /// the number of what they are about, and are the bits of a floating point number. 0 takes a limit away.
+    Limit { user: Vec<Option<&'a str>>, client: Vec<Option<&'a str>>, rates: Vec<(i8, u64)> }
     /// Kind, action and the other fields as in `access`.
     Rule { kind: i8, name: &'a str, prefix: bool, user: &'a str, host: &'a str, action: i8, allow: bool }
     /// Its epoch is -2 while its place waits for it. The partitions are those that it may read, and those that it has to give back.

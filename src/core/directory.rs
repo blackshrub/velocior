@@ -2,7 +2,7 @@
 //!
 //! The home decides about topics. Once a change is safe it appears here, so nothing that can be read here is ever taken back. All threads read
 //! it without asking a cell.
-use super::{access::Rules, configs::Limits};
+use super::{Now, access::Rules, configs::Limits, quota};
 use crate::{
     hash::{Map, Seed},
     protocol::{error::Error, wire::Uuid},
@@ -12,7 +12,7 @@ use std::{
     hash::BuildHasher,
     ops::Bound::{Excluded, Unbounded},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{
             AtomicBool, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
@@ -105,16 +105,39 @@ pub struct Directory {
     tables: RwLock<Tables>,
     /// So many changes are on disk with everything before them, counted from the start of the server.
     safe: AtomicU64,
-    /// Who may do what, and the version of these rules.
-    rules: RwLock<Arc<Rules>>,
+    /// Who may do what.
+    rules: Shown<Rules>,
+    /// How much clients may send and read, and how much of that they have used.
+    limits: Shown<quota::Limits>,
+    meters: Mutex<quota::Meters>,
+}
+
+/// Something that the core changes now and then, and its version.
+#[derive(Default)]
+struct Shown<T> {
+    now: RwLock<Arc<T>>,
     version: AtomicU64,
+}
+
+impl<T> Shown<T> {
+    fn set(&self, new: Arc<T>, version: u64) {
+        *self.now.write().unwrap() = new;
+        self.version.store(version, Release);
+    }
+
+    /// Replaces what a thread has with what counts now. If that is the same, this touches nothing that others change.
+    fn renew(&self, mine: &mut Arc<T>, version: u64) {
+        if version != self.version.load(Acquire) {
+            *mine = self.now.read().unwrap().clone();
+        }
+    }
 }
 
 impl Directory {
     pub fn new(seed: Seed) -> Directory {
         let tables = Tables { names: BTreeMap::new(), ids: Map::with_hasher(seed), partitions: 0 };
         let (tables, safe) = (RwLock::new(tables), AtomicU64::new(0));
-        Directory { tables, safe, rules: Default::default(), version: AtomicU64::new(0) }
+        Directory { tables, safe, rules: Default::default(), limits: Default::default(), meters: Default::default() }
     }
 
     /// A topic is new, or has changed.
@@ -157,15 +180,29 @@ impl Directory {
 
     pub(super) fn set_rules(&self, rules: Arc<Rules>) {
         let version = rules.version();
-        *self.rules.write().unwrap() = rules;
-        self.version.store(version, Release);
+        self.rules.set(rules, version);
     }
 
-    /// Replaces the rules that a thread has with those that count now. If they are the same, this touches nothing that others change.
+    /// Replaces the rules that a thread has with those that count now.
     pub fn renew(&self, rules: &mut Arc<Rules>) {
-        if rules.version() != self.version.load(Acquire) {
-            *rules = self.rules.read().unwrap().clone();
-        }
+        let version = rules.version();
+        self.rules.renew(rules, version);
+    }
+
+    pub(super) fn set_limits(&self, limits: Arc<quota::Limits>) {
+        let version = limits.version();
+        self.limits.set(limits, version);
+    }
+
+    /// The same for the limits of clients.
+    pub fn renew_limits(&self, limits: &mut Arc<quota::Limits>) {
+        let version = limits.version();
+        self.limits.renew(limits, version);
+    }
+
+    /// The meter that all share for whom a limit counts together.
+    pub fn meter(&self, what: quota::What, key: quota::Key, rate: f64, now: Now) -> Arc<Mutex<quota::Meter>> {
+        self.meters.lock().unwrap().get(what, key, rate, now.steady as u64)
     }
 
     pub(super) fn set_safe(&self, changes: u64) {

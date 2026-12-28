@@ -8,6 +8,7 @@ pub mod configs;
 mod data;
 pub mod directory;
 mod groups;
+mod limits;
 pub mod look;
 #[allow(dead_code, reason = "the server does not answer the new heartbeat yet")]
 mod members;
@@ -45,7 +46,10 @@ use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering::SeqCst},
+        atomic::{
+            AtomicI64, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
 };
 pub use topics::allowed;
@@ -228,11 +232,16 @@ pub struct Peer {
     pub user: std::sync::OnceLock<User>,
     /// When the connection ended. From then on nobody waits for answers.
     end: AtomicI64,
+    /// So many bytes of records it gets with one answer at most.
+    pub most: AtomicUsize,
+    /// What the core has worked for it, until somebody counts that.
+    pub steps: AtomicUsize,
 }
 
 impl Peer {
     pub fn new(address: String, reached_at: (String, i32)) -> Peer {
-        Peer { address, reached_at, secure: false, user: Default::default(), end: AtomicI64::new(i64::MAX) }
+        let (end, most) = (AtomicI64::new(i64::MAX), AtomicUsize::new(usize::MAX));
+        Peer { address, reached_at, secure: false, user: Default::default(), end, most, steps: Default::default() }
     }
 
     /// The connection has ended. Has to be known here before the core hears of it.
@@ -242,6 +251,14 @@ impl Peer {
 
     pub fn is_gone(&self) -> bool {
         self.end.load(SeqCst) < i64::MAX
+    }
+
+    /// The name of the user in a limit. The part of this server that copies from another one has none, because nobody limits that.
+    pub fn account(&self) -> Option<&str> {
+        match self.user.get() {
+            None => Some("ANONYMOUS"),
+            Some(user) => user.name.strip_prefix("User:"),
+        }
     }
 
     /// The last moment until now at which somebody was there.
@@ -346,6 +363,8 @@ pub enum Answer {
     Made(usize),
     /// About what `Ask::Look` says.
     Seen(Seen),
+    /// The client has to wait for so many milliseconds until it changes more partitions.
+    Wait(u64, Box<Answer>),
 }
 
 /// A batch is stored: its first offset, the time of its records if the server set it, and the first offset the partition still has.
@@ -523,6 +542,8 @@ pub struct Core {
     groups_gone: u64,
     /// Who may do what.
     rules: rules::Book,
+    /// How much clients may send and read.
+    limits: limits::Book,
     log: Log,
     /// Answers that wait until the journal has reached an entry. The second number keeps those for the same entry in order.
     held: BTreeMap<(u64, u64), Held>,
@@ -571,6 +592,7 @@ impl Core {
             names: BTreeSet::new(),
             groups_gone: 0,
             rules: Default::default(),
+            limits: Default::default(),
             log: Log::default(),
             hand: Hand::new(journal),
             held: BTreeMap::new(),
@@ -641,6 +663,7 @@ impl Core {
         }
         self.write_groups(&mut w);
         self.rules.write(&mut w);
+        self.limits.write(&mut w);
         Snapshot { table, changes: w.buf, moment: self.log.moment }
     }
 
@@ -674,6 +697,7 @@ impl Core {
         self.log.chunk = self.hand.journal.chunk();
         self.topics.publish(u64::MAX, &self.directory);
         self.rules.publish(u64::MAX, &self.directory);
+        self.limits.publish(u64::MAX, &self.directory);
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
     }
@@ -901,7 +925,17 @@ impl Core {
         }
     }
 
+    /// Does what a client asks for, and notes how much work that was if somebody may count it.
     fn call(&mut self, call: Call, out: &mut Out) {
+        let peer = (!self.limits.now.is_empty()).then(|| call.peer.clone());
+        let before = self.spent;
+        self.work(call, out);
+        if let Some(peer) = peer {
+            peer.steps.fetch_add((self.spent - before) as usize, Relaxed);
+        }
+    }
+
+    fn work(&mut self, call: Call, out: &mut Out) {
         self.spent += call.request.work() as u64;
         match call.request.body() {
             // What it changes has to fit into a chunk.
@@ -928,6 +962,8 @@ impl Core {
             Body::DescribeAcls(r) => self.describe_rules(&call, r, out),
             Body::CreateAcls(r) => self.create_rules(&call, r, out),
             Body::DeleteAcls(r) => self.delete_rules(&call, r, out),
+            Body::DescribeClientQuotas(r) => self.describe_limits(&call, r, out),
+            Body::AlterClientQuotas(r) => self.change_limits(&call, r, out),
             Body::Produce(_)
             | Body::ListOffsets(_)
             | Body::DeleteRecords(_)
@@ -1115,6 +1151,7 @@ impl Core {
             }
             Change::Slots { next } => self.slots = self.slots.max(*next),
             Change::Rules { .. } | Change::NoRules { .. } => self.rules.apply(change, entry),
+            Change::Limits { list } => self.limits.apply(list, entry),
             Change::Producer { slot, id, epoch, time, batches } => {
                 let mut p = Producer::new(*slot, *id, *epoch, *time);
                 batches.iter().for_each(|b| p.add(*b));
@@ -1164,6 +1201,7 @@ impl Core {
         // Before anybody hears that a topic exists, everybody can know it.
         self.topics.publish(self.log.durable, &self.directory);
         self.rules.publish(self.log.durable, &self.directory);
+        self.limits.publish(self.log.durable, &self.directory);
         self.directory.set_safe(self.log.durable);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {

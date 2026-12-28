@@ -1,18 +1,23 @@
 //! What is said on one connection, without the socket: which request can start, and which answer is the next one to send.
 use super::{
-    Front, Slow, State, sign_in,
+    Front, Slow, State,
+    allowance::Allowance,
+    sign_in,
     sign_in::{Outcome, SignIn},
 };
 use crate::{
-    core::{Address, Answer, Event, Peer, Reply, pass::User},
+    core::{Address, Answer, Event, Peer, Reply, pass::User, quota::What},
     protocol::{
         error::Error,
-        messages::SaslAuthenticateRequest,
-        request::{Body, Frame, Refused, Request, overlaps},
+        messages::{ProduceRequest, SaslAuthenticateRequest},
+        request::{Body, Frame, Refused, Request, client_of, overlaps, tell_wait},
         wire::Message,
     },
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 
 pub struct Talk {
     /// Where answers go.
@@ -26,6 +31,20 @@ pub struct Talk {
     /// A request that has to wait for those before it.
     next: Option<Next>,
     sign_in: SignIn,
+    /// What the client may still use. Nobody looks for that as long as there are no limits.
+    allowance: Option<Box<Allowance>>,
+    /// Steps that were done for the client since its last answer.
+    steps: usize,
+    quiet: Option<Quiet>,
+}
+
+/// The client has used more than it may, so nothing more is read from it for a while.
+#[derive(Clone, Copy)]
+struct Quiet {
+    until: i64,
+    /// More milliseconds after that, unless the limit is a higher one by then.
+    rest: u64,
+    what: What,
 }
 
 /// Nearly all of them are small ones, and a connection has only one of these, so a box would only cost time.
@@ -39,15 +58,30 @@ enum Next {
 }
 
 struct Waiting {
-    /// The size of the request.
+    /// The size of the request, its kind and its version.
     bytes: usize,
+    kind: i16,
+    version: i16,
+    /// The client is told to wait for so many milliseconds until it asks again.
+    wait: u64,
     state: State,
 }
 
 impl Talk {
     pub fn new(here: Address, peer: Arc<Peer>, encrypted: bool) -> Talk {
         let sign_in = SignIn::new(encrypted);
-        Talk { here, peer, asked: 0, answers: VecDeque::new(), kind: -1, next: None, sign_in }
+        Talk {
+            here,
+            peer,
+            asked: 0,
+            answers: VecDeque::new(),
+            kind: -1,
+            next: None,
+            sign_in,
+            allowance: None,
+            steps: 0,
+            quiet: None,
+        }
     }
 
     pub fn id(&self) -> u64 {
@@ -63,8 +97,13 @@ impl Talk {
         self.answers.len()
     }
 
-    /// The last request has not begun, or not with all of it. Nobody may ask for more until then.
+    /// Nobody may ask for more until the last request has begun with all of it, and until enough time has passed for what the client has used.
     pub fn waits(&self) -> bool {
+        self.has_next() || self.quiet.is_some()
+    }
+
+    /// The last request has not begun, or not with all of it.
+    pub fn has_next(&self) -> bool {
         self.next.is_some() || self.beginning().is_some()
     }
 
@@ -85,7 +124,12 @@ impl Talk {
     /// The client has the right password.
     pub fn signed_in(&mut self, name: String, front: &Front) {
         let admin = front.settings.admins.contains(&name);
-        let _ = self.peer.user.set(User { name: format!("User:{name}").into(), admin, roles: front.roles.clone() });
+        self.know_user(User { name: format!("User:{name}").into(), admin, roles: front.roles.clone() });
+    }
+
+    fn know_user(&mut self, user: User) {
+        let _ = self.peer.user.set(user);
+        self.allowance = None;
     }
 
     /// Whether the last request can begin or go on. `quiet` says that all answers until now are sent.
@@ -95,6 +139,9 @@ impl Talk {
     /// one large answer at a time.
     pub fn can_go_on(&self, quiet: bool, front: &Front) -> bool {
         let Some(next) = &self.next else { return self.beginning().is_some_and(|s| front.has_room(s)) };
+        if self.quiet.is_some() {
+            return false;
+        }
         let key = match next {
             Next::Request(r) => r.key,
             Next::Large(frame) => i16::from_be_bytes([frame[0], frame[1]]),
@@ -128,35 +175,96 @@ impl Talk {
             return front.produce(to, &self.peer, &mut self.answers.back_mut().unwrap().state);
         };
         let to = Address { order: self.asked, ..self.here };
-        let (kind, bytes, state) = match next {
-            Next::Request(r) => (r.key, r.len(), self.begin(to, r, front)),
-            Next::Bare(frame) => {
-                let state = self.take(to, &frame, sign_in::bare_answer, front);
-                (SaslAuthenticateRequest::KEY, frame.len(), state)
-            }
+        let (kind, version, bytes) = match &next {
+            Next::Request(r) => (r.key, r.version, r.len()),
+            Next::Large(f) => (i16::from_be_bytes([f[0], f[1]]), i16::from_be_bytes([f[2], f[3]]), f.len()),
+            Next::Bare(f) => (SaslAuthenticateRequest::KEY, 0, f.len()),
+        };
+        match &next {
+            Next::Request(r) => self.allow(r.client(), front),
+            Next::Large(frame) => self.allow(client_of(frame), front),
+            Next::Bare(_) => {}
+        }
+        let wait = if kind == ProduceRequest::KEY { self.charge(What::Produce, bytes, front) } else { 0 };
+        let state = match next {
+            Next::Request(r) => self.begin(to, r, front),
+            Next::Bare(frame) => self.take(to, &frame, sign_in::bare_answer, front),
             Next::Large(frame) => {
-                let (kind, bytes) = (i16::from_be_bytes([frame[0], frame[1]]), frame.len());
                 front.slow.push(Slow::Request(to, self.peer.clone(), frame));
-                (kind, bytes, State::Away)
+                State::Away
             }
         };
         self.kind = kind;
-        self.answers.push_back(Waiting { bytes, state });
+        self.answers.push_back(Waiting { bytes, kind, version, wait, state });
         self.asked += 1;
+    }
+
+    /// Finds out what the client may still use. Where there are no limits, this is a look at two numbers.
+    fn allow(&mut self, client: &str, front: &mut Front) {
+        front.directory.renew_limits(&mut front.limits);
+        let found = self.allowance.as_ref().is_some_and(|a| a.is_for(client, front));
+        if found || self.allowance.is_none() && front.limits.is_empty() {
+            return;
+        }
+        // Who has not signed in may do nothing that costs much, and nobody knows yet whom that belongs to.
+        let user = self.peer.account().filter(|_| !front.limits.is_empty() && !self.is_shut(front));
+        self.allowance = user.map(|user| Box::new(Allowance::new(user, client, front)));
+        self.peer.most.store(self.allowance.as_ref().map_or(usize::MAX, |a| a.most()), Relaxed);
+        self.steps = 0;
+        self.peer.steps.store(0, Relaxed);
+    }
+
+    /// Takes what a request uses from what the client may use. Returns how many milliseconds the client has to be quiet now.
+    fn charge(&mut self, what: What, amount: usize, front: &mut Front) -> u64 {
+        let wait = self.allowance.as_ref().map_or(0, |a| a.take(what, amount as f64, front));
+        self.hush(what, wait, front)
+    }
+
+    /// Lets nothing more in for so many milliseconds. Returns how many of them the client should hear of.
+    fn hush(&mut self, what: What, wait: u64, front: &mut Front) -> u64 {
+        let first = wait.min(what.longest());
+        let until = front.now.steady + first as i64;
+        if first > 0 && self.quiet.is_none_or(|q| q.until < until) {
+            // Bytes are counted to the end. For anything else the client can ask again after a while, and hears again that it has to wait.
+            let rest = if matches!(what, What::Produce | What::Fetch) { wait - first } else { 0 };
+            self.quiet = Some(Quiet { until, rest, what });
+            front.quiet.push((until, self.here));
+        }
+        first
+    }
+
+    /// Time has passed, and the client may go on if it was enough.
+    pub fn wake(&mut self, front: &mut Front) {
+        let Some(q) = self.quiet.take_if(|q| q.until <= front.now.steady) else { return };
+        // Only a client that is still there has to wait for the rest. It is the rest of its own share: others with the same limit go on using it,
+        // and with them it could last forever.
+        if q.rest > 0 && !self.peer.is_gone() {
+            let client = self.allowance.as_ref().map_or(String::new(), |a| a.client().to_string());
+            self.allow(&client, front);
+            let wait = self.allowance.as_ref().map_or(0, |a| a.take(q.what, 0.0, front));
+            self.hush(q.what, wait.min(q.rest), front);
+        }
+    }
+
+    /// Somebody has worked for the client.
+    pub fn count(&mut self, steps: usize) {
+        self.steps += steps;
     }
 
     /// Everything that is not large begins here. Before the sign-in only what belongs to it is answered, and anything else ends the connection.
     fn begin(&mut self, to: Address, r: Request, front: &mut Front) -> State {
+        // Nobody outside of this process knows the word, so this is the part of the server that copies from another one.
+        if let Body::SaslHandshake(h) = r.body()
+            && front.settings.follower.as_deref() == Some(h.mechanism)
+        {
+            self.know_user(User { admin: true, ..Default::default() });
+            return State::Ready(sign_in::answer(&r, Ok(""), Vec::new()));
+        }
         if !self.is_shut(front) {
             return front.begin(to, &self.peer, r);
         }
         match r.body() {
             Body::ApiVersions(_) => front.begin(to, &self.peer, r),
-            // Nobody outside of this process knows the word, so this is the part of the server that copies from another one.
-            Body::SaslHandshake(h) if front.settings.follower.as_deref() == Some(h.mechanism) => {
-                let _ = self.peer.user.set(User { admin: true, ..Default::default() });
-                State::Ready(sign_in::answer(&r, Ok(""), Vec::new()))
-            }
             Body::SaslHandshake(h) => {
                 let result = self.sign_in.choose(r.version, h.mechanism);
                 State::Ready(sign_in::answer(&r, result.map(|()| ""), self.sign_in.offer()))
@@ -204,20 +312,51 @@ impl Talk {
 
     /// Something was asked that can be answered at once.
     pub fn know(&mut self, answer: Answer) {
-        self.answers.push_back(Waiting { bytes: 0, state: State::Ready(answer) });
+        self.answers.push_back(Waiting { bytes: 0, kind: -1, version: 0, wait: 0, state: State::Ready(answer) });
         self.asked += 1;
     }
 
     /// There is an answer to a request, or a part of one.
     pub fn answer(&mut self, to: Address, answer: Answer, front: &mut Front) {
-        let first = self.asked - self.answers.len() as u64;
-        front.go_on(&mut self.answers[(to.order - first) as usize].state, to, answer);
+        let at = (to.order + self.answers.len() as u64 - self.asked) as usize;
+        let (mut wait, answer) = match answer {
+            Answer::Wait(wait, answer) => (self.hush(What::Changes, wait, front), *answer),
+            answer => (0, answer),
+        };
+        front.go_on(&mut self.answers[at].state, to, answer);
+        if self.allowance.is_some()
+            && let State::Ready(Answer::Fetched(f)) = &self.answers[at].state
+        {
+            let bytes = f.slices().iter().map(|s| s.len()).sum();
+            wait = self.charge(What::Fetch, bytes, front);
+        }
+        self.answers[at].wait = self.answers[at].wait.max(wait);
     }
 
     /// The next answer to send, and the size of its request.
-    pub fn next_answer(&mut self) -> Option<(usize, Answer)> {
+    pub fn next_answer(&mut self, front: &mut Front) -> Option<(usize, Answer)> {
         let w = self.answers.pop_front_if(|w| matches!(w.state, State::Ready(_)))?;
-        let State::Ready(answer) = w.state else { return None };
+        let State::Ready(mut answer) = w.state else { return None };
+        let mut wait = w.wait;
+        if let Some(a) = &self.allowance {
+            let steps = std::mem::take(&mut self.steps) + self.peer.steps.swap(0, Relaxed);
+            let owed = a.work(steps, front);
+            wait = wait.max(self.hush(What::Requests, owed, front));
+        }
+        if wait > 0 {
+            answer = match answer {
+                Answer::Fetched(mut f) => {
+                    f.wait = wait as i32;
+                    Answer::Fetched(f)
+                }
+                Answer::Bytes(_) | Answer::Later(_) => {
+                    let mut bytes = answer.bytes().unwrap_or_default();
+                    tell_wait(&mut bytes, w.kind, w.version, wait as i32);
+                    Answer::Bytes(bytes)
+                }
+                other => other,
+            };
+        }
         Some((w.bytes, answer))
     }
 

@@ -310,6 +310,7 @@ impl Core {
     pub(super) fn create_topics(&mut self, call: &Call, r: &CreateTopicsRequest<'_>, out: &mut Out) {
         use create_topics_response::*;
         let twice = twice(r.topics.iter().map(|t| t.name));
+        let mut changes = self.changes(call, 6);
         let results: Vec<(Uuid, Result<u32, Refusal>)> = r
             .topics
             .iter()
@@ -320,7 +321,8 @@ impl Core {
                         Err((Error::InvalidRequest, "The request names this topic twice.".to_string())),
                     );
                 }
-                match self.plan(self.pass(call), t) {
+                let plan = self.plan(self.pass(call), t);
+                match plan.and_then(|n| if r.validate_only { Ok(n) } else { changes.take(n as usize).map(|_| n) }) {
                     Ok(count) if !r.validate_only => {
                         let own = t.configs.iter().filter_map(|c| Some((c.name, c.value?))).collect();
                         (self.new_topic(t.name, count, own), Ok(count))
@@ -368,7 +370,7 @@ impl Core {
             })
             .collect();
         let after = r.topics.iter().map(|t| self.topics.based_on(t.name)).max().unwrap_or(0);
-        let answer = answer(call, &CreateTopicsResponse { topics, ..Default::default() });
+        let answer = changes.tell(answer(call, &CreateTopicsResponse { topics, ..Default::default() }));
         self.reply_after(after, call.from, answer, out);
     }
 
@@ -376,12 +378,15 @@ impl Core {
         use create_partitions_response::*;
         let mut results = Vec::new();
         let twice = twice(r.topics.iter().map(|t| t.name));
+        let mut changes = self.changes(call, 3);
         for t in &r.topics {
             let plan = if twice.contains(t.name) {
                 Err((Error::InvalidRequest, "The request names this topic twice.".to_string()))
             } else {
                 self.plan_more(self.pass(call), t)
             };
+            let mut more = |old: i32| if r.validate_only { Ok(()) } else { changes.take((t.count - old) as usize) };
+            let plan = plan.and_then(|(id, old)| more(old).map(|_| (id, old)));
             if let (Ok((id, old)), false) = (&plan, r.validate_only) {
                 let (id, old, more) = (*id, *old, (t.count - *old) as u32);
                 let first = self.slots_for(id, more);
@@ -396,6 +401,7 @@ impl Core {
             error_message: error.as_ref().map(|e| &e.1[..]),
         });
         let answer = answer(call, &CreatePartitionsResponse { results: results.collect(), ..Default::default() });
+        let answer = changes.tell(answer);
         self.reply_after(self.topics.last, call.from, answer, out);
     }
 
@@ -431,11 +437,13 @@ impl Core {
         let named: Vec<_> = old.chain(r.topics.iter().map(|t| (t.name, t.topic_id))).collect();
         let mut responses = Vec::new();
         let mut waiting = Vec::new();
+        let mut changes = self.changes(call, 5);
         for (name, id) in named {
             let found = self.topics.find(name.unwrap_or(""), id);
-            let found = self.pass(call).delete(name.unwrap_or(""), found).map(|t| {
+            let found = self.pass(call).delete(name.unwrap_or(""), found).and_then(|t| {
+                changes.take(t.count() as usize).map_err(|e| e.0)?;
                 t.slots().filter_map(|s| self.parts.get(&s)).for_each(|p| waiting.extend(&p.waiting));
-                (t.id, t.name.clone())
+                Ok((t.id, t.name.clone()))
             });
             responses.push(match found {
                 Ok((id, text)) => {
@@ -453,6 +461,7 @@ impl Core {
             error_message: e.message(),
         });
         let answer = answer(call, &DeleteTopicsResponse { responses: responses.collect(), ..Default::default() });
+        let answer = changes.tell(answer);
         self.reply_after(self.topics.deleted, call.from, answer, out);
         // Consumers that wait for records of the topic learn about it now.
         waiting.into_iter().for_each(|id| self.end_wait(id, out));

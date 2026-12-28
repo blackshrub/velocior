@@ -57,6 +57,7 @@ bodies! {
     DescribeQuorum DescribeQuorumRequest, DescribeCluster DescribeClusterRequest,
     ConsumerGroupHeartbeat ConsumerGroupHeartbeatRequest, ConsumerGroupDescribe ConsumerGroupDescribeRequest,
     DescribeAcls DescribeAclsRequest, CreateAcls CreateAclsRequest, DeleteAcls DeleteAclsRequest,
+    DescribeClientQuotas DescribeClientQuotasRequest, AlterClientQuotas AlterClientQuotasRequest,
     SaslHandshake SaslHandshakeRequest, SaslAuthenticate SaslAuthenticateRequest,
 }
 
@@ -273,6 +274,34 @@ pub fn respond<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32) 
     w
 }
 
+/// The name that a client gives itself in a request, as far as it can be read.
+pub fn client_of(frame: &Frame) -> &str {
+    Reader::limited(&frame[8..]).maybe_str(false).ok().flatten().unwrap_or("")
+}
+
+/// Writes into an answer that the client has to wait for so many milliseconds until it asks again. Nothing happens if this kind of answer has no
+/// place for that.
+pub fn tell_wait(answer: &mut [u8], key: i16, version: i16, wait: i32) {
+    let since = match key {
+        SaslHandshakeRequest::KEY | SaslAuthenticateRequest::KEY | DescribeQuorumRequest::KEY => return,
+        // It stands behind the list, and nobody asks this twice.
+        ApiVersionsRequest::KEY => return,
+        MetadataRequest::KEY | OffsetCommitRequest::KEY | OffsetFetchRequest::KEY => 3,
+        ListOffsetsRequest::KEY | JoinGroupRequest::KEY => 2,
+        FindCoordinatorRequest::KEY..=ListGroupsRequest::KEY => 1,
+        _ => 0,
+    };
+    let Some(api) = APIS.iter().find(|a| a.0 == key).filter(|_| version >= since) else { return };
+    let flexible = (version >= api.4) as usize;
+    // The length, the number of the request and perhaps an empty list of tags come first.
+    let at = match key {
+        ProduceRequest::KEY => answer.len() - 4 - flexible,
+        OffsetDeleteRequest::KEY => 10 + flexible,
+        _ => 8 + flexible,
+    };
+    answer[at..at + 4].copy_from_slice(&wait.to_be_bytes());
+}
+
 /// Writes a whole request with its length and header, as a client does.
 pub fn ask<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32, client: &str) -> Vec<u8> {
     let mut w = Writer::default();
@@ -298,4 +327,71 @@ pub fn hear<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> Result<(i32, M
         r.skip_tags()?;
     }
     Ok((correlation, M::decode(&mut r, version)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_of<'a, M: Message<'a>>(_: &M) -> i16 {
+        M::KEY
+    }
+
+    /// Every kind of answer, in every version that this server gives: the wait is where the client reads it, and nothing else changes.
+    #[test]
+    fn a_wait_is_told_in_every_answer() {
+        const WAIT: i32 = 0x0102_0304;
+        // They have no place for it, or it is hard to find and not worth it. A fetch is written with the wait.
+        let mut keys = vec![17, 18, 36, 55, 1];
+        macro_rules! check {
+            ($($kind:ident $($list:ident)?),* $(,)?) => {$({
+                let key = key_of(&$kind::default());
+                let (_, _, first, last, _) = *APIS.iter().find(|a| a.0 == key).unwrap();
+                for version in first..=last {
+                    let answer = |wait| {
+                        let m = $kind { throttle_time_ms: wait, $($list: vec![Default::default(); 3],)? ..Default::default() };
+                        respond(&m, version, 7).buf
+                    };
+                    let mut told = answer(0);
+                    tell_wait(&mut told, key, version, WAIT);
+                    assert_eq!(told, answer(WAIT), "{} {version}", stringify!($kind));
+                }
+                keys.push(key);
+            })*};
+        }
+        check!(
+            ProduceResponse responses, ListOffsetsResponse, MetadataResponse, OffsetCommitResponse, OffsetFetchResponse,
+            FindCoordinatorResponse, JoinGroupResponse, HeartbeatResponse, LeaveGroupResponse, SyncGroupResponse,
+            DescribeGroupsResponse, ListGroupsResponse, CreateTopicsResponse, DeleteTopicsResponse, DeleteRecordsResponse,
+            InitProducerIdResponse, DescribeAclsResponse, CreateAclsResponse, DeleteAclsResponse, DescribeConfigsResponse,
+            AlterConfigsResponse, CreatePartitionsResponse, DeleteGroupsResponse, IncrementalAlterConfigsResponse,
+            OffsetDeleteResponse, DescribeClientQuotasResponse, AlterClientQuotasResponse, DescribeClusterResponse,
+            ConsumerGroupHeartbeatResponse, ConsumerGroupDescribeResponse,
+        );
+        keys.sort();
+        let mut offered: Vec<i16> = APIS.iter().map(|a| a.0).collect();
+        offered.sort();
+        assert_eq!(keys, offered, "is there a new kind of answer? Then tell_wait has to know where its wait is");
+        for key in [17, 18, 36, 55] {
+            let mut bytes = vec![5; 40];
+            tell_wait(&mut bytes, key, 0, WAIT);
+            assert_eq!(bytes, [5; 40]);
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_client_is_in_front() {
+        let name = |bytes: &[u8]| {
+            let mut frame = Buf::new(bytes.len());
+            frame.copy_from_slice(bytes);
+            client_of(&Arc::new(frame)).to_string()
+        };
+        let whole = &ask(&MetadataRequest::default(), 1, 7, "application")[4..];
+        assert_eq!(name(whole), "application");
+        // Nothing, no name, a name that is not there, and one that is not text.
+        assert_eq!(name(&whole[..8]), "");
+        assert_eq!(name(&[&whole[..8], &[255, 255]].concat()), "");
+        assert_eq!(name(&[&whole[..8], &[0, 9, 65]].concat()), "");
+        assert_eq!(name(&[&whole[..8], &[0, 1, 200]].concat()), "");
+    }
 }

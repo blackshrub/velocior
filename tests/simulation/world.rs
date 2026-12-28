@@ -120,6 +120,8 @@ struct Server {
     helpers: Vec<Front>,
     /// Connections that have used up their turn.
     tired: BTreeSet<u64>,
+    /// Those that have used more than they may, and until when they are quiet.
+    quiet: BTreeSet<(i64, u64)>,
     tasks: BTreeMap<u64, Role>,
 }
 
@@ -307,6 +309,7 @@ impl World {
                         fronts: [(); 2].map(|_| core.front(self.piece)),
                         helpers: Vec::from([(); 4].map(|_| core.front(self.piece).of_helper())),
                         tired: BTreeSet::new(),
+                        quiet: BTreeSet::new(),
                         core,
                         hands: (0..self.hands).map(|_| Hand::new(journal.clone())).collect(),
                         journal,
@@ -468,7 +471,12 @@ impl World {
     }
 
     pub fn send_on<'a, M: Message<'a>>(&mut self, line: u64, message: &M, version: i16) -> u64 {
-        let bytes = ask(message, version, 7, "test");
+        self.send_as("test", line, message, version)
+    }
+
+    /// Sends a request from a client with this name.
+    pub fn send_as<'a, M: Message<'a>>(&mut self, client: &str, line: u64, message: &M, version: i16) -> u64 {
+        let bytes = ask(message, version, 7, client);
         self.hand(line, vec![frame(&bytes[4..])]).start
     }
 
@@ -544,7 +552,7 @@ impl World {
             }
             assert!(worked() - begin < MOST, "the front took {:?}", worked() - begin);
             let before = l.started.len();
-            while let Some((_, answer)) = l.talk.next_answer() {
+            while let Some((_, answer)) = l.talk.next_answer(front) {
                 let number = l.started.pop_front().unwrap();
                 l.over += 1;
                 if !l.gone {
@@ -563,8 +571,24 @@ impl World {
                 break;
             }
         }
+        s.quiet.extend(front.quiet.drain(..).map(|(at, to)| (at, to.connection)));
         if (l.once || l.gone) && l.started.is_empty() && l.behind.is_empty() {
             s.lines.remove(&id);
+        }
+    }
+
+    /// Lets the connections go on that were quiet for long enough.
+    fn wake(&mut self) {
+        while let Some(s) = &mut self.server
+            && s.quiet.first().is_some_and(|q| q.0 <= self.now.steady)
+        {
+            let (_, id) = s.quiet.pop_first().unwrap();
+            if let Some(l) = s.lines.get_mut(&id) {
+                let front = &mut s.fronts[id as usize % 2];
+                front.now = self.now;
+                l.talk.wake(front);
+                self.go_on(id);
+            }
         }
     }
 
@@ -956,6 +980,7 @@ impl World {
         self.quiet |= time > 10_000;
         self.model.clock.store(self.now.steady, Relaxed);
         crate::CLOCK.store(self.now.steady, Relaxed);
+        self.wake();
         if self.server.as_ref().and_then(|s| s.core.deadline()).is_some_and(|d| d <= self.now.steady) {
             self.round();
         }

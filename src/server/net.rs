@@ -16,7 +16,8 @@ use crate::{
 };
 use mio::{Events, Interest, Poll, Token, Waker, net::TcpListener, net::TcpStream};
 use std::{
-    collections::VecDeque,
+    cmp::Reverse,
+    collections::{BinaryHeap, VecDeque},
     io::{self, IoSlice, Read, Write},
     rc::Rc,
     sync::{
@@ -247,6 +248,8 @@ struct Net {
     young: [VecDeque<(i64, usize, u64)>; 2],
     /// Sign-ins that failed, in their order: when the client hears it.
     late: VecDeque<(i64, Reply)>,
+    /// Connections that have used more than they may: until when they are quiet, their places and their numbers.
+    quiet: BinaryHeap<Reverse<(i64, usize, u64)>>,
     front: Front,
     hand: Hand,
     scratch: Vec<u8>,
@@ -266,6 +269,7 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         waiting: [(); 2].map(|_| Turns::new(shared.seed, 0)),
         young: Default::default(),
         late: VecDeque::new(),
+        quiet: BinaryHeap::new(),
         front,
         scratch: vec![0; SCRATCH],
         shared,
@@ -281,7 +285,8 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
             let empty = p.replies.is_empty() && p.helped.is_empty() && p.streams.is_empty();
             (!empty).then(|| std::mem::take(&mut *p))
         };
-        let alarm = if me == 0 { shared.alarm.load(SeqCst) } else { i64::MAX }.min(net.limit()).min(net.turn_away());
+        let alarm = if me == 0 { shared.alarm.load(SeqCst) } else { i64::MAX };
+        let alarm = alarm.min(net.limit()).min(net.turn_away()).min(net.wake());
         let more = !net.todo.is_empty() || net.waiting.iter().any(|w| !w.is_empty());
         let wait = if called || post.is_some() || again || more {
             Some(Duration::ZERO)
@@ -491,6 +496,25 @@ impl Net {
         i64::MAX
     }
 
+    /// Lets those go on that were quiet for long enough. Returns when the next one may.
+    fn wake(&mut self) -> i64 {
+        self.front.now = self.shared.now();
+        loop {
+            self.quiet
+                .extend(self.front.quiet.drain(..).map(|(at, to)| Reverse((at, to.place as usize, to.connection))));
+            match self.quiet.peek() {
+                None => return i64::MAX,
+                Some(Reverse((at, ..))) if self.front.now.steady < *at => return *at,
+                Some(_) => {}
+            }
+            let Some(Reverse((_, i, id))) = self.quiet.pop() else { continue };
+            if let Some(c) = self.connections[i].as_mut().filter(|c| c.talk.id() == id) {
+                c.talk.wake(&mut self.front);
+                self.queue(i);
+            }
+        }
+    }
+
     /// Lets connections read or write, one after the other. Usually a round has time for all of them.
     fn take_turns(&mut self, all: impl Iterator<Item = usize>, step: usize) {
         let act = if step == READ { Net::read } else { Net::write };
@@ -579,14 +603,16 @@ impl Net {
                 Err(_) => c.leave(&mut self.front),
             }
         }
+        let steps = self.front.spent + calls * CALL + turn / BYTES_PER_STEP;
+        c.talk.count(steps);
         // The front may have answered at once.
-        c.say(&self.shared);
+        c.say(&self.shared, &mut self.front);
         if later {
             self.queue(i);
-        } else if c.gone && !c.talk.waits() && c.used == c.behind.len() {
+        } else if c.gone && !c.talk.has_next() && c.used == c.behind.len() {
             self.remove(i);
         }
-        self.front.spent + calls * CALL + turn / BYTES_PER_STEP
+        steps
     }
 
     /// Something happens to a request, if its connection is still there.
@@ -595,7 +621,7 @@ impl Net {
         let c = self.connections.get_mut(i).and_then(|c| c.as_mut());
         if let Some(c) = c.filter(|c| c.talk.id() == to.connection) {
             act(&mut c.talk, &mut self.front);
-            c.say(&self.shared);
+            c.say(&self.shared, &mut self.front);
             self.queue(i);
         }
     }
@@ -687,12 +713,14 @@ impl Net {
                 }
             }
         }
+        let steps = calls * CALL + turn / BYTES_PER_STEP;
+        c.talk.count(steps);
         if c.ending && c.out.is_empty() && c.talk.working() == 0 {
             self.remove(i);
         } else if c.writable && !c.out.is_empty() && !c.is_loading() || !c.waits[READ] && c.can_go_on(&self.front) {
             self.queue(i);
         }
-        calls * CALL + turn / BYTES_PER_STEP
+        steps
     }
 }
 
@@ -703,8 +731,8 @@ impl Connection {
     }
 
     /// Gets the answers ready to send that are next in the order.
-    fn say(&mut self, shared: &Shared) {
-        while let Some((bytes, answer)) = self.talk.next_answer() {
+    fn say(&mut self, shared: &Shared, front: &mut Front) {
+        while let Some((bytes, answer)) = self.talk.next_answer(front) {
             self.working -= bytes;
             shared.load.fetch_sub(bytes, SeqCst);
             match answer {

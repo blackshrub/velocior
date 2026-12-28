@@ -78,15 +78,15 @@ fn turn(rules: &mut Arc<Rules>, new: bool, list: impl Iterator<Item = Rule>) {
 }
 
 /// An error, and what is wrong.
-type Refusal = (Error, String);
+pub(super) type Refusal = (Error, String);
 
 /// How the protocol writes whether a rule denies or allows.
 const DENY: i8 = 2;
 const ALLOW: i8 = 3;
 /// About so many bytes of rules go into one change of a snapshot.
-const PART: usize = 64 << 10;
+pub(super) const PART: usize = 64 << 10;
 
-fn bad<T>(text: impl Into<String>) -> Result<T, Refusal> {
+pub(super) fn bad<T>(text: impl Into<String>) -> Result<T, Refusal> {
     Err((Error::InvalidRequest, text.into()))
 }
 
