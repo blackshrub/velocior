@@ -1,7 +1,8 @@
 //! What a start makes of the files that earlier runs have left.
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -99,7 +100,7 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
         assert_eq!(unsafe { libc::kill(p.id() as i32, signal) }, 0);
         assert_eq!(p.wait().unwrap().code(), Some(0));
     }
-    let taken = std::net::TcpListener::bind(free).unwrap();
+    let taken = TcpListener::bind(free).unwrap();
     let (address, data) = (taken.local_addr().unwrap().to_string(), folder("taken"));
     fails(&address, free, &data, &format!("cannot listen on {address} for --listen: "));
     fails(free, &address, &data, &format!("cannot listen on {address} for --metrics: "));
@@ -108,6 +109,39 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
     let inside = data.join("file/data");
     fails(free, free, &inside, &format!("cannot use the folder {}: ", inside.display()));
     assert_eq!(server(&["--no-such-option"]).wait().unwrap().code(), Some(2));
+}
+
+/// `localhost` leads to `::1` first in many clients. What takes them must not shut out those that come over IPv4.
+#[test]
+fn the_default_address_answers_over_ipv4_and_ipv6() {
+    let ask = |ip: &str, port: &str| -> io::Result<[u8; 10]> {
+        let mut server = TcpStream::connect(format!("{ip}:{port}"))?;
+        // ApiVersions 0 with the number 7, from a client without a name.
+        server.write_all(&[0, 0, 0, 10, 0, 18, 0, 0, 0, 0, 0, 7, 255, 255])?;
+        let mut begin = [0; 10];
+        server.read_exact(&mut begin)?;
+        Ok(begin)
+    };
+    let mut cases = vec![("0.0.0.0:0", vec!["127.0.0.1"])];
+    match TcpListener::bind("[::1]:0") {
+        Ok(_) => cases.push(("[::]:0", vec!["127.0.0.1", "[::1]"])),
+        Err(e) => eprintln!("This machine has no ::1 ({e}), so only IPv4 is tested."),
+    }
+    for (listen, ips) in cases {
+        let data = folder("addresses");
+        let options = ["--listen", listen, "--data", data.to_str().unwrap()];
+        let mut p = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let port = line.split(' ').nth(2).and_then(|address| address.rsplit(':').next()).unwrap_or_default();
+        let replies: Vec<_> = ips.iter().map(|ip| ask(ip, port)).collect();
+        p.kill().unwrap();
+        p.wait().unwrap();
+        for (ip, reply) in ips.iter().zip(replies) {
+            // The same number, and no error.
+            assert_eq!(reply.unwrap()[4..], [0, 0, 0, 7, 0, 0], "{ip} on {listen}: {line}");
+        }
+    }
 }
 
 /// Whoever adds an option or a setting of a topic also says what it does, in a row of its own or together with others.

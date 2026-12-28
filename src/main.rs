@@ -1,5 +1,5 @@
 use std::{
-    net::{SocketAddr, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     path::PathBuf,
     process::exit,
     time::Instant,
@@ -13,7 +13,7 @@ const HELP: &str = "An event streaming server that speaks the Kafka protocol.
 
 Usage: velocior [options]
 
-  --listen ADDRESS      where to listen (0.0.0.0:9092)
+  --listen ADDRESS      where to listen ([::]:9092, every address of the machine)
   --advertise ADDRESS   the address clients are told to use (the one they connected to)
   --data FOLDER         where the data goes (./data)
   --confirm WHEN        when a record counts as stored (disk)
@@ -32,14 +32,14 @@ fn main() {
     let begin = Instant::now();
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let mut options = server::Options {
-        listen: SocketAddr::from(([0, 0, 0, 0], 9092)),
+        listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9092)),
         data: PathBuf::from("data"),
         threads: cores.min(8),
         memory: 256 << 20,
         settings: Settings { seed: random(), run: random(), ..Default::default() },
         metrics: None,
     };
-    let mut source = None;
+    let (mut source, mut chosen) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(name) = args.next() {
         if name == "--help" || name == "-h" {
@@ -52,6 +52,7 @@ fn main() {
         let wrong = || stop::<()>(&format!("{name} does not accept {value}"));
         match name.as_str() {
             "--listen" => {
+                chosen = true;
                 options.listen =
                     value.parse().unwrap_or_else(|_| stop(&format!("{value} is not an address like 0.0.0.0:9092")))
             }
@@ -94,6 +95,9 @@ fn main() {
             _ => stop(&format!("there is no option {name}, see --help")),
         }
     }
+    if !chosen && !has_ipv6() {
+        options.listen.set_ip(Ipv4Addr::UNSPECIFIED.into());
+    }
     let data = options.data.display().to_string();
     let word = options.settings.follower.clone();
     let ends = hold_signals();
@@ -106,6 +110,13 @@ fn main() {
     // What was acknowledged is where `--confirm` says already, so a server without a source has nothing to finish.
     let finished = follower.is_none_or(|f| f.finish(std::time::Duration::from_secs(10)));
     exit(if finished { 0 } else { 1 });
+}
+
+/// Asks for `::1`, because `[::]` can still be taken where a setting of the system has switched IPv6 off, and then `--follow` would not
+/// reach its own server.
+fn has_ipv6() -> bool {
+    let missing = |e: std::io::Error| matches!(e.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL));
+    !TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err_and(missing)
 }
 
 /// The signals that end a program. They wait for `sigwait`, in this thread and in all that it starts from now on. Without this the first process

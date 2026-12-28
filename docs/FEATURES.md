@@ -1,0 +1,97 @@
+# Features
+
+Every feature has a name, one sentence and its proof. All of them belong to the one open source edition.
+
+## One Log
+
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../brand/files/paths-phone-night.svg">
+  <source media="(max-width: 640px)" srcset="../brand/files/paths-phone-day.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../brand/files/paths-night.svg">
+  <img src="../brand/files/paths-day.svg" width="100%" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.2 s of CPU time. velocior: 1 log, 1 flush, 7.4 s of CPU time.">
+</picture>
+
+**One flush for every partition.** All topics and partitions are written to one log, and the records are sorted into segments afterwards. Kafka keeps a log for each
+partition and flushes each one separately. The picture shows the [test with the disk first](BENCHMARKS.md#disk-before-acknowledgement). [Design](DESIGN.md)
+
+## Reliability
+
+### Disk-First Writes
+
+**On disk, then acknowledged.** This is the default. Kafka acknowledges records before they are on disk unless it is configured otherwise, and velocior does the same
+with `--confirm system`. [Comparison](COMPARISON.md)
+
+### Crash-Tested
+
+**No acknowledged record lost.** Before every change, the server code runs on a simulated disk. A number, the seed, determines when the power fails, which sectors
+of a write survive and in which order threads continue. The 200 runs of 27 December 2026 contained 2,490 crashes and 34,242 batches.
+`SEED=117 cargo test --test simulation` repeats run 117, and `bench/lab.sh kill` ends a real server twice under load.
+
+### Gapless Scaling
+
+**Added partitions, no missed records.** While a topic grew from 1 to 4 partitions, a Kafka consumer group with `auto.offset.reset=latest` received 16 of 41 records.
+With velocior it received all 41. `bench/lab.sh grow` repeats the test.
+
+## Efficiency
+
+### Lean Core
+
+**Less than half the CPU time.** At 307 MB per second, with every record on disk before it is acknowledged, velocior used 7.4 CPU-seconds, Kafka 20.2, Confluent 20.4
+and Redpanda 49.0. NATS did not keep up. If all five acknowledge before the disk write, as Kafka does by default, velocior uses the least in all seven loads.
+[Benchmarks](BENCHMARKS.md)
+
+### Small Footprint
+
+**Less than a tenth of the memory.** In the same test, velocior used 92 MB, Confluent 994, Kafka 1,007 and Redpanda 7,261, which it reserves at the start.
+[Benchmarks](BENCHMARKS.md#disk-before-acknowledgement)
+
+### Instant Recovery
+
+**Back after a crash under load.** velocior answered within 0.08 to 0.15 s and Kafka within 14.4 to 15.1 s (26 December 2026, shared server).
+`bench/lab.sh kill` repeats the test.
+
+### Single Binary
+
+**One process, no Java runtime.** velocior needs 4 MB of memory without load and answers 31 milliseconds after its first start.
+
+## Adoption
+
+### Drop-In Switch
+
+**Change the address, keep the code.** Kafka, Confluent, Redpanda, WarpStream and AutoMQ use the same protocol. Ten client libraries work without a change, among
+them those for Java, Python, Go, Node.js, .NET and C/C++, and so do Kafka Connect, Kafka Streams and Confluent Schema Registry. [Tested versions](MIGRATION.md#tested-client-libraries)
+
+### One-Command Migration
+
+**Kafka keeps running during the copy.** `velocior --follow kafka-1:9092` copies topics, records, offsets and the position of every consumer group. In the test with
+Kafka 4.4, all 18,219 records were identical in offset, timestamp, key, value and headers. [Migration in three steps](MIGRATION.md#migration-in-three-steps)
+
+### Built-In Metrics
+
+**Prometheus without an exporter.** `--metrics` provides 26 metrics, six alert rules and the health checks for a load balancer. [Monitoring](MONITORING.md)
+
+### One Edition
+
+**Every feature under Apache 2.0.** There is no paid edition and no limit on processor cores. Features that other vendors sell separately are on the
+[roadmap](ROADMAP.md#features-other-vendors-license-separately) of the same edition.
+
+## Next
+
+None of these features is available yet. The [roadmap](ROADMAP.md) contains the complete list.
+
+| Name | Purpose | Version | Status |
+| --- | --- | --- | --- |
+| **Quantum-Safe TLS** | Post-quantum encryption | 1.0 | In development |
+| **Global Order** | One position for every change | 1.0 | In development |
+| **Quorum Replication** | Replication to several servers | 1.0 | Planned |
+| **Exactly-Once** | Transactions as in Kafka | 1.0 | Planned |
+| **Role-Based Access** | Sign-in and access control | 1.0 | Planned |
+| **Live Backup** | Copy during operation | 1.0 | Planned |
+| **Point-in-Time Recovery** | Back to before an error | 1.0 | Planned |
+| **Audit Trail** | Every change with its author | 1.0 | Planned |
+| **Tamper-Evident Log** | Proof that nothing was changed | After 1.0 | Planned |
+| **Key-Based Erasure** | Delete the key, erase the data | After 1.0 | Planned |
+| **Tiered Storage** | Older records in object storage | After 1.0 | Planned |
+| **Iceberg Tables** | Topics as database tables | After 1.0 | Planned |
+| **Mirror Cluster** | Second cluster, same offsets | After 1.0 | Planned |
+| **Web Console** | Administration in the browser | After 1.0 | Planned |

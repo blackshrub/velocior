@@ -1,4 +1,4 @@
-# Installation
+# Installation on Linux
 
 This page is for administrators. It describes how to install one velocior server on Linux, check it, update it and remove it.
 
@@ -28,7 +28,7 @@ The result is `target/release/velocior`. The commands on this page start in the 
 
 ## Container
 
-The image is built inside Docker, so the machine needs no Rust:
+The image is built inside Docker, so the machine needs no compiler:
 
 ```sh
 docker build -f packaging/Dockerfile -t velocior .
@@ -169,8 +169,24 @@ is gone. Only after a wrong option does it wait for `systemctl restart velocior`
 
 | Message | Reason | Remedy |
 | --- | --- | --- |
-| `cannot listen on 0.0.0.0:9092 for --listen: Address already in use (os error 98)` | Another program uses the port. | `ss -ltnp` as root shows which one. Stop it, or choose another port with `--listen`. |
+| `cannot listen on [::]:9092 for --listen: Address already in use (os error 98)` | Another program uses the port. | `ss -ltnp` as root shows which one. Stop it, or choose another port with `--listen`. |
 | `another server uses FOLDER` | A second velocior runs with the same data folder. | Stop one of the two, or give each its own folder with `--data`. |
 | `cannot use the folder FOLDER: Permission denied (os error 13)` | The account of the server may not write to the data folder. | Make this account the owner of the folder. If a container uses a folder of the machine instead of the volume: `chown -R 65532:65532 FOLDER`. |
 | `there is no option --dta, see --help` | An option is misspelled. The program ends with exit code 2. | Compare the options with `velocior --help` and correct the unit or the compose file. |
 | In the client: `Connection to node 1 (localhost/127.0.0.1:9092) could not be established`, or `UnknownHostException` | The client reached the server once, but not the address that the server then told it. | Set `--advertise` to a name or address that the machine of the client can reach, as described under [Container](#container). |
+
+## Suggested evaluation
+
+1. **Copy one topic** from the existing system with [this configuration](../bench/move.properties).
+2. **Connect one consumer group** to velocior and compare its results with those of the existing system.
+3. **End the process under load** with `kill -9`, start it again and compare the records. `bench/lab.sh kill` does this automatically.
+4. **Measure the actual workload** on the intended hardware, with and without `--confirm system`.
+
+`velocior --help` lists all options. `--confirm system` acknowledges records before they are on disk, as Kafka does by default. The published benchmarks use this
+option. `--partitions 6` gives a new topic six partitions if the client names no number. The default is one, as in Kafka. With `--auto-create no`, a topic exists only
+after somebody has created it.
+
+**Monitoring.** With `--metrics 127.0.0.1:9308`, the server reports its state to Prometheus at `/metrics`: the lag of every consumer group, the offsets of every
+partition, throughput, connections and free disk space. Groups and partitions have the metric names of kafka_exporter, so dashboards made for it can be used. `/live`
+and `/ready` answer health checks. [Six alert rules](alerts.yml) state the cause and what to do. The address needs no access from outside: the metrics have no
+authentication. [docs/MONITORING.md](MONITORING.md) explains what to watch, every metric and every alert.

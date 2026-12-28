@@ -1,4 +1,8 @@
-import { SERVERS, verdict } from '../data/verdict';
+import { SERVERS } from '../data/systems';
+
+// Parts of this page that have a page of their own now. Links to them still arrive.
+const moved: Record<string, string> = { '#status': '/roadmap#project-status', '#comparison': '/comparison', '#architecture': '/design', '#reliability': '/features#reliability', '#security': '/roadmap#security', '#evaluation': '/install', '#clients': '/migration#tested-client-libraries', '#licences': '/roadmap#features-other-vendors-license-separately' };
+if (moved[location.hash]) location.replace(moved[location.hash]!);
 
 // --- the measurements: one field is selected, and the panel shows all five systems for it
 const score = document.querySelector<HTMLElement>('.score')!, detail = score.querySelector<HTMLElement>('#detail')!, rows = [...detail.querySelectorAll<HTMLElement>('dl > div')];
@@ -13,7 +17,7 @@ const place = (i: number) => {
   const hidden = detail.getBoundingClientRect().top + detail.firstElementChild!.scrollHeight + 28 - innerHeight;
   if (hidden > 0) scrollBy({ top: hidden, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
 };
-narrow.addEventListener('change', () => score.append(detail));
+narrow.addEventListener('change', () => score.querySelector('.side')!.prepend(detail));
 
 const show = (i: number) => {
   const field = fields[i]!, values: number[] = JSON.parse(field.dataset.values!), shown: string[] = JSON.parse(field.dataset.shown!), more = !!field.dataset.more, top = Math.max(...values);
@@ -21,7 +25,7 @@ const show = (i: number) => {
   detail.querySelector('h3')!.textContent = field.dataset.name!; detail.querySelector('.about')!.textContent = `${field.dataset.about}. ${more ? 'Higher' : 'Lower'} is better.`;
   const order = values.map((_, k) => k).sort((a, b) => (more ? values[b]! - values[a]! : values[a]! - values[b]!));
   rows.forEach((r, n) => { const k = order[n]!; r.className = k ? '' : 'ours'; r.querySelector('dt')!.textContent = SERVERS[k]!; r.querySelector('i')!.style.setProperty('--w', String(values[k]! / top)); r.querySelector('b')!.textContent = shown[k]!; });
-  detail.querySelector('.verdict')!.textContent = verdict(values, shown, more); place(i); history.replaceState({ field: i }, '');
+  place(i); history.replaceState({ field: i }, '');
 };
 fields.forEach((f, i) => {
   f.addEventListener('click', () => show(i));
@@ -33,9 +37,6 @@ fields.forEach((f, i) => {
 
 // Back from another page, the selected value is still selected.
 if (history.state?.field > 0 && fields[history.state.field]) show(history.state.field);
-
-// --- a row of a long table on a phone
-document.querySelectorAll<HTMLButtonElement>('.more').forEach((b) => b.addEventListener('click', () => b.setAttribute('aria-expanded', String(b.closest('tr')!.classList.toggle('open')))));
 
 // --- commands
 document.querySelectorAll<HTMLButtonElement>('.copy').forEach((b) => b.addEventListener('click', async () => {

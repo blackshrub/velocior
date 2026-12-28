@@ -1,58 +1,46 @@
 ---
 import Base from '../layouts/Base.astro';
-import State from '../components/State.astro';
 import Bars from '../components/Bars.astro';
-import Fold from '../components/Fold.astro';
 import Code from '../components/Code.astro';
+import State from '../components/State.astro';
+import Status from '../components/Status.astro';
+import Steps from '../components/Steps.astro';
 import { SERVERS, tests, board, others, sorted, lines, won, equal, behind, type Line } from '../data/results';
-import { HOME, tables, points, list, part, intro, inline } from '../data/repo';
-import { verdict } from '../data/verdict';
-import drawing from '../../../brand/files/logs-day.svg?url';
-import drawingPhone from '../../../brand/files/logs-phone-day.svg?url';
+import { HOME, groups, next } from '../data/repo';
+import { RIVALS } from '../data/rivals';
+import paths from '../../../brand/files/paths-day.svg?url';
+import pathsPhone from '../../../brand/files/paths-phone-day.svg?url';
 
 const first = board[0]!.lines[0]!, wins = (all: Line[]) => all.filter((l) => l.rank === 'first').length;
 const say = (l: Line) => `${l.name}. ${l.rank === 'equal' ? 'Equal, difference below 5 percent' : `First: ${SERVERS[l.first]} with ${l.shown[l.first]}`}. velocior: ${l.shown[0]}, rank ${l.place} of 5`;
 const field = (l: Line) => ({ type: 'button' as const, role: 'radio' as const, class: `field ${l.rank}`, 'aria-label': say(l), 'aria-checked': l === first ? 'true' as const : 'false' as const, tabindex: l === first ? 0 : -1, 'data-name': l.name, 'data-about': l.about, 'data-values': JSON.stringify(l.values), 'data-shown': JSON.stringify(l.shown), 'data-more': l.more ? '1' : undefined });
-const circle = (l: Line) => `<b>${l.shown[l.first]}</b><i>${l.rank === 'equal' ? 'Equal' : SERVERS[l.first]}</i>${l.rank === 'behind' ? `<em>${l.shown[0]}</em>` : ''}<small>${l.place}</small>`;
-const memory = board[1]!.lines[0]!, longest = board[5]!.lines[0]!;
-type Table = ReturnType<typeof tables>[0];
-const [suitable, compatible, libraries, systems] = tables('README', 'Migration') as [Table, Table, Table, Table], [compared, licensed] = tables('README', 'Comparison with ten systems') as [Table, Table];
-const status = tables('README', 'Project status')[0]!.rows, file = (path: string) => `${HOME}/blob/main/${path}`;
-const crash = [{ name: 'velocior', shown: '0.08 to 0.15 s', w: 0.15 / 15.1 }, { name: 'Kafka', shown: '14.4 to 15.1 s', w: 1 }];
-const commands = [
-  ['Build and start', 'git clone https://github.com/blackshrub/velocior\ncd velocior\ncargo build --release\ntarget/release/velocior'],
-  ['Test with the tools of Kafka', 'echo "hello" | kafka-console-producer.sh \\\n  --bootstrap-server localhost:9092 --topic greetings\nkafka-console-consumer.sh \\\n  --bootstrap-server localhost:9092 --topic greetings \\\n  --from-beginning'],
-];
+/** The value of velocior where it is first or equal. Otherwise the best value with its system, and that of velocior below. */
+const circle = (l: Line) => `${l.rank === 'behind' ? `<b>${l.shown[l.first]}</b><i>${SERVERS[l.first]}</i><em>${l.shown[0]}</em>` : `<b>${l.shown[0]}</b>${l.rank === 'equal' ? '<i>Equal</i>' : ''}`}<small>${l.rank === 'equal' ? '=' : l.place}</small>`;
+const today = ['Kafka', 'Confluent', 'Redpanda', 'WarpStream', 'AutoMQ'], later = ['NATS', 'Pulsar', 'RabbitMQ', 'MQTT', 'ZeroMQ', 'Iggy'];
+/** Three of them have a page that compares them with velocior. */
+const compared = (name: string) => RIVALS.find((r) => r.name === name)?.to;
 ---
-<Base title="velocior: Kafka-compatible event streaming with one log for all partitions" description="Open source event streaming server in Rust. Kafka applications connect after a change of the server address. Benchmarks against Kafka, Confluent, NATS and Redpanda, project status, migration and comparison.">
+<Base title="velocior: open source Kafka alternative on one log" description="Open source alternative to Apache Kafka. Applications keep their code and change one address. Records are on disk before they are acknowledged.">
   <main id="main">
     <section class="hero"><div class="in">
+      <h1>Open source Kafka alternative on one log</h1>
       <div class="intro">
-        <h1>Kafka-compatible event streaming with one log for all partitions</h1>
-        <p>Kafka applications connect to velocior after a change of the server address. With one log, one flush stores the records of every partition. At the same constant load, velocior used less than half the CPU time of the next system. By default, a record is on disk before it is acknowledged.</p>
-        <div class="act"><a class="button" href="#evaluation">Evaluate velocior</a><a href="#migration">Migration from Kafka</a><a href={HOME}>Source code</a></div>
-        <p class="note"><b>Version 1.0 is in development.</b> It is not intended for production data yet. Transactions, encryption and access control are not complete. <a href="#status">Project status</a></p>
-        <p class="note">Open source in Rust, one edition, Apache License 2.0. The server is built from source in about two minutes.</p>
+        <p>Kafka-compatible server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.</p>
+        <div class="act"><a class="button" href="#start">Get started</a><a class="button quiet" href={HOME}>GitHub</a></div>
+        <Status />
       </div>
-      <figure class="chart">
-        <figcaption><h2>CPU time for the same load</h2><p>CPU-seconds, lower is better</p></figcaption>
-        <Bars rows={sorted(first)} />
-        <p class="note">300,000 records of 1 KB per second for 20 seconds, 8 cores and 8&nbsp;GB of memory for each server, 27&nbsp;December 2026. All servers acknowledged records before the disk write. For velocior this is the option <code>--confirm system</code>. Its default, which waits for the disk, has not been compared on this machine yet. <a href="#performance">All {lines} measurements</a></p>
-      </figure>
+      <picture class="drawing"><source media="(max-width: 700px)" srcset={pathsPhone} width="720" height="886" /><img src={paths} width="1280" height="362" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.2 s of CPU time. velocior: 1 log, 1 flush, 7.4 s of CPU time." /></picture>
     </div></section>
 
-    <section class="figures" aria-label="Key figures"><div class="in">
-      <div><b>{memory.shown[0]}</b><h3>peak memory at 307 MB per second</h3><p>NATS used {memory.shown[3]}, Kafka {memory.shown[1]} and Redpanda {memory.shown[4]}, which it reserves at the start. Acknowledged before the disk write.</p></div>
-      <div><b>{longest.shown[0]}</b><h3>maximum acknowledgement latency for 6 million records</h3><p>The next system, Confluent, needed {longest.shown[2]}. Acknowledged before the disk write.</p></div>
-      <div><b>0.15 s</b><h3>recovery after a crash under load</h3><p>Kafka needed 14.4 to 15.1 s. Shared server, 26&nbsp;December 2026. <a href={file('bench/lab.sh')}>Test</a></p></div>
-      <div><b>10</b><h3>Kafka client libraries tested without a change</h3><p>For Java, Python, Go, Node.js, Rust and .NET. <a href="#clients">Versions</a></p></div>
+    <section class="shelf" aria-labelledby="features"><div class="in">
+      <h2 id="features" class="unseen">Features</h2>
+      {groups.map((g) => <><h3 class="group">{g.name}</h3><div class="tiles">{g.features.filter((f) => f.picture).map((f) => <a class="tile" href={f.to}><img src={f.picture} alt={f.alt} width="344" height="112" loading="lazy" decoding="async" /><h4>{f.name}</h4><p>{f.line}</p></a>)}</div></>)}
     </div></section>
 
     <section id="performance"><div class="in">
-      <div class="head"><h2>First in {won} of {lines} measurements, equal in {equal}</h2>
-        <p>velocior used the least CPU time in all seven loads. Its median latency is the highest of the five systems in three of them. Every system processed the same loads on the same dedicated server and acknowledged records before they were on disk, as Kafka does by default. velocior waits for the disk unless the option <code>--confirm system</code> is set. Select a value to compare all five systems.</p></div>
+      <div class="head"><h2>First in {won} of {lines} measurements</h2><p>Least CPU time in all seven loads, lowest 99.9% latency in {wins(board[4]!.lines) === 6 ? 'six' : wins(board[4]!.lines)}. Others lead in median latency and maximum throughput.</p></div>
       <div class="score">
-        <div class="card" id="board" role="radiogroup" aria-label="49 measurements">
+        <div class="card" id="board" role="radiogroup" aria-label={`${lines} measurements`}>
           <div class="grid">
             <span></span>{tests.map((t) => <span class="col">{t}</span>)}
             {board.map((row) => <><span class="row">{row.name}<small>first in {wins(row.lines)} of 7</small></span>{row.lines.map((l) => <button {...field(l)} set:html={circle(l)} />)}</>)}
@@ -60,102 +48,38 @@ const commands = [
           <div class="rest">
             {others.map((l) => <div><button {...field(l)} set:html={circle(l)} /><span>{l.short}</span></div>)}
           </div>
-          <p class="key"><span><i class="first"></i>velocior ranks first ({won})</span><span><i class="equal"></i>Equal, difference below 5 percent ({equal})</span><span><i></i>Another system ranks first ({behind})</span><span class="value">Orange number: value of velocior</span><span class="place">Number: rank of velocior among the five systems</span></p>
+          <p class="key"><span><i class="first"></i>velocior first ({won})</span><span><i class="equal"></i>Equal, within 5% ({equal})</span><span><i></i>Another system first ({behind})</span><span class="value">Value of velocior</span><span class="place">Rank of velocior</span><span class="hint">Select a circle to compare all five systems.</span></p>
         </div>
-        <div class="detail" id="detail" aria-live="polite"><div>
+        <div class="side"><div class="detail" id="detail" aria-live="polite"><div>
           <h3>{first.name}</h3><p class="about">{first.about}. Lower is better.</p>
           <Bars rows={sorted(first)} />
-          <p class="verdict">{verdict(first.values, first.shown, first.more)}</p>
         </div></div>
-      </div>
-      <div class="three">
-        <div><h3>Test conditions</h3><p>Two Intel Xeon Gold 6336Y processors, Ubuntu 24.04. Each system had 8 cores and 8 GB of memory, Redpanda 9 GB. The disk was a volume in memory, limited to 500 MB per second for every system, so results on a physical drive will differ. Throughput above this limit is possible because records are acknowledged from memory. Versions: Kafka 4.4.0, Confluent Community 8.4.1, NATS 2.15.4, Redpanda 26.2.2, which is the last release in its public repository.</p></div>
-        <div><h3>Where other systems are faster</h3><p set:html={part('Performance', 'Where other systems are faster')} /></div>
-        <div><h3>Verification</h3><p>The developers of velocior carried out this test. Each value is the median of up to three runs, and the maximum latency is the highest value of all runs. The test script and every individual run are published, so that others can repeat the test.</p><p><a href="/benchmarks">All results</a> <a href={file('bench/compare.sh')}>Test script</a></p></div>
-      </div>
-    </div></section>
-
-    <section id="status"><div class="in">
-      <div class="head"><h2>Project status</h2><p>The first release is version 1.0, for production on one server and on several. It has to meet <a href="/roadmap#criteria-for-the-release">nine criteria</a>, among them 10,000 simulated runs without the loss of an acknowledged record and 72 hours of continuous operation under load. Until then, velocior is suitable for evaluation and tests, and not for production data.</p></div>
-      <div class="three">
-        <div><h3>Overview</h3><dl class="facts small">
-          <div><dt>Version</dt><dd>1.0 in development, built from source</dd></div><div><dt>Release of 1.0</dt><dd>When the <a href="/roadmap#criteria-for-the-release">criteria</a> are met</dd></div><div><dt>Public since</dt><dd>26 December 2026</dd></div>
-          <div><dt>Platform</dt><dd>Linux</dd></div><div><dt>Licence</dt><dd><a href={file('LICENSE')}>Apache License 2.0</a></dd></div>
-          <div><dt>Independent audit</dt><dd>Not carried out</dd></div><div><dt>Support</dt><dd><a href={`${HOME}/issues`}>Public issue tracker</a></dd></div><div><dt>Announcements</dt><dd><a href={`${HOME}/releases`}>Releases on GitHub</a></dd></div></dl></div>
-        <div><h3>Available</h3><ul>{status.map(([yes]) => <li set:html={inline(yes!)} />)}</ul></div>
-        <div><h3>Not yet available</h3><ul>{status.map(([, no]) => <li set:html={inline(no!)} />)}</ul></div>
+        <div class="basis"><p>All five acknowledge before the disk write here, as Kafka does by default. With the <a href="/benchmarks#disk-before-acknowledgement">disk first</a> on all five, velocior used 7.4 s of CPU time and Kafka 20.2 s.</p>
+          <p class="ways"><a href="/benchmarks#conditions">Conditions</a><a href="/benchmarks#where-other-systems-are-faster">Where other systems are faster</a><a href="/results">Every run</a></p></div></div>
       </div>
     </div></section>
 
     <section id="migration"><div class="in">
-      <div class="head"><h2>Migration from Kafka</h2>
-        <p>Kafka, Confluent, Redpanda, WarpStream and AutoMQ use the same protocol as velocior. Applications keep their client library, code, topics and consumer groups. Only the address of the server changes, and the data is copied while the existing system remains in use.</p></div>
-      <h3 class="sub">Suitability today</h3>
-      <table class="data choice"><thead><tr>{suitable.head.map((h, i) => <th scope="col" class={['', 'yes', 'no'][i]}>{h}</th>)}</tr></thead>
-        <tbody>{suitable.rows.map(([what, yes, no]) => <tr><th scope="row">{what}</th><td data-label={suitable.head[1]} class="yes">{yes}</td><td data-label={suitable.head[2]} class="no">{no}</td></tr>)}</tbody></table>
-      <h3 class="sub">Migration in four steps</h3>
-      <ol class="route">{list('Migration').map((s) => <li><div><h4>{s.name}</h4><p set:html={s.text} /></div>{s.code && <Code text={s.code} of={s.name} />}</li>)}</ol>
-      <div class="two proof">
-        {['Verification', 'Return path', 'Migration with MirrorMaker 2', 'Not yet tested'].map((name) => <div><h3>{name}</h3><p set:html={part('Migration', name)} /></div>)}
+      <div class="head"><h2>Switch from Kafka</h2></div>
+      <Steps from="kafka-1:9092" name="Kafka" />
+      <div class="systems">
+        <h3>From these systems today</h3><ul>{today.map((name) => <li>{compared(name) ? <a href={`/${compared(name)}`}>{name}</a> : name}</li>)}</ul>
+        <h3>After version 1.0</h3><ul class="later">{later.map((name) => <li>{compared(name) ? <a href={`/${compared(name)}`}>{name}</a> : name}</li>)}</ul>
       </div>
-      <h3 class="sub">Compatibility today</h3>
-      <p class="lead" set:html={intro('Migration', 'Compatibility today')} />
-      <table class="data prop fold"><thead><tr>{compatible.head.map((h) => <th scope="col">{h}</th>)}</tr></thead>
-        <tbody>{compatible.rows.map(([who, what, state]) => <tr><th scope="row"><Fragment set:html={inline(who!)} /><Fold of={who!} /></th><td set:html={inline(what!)} /><td data-label="Status"><State of={state!} /></td></tr>)}</tbody></table>
-      <h3 class="sub" id="clients">Tested client libraries</h3>
-      <p class="lead" set:html={intro('Migration', 'Tested client libraries')} />
-      <div class="libraries">{libraries.head.map((language, i) => <div><h4>{language}</h4><p set:html={inline(libraries.rows[0]![i]!)} /></div>)}</div>
-      <h3 class="sub">Migration by current system</h3>
-      <p class="lead" set:html={intro('Migration', 'Migration by current system')} />
-      <table class="data prop fold"><thead><tr>{systems.head.map((h) => <th scope="col">{h}</th>)}</tr></thead>
-        <tbody>{systems.rows.map(([who, what, state]) => <tr><th scope="row"><Fragment set:html={inline(who!)} /><Fold of={who!} /></th><td data-label="Change in applications" set:html={inline(what!)} /><td data-label="Status"><State of={state!} /></td></tr>)}</tbody></table>
+      <p class="ways"><a href="/migration">Migration guide</a><a href="/migration#the-way-back">The way back</a><a href="/comparison">Comparison with ten systems</a></p>
     </div></section>
 
-    <section id="comparison"><div class="in">
-      <div class="head"><h2>Comparison with ten systems</h2>
-        <p>The table names one documented limitation of each system, with its source, and the corresponding property of velocior. Where the vendor documents an option that removes the limitation, the table names it. It is not a complete comparison: what velocior does not offer yet is listed under <a href="#status">project status</a>. Sources accessed on 27 December 2026.</p></div>
-      <table class="data wide3 fold"><thead><tr><th scope="col">System</th><th scope="col">Documented limitation</th><th scope="col" class="own">velocior</th></tr></thead>
-        <tbody>{compared.rows.map(([who, what, here]) => <tr><th scope="row"><Fragment set:html={inline(who!)} /><Fold of={who!} /></th><td data-label="Documented limitation" set:html={inline(what!)} /><td data-label="velocior" class="own" set:html={inline(here!)} /></tr>)}</tbody></table>
-      <p class="note">Corrections are welcome in the <a href={`${HOME}/issues`}>issue tracker</a>.</p>
-      <h3 class="sub" id="licences">Planned features that other vendors license separately</h3>
-      <p class="lead" set:html={intro('Comparison with ten systems', 'Planned features that other vendors license separately')} />
-      <table class="data few fold"><thead><tr><th scope="col">Feature</th><th scope="col">Commercial edition</th><th scope="col">Planned for</th></tr></thead>
-        <tbody>{licensed.rows.map(([what, by, , version]) => <tr><th scope="row">{what}<Fold of={what!} /></th><td data-label="Commercial edition">{by}</td><td data-label="Planned for">{version}</td></tr>)}</tbody></table>
-      <p class="note"><a href="/roadmap#features-other-vendors-license-separately">Complete list with sources</a></p>
+    <section id="next"><div class="in">
+      <div class="head"><h2>Next: version 1.0</h2><p>None of these features is available yet.</p><p class="legend"><State of="In development" /><State of="Planned" /></p></div>
+      <ul class="coming">{next.filter((n) => n.first).map((n) => <li><State of={n.state} text={n.name} /><p>{n.line}</p></li>)}</ul>
+      <p class="afterwards"><b>After version 1.0:</b> {next.filter((n) => !n.first).map((n) => n.name).join(', ')}.</p>
+      <p class="ways"><a href="/roadmap">Roadmap with every detail</a></p>
     </div></section>
 
-    <section id="architecture"><div class="in">
-      <div class="head"><h2>One log for all partitions</h2>
-        <p>In Kafka, each partition is a log of its own with its own files. Every partition has to be planned, moved and flushed separately, and there is no order across partitions. velocior writes all partitions to one log and sorts the records into segments afterwards.</p></div>
-      <figure class="drawing"><picture><source media="(max-width: 760px)" srcset={drawingPhone} width="720" height="1010" /><img src={drawing} width="1280" height="426" loading="lazy" alt="Kafka: six partitions, each with a log and a numbering of its own, so there are six logs to flush. velocior: the records of the same six partitions stand in one log, which is flushed once." /></picture>
-        <figcaption class="note">The numbers are positions in the log. In velocior, Kafka clients still receive consecutive offsets for each partition. The common order is in development.</figcaption></figure>
-      <table class="data prop fold"><thead><tr><th scope="col">Property</th><th scope="col">Description</th><th scope="col">Status</th></tr></thead>
-        <tbody>{points('Architecture').map((p) => <tr><th scope="row">{p.name}<Fold of={p.name} /></th><td set:html={p.text} /><td data-label="Status"><State of={p.state} /></td></tr>)}</tbody></table>
-      <p class="note"><a href="/design">Design document</a></p>
-    </div></section>
-
-    <section id="reliability"><div class="in">
-      <div class="head"><h2>Reliability</h2><p>velocior runs on one server today. If the server fails, the service stops until it is restarted. If its drive fails, the data is lost. Copies on several servers are part of version 1.0 and not available yet. The following tests verify that an acknowledged record is still present after a crash or a power failure.</p></div>
-      <div class="two">
-        <figure class="chart crash"><figcaption><h3>Recovery time after a crash under load</h3><p>Seconds until the server answers, lower is better</p></figcaption>
-          <Bars rows={crash} />
-          <p class="note">Shortest and longest time of the test, 26 December 2026, shared server. Repeat with <code>bench/lab.sh kill</code>.</p></figure>
-        <dl class="facts">{list('Reliability').map((t) => <div><dt>{t.name}</dt><dd set:html={t.text} /></div>)}</dl>
-      </div>
-    </div></section>
-
-    <section id="security"><div class="in">
-      <div class="head"><h2>Security</h2><p>velocior has no encryption, authentication or access control yet. Operate it only in an isolated network. The features in this table are in development or planned. Logs are stored for years, so the encryption also has to remain secure when quantum computers become available.</p></div>
-      <table class="data prop fold"><thead><tr><th scope="col">Feature</th><th scope="col">Description</th><th scope="col">Status</th></tr></thead>
-        <tbody>{points('Security').map((p) => <tr><th scope="row">{p.name}<Fold of={p.name} /></th><td set:html={p.text} /><td data-label="Status"><State of={p.state} /></td></tr>)}</tbody></table>
-    </div></section>
-
-    <section id="evaluation"><div class="in">
-      <div class="head"><h2>Evaluation</h2><p set:html={`Requirements: ${part('Evaluation', 'Requirements')}`} /></div>
-      <div class="two">{commands.map(([name, text]) => <Code name={name} text={text!} />)}</div>
-      <p class="note">The server listens on port 9092 and stores its data in the folder <code>data</code>. <code>velocior --help</code> lists all options. <code>--confirm system</code> acknowledges records before they are on disk, as Kafka does by default. The published benchmarks use this option.</p>
-      <h3 class="sub">Suggested evaluation</h3>
-      <ol class="steps">{list('Evaluation').map((s) => <li><h3>{s.name}</h3><p set:html={s.text} /></li>)}</ol>
+    <section id="start"><div class="in begin">
+      <div><h2>Start</h2><p>Linux, Git and Rust 1.93 or later. The build takes about two minutes, and the server listens on port 9092.</p><p>velocior has no access control yet. Run it in an isolated network.</p><p class="ways"><a href="/install">Installation</a><a href="/docs">Documentation</a></p></div>
+      <div class="tries"><Code name="Build and start" text={`git clone ${HOME}\ncd velocior\ncargo build --release\ntarget/release/velocior`} />
+      <Code name="First record with kcat" text={'echo hello | kcat -b 127.0.0.1:9092 -t first -P\nkcat -b 127.0.0.1:9092 -t first -C -e'} /></div>
     </div></section>
   </main>
   <script>import '../scripts/page.ts';</script>

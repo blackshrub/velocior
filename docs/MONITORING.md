@@ -1,4 +1,4 @@
-# Monitoring
+# Monitoring with Prometheus
 
 velocior answers health checks and reports metrics for Prometheus, both over HTTP.
 

@@ -1,23 +1,15 @@
 ---
+import type { MarkdownInstance } from 'astro';
 import Base from '../layouts/Base.astro';
-import * as results from '../../../bench/results/2026-12-27.md';
-import * as roadmap from '../../../docs/ROADMAP.md';
-import * as design from '../../../docs/DESIGN.md';
+import { lead, type Page } from '../data/pages';
+import { features } from '../data/repo';
 
-export const getStaticPaths = () => [
-  { params: { page: 'benchmarks' }, props: { doc: results, folder: 'bench/results', title: 'Benchmark results: velocior, Kafka, Confluent, NATS and Redpanda', description: 'Five event streaming systems under the same seven loads: 49 measurements, test conditions and every individual run. Measured on 27 December 2026.' } },
-  { params: { page: 'roadmap' }, props: { doc: roadmap, folder: 'docs', title: 'Roadmap | velocior', description: 'Features of velocior by release, with the status of each one: available, in development or planned.' } },
-  { params: { page: 'design' }, props: { doc: design, folder: 'docs', title: 'Design | velocior', description: 'Architecture of velocior: one log for all partitions, acknowledgement from disk, and how each part is tested.' } },
-];
-const { doc, folder, title, description } = Astro.props;
+type Doc = MarkdownInstance<Record<string, unknown>>;
+const docs = { ...import.meta.glob<Doc>('../../../docs/*.md', { eager: true }), ...import.meta.glob<Doc>('../../../bench/results/*.md', { eager: true }) };
+const art = import.meta.glob<string>('../../../brand/files/*.svg', { eager: true, query: '?url', import: 'default' });
+export const getStaticPaths = async () => (await import('../data/pages')).PAGES.map((p) => ({ params: { page: p.to }, props: p }));
+const { to, file, name, title, description } = Astro.props as Page, doc = docs[`../../../${file}`]!;
 
-// The repository's own files as pages: their links lead to pages here or to the repository, and wide tables scroll.
-const pages: Record<string, string> = { 'docs/ROADMAP.md': '/roadmap', 'docs/DESIGN.md': '/design', 'bench/results/2026-12-27.md': '/benchmarks', 'README.md': '/' };
-const lead = (to: string) => {
-  if (/^(https?:|#|mailto:)/.test(to)) return to;
-  const [name, part] = to.split('#'), at = new URL(name!, `file:///${folder}/`).pathname.slice(1).replace(/\/$/, '');
-  return (pages[at] ?? `https://github.com/blackshrub/velocior/blob/main/${at}`) + (part ? `#${part}` : '');
-};
 // The states get the marks of the home page. On a phone the cells of a table stand below each other, each with the name of its column. Tables of numbers stay as they are.
 const plain = (h: string) => h.replace(/<[^>]+>/g, '').trim();
 const table = (all: string) => {
@@ -26,6 +18,17 @@ const table = (all: string) => {
     .replace(/(<td[^>]*>)(Available|In development|Planned)(?:: (.*?)|(; .*?|))(<\/td>)/gs, (_, open: string, state: string, how: string | undefined, more: string, end: string) => `${open}<span class="state ${{ Available: 'done', 'In development': 'part' }[state] ?? 'open'}">${state}</span>${how || more ? `<span class="how">${how ?? more.slice(2)}</span>` : ''}${end}`);
   return `<div class="wide${numbers ? '' : ' stack'}"${numbers ? ' tabindex="0" role="group" aria-label="Table"' : ''}>${rows}</div>`;
 };
-const html = (await doc.compiledContent()).replace(/href="([^"]+)"/g, (_: string, to: string) => `href="${lead(to)}"`).replace(/<table.*?<\/table>/gs, table);
+/** A picture of the repository, for a light page. */
+const drawing = (path: string) => { const found = art[`../../../brand/files/${path.split('/').pop()}`]; if (!found) throw new Error(`${file}: no picture ${path}`); return found; };
+let html = (await doc.compiledContent()).replace(/href="([^"]+)"/g, (_: string, link: string) => `href="${lead(link, file)}"`).replace(/<table.*?<\/table>/gs, table)
+  .replace(/<source media="[^"]*dark[^"]*"[^>]*>\s*/g, '').replace(/(src|srcset)="((?:\.\.\/)*brand\/files\/[^"]+)"/g, (_: string, name: string, path: string) => `${name}="${drawing(path)}"`);
+// On the page of the features the picture stands beside its feature.
+if (to === 'features') html = html.replace(/<h3 id="([^"]+)">(.*?)<\/h3>(.*?)(?=<h[23] |$)/gs, (_: string, id: string, name: string, text: string) => {
+  const f = features.find((f) => f.to.endsWith(`#${id}`)); return f?.picture ? `<div class="feature"><img src="${f.picture}" alt="${f.alt}" width="344" height="112" loading="lazy" decoding="async"><div><h3 id="${id}">${name}</h3>${text}</div></div>` : `<div class="feature"><span></span><div><h3 id="${id}">${name}</h3>${text}</div></div>`;
+});
+const parts = doc.getHeadings().filter((h) => h.depth === 2), toc = parts.length > 2;
 ---
-<Base title={title} description={description}><main id="main" class="doc" set:html={html} /></Base>
+<Base title={title} description={description} trail={[['Documentation', '/docs'], [name, `/${to}`]]}><div class:list={['paper', { toc }]}>
+  {toc && <nav class="parts" aria-label="On this page"><b>On this page</b>{parts.map((h) => <a href={`#${h.slug}`}>{h.text}</a>)}</nav>}
+  <main id="main" class:list={['doc', 'sheet', { faq: to === 'faq' }]}><nav class="crumbs" aria-label="Breadcrumb"><a href="/docs">Documentation</a><span aria-current="page">{name}</span></nav><Fragment set:html={html} /></main>
+</div></Base>

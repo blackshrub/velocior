@@ -1,4 +1,4 @@
-# Design
+# Design: one log for all partitions
 
 velocior is one program that receives records from producers, stores them and delivers them to consumers. It uses the Kafka protocol, so existing Kafka clients
 and tools work with it unchanged. Further protocols for the same data are planned.
@@ -81,6 +81,13 @@ have had their turn. Three kinds of work go to other threads:
 - Old records are read from the disk by threads that do nothing else. A slow disk holds up only those who asked for them.
 
 ### One log for all partitions
+
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../brand/files/logs-phone-night.svg">
+  <source media="(max-width: 640px)" srcset="../brand/files/logs-phone-day.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../brand/files/logs-night.svg">
+  <img src="../brand/files/logs-day.svg" width="100%" alt="Kafka: six partitions, each with a log and a numbering of its own, so there are six logs to flush. velocior: the records of the same six partitions stand in one log, in one order, which is flushed once.">
+</picture>
 
 Kafka keeps files per partition and leaves it to the operating system when they reach the disk. Asking Kafka to flush each batch means one
 flush per partition, so durability becomes expensive exactly when there are many partitions.

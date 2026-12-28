@@ -1,14 +1,14 @@
 ---
 import word from '../art/word.svg?raw';
 import { HOME } from '../data/repo';
+import { GROUPS } from '../data/pages';
 const groups = [
-  ['Product', [['Performance', '/#performance'], ['Project status', '/#status'], ['Migration', '/#migration'], ['Comparison', '/#comparison'], ['Architecture', '/#architecture'], ['Reliability', '/#reliability'], ['Security', '/#security']]],
-  ['Documentation', [['Benchmark results', '/benchmarks'], ['Roadmap', '/roadmap'], ['Design', '/design'], ['Evaluation', '/#evaluation']]],
+  ...GROUPS.map(([name, pages]) => [name, pages.map((p) => [p.name, `/${p.to}`])]),
   ['Project', [['Source code', HOME], ['Issue tracker', `${HOME}/issues`], ['Report a vulnerability', `${HOME}/blob/main/SECURITY.md`], ['Apache License 2.0', `${HOME}/blob/main/LICENSE`]]],
-] as const;
+] as [string, [string, string][]][];
 ---
 <footer class="foot"><div class="in">
-  <div class="about"><div class="word" set:html={word} /><p>Open source event streaming server, compatible with Kafka applications</p></div>
+  <div class="word" set:html={word} />
   {groups.map(([name, links]) => <nav aria-label={name}><b>{name}</b>{links.map(([text, to]) => <a href={to}>{text}</a>)}</nav>)}
   <p class="legal">Kafka, Pulsar and Iggy are trademarks of the Apache Software Foundation. All other names belong to their respective owners. velocior is not affiliated with any of them. This website does not load external content and does not store any data.</p>
 </div></footer>

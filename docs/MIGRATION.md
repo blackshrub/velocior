@@ -1,0 +1,110 @@
+# Migration from Kafka
+
+Kafka, Confluent, Redpanda, WarpStream and AutoMQ use the Kafka protocol. Applications keep their client library, code, topics and consumer groups. Only the address
+of the server changes, and the data is copied while the existing system remains in use.
+
+## Suitability today
+
+| Requirement | Test migration possible today | Wait for version 1.0 |
+| --- | --- | --- |
+| Servers | One server | Several brokers |
+| Network | Isolated network | TLS, SASL or access control lists |
+| Processing | At least once, idempotent producers | Transactions, including exactly-once processing in Kafka Streams |
+| Topics | Retention by age or size | Compaction that removes old versions of a key |
+
+## Migration in three steps
+
+1. **Copy everything during operation.** Start velocior next to Kafka with the address of one of its brokers. It copies all topics with their configuration, records
+   and offsets, and the position of every consumer group. It only reads from Kafka.
+
+   ```sh
+   velocior --data /var/lib/velocior --follow kafka-1:9092
+   ```
+
+2. **Stop the applications.** Wait for the message `caught up`, which says that all existing records are copied, and stop the producers and consumers. Then end
+   velocior with Ctrl+C or `SIGTERM`. It copies the last records and positions, reports `all records are here` and returns the exit code 0. If records are missing, it
+   states their number and returns the exit code 1.
+
+3. **Change the address.** Start velocior without `--follow`, and the applications with one changed line in their configuration. Every consumer group continues at its
+   exact position.
+
+   ```sh
+   velocior --data /var/lib/velocior
+   ```
+
+   ```diff
+   - bootstrap.servers=kafka-1:9092,kafka-2:9092
+   + bootstrap.servers=velocior:9092
+   ```
+
+### Verification
+
+`tests/follow/run.sh` moves a running system with these steps while applications write and read, and compares every offset, timestamp, key, value and header, in every
+compression and also in a topic with a deleted beginning. All records were identical, none twice and none missing:
+
+- Apache Kafka 4.4: 18,219 of 18,219 records, 27 December 2026
+- Confluent Community 8.4.1: 17,917 of 17,917 records, 28 December 2026
+- Redpanda 26.2.2: 18,023 of 18,023 records, 28 December 2026
+
+With Kafka, one consumer group moved in the middle of its work: it had read 7,076 records there and read the remaining 11,217 in velocior.
+
+### The way back
+
+The copy does not change Kafka. To keep Kafka up to date after the switch, start MirrorMaker 2 with [this configuration](../bench/return.properties)
+before the producers. It copies every new record back, and after a return, consumers can receive some records twice. `bench/lab.sh move` tests this direction.
+
+### Migration with MirrorMaker 2
+
+`--follow` copies all topics and reads from Kafka 2.5 or later without encryption and authentication. For other sources, or for
+selected topics, use MirrorMaker 2, which is part of Kafka, with [this configuration](../bench/move.properties). It rounds the positions down: in the test, a
+consumer group received 476 of 12,000 records twice. If Kafka has already deleted the beginning of a topic, it counts the offsets of the copy from 0.
+
+### Not yet tested
+
+WarpStream and AutoMQ as the source, and sources with several brokers, transactions or compacted topics.
+
+## Compatibility today
+
+Programs and features of a Kafka installation, tested on 27 December 2026. Rows without a script were checked by hand.
+
+| In use today | Result with velocior | Status |
+| --- | --- | --- |
+| Java client and nine further client libraries | Work without a change: `tests/clients/run.sh` | Available |
+| MirrorMaker 2 | Copies topics, configurations, records and consumer offsets in both directions: `bench/lab.sh move` | Available |
+| Kafka Connect 4.4 | All 1,000 lines arrived although the worker was stopped with `kill -9`. About 100 lines arrived twice, because Connect delivers at least once: `tests/tools/run.sh connect` | Available |
+| Kafka Streams 4.4 | Counts were correct after the local state had been deleted. Exactly-once processing needs transactions: `tests/tools/run.sh streams` | Available |
+| Confluent Schema Registry 8.4, Karapace 6.2 | Schemas were present after a restart with `kill -9`, and an incompatible version was refused | Available |
+| Command-line tools of Kafka 4.4 | Manage topics, configurations and consumer groups. `kafka-features.sh` and `kafka-metadata-quorum.sh` show the version 4.4 and the state of the controller | Available |
+| kafka_exporter 1.12, kcat 1.7, Kafbat UI 1.5 | Show brokers, topics, consumer groups and records. kafka_exporter reports the lag of each group | Available |
+| Compacted topics | Accepted, and every version of a key is kept. Applications work, and the topic only grows. Removing old versions is planned | Planned |
+| Transactions, exactly-once processing | Not supported. Applications that use them cannot move yet | Planned |
+| TLS | Not supported yet. Part of version 1.0 | In development |
+| SASL, client certificates, access control lists | Not supported yet. Part of version 1.0 | Planned |
+| Clusters of several brokers | One velocior server takes the place of the cluster | Planned |
+
+## Tested client libraries
+
+Ten client libraries work without a change. [The test](../tests/clients/run.sh) writes with every compression, reads as a consumer group, continues at the committed
+offset and reads from a point in time. The Java client is tested with the tools of Kafka 4.4.
+
+| Java | Python | Go | Node.js | Rust | .NET |
+| --- | --- | --- | --- | --- | --- |
+| kafka-clients 4.4 | confluent-kafka 2.16<br>kafka-python 3.0<br>aiokafka 0.15 | franz-go 1.22<br>Sarama 1.62<br>kafka-go 0.4 | kafkajs 2.2 | rdkafka 0.40 | Confluent.Kafka 2.16 |
+
+confluent-kafka, rdkafka and Confluent.Kafka are built on librdkafka. 103 of the tests of librdkafka run against a server, and velocior passes 94 of them. The other
+nine need compaction, transactions, access control or share groups, [listed by name](../tests/librdkafka/missing.txt). Kafka 4.4 passes 97 in the same setup.
+
+## Migration by current system
+
+Applications of NATS, Pulsar and the other systems in this table need a Kafka client today. Support for their protocols is planned. All protocols will use the
+same log, so that applications can move one at a time.
+
+| Current system | Change in applications | Status |
+| --- | --- | --- |
+| **Kafka, Confluent, Redpanda, WarpStream, AutoMQ** | Address: `velocior:9092` | Available |
+| **NATS**, including JetStream and key-value | Address: `nats://velocior:4222` | Planned |
+| **Pulsar** | Address: `pulsar://velocior:6650` | Planned |
+| **RabbitMQ, MQTT, ZeroMQ, Iggy** | Address, with a port for each protocol | Planned |
+| **Aeron** | No change. Aeron carries the messages between programs on one machine, and velocior stores them | Planned |
+
+[Migration in the roadmap](ROADMAP.md#migration)
