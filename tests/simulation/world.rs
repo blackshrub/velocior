@@ -283,6 +283,9 @@ impl World {
                     return lost && !durable;
                 }
                 Err(_) if self.model.ended().is_some() => {}
+                // The note that not everything is on the disk takes one block, once. A disk that had none from the first day on has to get one, or the
+                // server could not know after a power cut what to look at.
+                Err(_) if !self.settings.durable && self.model.make_room_for("/data/flushed") => {}
                 Err(e) => panic!("the server does not start: {e}"),
             }
         }

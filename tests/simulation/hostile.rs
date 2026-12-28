@@ -234,7 +234,9 @@ impl Hostile {
         // Pieces of one entry, and a hundred requests with ten thousand each, would take the whole day.
         let times = if r.below(20) == 0 { 1 + r.below(100) } else { 1 };
         let times = times.min(2_000_000 / first.work().max(1) as u64);
-        let parts = first.untaken() / w.piece + first.pieces(w.piece).len();
+        // Where the core takes one batch in a round, each of them is a piece, also in a list that is long only as a whole.
+        let round = if w.settings.slice == 1 { 1 } else { w.piece };
+        let parts = first.untaken() / round + first.pieces(w.piece).len();
         let times = times.min(10_000 / parts as u64);
         if times == 0 {
             return;

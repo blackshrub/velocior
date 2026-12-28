@@ -200,6 +200,14 @@ impl Model {
         s.blocks = blocks;
     }
 
+    /// Makes room for one block if this file does not exist and could not be made, because no block was ever free.
+    pub fn make_room_for(&self, path: &str) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let first = s.blocks < usize::MAX && s.room() == 0 && !s.names.contains_key(Path::new(path));
+        s.blocks += first as usize;
+        first
+    }
+
     /// Whether the disk can be full, or was it once. The server sees only after a while that it has space again.
     pub fn has_an_end(&self) -> bool {
         let s = self.state.lock().unwrap();

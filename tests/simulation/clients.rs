@@ -12,6 +12,9 @@ use velocior::protocol::{
     wire::{Message, Records, Uuid},
 };
 
+/// Milliseconds: a client does not send a batch again that is older. The server forgets a producer after a day.
+const GIVE_UP: i64 = 80_000_000;
+
 /// What a client sent: enough to recognize it, and to say when it may go.
 struct Sent {
     count: i32,
@@ -19,6 +22,8 @@ struct Sent {
     len: usize,
     /// Where it lies, once that is known.
     base: Option<i64>,
+    /// It was on its way for so long that the server had forgotten its producer, and took it for a new one. The same happens in Kafka.
+    late: bool,
 }
 
 struct Known {
@@ -103,6 +108,8 @@ pub struct Clients {
     pub topics: BTreeMap<Uuid, Topic>,
     wanted: Vec<Wanted>,
     producers: Vec<Producer>,
+    /// Requests with a batch that has a number, also those of connections that are gone: when it was made, and where it goes.
+    again: Vec<(u64, i64, Uuid, i32, u64)>,
     asked: BTreeMap<u64, (i16, Asked)>,
     batches: u64,
     names: u64,
@@ -150,6 +157,7 @@ impl Clients {
             topics: BTreeMap::new(),
             wanted: Vec::new(),
             producers: Vec::new(),
+            again: Vec::new(),
             asked: BTreeMap::new(),
             batches: 0,
             names: 0,
@@ -346,7 +354,7 @@ impl Clients {
             let part = w.random.below(parts) as i32;
             let (batch, count, max_time, records) = self.batch(w, w.batch());
             let bytes = Clients::build(&records, -1, -1);
-            let sent = Sent { count, max_time, len: bytes.len(), base: None };
+            let sent = Sent { count, max_time, len: bytes.len(), base: None, late: false };
             if let std::collections::btree_map::Entry::Vacant(e) = data.entry(part) {
                 e.insert((batch, bytes));
                 self.topics.get_mut(&id).unwrap().parts[part as usize].sent.insert(batch, sent);
@@ -380,7 +388,7 @@ impl Clients {
         }
         let i = w.random.below(self.producers.len() as u64) as usize;
         // The server forgets a producer after a day, and clients give up long before that.
-        let old = self.producers[i].flights.front().is_some_and(|f| f.time < w.now.wall - 80_000_000);
+        let old = self.producers[i].flights.front().is_some_and(|f| f.time < w.now.wall - GIVE_UP);
         if old || self.topics.get(&self.producers[i].topic).is_none_or(|t| t.ending) {
             if self.producers[i].flights.iter().all(|f| f.request.is_none()) && self.producers[i].asked.is_none() {
                 self.forget_producer(i);
@@ -406,7 +414,7 @@ impl Clients {
                 let p = &mut self.producers[i];
                 let bytes = Clients::build(&records, id, p.sequence);
                 p.sequence += count;
-                let sent = Sent { count, max_time, len: bytes.len(), base: None };
+                let sent = Sent { count, max_time, len: bytes.len(), base: None, late: false };
                 self.topics.get_mut(&p.topic).unwrap().parts[p.part as usize].sent.insert(batch, sent);
                 p.flights.push_back(Flight { batch, time: w.now.wall, bytes, request: None });
                 p.flights.len() - 1
@@ -426,8 +434,18 @@ impl Clients {
         let batch = f.batch;
         trace!("batch {batch} goes to {:?} {}, producer {id}, {:?}", p.topic, p.part, Batch::read(&f.bytes).unwrap());
         let number = w.send_on(line, &r, 13);
+        self.again.push((number, f.time, p.topic, p.part, batch));
         self.producers[i].flights[flight].request = Some(number);
         self.asked.insert(number, (13, Asked::Again(i, batch)));
+    }
+
+    /// So much time is about to pass. What the server has not read by then can come after it has forgotten the producer.
+    pub fn grow_old(&mut self, w: &World, time: i64) {
+        self.again.retain(|a| !w.given.contains_key(&a.0));
+        for (_, _, topic, part, batch) in self.again.iter().filter(|a| a.1 < w.now.wall + time - GIVE_UP) {
+            let sent = self.topics.get_mut(topic).and_then(|t| t.parts[*part as usize].sent.get_mut(batch));
+            sent.into_iter().for_each(|s| s.late = true);
+        }
     }
 
     /// Whether a batch was not taken because the disk has no space. That may only happen if it has an end.
@@ -731,7 +749,7 @@ impl Clients {
         let p = &mut self.topics.get_mut(&id).unwrap().parts[part as usize];
         let sent = p.sent.get_mut(&batch).unwrap_or_else(|| panic!("batch {batch} was never sent to this partition"));
         let end = base + sent.count as i64;
-        assert!(sent.base.is_none_or(|b| b == base), "batch {batch} is at {:?} and at {base}", sent.base);
+        assert!(sent.late || sent.base.is_none_or(|b| b == base), "batch {batch} is at {:?} and at {base}", sent.base);
         sent.base = Some(base);
         if let Some(k) = p.known.get(&base) {
             assert_eq!((k.batch, k.end), (batch, end), "another batch has taken the place of one at {base}");
@@ -851,6 +869,7 @@ impl Clients {
             p.flights.iter_mut().for_each(|f| f.request = None);
         }
         self.flush = (w.flushes.0, 0);
+        self.again.clear();
     }
 
     /// The server runs again. Did a power cut take something with it? Returns whether everything that was heard has to be there.
@@ -974,8 +993,8 @@ impl Clients {
         for (base, k) in p.known.iter_mut().filter(|k| k.1.end <= start && !k.1.removed) {
             let old = retention.is_some_and(|r| p.sent[&k.batch].max_time < now - r);
             // As much as can ever have been there after it.
-            let after =
-                p.sent.values().filter(|s| s.base.is_none_or(|b| b >= k.end)).map(|s| s.len as i64).sum::<i64>();
+            let size = |s: &Sent| s.len as i64 * (1 + s.late as i64);
+            let after = p.sent.values().filter(|s| s.base.is_none_or(|b| b >= k.end)).map(size).sum::<i64>();
             let many = bytes.is_some_and(|b| after >= b);
             assert!(k.end <= p.cut || old || many, "batch {} at {base} is gone for no reason", k.batch);
             k.removed = true;

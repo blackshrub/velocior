@@ -74,6 +74,7 @@ fn run(seed: u64) -> [u64; 5] {
                 // Quiet for a while, or for days.
                 let time = [100, 20_000, 3_600_000, 100_000_000, 1_000_000_000][w.random.below(5) as usize];
                 let time = w.random.below(time) as i64;
+                c.grow_old(&w, time);
                 w.pass(time);
             }
             99 => match w.random.below(6) {
