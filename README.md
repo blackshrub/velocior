@@ -89,7 +89,7 @@ velocior --data /var/lib/velocior --follow kafka-1:9092
 
 ## Documentation
 
-[Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Encryption and access](docs/ENCRYPTION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md)
+[Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Encryption and access](docs/ENCRYPTION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 *Velocior* is Latin for "faster" and is pronounced veh-LOH-see-or. [Apache License 2.0](LICENSE). Kafka, Pulsar and Iggy are trademarks of the Apache Software
 Foundation. All other names belong to their respective owners. velocior is not affiliated with any of them.
