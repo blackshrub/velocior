@@ -44,7 +44,8 @@ Do not delete or change anything in the data folder. Copy the whole folder to an
 
 | Message | Meaning | What to do |
 | --- | --- | --- |
-| `The disk is full. Producers wait until there is space again.` | The journal, which stores every record first, cannot be written. | See [The disk is full](#the-disk-is-full). |
+| `The disk is full. New records are refused until there is space again, and old ones are deleted if their topic allows it.` | Only the reserve of the server is free. Clients send refused records again. | See [The disk is full](#the-disk-is-full). |
+| `There is space on the disk again.` | New records are accepted. | Nothing. |
 | `No new file for the journal: REASON. Producers wait once the last one is full.` | Records are still stored, until the present files of the journal are full. The server tries again every second. | If space is missing, see [The disk is full](#the-disk-is-full). Otherwise correct what REASON names. |
 | `A segment cannot be written: REASON.` | Records cannot be moved from the journal to their final file. If the disk is full, the line returns every second. After any other error the server stops. | See [The disk is full](#the-disk-is-full), or the next line. |
 | `The server stops. Nothing that was confirmed is lost, a start continues here.` | The line before it states the error. The exit code is 1. | Check the disk and the system log, then start the server. |
@@ -75,18 +76,20 @@ SOURCE is the address after `--follow`. An error with a number is an error code 
 
 ## The disk is full
 
-Producers get no confirmation and wait, and `/ready` answers 503. Whatever else has to be stored waits too, such as new topics and changed settings. Consumers
-continue to read. The server tries again every second and continues without a restart as soon as there is space.
+velocior leaves 150 to 350 MB of a disk free, and in addition 2 percent of it, at most 1 GB. With this reserve it can store offsets and settings and delete old
+records at any time. Once only the reserve is free, the server refuses new records with `KAFKA_STORAGE_ERROR`, and `/ready` answers 503. Clients send these
+records again until their time limit is over, by default after 2 minutes. Consumers continue to read.
 
-1. Make space first: enlarge the file system, or delete files of other programs on it. Do not delete files in the data folder.
-2. Then shorten the retention of the largest topics, so that the disk does not fill up again. `retention.bytes` applies to each partition:
+The server then looks every 5 seconds for records past their retention, instead of every 5 minutes, and accepts new ones without a restart. If the space is
+still not enough:
+
+1. Shorten the retention of the largest topics. `retention.bytes` applies to each partition:
 
 ```sh
 kafka-configs.sh --bootstrap-server localhost:9092 --alter --topic orders --add-config retention.ms=86400000,retention.bytes=1073741824
 ```
 
-The order matters. Old records are deleted only after the journal is written. Once producers wait, shorter retention frees nothing until there is some space.
-It can still help before that, while the server prints `No new file for the journal` or `A segment cannot be written`.
+2. Or enlarge the file system, or delete files of other programs on it. Do not delete files in the data folder.
 
-The server looks for old records every 5 minutes and deletes whole segments of up to 64 MB, so space returns some minutes after the change.
+Records are deleted in whole segments of up to 64 MB, and every partition keeps the segment with its newest records.
 [Monitoring](MONITORING.md) shows how to see a day ahead that the disk will be full.

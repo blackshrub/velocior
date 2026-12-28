@@ -102,7 +102,7 @@ const FAMILIES: [(&str, &str); Version as usize + 1] = [
     ("velocior_connections", "Open connections of clients"),
     ("kafka_brokers", "Servers that belong together"),
     ("kafka_broker_info", "The number and the address of a server"),
-    ("velocior_disk_full", "1 if records wait for space on the disk"),
+    ("velocior_disk_full", "1 if new records are refused because the disk is full"),
     ("velocior_log_bytes", "Bytes that the log takes on the disk"),
     ("velocior_disk_free_bytes", "Bytes that are free on the disk with the log"),
     ("process_start_time_seconds", "When the server started, in seconds since 1970"),

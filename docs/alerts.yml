@@ -25,8 +25,9 @@ groups:
         annotations:
           summary: "The disk of velocior at {{ $labels.instance }} is full"
           description: >-
-            Producers wait, and nothing that was acknowledged is lost. Make space on the disk first, then lower retention.ms or retention.bytes of the
-            largest topics (velocior_partition_bytes_in_total shows which receive the most). The server continues by itself as soon as there is space.
+            New records are refused, and nothing that was acknowledged is lost. Lower retention.ms or retention.bytes of the largest topics
+            (velocior_partition_bytes_in_total shows which receive the most), or make the disk larger. The server continues by itself as soon as there is
+            space.
 
       - alert: VelociorDiskFullWithinADay
         expr: >-
