@@ -824,7 +824,8 @@ impl World {
     /// Something has failed for lack of space, and the next try comes at once if there can be some.
     fn make_space(&mut self) {
         let disk = &self.server.as_ref().unwrap().disk;
-        if disk.give_back().expect("a file that nobody uses can be removed") {
+        // The server can end in the middle of it.
+        if disk.give_back().unwrap_or(false) {
             trace!("  a file that was made ahead of time is gone, free {:?}", disk.free());
             self.begin();
         }

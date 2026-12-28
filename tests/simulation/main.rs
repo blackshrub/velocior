@@ -141,7 +141,8 @@ fn small_disk(seed: u64) -> [u64; 4] {
     // Enough for what waits, for making one segment, and for the last batch of each topic, which may be the only one that is left in its segment.
     let size = 2 * w.settings.queue + w.chunk() * (18 + w.random.below(16) as usize);
     w.model.set_size(size / BLOCK);
-    (c.size, c.most) = (60_000, Some(1 + w.random.below(1000) as i64));
+    // One request is not much longer than a chunk, as with the sizes of a real server.
+    (c.size, c.most) = (20_000, Some(1 + w.random.below(1000) as i64));
     w.start(true);
     c.create(&mut w);
     for _ in 0..12 {

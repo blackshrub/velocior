@@ -942,6 +942,7 @@ impl Disk {
             let (old, now) = (from.or_else(|| free.map(|i| c.spare.remove(i))), self.files.clock());
             c.again.remove(&number);
             (c.made, c.hand) = (c.made.max(number), old);
+            let waits = c.files.range(..=c.newest).next().is_some();
             let maps = old.is_none() && c.maps.is_none_or(|t| now - t > MAPS);
             if maps {
                 c.maps = Some(now);
@@ -955,11 +956,12 @@ impl Disk {
                 let soon = number <= c.newest + 1 || self.signs.hurry.load(Relaxed);
                 (!self.is_loaded(&c)).then_some(if soon { Duration::ZERO } else { PAUSE })
             };
-            // The space for the next segment is not for the next chunk. Without that segment nothing could go. If there is too little for both, a file
-            // that nobody needs is worth more as space.
+            // While a chunk waits for its segment, the space for that is not for the next chunk. Without the segment nothing could go. If there is too
+            // little for both, a file that nobody needs is worth more as space. If nothing waits, the next chunk has the change that lets old records go.
             let own = if old.is_some() { self.size } else { 0 };
+            let hold = if waits { self.whole() } else { 0 };
             let space = match self.files.space(&self.log) {
-                Some((free, _)) if free + own < self.size + self.whole() => Err(io::ErrorKind::StorageFull.into()),
+                Some((free, _)) if free + own < self.size + hold => Err(io::ErrorKind::StorageFull.into()),
                 _ => Ok(()),
             };
             let result = space.and_then(|_| self.make(number, old, from.is_some(), way, pause));

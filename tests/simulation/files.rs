@@ -106,6 +106,7 @@ struct State {
     left: Option<(u64, End)>,
     ended: Option<End>,
     full: bool,
+    was_full: bool,
     /// How many blocks the disk has.
     blocks: usize,
     /// Counts the starts of the server. Whatever an earlier one had open is closed.
@@ -154,6 +155,7 @@ impl Model {
             left: None,
             ended: None,
             full: false,
+            was_full: false,
             blocks: usize::MAX,
             run: 0,
             gone: 0,
@@ -183,7 +185,9 @@ impl Model {
 
     /// Whether anything new still has a place.
     pub fn set_full(&self, full: bool) {
-        self.state.lock().unwrap().full = full;
+        let mut s = self.state.lock().unwrap();
+        s.full = full;
+        s.was_full |= full;
     }
 
     /// From now on the disk has only this many blocks.
@@ -191,9 +195,10 @@ impl Model {
         self.state.lock().unwrap().blocks = blocks;
     }
 
-    /// Whether the disk can be full of files.
+    /// Whether the disk can be full, or was it once. The server sees only after a while that it has space again.
     pub fn has_an_end(&self) -> bool {
-        self.state.lock().unwrap().blocks < usize::MAX
+        let s = self.state.lock().unwrap();
+        s.blocks < usize::MAX || s.was_full
     }
 
     /// Whether these bytes of a file have their place, however full the disk is.
