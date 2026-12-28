@@ -2,6 +2,7 @@
 //!
 //! Events go in, actions come out. The core never touches a socket, a file or a clock, and one thread at a time runs it. That makes it quick,
 //! because nothing in it waits for a lock, and it makes it testable: the same events always lead to the same result.
+pub mod access;
 mod change;
 pub mod configs;
 mod data;
