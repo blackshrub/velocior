@@ -41,6 +41,8 @@ struct Node {
     sizes: Vec<usize>,
     /// Which of its blocks have space on the disk.
     space: Vec<bool>,
+    /// Blocks that only the disk has, because they were written around the memory of the system.
+    away: BTreeSet<usize>,
     /// Parts that the system may still be sending to a client, right from its memory. Whoever writes there changes them on their way.
     sent: Vec<Range<usize>>,
     /// The system knows that there is nothing in it.
@@ -598,6 +600,13 @@ impl State {
             bytes.truncate((m * BLOCK).saturating_sub(at));
         }
         n.write(at, &bytes, false);
+        for block in at / BLOCK..(at + bytes.len()).div_ceil(BLOCK) {
+            if direct {
+                n.away.insert(block)
+            } else {
+                n.away.remove(&block)
+            };
+        }
         if missing.is_some() { Err(self.no_space.into()) } else { Ok(()) }
     }
 
@@ -688,6 +697,8 @@ impl File for Handle {
         self.model.simple(|s| {
             let n = s.nodes.get_mut(&self.node).unwrap();
             assert!(!n.is_held() || size as usize >= n.filled, "a file is cut where somebody still uses its memory");
+            let reads = !(size as usize).is_multiple_of(BLOCK) && n.away.contains(&(size as usize / BLOCK));
+            assert!(!reads, "everybody who writes waits until the file system has read the block where a file is cut");
             n.now.resize(size as usize, 0);
             n.sizes.push(size as usize);
             n.space.resize((size as usize).div_ceil(BLOCK), false);

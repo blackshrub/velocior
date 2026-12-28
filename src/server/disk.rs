@@ -36,7 +36,7 @@
 use super::files::{File, Files, Room, is_full};
 use crate::{
     archive::{IN_CHUNK, Sink, Store, TURN, last_chunk},
-    buf::{BLOCK, Buf, Bytes, Map, blocks},
+    buf::{BLOCK, Buf, Bytes, Map},
     journal::{self, Job, Kept, Place, Shape, Signs, Space, Way, Write},
     slice::Source,
 };
@@ -1843,12 +1843,21 @@ impl Sink for Growing<'_> {
         self.put(&parts)
     }
 
-    fn close(mut self: Box<Self>) -> io::Result<()> {
-        // Direct writes come in whole blocks. The extra zeros at the end are cut off again, and so is what an earlier try has left.
-        let end = if self.file.direct() { blocks(self.have) } else { self.have };
-        self.buf[self.have..end].fill(0);
-        self.put_buf(end)?;
+    fn close(self: Box<Self>) -> io::Result<()> {
+        // Direct writes come in whole blocks, so the last one goes through the memory of the system if it is not full. It could also be filled up with
+        // zeros that are cut off again. But then the file system reads that block from the disk first, and has its journal open until it is there:
+        // everybody who waits for that would wait 2 ms more.
+        let whole = if self.file.direct() { self.have / BLOCK * BLOCK } else { self.have };
+        self.put_buf(whole)?;
+        if whole < self.have {
+            self.disk.files.open(&self.path, false)?.write(
+                self.at + whole as u64,
+                &self.buf[whole..self.have],
+                false,
+            )?;
+        }
         let size = self.at + self.have as u64;
+        // An earlier try can have left more.
         if self.file.size()? != size {
             self.file.resize(size)?;
         }
