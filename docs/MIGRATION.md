@@ -8,7 +8,7 @@ of the server changes, and the data is copied while the existing system remains 
 | Requirement | Test migration possible today | Wait for version 1.0 |
 | --- | --- | --- |
 | Servers | One server | Several brokers |
-| Network | Any network, with TLS and SASL | Access control lists |
+| Network | Any network, with TLS, SASL and access control lists | Sign-in with OAUTHBEARER |
 | Processing | At least once, idempotent producers | Transactions, including exactly-once processing in Kafka Streams |
 | Topics | Retention by age or size | Compaction that removes old versions of a key |
 
@@ -81,7 +81,7 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | Transactions, exactly-once processing | Not supported. Applications that use them cannot move yet | Planned |
 | TLS | TLS 1.3, with the settings of the clients: `tests/tls.rs` | Available |
 | SASL, client certificates | SCRAM-SHA-256, SCRAM-SHA-512 and PLAIN: `tests/sign_in.rs` | Available |
-| Access control lists | Not supported yet. Part of version 1.0 | In development |
+| Access control lists | As in Kafka, changed with `kafka-acls.sh`: `tests/access` | Available |
 | Clusters of several brokers | One velocior server takes the place of the cluster | Planned |
 
 ## Tested client libraries

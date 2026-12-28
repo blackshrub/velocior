@@ -2,8 +2,8 @@
 
 This page is for administrators. It describes how to install one velocior server on Linux, check it, update it and remove it.
 
-Version 1.0 is in development. Until it is published, velocior is suitable for evaluation, and not for production data. It has no encryption and no access
-control yet, so port 9092 should be reachable only from machines that you trust.
+Version 1.0 is in development. Until it is published, velocior is suitable for evaluation, and not for production data. By default, everyone who reaches port 9092
+may do everything, so it should be reachable only from machines that you trust. [Encryption and access](ENCRYPTION.md) shows how to change that.
 
 ## Requirements
 

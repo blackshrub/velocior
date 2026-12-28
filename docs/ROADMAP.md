@@ -19,8 +19,8 @@ production data.
 | Available | Not yet available |
 | --- | --- |
 | Producing and consuming, consumer groups, idempotent producers | **Clusters and replication.** If the server fails, the service stops until it is restarted. If its drive fails, the data is lost |
-| Creating, changing and deleting topics and their configuration | **Encryption, authentication, access control.** Operate velocior only in an isolated network |
-| Adding partitions without missed records | **Transactions.** Applications that use them cannot move yet |
+| Creating, changing and deleting topics and their configuration, and adding partitions without missed records | **Transactions.** Applications that use them cannot move yet |
+| TLS with post-quantum key exchange, sign-in, access rules and roles | **Sign-in with OpenID Connect** and an audit log |
 | Retention by age, size or offset | **Backup while the server runs.** Stop the server before you copy its data folder |
 | Metrics for Prometheus with alert rules, and health checks | **Object storage.** All records stay on the disk of the server |
 | Container image and systemd unit, verified by one test | **Signed binaries.** velocior is built from source |
@@ -100,9 +100,9 @@ All features work with existing Kafka clients.
 
 ### Security
 
-Connections can be encrypted, and clients can be required to sign in: [Encryption and sign-in](ENCRYPTION.md). Access control is not available yet. Logs are stored
-for years, and connections that are recorded today could be decrypted by future quantum computers. The post-quantum key exchange is therefore part of the encryption
-from its first version on.
+Connections can be encrypted, clients can be required to sign in, and access rules say what each of them may do: [Encryption and access](ENCRYPTION.md). Logs are
+stored for years, and connections that are recorded today could be decrypted by future quantum computers. The post-quantum key exchange is therefore part of the
+encryption from its first version on.
 
 | Feature | Method | Status |
 | --- | --- | --- |
@@ -111,7 +111,7 @@ from its first version on.
 | Certificates signed with ML-DSA | For the internal certificates of a company. Public authorities do not issue them yet | Planned |
 | Sign-in as in Kafka | SCRAM-SHA-256, SCRAM-SHA-512, PLAIN on encrypted connections, or client certificates | Available: `tests/sign_in.rs` |
 | Sign-in with OAUTHBEARER | For companies that manage their users in one place | Planned |
-| Access control as in Kafka | Access control lists and roles | In development |
+| Access control as in Kafka | The access control lists of Kafka, changed with the tools of Kafka, and roles. A change counts for the next request, also of clients that are connected already | Available: `tests/access` |
 | New TLS certificates are used when the file changes | In Kafka, an administrator has to notify the server. [KAFKA-10731](https://issues.apache.org/jira/browse/KAFKA-10731), open since 2020 | Available: `tests/tls.rs` |
 | A client without TLS on a TLS port receives a closed connection | With Kafka, Java clients run out of memory. [KAFKA-4090](https://issues.apache.org/jira/browse/KAFKA-4090), open since 2016 | Available: `tests/tls.rs` |
 | Replaceable algorithms | Each part of a segment names its algorithm. A new algorithm receives a new number, and existing segments remain readable | Planned |
@@ -200,7 +200,7 @@ velocior has one edition. The following features belong to a paid edition or ser
 | Restoration of a topic or of the whole server, recovery of deleted topics | Redpanda, WarpStream | Every position can be opened again while its records exist | Version 1.0 |
 | Alerts, health, connected clients | Confluent, Redpanda, Synadia, Aeron | The lag of a group is one subtraction | Version 1.0 |
 | Encryption of connections | Aeron | TLS, as in Kafka | Available |
-| Access by role | Confluent, Redpanda, Synadia, AutoMQ | Rights are entries in the log. A change takes effect everywhere at one position, and the rights of an earlier date can be queried | Version 1.0 |
+| Access by role | Confluent, Redpanda, Synadia, AutoMQ | Rights are entries in the log, and a change takes effect at one position. A query for the rights of an earlier date is planned | Available |
 | Automatic distribution of the load | Confluent, Redpanda, AutoMQ | Partition leadership moves without copying data | Version 1.0 |
 | Groups from the directory of the company, single sign-on, Kerberos | Redpanda, Synadia, AutoMQ | Sign-in with OIDC is part of version 1.0 | After version 1.0 |
 | Encrypted fields, keys from a key service | Confluent, Synadia | One key for each customer. Without it, the records are unreadable in every copy | After version 1.0 |

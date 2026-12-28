@@ -7,8 +7,8 @@
 
 Kafka-compatible server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.
 
-**Version 1.0 is in development.** Ready for evaluation, not for production data. Today velocior runs on one server, without replication, transactions, encryption,
-access control or compaction of topics. [Project status](docs/ROADMAP.md#project-status)
+**Version 1.0 is in development.** Ready for evaluation, not for production data. Today velocior runs on one server, without replication, transactions
+or compaction of topics. [Project status](docs/ROADMAP.md#project-status)
 
 [Website](https://velocior.io) · [Features](docs/FEATURES.md) · [Benchmarks](docs/BENCHMARKS.md) · [Migration](docs/MIGRATION.md) · [Installation](docs/INSTALL.md) · [Roadmap](docs/ROADMAP.md)
 
@@ -82,15 +82,14 @@ velocior --data /var/lib/velocior --follow kafka-1:9092
 
 | Version 1.0 | After version 1.0 |
 | --- | --- |
-| Role-Based Access, Audit Trail | Tamper-Evident Log, Key-Based Erasure |
-| Quorum Replication, Exactly-Once, Global Order | Tiered Storage, Iceberg Tables |
-| Live Backup, Point-in-Time Recovery | Mirror Cluster, Web Console |
+| Quorum Replication, Exactly-Once, Global Order | Tamper-Evident Log, Key-Based Erasure |
+| Live Backup, Point-in-Time Recovery, Audit Trail | Tiered Storage, Iceberg Tables, Mirror Cluster, Web Console |
 
 [What each name means](docs/FEATURES.md#next)
 
 ## Documentation
 
-[Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Encryption and sign-in](docs/ENCRYPTION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md)
+[Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Encryption and access](docs/ENCRYPTION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md)
 
 *Velocior* is Latin for "faster" and is pronounced veh-LOH-see-or. [Apache License 2.0](LICENSE). Kafka, Pulsar and Iggy are trademarks of the Apache Software
 Foundation. All other names belong to their respective owners. velocior is not affiliated with any of them.
