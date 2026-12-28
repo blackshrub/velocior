@@ -559,6 +559,14 @@ impl Disk {
                 chunks.spare.push(number);
             }
         }
+        // Nothing is ever written behind the end of the last run. Without this every start would take the space of a whole chunk, and on a full disk a
+        // few of them in a row would leave none for the next one.
+        if let Some(c) = chunks.files.get(&last) {
+            let end = c.end.load(Relaxed).next_multiple_of(BLOCK as u64);
+            if end < self.files.size(&self.path(last, Kind::Chunk))?.unwrap_or(0) {
+                self.files.open(&self.path(last, Kind::Chunk), true)?.resize(end)?;
+            }
+        }
         let next = self.open_plain(last + 1)?;
         if !files.contains(&(last + 1)) {
             // The first writes go to a file whose blocks were not written before, so that nobody has to wait for that.
