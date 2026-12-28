@@ -2,7 +2,7 @@
 # The same load against velocior and the servers it takes the place of, one after the other on the same machine.
 #
 #   sudo DATA=/path/to/scratch KAFKA=/opt/kafka CONFLUENT=/opt/confluent NATS=/opt/nats/nats-server REDPANDA=/opt/redpanda \
-#        IGGY=/opt/iggy/iggy-server AUTOMQ=/opt/automq bench/compare.sh full 3 velocior kafka confluent nats
+#        IGGY=/opt/iggy/iggy-server PULSAR=/opt/pulsar AUTOMQ=/opt/automq bench/compare.sh full 3 velocior kafka confluent nats
 #
 # First the test, then how many rounds, then the servers. The order of the servers changes from round to round.
 #
@@ -19,7 +19,8 @@
 #
 # A disk that is shared with others, or that has a cache of its own, is at a different speed each time. `bench/disk.sh` makes one of an even speed.
 #
-# Servers  velocior, kafka, confluent, redpanda, nats, nats-fast (its fast batches: one answer for 128 messages), iggy, automq
+# Servers  velocior, kafka, confluent, redpanda, nats, nats-fast (its fast batches: one answer for 128 messages), iggy, automq,
+#          pulsar (broker, storage and metadata in one process)
 #          Without a word behind the name, what was confirmed can still be lost in a power cut. It survives when the process is killed, except with
 #          redpanda: its write caching confirms what only the process itself has, for up to 100 ms. And except with
 #          iggy: with the durability it comes with (`replicated`), the end of what was confirmed can be missing after that. ":disk" is `persisted`.
@@ -124,6 +125,25 @@ redpanda() {
     --cpuset "$SERVER_CORES" --memory "${cores}G" --reserve-memory 0M ${IO_PROPERTIES:+--io-properties-file "$IO_PROPERTIES"}
 }
 
+# Pulsar in one process. PULSAR is its folder, or one that has the unpacked image of it in `image` and a Java for it in `java`.
+pulsar() {
+  local home=$PULSAR java=${JAVA_HOME:-}; [ -e "$home/bin/pulsar" ] || { java=$home/java; home=$home/image/pulsar; }
+  if [ ! -e "$D/standalone.conf" ]; then
+    # Changed in place, because its storage takes the first of two lines with the same name.
+    # As it comes, a topic without a subscription is deleted after a minute or two without work, with everything that was confirmed. The others keep
+    # it, and so does Pulsar with a retention that has no end.
+    sed 's/^\(defaultRetentionTimeInMinutes\|defaultRetentionSizeInMB\)=.*/\1=-1/' "$home/conf/standalone.conf" > "$D/standalone.conf"
+    # The flush before the answer: a cluster has it, this file for one process switches it off.
+    [ "$promise" = disk ] && sed -i 's/^journalSyncData=.*/journalSyncData=true/' "$D/standalone.conf"
+    chown -R 65534:65534 "$D"
+  fi
+  # It takes 2 GB of heap and 4 GB beside it, whatever limit there is. With MEMORY it gets the same shares of 8 GB: a quarter and a half.
+  local heap=2048; case ${MEMORY:-} in *G) heap=$((${MEMORY%G} * 256)) ;; esac
+  # -nfw: without the part that runs functions, which nobody uses here.
+  run as env ${java:+JAVA_HOME="$java"} PULSAR_LOG_DIR="$D/logs" PULSAR_MEM="-Xms${heap}m -Xmx${heap}m -XX:MaxDirectMemorySize=$((heap * 2))m" \
+    "$home/bin/pulsar" standalone -c "$D/standalone.conf" --metadata-dir "$D/data/metadata" --bookkeeper-dir "$D/data/bookkeeper" -nfw
+}
+
 # Starts a program on the cores of the server and remembers its number.
 own=(); [ "${MEMORY:-}${WRITES:-}" ] && own=(systemd-run --quiet --scope --collect --slice-inherit ${MEMORY:+-p MemoryMax="$MEMORY"} ${WRITES:+-p IOWriteBandwidthMax="$WRITES"})
 run() {
@@ -144,6 +164,7 @@ start() {
   kafka) kafka "$KAFKA" ;;
   confluent) kafka "$CONFLUENT" ;;
   redpanda) redpanda ;;
+  pulsar) port=6650; speaks=pulsar; pulsar ;;
   automq) automq ;;
   nats | nats-fast)
     port=4222; speaks=$1
@@ -168,12 +189,18 @@ start() {
   waited=$((($(date +%s%N) - begin) / 1000000))
 }
 # Asks which requests the server knows, as every client does first. NATS says hello by itself, and Iggy gets a
-# ping: 256 bytes, nearly all of them 0. Its answer is as long, of kind 8 and without an error.
+# ping: 256 bytes, nearly all of them 0. Its answer is as long, of kind 8 and without an error. Pulsar is greeted and asked who has a topic:
+# its port is open seconds before the namespace of the topics is there, and until then it names no server.
 answers() {
   if [ $port = 4222 ]; then (exec 3<>/dev/tcp/127.0.0.1/$port && timeout 5 head -c 4 <&3 | grep -q INFO) 2>/dev/null
   elif [ $port = 8090 ]; then
     (exec 3<>/dev/tcp/127.0.0.1/$port && printf '%049d\1%010d\5%067d\1%039d\1%07d\2%019d\1%059d' 0 0 0 0 0 0 0 | tr 0 '\0' >&3 &&
       timeout 5 head -c 256 <&3 | od -An -v -tu1 -w1 | awk 'NR == 61 {kind = $1} NR > 216 && NR < 221 {error += $1} END {exit !(NR == 256 && kind == 8 && !error)}') 2>/dev/null
+  elif [ $port = 6650 ]; then
+    (exec 3<>/dev/tcp/127.0.0.1/$port && printf '\0\0\0\x0d\0\0\0\x09\x08\x02\x12\x05\x0a\x01x\x20\x15\0\0\0\x2a\0\0\0\x26\x08\x17\xba\x01\x21\x0a\x1d%s\x10\x01' \
+      persistent://public/default/x >&3 && for _ in 1 2; do
+        timeout 5 head -c $((16#$(timeout 5 head -c 4 <&3 | od -An -tx1 | tr -d ' '))) <&3
+      done | grep -aq pulsar:) 2>/dev/null
   else (exec 3<>/dev/tcp/127.0.0.1/$port && printf '\0\0\0\x0a\0\x12\0\0\0\0\0\1\xff\xff' >&3 && [ "$(timeout 5 head -c 4 <&3 | wc -c)" = 4 ]) 2>/dev/null; fi
 }
 # The store ends after its server, which still writes into it at the end.
