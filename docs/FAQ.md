@@ -25,7 +25,7 @@ No. velocior is one program, without a Java runtime, ZooKeeper or a separate met
 ## Can an acknowledged record be lost?
 
 A crash of the program, the system or the power supply does not lose it, because it is on disk before it is acknowledged. In
-[65,735 simulated crashes](FEATURES.md#crash-tested), none was lost. There is no copy on a second server yet, so a broken disk loses its records.
+[71,808 simulated crashes](FEATURES.md#crash-tested), none was lost. There is no copy on a second server yet, so a broken disk loses its records.
 
 ## Which client libraries work?
 

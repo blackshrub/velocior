@@ -35,7 +35,7 @@ Version 1.0 is released when all its features are available and every criterion 
 
 | Criterion | Required | Reached on 28 December 2026 |
 | --- | --- | --- |
-| Fault simulation: crashes, power failures and, with several servers, network faults | 10,000 runs without the loss of an acknowledged record | 10,000 runs with one server, no loss: 65,735 crashes with the default setting. 20,000 further runs with a full disk and with a copy of another server |
+| Fault simulation: crashes, power failures and, with several servers, network faults | 10,000 runs without the loss of an acknowledged record | 10,000 runs with one server, no loss: 71,808 crashes with the default setting. 20,000 further runs with a full disk and with a copy of another server |
 | Power failures on a physical drive | 100 interruptions of the power supply without the loss of an acknowledged record | Not carried out |
 | Continuous operation under load, with terminated processes, full disks and lost connections | 72 hours with constant memory and latency | `tests/endurance/run.sh` carries it out. A run of one hour on a disk of 1 GB, with 57 disturbances and the disk full 15 times, lost none of 7,199,690 records and needed at most 161 MB of memory |
 | Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 97 of 103 tests pass (`tests/librdkafka`). The other six need compaction, transactions, share groups, or settings that change while the server runs. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |

@@ -7,7 +7,7 @@ const art = import.meta.glob<string>('../../../brand/files/feature-*.svg', { eag
 /** The small picture of a feature and what it shows, for people who cannot see it. */
 const PICTURES: Record<string, [string, string]> = {
   'Disk-First Writes': ['disk', 'First the record is on disk, then it is acknowledged.'],
-  'Crash-Tested': ['crash', '65,735 simulated crashes, 0 records lost.'],
+  'Crash-Tested': ['crash', '71,808 simulated crashes, 0 records lost.'],
   'Gapless Scaling': ['gapless', 'While a topic grew from 1 to 4 partitions, velocior delivered 41 of 41 records and Kafka 16.'],
   'Lean Core': ['lean', 'CPU time for the same load: velocior 7.0 s, Kafka 20.3 s.'],
   'Small Footprint': ['footprint', 'Peak memory for the same load: velocior 82 MB, Kafka 1,002 MB.'],

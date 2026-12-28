@@ -157,7 +157,7 @@ def disk(c):
         + f'<circle cx="324" cy="{top}" r="20" fill="{c["text"]}"/>' + stroke(f'M315 {top}l6 7l12 -14', c['back'], 3.5) + ''.join(text(t, x, 104, 16, c['soft'], 500, at) for t, x, at in (('Record', 0, 'start'), ('Disk', 172, 'middle'), ('Acknowledged', W, 'end')))
 
 def crash(c):
-    return text('65,735 simulated crashes', 0, 15, 18, c['soft'], 500) + ''.join(stroke(f'M{num(8 + i * 19.4)} 34l-7 14h9l-7 14', c['other'], 2.5) for i in range(18)) + bar(0, 74, W, 7, c['ours']) + text('0 lost', 0, 106, 18, c['text'], 700)
+    return text('71,808 simulated crashes', 0, 15, 18, c['soft'], 500) + ''.join(stroke(f'M{num(8 + i * 19.4)} 34l-7 14h9l-7 14', c['other'], 2.5) for i in range(18)) + bar(0, 74, W, 7, c['ours']) + text('0 lost', 0, 106, 18, c['text'], 700)
 
 def pair(c, title, rows, draw):
     """What is measured, and below it velocior and Kafka with the value at the right and whatever `draw` makes of it."""
