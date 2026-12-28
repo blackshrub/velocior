@@ -117,12 +117,18 @@ pub struct Clients {
     /// The flush that was begun last, and the facts at that time.
     flush: (u64, u64),
     /// How large the batches are, for the whole run.
-    size: u64,
+    pub size: u64,
     /// Something that was confirmed may be lost, as this server does not promise more.
     lost: bool,
     /// There was a power cut, and what it took is not known yet.
     unsure: bool,
     pub checked: u64,
+    /// Batches that were not taken because the disk had no space.
+    pub refusals: u64,
+    /// All bytes that were confirmed.
+    pub stored: u64,
+    /// How many bytes each partition may keep, if it is the same for all of them.
+    pub most: Option<i64>,
 }
 
 pub fn read<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> M {
@@ -157,6 +163,9 @@ impl Clients {
             lost: false,
             unsure: false,
             checked: 0,
+            refusals: 0,
+            stored: 0,
+            most: None,
         }
     }
 
@@ -229,9 +238,10 @@ impl Clients {
         });
         let wanted = Wanted {
             name: name.clone(),
-            parts: [1, 1, 3, 40][w.random.below(4) as usize],
+            // Every partition keeps at least one batch, and with it a whole segment.
+            parts: if self.most.is_some() { 1 } else { [1, 1, 3, 40][w.random.below(4) as usize] },
             retention: (w.random.below(3) == 0).then(|| 1000 << w.random.below(12)),
-            bytes: (w.random.below(4) == 0).then(|| 10_000 << w.random.below(8)),
+            bytes: self.most.or_else(|| (w.random.below(4) == 0).then(|| 10_000 << w.random.below(8))),
         };
         self.send_create(w, wanted);
     }
@@ -269,6 +279,9 @@ impl Clients {
 
     fn grow(&mut self, w: &mut World) {
         use create_partitions_request::*;
+        if self.most.is_some() {
+            return; // the disk of such a story has room for one segment of each topic
+        }
         let Some(id) = self.any_topic(w) else { return };
         let t = self.topics.get_mut(&id).unwrap();
         (0..1 + w.random.below(3)).for_each(|_| t.asked.push((self.facts, w.now.wall)));
@@ -324,7 +337,7 @@ impl Clients {
     }
 
     /// Without numbers: such a batch is sent once, and lost if the server ends.
-    fn produce(&mut self, w: &mut World) {
+    pub fn produce(&mut self, w: &mut World) {
         use produce_request::*;
         let Some(id) = self.any_topic(w) else { return };
         let parts = self.topics[&id].parts.len() as u64;
@@ -415,6 +428,14 @@ impl Clients {
         let number = w.send_on(line, &r, 13);
         self.producers[i].flights[flight].request = Some(number);
         self.asked.insert(number, (13, Asked::Again(i, batch)));
+    }
+
+    /// Whether a batch was not taken because the disk has no space. That may only happen if it has an end.
+    fn refused(&mut self, w: &World, error: i16) -> bool {
+        let is = error == Error::KafkaStorageError.code();
+        assert!(!is || w.model.has_an_end(), "there is enough space");
+        self.refusals += is as u64;
+        is
     }
 
     /// Removes one and keeps the numbers of the others.
@@ -574,6 +595,10 @@ impl Clients {
                     if UNKNOWN.contains(&a.error_code) && self.topics[&id].ending {
                         continue;
                     }
+                    if self.refused(w, a.error_code) {
+                        self.topics.get_mut(&id).unwrap().parts[part as usize].sent.remove(&batch);
+                        continue;
+                    }
                     assert_eq!(a.error_code, 0, "a batch was refused: {a:?}");
                     self.learn(id, part, a.base_offset, batch);
                 }
@@ -587,6 +612,12 @@ impl Clients {
                     let at = self.producers[i].flights.iter().position(|f| f.batch == batch).unwrap();
                     assert_eq!(self.producers[i].flights.remove(at).unwrap().request, Some(number));
                     self.learn(id, part, a.base_offset, batch);
+                    return;
+                }
+                let at = self.producers[i].flights.iter().position(|f| f.batch == batch).unwrap();
+                // After one was refused, those behind it are too early.
+                if self.refused(w, a.error_code) || at > 0 && a.error_code == Error::OutOfOrderSequence.code() {
+                    self.producers[i].flights[at].request = None;
                 } else {
                     let allowed = UNKNOWN.contains(&a.error_code) && ending
                         || self.lost && a.error_code == Error::OutOfOrderSequence.code();
@@ -711,6 +742,7 @@ impl Clients {
         assert!(before && after, "batches overlap at {base}");
         p.known.insert(base, Known { end, batch, fact, removed: false });
         p.high = p.high.max(end);
+        self.stored += sent.len as u64;
         self.checked += 1;
     }
 
@@ -898,9 +930,8 @@ impl Clients {
             let Some((after, end, first)) = self.fetched(id, part, (next, limit), &r) else {
                 panic!("the topic is gone")
             };
-            if round == 0 {
-                start = first;
-            }
+            // Old records can go while this goes on.
+            start = start.max(first);
             if end >= 0 {
                 high = end;
             }

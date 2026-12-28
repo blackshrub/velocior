@@ -106,6 +106,8 @@ pub struct Settle {
     pub groups: Vec<Arc<Kept>>,
     pub snapshot: Snapshot,
     pub mark: Position,
+    /// Somebody has this until the segment is there.
+    pub hold: Arc<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

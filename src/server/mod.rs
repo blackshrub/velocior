@@ -17,7 +17,7 @@ use crate::{
     core::{Answer, Clean, Core, Event, Now, Out, Reply, Settings, directory::Directory},
     front::{Front, Helped, Slow},
     hash::Seed,
-    journal::{self, Hand, Job, Journal, Mark, Next, Way, assemble},
+    journal::{self, Hand, Job, Journal, Mark, Next, Space, Way, assemble},
     protocol::pieces::PIECE,
     turns::Turns,
 };
@@ -291,17 +291,40 @@ impl Shared {
                 Err(e) => self.check(e),
             }
             self.disk.full.fetch_add(usize::from(i == 0), Relaxed);
-            if i == 1 {
-                eprintln!("The disk is full. Producers wait until there is space again.");
-            }
-            thread::sleep(Duration::from_secs(1));
+            self.wait_for_space();
         }
         unreachable!()
     }
 
+    /// Waits a bit until there may be space for something that is accepted already, unless some can be made at once.
+    fn wait_for_space(&self) {
+        match self.disk.give_back() {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => self.check(e),
+        }
+        self.look_for_space();
+        thread::sleep(Duration::from_secs(1));
+    }
+
     /// Whether somebody waits for space on the disk.
     fn is_full(&self) -> bool {
-        self.disk.full.load(Relaxed) > 0
+        self.disk.full.load(Relaxed) > 0 || self.journal.signs.space() == Space::Nothing
+    }
+
+    /// Has the core make space when there is little, and lets producers go on when there is enough again.
+    fn look_for_space(&self) {
+        let before = self.journal.signs.space();
+        if self.disk.look_for_space() {
+            match self.journal.signs.space() {
+                Space::Nothing => eprintln!(
+                    "The disk is full. New records are refused until there is space again, and old ones are deleted if their topic allows it."
+                ),
+                _ if before == Space::Nothing => eprintln!("There is space on the disk again."),
+                _ => {}
+            }
+            self.tell(Some(Event::Space));
+        }
     }
 
     /// Gives writes that have failed another try.
@@ -467,13 +490,14 @@ impl Shared {
                 }
                 self.disk.full.fetch_add(1 - waits, Relaxed);
                 waits = 1;
-                thread::sleep(Duration::from_secs(1));
+                self.wait_for_space();
             };
             self.disk.full.fetch_sub(waits, Relaxed);
             last.into_iter().for_each(|id| self.journal.settled(id));
             drop(job);
             // Records can leave the memory now, and a write may have waited for this.
             self.tell(None);
+            self.look_for_space();
         }
     }
 
@@ -483,6 +507,7 @@ impl Shared {
                 Ok(starts) => self.tell(Some(Event::Expired(starts))),
                 Err(e) => eprintln!("Old segments cannot be removed: {e}"),
             }
+            self.look_for_space();
         }
     }
 }
@@ -625,11 +650,12 @@ pub fn start(options: Options) -> io::Result<SocketAddr> {
     };
     spawn("collector".into(), |s| s.collect())?;
     spawn("maker".into(), |s| {
-        s.disk.make_ready(|| {
+        let made = || {
             s.disk.stale().into_iter().for_each(|chunk| s.journal.leave(chunk));
             // Groups may have waited for this file.
             s.tell(None);
-        })
+        };
+        s.disk.make_ready(made, || s.look_for_space())
     })?;
     if !durable {
         spawn("watcher".into(), |s| s.watch())?;

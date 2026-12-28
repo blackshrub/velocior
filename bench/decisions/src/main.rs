@@ -2,7 +2,7 @@
 //!
 //! The two are measured one by one, because every network thread has a front of its own, and all share the core.
 use std::{
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use velocior::{
@@ -38,8 +38,8 @@ struct Bench {
 impl Bench {
     fn new(partitions: i32) -> Bench {
         let settings = Settings { most_partitions: 2_000_000, ..Default::default() };
-        let signs =
-            Signs { files: Mutex::new((0..100_000).map(|n| (n, Default::default())).collect()), ..Default::default() };
+        let signs = Signs::default();
+        signs.files.lock().unwrap().extend((0..100_000).map(|n| (n, Default::default())));
         let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::new(signs)));
         let run = Mark { run: 1, counts: vec![0], ..Default::default() };
         journal.start(journal::begin(1, 0, &run, &Mark::default()).write(None).1);

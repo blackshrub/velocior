@@ -16,7 +16,7 @@ use crate::{
     buf::Bytes,
     front::Front,
     hash::{Map, Random, Seed},
-    journal::{self, BATCH, CHANGE, End, Entry, Hand, Journal, Kept, Shape},
+    journal::{self, BATCH, CHANGE, End, Entry, Hand, Journal, Kept, Shape, Space},
     protocol::{
         batch::Batch,
         error::Error,
@@ -48,6 +48,9 @@ use topics::{Part, Span, Topics};
 const FORGET: i64 = 86_400_000;
 /// The work that comes with every call and every timer, in the steps of `Settings::slice`.
 const EVENT: u64 = 4;
+
+/// While the disk has little space, everything that can go is looked for again after so many milliseconds.
+const LOOK: i64 = 5000;
 
 #[derive(Clone)]
 pub struct Settings {
@@ -146,6 +149,7 @@ impl Settings {
             cache: self.cache,
             long: self.long as u64,
             heavy: self.heavy,
+            queue: self.queue as u64,
             cells: 1,
         };
         if self.durable {
@@ -291,6 +295,8 @@ pub enum Event {
     End(u64),
     /// Records before these offsets are too old.
     Expired(Vec<(u64, i64)>),
+    /// The disk has more or less space than before, see `Signs`.
+    Space,
 }
 
 type Outside = dyn FnOnce(&Archive) -> io::Result<Answer> + Send;
@@ -415,6 +421,10 @@ enum Held {
 enum Timer {
     Fetch(u64),
     Check,
+    /// The disk had little space the last time.
+    Space,
+    /// Something can go now that was needed before.
+    Clean,
     /// A group that everybody has to join, or where a member decides.
     Joining(Arc<str>),
     Assigning(Arc<str>),
@@ -471,6 +481,12 @@ pub struct Core {
     busy: bool,
     /// Partitions with records that are too old, and from where on they are not.
     old: VecDeque<(u64, i64)>,
+    /// Whether segments may have become useless since the last look at them.
+    loose: bool,
+    /// How much space there is on the disk, whether `Timer::Space` runs, and whether batches are refused.
+    space: Space,
+    watched: bool,
+    refuses: bool,
     waits: Map<u64, data::Wait>,
     /// The fetch that waits, by connection. There is one at most.
     fetching: Map<u64, u64>,
@@ -504,6 +520,10 @@ impl Core {
             spent: 0,
             busy: false,
             old: VecDeque::new(),
+            loose: false,
+            space: Space::Enough,
+            watched: false,
+            refuses: false,
             waits: Map::with_hasher(seed),
             fetching: Map::with_hasher(seed),
             timers: BTreeMap::new(),
@@ -594,9 +614,9 @@ impl Core {
         std::mem::swap(&mut self.hand, hand);
     }
 
-    /// Too much waits for the disk.
+    /// Too much waits for the disk, or there is no space for more.
     fn stuck(&self) -> bool {
-        self.hand.journal.queued() >= self.settings.queue
+        !self.refuses && (self.space == Space::Nothing || self.hand.journal.queued() >= self.settings.queue)
     }
 
     pub fn handle(&mut self, now: Now, event: Event, out: &mut Out) {
@@ -629,6 +649,24 @@ impl Core {
                 }
             }
             Event::Expired(starts) => self.old.extend(starts),
+            Event::Space => {
+                // Two threads can have looked, so this only asks for the newest answer.
+                let before = std::mem::replace(&mut self.space, self.hand.journal.signs.space());
+                self.refuses &= self.space == Space::Nothing;
+                if self.space > before {
+                    self.check(out);
+                }
+                if self.space != Space::Enough && !std::mem::replace(&mut self.watched, true) {
+                    self.timer(LOOK, Timer::Space);
+                }
+            }
+        }
+    }
+
+    /// Segments can go now, and somebody may wait for their space. Whatever else comes soon goes with them.
+    fn loosen(&mut self) {
+        if !std::mem::replace(&mut self.loose, true) {
+            self.timer(if self.space == Space::Enough { 10_000 } else { 1000 }, Timer::Clean);
         }
     }
 
@@ -642,7 +680,24 @@ impl Core {
             self.spent += EVENT;
             match self.timers.pop_first().unwrap().1 {
                 Timer::Fetch(id) => self.end_wait(id, out),
-                Timer::Check => self.check(out),
+                Timer::Check => {
+                    self.timer(self.settings.check, Timer::Check);
+                    self.check(out);
+                }
+                Timer::Space => {
+                    self.watched = self.space != Space::Enough;
+                    if self.watched {
+                        // Clients can wait a moment. After that it is better if they know why, and try it again. Only a server that copies
+                        // another one waits for as long as it takes.
+                        self.refuses = self.space == Space::Nothing && self.settings.follower.is_none();
+                        self.check(out);
+                        self.timer(LOOK, Timer::Space);
+                    }
+                }
+                Timer::Clean => {
+                    self.loose = false;
+                    self.clean(Vec::new(), out);
+                }
                 Timer::Joining(group) => self.joining_ends(&group, out),
                 Timer::Assigning(group) => self.assigning_ends(&group, out),
                 Timer::Session(group, member) => self.session_ends(&group, &member, out),
@@ -657,6 +712,7 @@ impl Core {
             if self.part(slot).is_some_and(|p| p.start < offset && offset <= p.durable) {
                 self.spent += EVENT;
                 self.change(&Change::Start { slot, offset });
+                self.loosen();
             }
         }
         self.take_turns(out);
@@ -718,7 +774,8 @@ impl Core {
         assert_eq!(self.fetching.len(), self.waits.len(), "a connection waits for a fetch that is not there");
         let waiting = self.parts.values().flat_map(|p| &p.waiting);
         assert!(waiting.into_iter().all(|id| self.waits.contains_key(id)), "a partition is waited for by nobody");
-        let timers = 1 + self.waits.len() + self.audit_groups();
+        let own = 1 + usize::from(self.watched) + usize::from(self.loose);
+        let timers = own + self.waits.len() + self.audit_groups();
         assert_eq!(self.timers.len(), timers, "timers that belong to nobody: {:?}", self.timers);
         let spans = self.parts.values().map(|p| p.recent.len()).sum::<usize>();
         let gone = |r: &&(u64, u64)| !self.parts.contains_key(&r.1);
@@ -819,8 +876,7 @@ impl Core {
 
     /// Looks for records that are older than their topic allows.
     fn check(&mut self, out: &mut Out) {
-        self.timer(self.settings.check, Timer::Check);
-        let (mut checks, mut gone, mut starts) = (Vec::new(), Vec::new(), Map::with_hasher(self.settings.hashes()));
+        let (mut checks, mut gone) = (Vec::new(), Vec::new());
         for (t, _) in self.topics.sorted().into_iter().filter(|t| t.0.limits.delete) {
             let time = if t.limits.retention_ms < 0 { i64::MIN } else { self.now.wall - t.limits.retention_ms };
             for slot in t.slots() {
@@ -841,6 +897,13 @@ impl Core {
         for (slot, offset) in gone {
             self.change(&Change::Start { slot, offset });
         }
+        self.clean(checks, out);
+        self.check_groups();
+    }
+
+    /// Has somebody look at these partitions in the segments, and delete the segments that nobody needs.
+    fn clean(&mut self, checks: Vec<(u64, i64, i64)>, out: &mut Out) {
+        let mut starts = Map::with_hasher(self.settings.hashes());
         starts.extend(self.parts.iter().map(|(slot, p)| (*slot, p.start)));
         // A partition can appear in a free slot before the segments are looked at.
         starts.extend(self.topics.free().map(|slot| (slot, 0)));
@@ -851,7 +914,6 @@ impl Core {
         } else {
             self.hold(self.log.added, Held::Clean(clean))
         }
-        self.check_groups();
     }
 
     // ---- Changing the state.

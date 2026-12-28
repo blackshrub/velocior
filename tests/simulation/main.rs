@@ -28,6 +28,7 @@ use std::sync::{
     LazyLock, Mutex,
     atomic::{AtomicI64, AtomicU64, Ordering::Relaxed},
 };
+use velocior::buf::BLOCK;
 use world::World;
 
 /// The same as in the server, as the time that its work takes is measured.
@@ -41,6 +42,10 @@ static CLOCK: AtomicI64 = AtomicI64::new(0);
 /// One life of a server, with everything that happens to it.
 fn run(seed: u64) -> [u64; 4] {
     let mut w = World::new(seed);
+    // In some runs the disk is full of records sooner or later, and nothing may be lost by that either.
+    if w.random.below(4) == 0 {
+        w.model.set_size(w.chunk() / BLOCK * (8 + w.random.below(60) as usize));
+    }
     let (mut c, mut g, mut h) = (Clients::new(&mut w), Groups::new(), Hostile::new());
     w.start(true);
     let mut steps = 0;
@@ -116,6 +121,7 @@ fn run(seed: u64) -> [u64; 4] {
     }
     w.model.go_on();
     w.model.set_full(false);
+    w.model.set_size(usize::MAX);
     w.retry();
     c.settle(&mut w);
     g.settle(&mut w, &mut c);
@@ -124,6 +130,55 @@ fn run(seed: u64) -> [u64; 4] {
     c.leave(&mut w);
     g.gone(&mut w, &mut c);
     [w.starts, c.checked, g.commits, h.answers]
+}
+
+/// Much more is sent than the disk can take, and every partition may only keep a little. Nobody helps the server, so it has to make room by itself, every
+/// time, also after a power cut.
+fn small_disk(seed: u64) -> [u64; 4] {
+    let mut w = World::new(seed);
+    let mut c = Clients::new(&mut w);
+    (w.same, w.settings.auto_create) = (true, false);
+    // Enough for what waits, for making one segment, and for the last batch of each topic, which may be the only one that is left in its segment.
+    let size = 2 * w.settings.queue + w.chunk() * (18 + w.random.below(16) as usize);
+    w.model.set_size(size / BLOCK);
+    // One request is not much longer than a chunk, as with the sizes of a real server.
+    (c.size, c.most) = (20_000, Some(1 + w.random.below(1000) as i64));
+    w.start(true);
+    c.create(&mut w);
+    for _ in 0..12 {
+        for _ in 0..200 {
+            match w.random.below(100) {
+                0..60 => drop(w.turn()),
+                60..90 if c.open() < 60 => c.act(&mut w),
+                90..99 => {
+                    let time = w.random.below(4) as i64;
+                    w.pass(time);
+                }
+                99 if w.random.below(4) == 0 => w.end(),
+                _ => {}
+            }
+            if w.runs() {
+                c.hear(&mut w);
+            }
+            while !w.runs() {
+                c.disconnect(&w);
+                let unsure = w.start(false);
+                c.lost(unsure);
+                c.check(&mut w);
+            }
+        }
+        w.model.go_on();
+        for _ in 0..20 {
+            w.pass(1000);
+            c.settle(&mut w);
+        }
+        let before = c.refusals;
+        (0..5).for_each(|_| c.produce(&mut w));
+        c.settle(&mut w);
+        assert_eq!(c.refusals, before, "there is still no space for new records");
+    }
+    c.leave(&mut w);
+    [w.starts, c.checked, c.refusals, c.stored / size as u64]
 }
 
 /// After so many failures the other runs would tell nothing new.
@@ -171,6 +226,11 @@ fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
 #[test]
 fn nothing_that_was_promised_is_ever_lost() {
     runs(run, ["starts", "batches", "offsets", "hostile requests"]);
+}
+
+#[test]
+fn a_full_disk_makes_room_by_itself() {
+    runs(small_disk, ["starts", "batches", "refusals", "times as much as the disk can take"]);
 }
 
 #[test]

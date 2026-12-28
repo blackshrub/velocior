@@ -15,7 +15,7 @@ use std::{
 };
 use velocior::{
     archive::{Archive, Settle},
-    buf::Buf,
+    buf::{BLOCK, Buf},
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
@@ -123,14 +123,17 @@ pub struct World {
     pub flushes: (u64, u64),
     /// Everything that the server has found at its start is on the disk.
     pub solid: bool,
-    /// So much time has passed that the next flush is certain.
+    /// So much time has passed since a flush began that the next one is certain.
     late: bool,
+    flushed: i64,
     /// The same for the files that are ahead without need.
     quiet: bool,
     pub starts: u64,
     /// How often the core had its turn.
     pub rounds: u64,
     turns: Arc<Turns>,
+    /// Whether the server has the same options at every start.
+    pub same: bool,
     /// How often each role has its turn, and at the end the threads that run the core.
     speeds: [u64; CORE + 1],
     hands: u64,
@@ -172,12 +175,14 @@ impl World {
             flushes: (0, 0),
             solid: true,
             late: false,
+            flushed: 1,
             quiet: false,
             starts: 0,
             rounds: 0,
             turns,
             speeds,
             settings,
+            same: false,
             chunk,
             server: None,
             done: Arc::default(),
@@ -237,11 +242,11 @@ impl World {
             trace!("START {}, {:?}", self.starts, self.now);
             (self.settings.seed, self.settings.run) = (self.random.draw(), self.random.draw());
             // Another version, or other options.
-            if self.random.below(4) == 0 {
+            if !self.same && self.random.below(4) == 0 {
                 self.settings = shape(&mut self.random, self.settings.clone());
                 self.chunk = self.chunk.max(self.settings.chunk);
             }
-            self.now.steady = 1;
+            (self.now.steady, self.flushed) = (1, 1);
             self.model.clock.store(1, Relaxed);
             let disk = Arc::new(files::Disk(self.model.clone()));
             match server::open(disk, Path::new("/data"), self.settings.clone(), self.now) {
@@ -547,7 +552,7 @@ impl World {
                 (Role::Maker, Box::new(move || Done::Made(disk.tend(quiet))))
             } else if !self.settings.durable && s.behind.is_some() && (self.late || self.random.below(20) == 0) {
                 let mut behind = s.behind.take().unwrap();
-                self.late = false;
+                (self.late, self.flushed) = (false, self.now.steady);
                 // A flush does not wait for the writes that are on their way, or that nobody has noted yet.
                 let calm = self.model.is_calm() && busy(Role::Collector) == 0;
                 self.flushes.0 += calm as u64;
@@ -642,7 +647,11 @@ impl World {
     fn finished(&mut self, number: u64, done: Done) {
         let s = self.server.as_mut().unwrap();
         trace!("  {:?} is done", s.tasks[&number]);
-        s.tasks.remove(&number);
+        let role = s.tasks.remove(&number).unwrap();
+        if matches!(role, Role::Maker | Role::Settler | Role::Cleaner) && s.disk.look_for_space() {
+            trace!("  the disk has {:?}, free {:?}", s.journal.signs.space(), s.disk.free());
+            s.inbox.push(Event::Space);
+        }
         let full = |e: &io::Error| e.kind() == io::ErrorKind::StorageFull;
         let written = |group: Kept| {
             let path = format!("/data/log/{:020}.chunk", group.place.chunk);
@@ -664,13 +673,19 @@ impl World {
             }
             Done::Again(_, Ok(group)) => vec![written(group)],
             // The next try comes when there is space.
-            Done::Again(number, Err(e)) if full(&e) => return s.again.push(number),
+            Done::Again(number, Err(e)) if full(&e) => {
+                s.again.push(number);
+                return self.make_space();
+            }
             Done::Again(_, Err(e)) => panic!("the journal cannot be written: {e}"),
             Done::Settled(_, Ok(last)) => {
                 last.into_iter().for_each(|id| s.journal.settled(id));
                 Vec::new()
             }
-            Done::Settled(job, Err(e)) if full(&e) => return s.settles.push(job),
+            Done::Settled(job, Err(e)) if full(&e) => {
+                s.settles.push(job);
+                return self.make_space();
+            }
             Done::Settled(_, Err(e)) => panic!("a segment cannot be written: {e}"),
             Done::Cleaned(Ok(starts)) => {
                 trace!("  too old, by slot: {:?}", starts.iter().filter(|s| s.1 > 0).collect::<Vec<_>>());
@@ -772,9 +787,13 @@ impl World {
         }
         if let Some(s) = &mut self.server {
             s.fronts.iter_mut().for_each(|f| s.inbox.append(&mut f.events));
+            if s.disk.look_for_space() {
+                trace!("  the disk has {:?}, free {:?}", s.journal.signs.space(), s.disk.free());
+                s.inbox.push(Event::Space);
+            }
         }
         (self.now.wall, self.now.steady) = (self.now.wall + time, self.now.steady + time);
-        self.late |= time > 10_000;
+        self.late |= self.now.steady - self.flushed > 10_000;
         self.quiet |= time > 10_000;
         self.model.clock.store(self.now.steady, Relaxed);
         crate::CLOCK.store(self.now.steady, Relaxed);
@@ -807,7 +826,23 @@ impl World {
             c.check
         ) + &format!(", slice {}, pieces of {}, {} events, ", c.slice, self.piece, s.inbox.len())
             + &format!("tired {:?}, full hands {}, ", s.tired, s.hands.iter().filter(|h| !h.is_empty()).count())
-            + &format!("fronts {:?}", s.fronts.iter().map(|f| (f.events.len(), f.slow.len())).collect::<Vec<_>>())
+            + &format!("fronts {:?}, ", s.fronts.iter().map(|f| (f.events.len(), f.slow.len())).collect::<Vec<_>>())
+            + &format!(
+                "space {:?} {:?} in blocks of {BLOCK}, {:?}",
+                s.journal.signs.space(),
+                s.disk.free().map(|f| f as usize / BLOCK),
+                self.model.sizes()
+            )
+    }
+
+    /// Something has failed for lack of space, and the next try comes at once if there can be some.
+    fn make_space(&mut self) {
+        let disk = &self.server.as_ref().unwrap().disk;
+        // The server can end in the middle of it.
+        if disk.give_back().unwrap_or(false) {
+            trace!("  a file that was made ahead of time is gone, free {:?}", disk.free());
+            self.begin();
+        }
     }
 
     /// Gives threads another try that stopped because the disk was full.

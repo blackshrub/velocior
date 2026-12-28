@@ -37,7 +37,7 @@ use super::files::{File, Files, Room};
 use crate::{
     archive::{IN_CHUNK, Sink, Store},
     buf::{BLOCK, Buf, Bytes, Map, blocks},
-    journal::{self, Job, Kept, Place, Shape, Signs, Way, Write},
+    journal::{self, Job, Kept, Place, Shape, Signs, Space, Way, Write},
     slice::Source,
 };
 use std::{
@@ -279,6 +279,8 @@ pub struct Disk {
     /// The files of the journal always have room for so many bytes in memory. A segment has about so many, and the load is heavy with so many a second.
     least: u64,
     segment: u64,
+    /// So many bytes can wait for the journal, and one more batch.
+    queue: u64,
     heavy: f64,
     /// A write is on disk before it counts.
     pub durable: bool,
@@ -384,6 +386,12 @@ impl Reader {
     }
 }
 
+/// So much is left for others on a large disk, and a fiftieth of a smaller one.
+const OTHERS: u64 = 1 << 30;
+
+/// Old records go when there is a twentieth left above what is needed, but not earlier than this.
+const EARLIER: u64 = 16 << 30;
+
 /// Holds the number of the last segment that is on disk for certain. Without the file all of them are.
 const FLUSHED: &str = "flushed";
 
@@ -425,6 +433,7 @@ impl Disk {
             long: shape.long,
             least: shape.least(),
             segment: shape.segment,
+            queue: shape.queue,
             heavy: shape.heavy as f64,
             durable: shape.durable,
             flushed: AtomicU64::new(flushed),
@@ -555,6 +564,14 @@ impl Disk {
                 chunks.spare.push(number);
             }
         }
+        // Nothing is ever written behind the end of the last run. Without this every start would take the space of a whole chunk, and on a full disk a
+        // few of them in a row would leave none for the next one.
+        if let Some(c) = chunks.files.get(&last) {
+            let end = c.end.load(Relaxed).next_multiple_of(BLOCK as u64);
+            if end < self.files.size(&self.path(last, Kind::Chunk))?.unwrap_or(0) {
+                self.files.open(&self.path(last, Kind::Chunk), true)?.resize(end)?;
+            }
+        }
         let next = self.open_plain(last + 1)?;
         if !files.contains(&(last + 1)) {
             // The first writes go to a file whose blocks were not written before, so that nobody has to wait for that.
@@ -610,7 +627,43 @@ impl Disk {
     }
 
     pub fn free(&self) -> Option<u64> {
-        self.files.free(&self.log)
+        Some(self.files.space(&self.log)?.0)
+    }
+
+    /// The most that one segment can take while the files of its chunks are still there.
+    fn whole(&self) -> u64 {
+        self.segment + self.longest
+    }
+
+    /// Looks how much space is left, and returns whether that has changed what may go on.
+    ///
+    /// Records in the journal need space once more, for their segment. Without it their chunks cannot go, and then there is soon no place for any
+    /// change, not even for those that let old records go: the server could never help itself. So the last space is not for new records. It is for
+    /// the chunks of those that are taken already, for one segment after the other, and for what each of them leaves behind.
+    pub fn look_for_space(&self) -> bool {
+        let before = self.signs.space();
+        // Going back takes a bit more, so that it does not change all the time.
+        let more = |space| if before >= space { self.longest } else { 0 };
+        let space = match self.files.space(&self.log) {
+            _ if self.full.load(Relaxed) > 0 => Space::Nothing,
+            None => Space::Enough,
+            Some((free, all)) => {
+                let c = self.chunks.lock().unwrap();
+                let space = |(_, chunk): (&u64, &Arc<Chunk>)| chunk.space.load(Relaxed);
+                let ready: u64 = c.files.range(c.newest + 1..).map(space).sum();
+                let waits: u64 = c.files.range(..=c.newest).map(space).sum();
+                // What waits for the journal, the batch that made it so much, and as much again for what stays empty at the ends of chunks.
+                let next = (2 * (self.queue + self.longest)).saturating_sub(ready);
+                let least = next + self.whole() + waits / 4 + (all / 50).min(OTHERS);
+                let little = least + (all / 20).clamp(2 * self.longest, (2 * self.longest).max(EARLIER));
+                match free {
+                    f if f < least + more(Space::Nothing) => Space::Nothing,
+                    f if f < little + more(Space::Little) => Space::Little,
+                    _ => Space::Enough,
+                }
+            }
+        };
+        self.signs.set_space(space)
     }
 
     /// The first chunk of the run, as soon as a better one is ready. There is no reason to stay in it any longer. Says it once.
@@ -737,7 +790,8 @@ impl Disk {
     /// Long batches fill the whole of a file that stays. Without space for all of it, the file system would look for some page by page while they
     /// are written, and every write would take a quarter longer.
     fn lengthen(&self, chunk: &Chunk) {
-        if self.signs.long.load(Relaxed)
+        if !self.is_tight()
+            && self.signs.long.load(Relaxed)
             && self.is_short(chunk)
             && chunk.file.reserve(self.longest, false).unwrap_or(false)
         {
@@ -780,7 +834,7 @@ impl Disk {
     }
 
     /// Looks after the files of the journal for as long as the server runs, and calls `made` after each new one.
-    pub fn make_ready(&self, made: impl Fn()) {
+    pub fn make_ready(&self, made: impl Fn(), looked: impl Fn()) {
         let (mut told, mut quiet, mut waits) = (false, false, 0);
         loop {
             let result = self.tend(quiet);
@@ -788,6 +842,7 @@ impl Disk {
             let waited = std::mem::replace(&mut waits, result.as_ref().is_err_and(full).into());
             self.full.fetch_add(waits, Relaxed);
             self.full.fetch_sub(waited, Relaxed);
+            looked();
             match result {
                 Ok(true) => {
                     (told, quiet) = (false, false);
@@ -796,6 +851,8 @@ impl Disk {
                 Ok(false) => {
                     let c = self.chunks.lock().unwrap();
                     let time = match c.heavy.is_some() || !c.ring.is_empty() {
+                        // Somebody else can have made room.
+                        _ if self.signs.space() != Space::Enough => Duration::from_secs(1),
                         true => KEEP,
                         false if c.spare.len() > SPARE => QUIET,
                         false if c.memory.is_empty() => Duration::MAX,
@@ -821,13 +878,20 @@ impl Disk {
     /// Whether there is something to do for `tend`.
     pub fn is_untidy(&self) -> bool {
         let c = self.chunks.lock().unwrap();
-        self.missing(&c).is_some() || !c.waste.is_empty() || c.full.iter().any(|n| !c.memory.contains_key(n))
+        let there = c.full.iter().any(|n| !c.memory.contains_key(n)) || self.is_tight() && !c.spare.is_empty();
+        self.missing(&c).is_some() || !c.waste.is_empty() || there
+    }
+
+    /// Whether files that wait for their next use should give their space back.
+    fn is_tight(&self) -> bool {
+        self.signs.space() != Space::Enough
     }
 
     /// Makes one more chunk ready, or deletes a file that nobody needs. After a quiet time one of those goes that are there without need. False if there
     /// is nothing to do.
     pub fn tend(&self, quiet: bool) -> io::Result<bool> {
         let mut c = self.chunks.lock().unwrap();
+        let spare = if self.is_tight() { 0 } else { SPARE };
         let now = self.files.clock();
         c.heavy = c.heavy.filter(|t| !quiet && now - *t < KEEP);
         // Somebody can still be putting a group into the chunk before the newest one. Whatever goes round does not rest.
@@ -861,7 +925,7 @@ impl Disk {
             && let Some(i) = c.full.iter().position(|n| !c.memory.contains_key(n))
         {
             let number = c.full.remove(i);
-            if c.spare.len() >= SPARE {
+            if c.spare.len() >= spare {
                 c.waste.push(number);
                 return Ok(true);
             }
@@ -893,6 +957,7 @@ impl Disk {
             let (old, now) = (from.or_else(|| free.map(|i| c.spare.remove(i))), self.files.clock());
             c.again.remove(&number);
             (c.made, c.hand) = (c.made.max(number), old);
+            let waits = c.files.range(..=c.newest).next().is_some();
             let maps = old.is_none() && c.maps.is_none_or(|t| now - t > MAPS);
             if maps {
                 c.maps = Some(now);
@@ -906,7 +971,15 @@ impl Disk {
                 let soon = number <= c.newest + 1 || self.signs.hurry.load(Relaxed);
                 (!self.is_loaded(&c)).then_some(if soon { Duration::ZERO } else { PAUSE })
             };
-            let result = self.make(number, old, from.is_some(), way, pause);
+            // While a chunk waits for its segment, the space for that is not for the next chunk. Without the segment nothing could go. If there is too
+            // little for both, a file that nobody needs is worth more as space. If nothing waits, the next chunk has the change that lets old records go.
+            let own = if old.is_some() { self.size } else { 0 };
+            let hold = if waits { self.whole() } else { 0 };
+            let space = match self.files.space(&self.log) {
+                Some((free, _)) if free + own < self.size + hold => Err(io::ErrorKind::StorageFull.into()),
+                _ => Ok(()),
+            };
+            let result = space.and_then(|_| self.make(number, old, from.is_some(), way, pause));
             // After a pause its pages are on the disk.
             let clean = |c: &Chunk| c.file.behind().is_some_and(|b| b < self.size / 4);
             let clean = from.is_some() && result.as_ref().is_ok_and(clean);
@@ -932,6 +1005,11 @@ impl Disk {
                     c = self.chunks.lock().unwrap();
                     c.spare.extend(old.filter(|n| *n == number));
                     // Whatever nobody needs can make room for it.
+                    if e.kind() == io::ErrorKind::StorageFull {
+                        let c = &mut *c;
+                        c.waste.append(&mut c.spare);
+                        c.waste.extend(c.full.extract_if(.., |n| !c.memory.contains_key(n)));
+                    }
                     if c.waste.is_empty() {
                         return Err(e);
                     }
@@ -940,7 +1018,7 @@ impl Disk {
         }
         let number = match c.waste.pop() {
             Some(number) => number,
-            None if quiet && c.spare.len() > SPARE => c.spare.pop().unwrap(),
+            None if (quiet || spare == 0) && c.spare.len() > spare => c.spare.pop().unwrap(),
             None => return Ok(false),
         };
         c.hand = Some(number);
@@ -960,6 +1038,26 @@ impl Disk {
         Ok(true)
     }
 
+    /// Whatever is accepted already comes before files for what may come. If there is no space for it, the last file goes that was made ahead of time.
+    /// False if there is none.
+    pub fn give_back(&self) -> io::Result<bool> {
+        let mut c = self.chunks.lock().unwrap();
+        let last = {
+            let mut files = self.signs.files.lock().unwrap();
+            let last = files.last_key_value().map_or(0, |f| *f.0);
+            if last <= self.signs.at.load(Relaxed).max(c.newest) {
+                return Ok(false);
+            }
+            files.remove(&last);
+            last
+        };
+        c.again.insert(last);
+        // The space comes back when nobody has the file any more. And its name has to be gone before there is a new one.
+        drop((c.files.remove(&last), c.memory.remove(&last)));
+        self.files.remove(&self.path(last, Kind::Chunk))?;
+        Ok(true)
+    }
+
     /// Files whose memory nobody has any more go back into the ring. If it does not need as many, the memory of the others is returned.
     fn go_round(&self, c: &mut Chunks, full: RangeTo<u64>) -> Vec<Memory> {
         let Chunks { full: old, ring, memory, .. } = c;
@@ -969,7 +1067,7 @@ impl Disk {
             }
         }
         let now = self.files.clock();
-        let mut rest = if c.heavy.is_none() { c.ring.len() } else { 0 };
+        let mut rest = if c.heavy.is_none() || self.is_tight() { c.ring.len() } else { 0 };
         if now - c.low.0 >= KEEP {
             rest = rest.max(c.low.1);
             c.low = (now, c.ring.len());
@@ -1356,8 +1454,14 @@ impl Store for Disk {
         let direct = !index && (short || most < 4 * self.segment || waits + used.saturating_sub(there) > many);
         let file = self.files.open(&path, self.durable || direct)?;
         file.mark(true);
-        // If it does not work, the writes still can.
-        let _ = file.reserve(size, false);
+        // If the system knows no such thing, the writes still can work. Without space nothing stays that somebody else could need.
+        if let Err(e) = file.reserve(size, false)
+            && e.kind() == io::ErrorKind::StorageFull
+        {
+            drop(file);
+            self.files.remove(&path)?;
+            return Err(e);
+        }
         let pieces = if file.direct() && !self.durable { PIECES } else { 1 };
         let buf = Buf::new(pieces * STEP);
         Ok(Box::new(Growing { disk: self, path, file, chunks, index, pieces, buf, have: 0, at: 0 }))

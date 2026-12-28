@@ -50,6 +50,8 @@ struct Node {
     filled: usize,
     /// The note of the server that the system has beside the content.
     mark: bool,
+    /// How many handles of the present run it has.
+    open: usize,
 }
 
 /// A write that goes on by itself.
@@ -104,6 +106,11 @@ struct State {
     left: Option<(u64, End)>,
     ended: Option<End>,
     full: bool,
+    was_full: bool,
+    /// How many blocks the disk has.
+    blocks: usize,
+    /// Counts the starts of the server. Whatever an earlier one had open is closed.
+    run: u64,
     /// Files that were deleted so far.
     gone: u64,
 }
@@ -148,6 +155,9 @@ impl Model {
             left: None,
             ended: None,
             full: false,
+            was_full: false,
+            blocks: usize::MAX,
+            run: 0,
             gone: 0,
         };
         Arc::new(Model { state: Mutex::new(state), turns, direct, reserves, clock: AtomicI64::new(1) })
@@ -175,7 +185,20 @@ impl Model {
 
     /// Whether anything new still has a place.
     pub fn set_full(&self, full: bool) {
-        self.state.lock().unwrap().full = full;
+        let mut s = self.state.lock().unwrap();
+        s.full = full;
+        s.was_full |= full;
+    }
+
+    /// From now on the disk has only this many blocks.
+    pub fn set_size(&self, blocks: usize) {
+        self.state.lock().unwrap().blocks = blocks;
+    }
+
+    /// Whether the disk can be full, or was it once. The server sees only after a while that it has space again.
+    pub fn has_an_end(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.blocks < usize::MAX || s.was_full
     }
 
     /// Whether these bytes of a file have their place, however full the disk is.
@@ -188,6 +211,15 @@ impl Model {
     /// How many files were deleted so far.
     pub fn gone(&self) -> u64 {
         self.state.lock().unwrap().gone
+    }
+
+    /// All files with the blocks that they take, also deleted ones that are still open.
+    pub fn sizes(&self) -> Vec<(String, usize)> {
+        let s = self.state.lock().unwrap();
+        let name = |id: &u64| s.names.iter().find(|n| n.1 == id).map(|n| n.0.file_name().unwrap().to_string_lossy());
+        let there = s.nodes.iter().map(|(id, n)| (name(id), n.open, n.space.iter().filter(|b| **b).count()));
+        let there = there.filter(|n| n.2 > 0 && (n.1 > 0 || n.0.is_some()));
+        there.map(|(name, open, size)| (format!("{} open {open}", name.unwrap_or("deleted".into())), size)).collect()
     }
 
     pub fn names(&self) -> Vec<PathBuf> {
@@ -218,7 +250,8 @@ impl Model {
         let mut s = self.state.lock().unwrap();
         let s = &mut *s;
         s.left = None;
-        s.nodes.values_mut().for_each(|n| (n.maps, n.filled) = (Vec::new(), 0));
+        s.run += 1;
+        s.nodes.values_mut().for_each(|n| (n.maps, n.filled, n.open) = (Vec::new(), 0, 0));
         let broken = !std::mem::take(&mut s.failed).is_empty();
         let end = s.ended.take();
         // The system carries out what it has. If those were threads of the server, they stopped somewhere.
@@ -339,6 +372,20 @@ struct Handle {
     model: Arc<Model>,
     node: u64,
     direct: bool,
+    /// The run of the server that opened it.
+    run: u64,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // After a failed check the lock is poisoned, and another panic here would hide the first.
+        let Ok(mut s) = self.model.state.lock() else { return };
+        if s.run == self.run
+            && let Some(n) = s.nodes.get_mut(&self.node)
+        {
+            n.open -= 1;
+        }
+    }
 }
 
 /// The same disk for the server, which wants to own it.
@@ -346,11 +393,14 @@ pub struct Disk(pub Arc<Model>);
 
 impl Files for Disk {
     fn open(&self, path: &Path, direct: bool) -> io::Result<Arc<dyn File>> {
-        let mut node = 0;
+        let (mut node, mut run) = (0, 0);
         self.0.simple(|s| {
             node = match s.names.get(path) {
                 Some(n) => *n,
-                None if s.full => return Err(io::ErrorKind::StorageFull.into()),
+                // The folder may still have a place for a name when there is no room for another block.
+                None if s.full || (s.room() == 0 && s.random.below(2) == 0) => {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
                 None => {
                     trace!("    new file {path:?}");
                     let id = s.nodes.last_key_value().map_or(1, |n| n.0 + 1);
@@ -360,14 +410,18 @@ impl Files for Disk {
                     id
                 }
             };
+            s.nodes.get_mut(&node).unwrap().open += 1;
+            run = s.run;
             Ok(())
         })?;
-        Ok(Arc::new(Handle { model: self.0.clone(), node, direct: direct && self.0.direct }))
+        Ok(Arc::new(Handle { model: self.0.clone(), node, direct: direct && self.0.direct, run }))
     }
 
     fn look(&self, path: &Path) -> io::Result<Arc<dyn File>> {
-        let node = self.0.ask(|s| s.names.get(path).copied().ok_or_else(|| io::ErrorKind::NotFound.into()))?;
-        Ok(Arc::new(Handle { model: self.0.clone(), node, direct: false }))
+        let (mut s, Fate::Done) = self.0.call()? else { return Err(over()) };
+        let node = *s.names.get(path).ok_or(io::ErrorKind::NotFound)?;
+        s.nodes.get_mut(&node).unwrap().open += 1;
+        Ok(Arc::new(Handle { model: self.0.clone(), node, direct: false, run: s.run }))
     }
 
     fn size(&self, path: &Path) -> io::Result<Option<u64>> {
@@ -441,8 +495,9 @@ impl Files for Disk {
         Duration::from_millis(self.0.clock.load(Relaxed) as u64)
     }
 
-    fn free(&self, _: &Path) -> Option<u64> {
-        None
+    fn space(&self, _: &Path) -> Option<(u64, u64)> {
+        let s = self.0.state.lock().unwrap();
+        (s.blocks < usize::MAX).then(|| ((s.room() * BLOCK) as u64, (s.blocks * BLOCK) as u64))
     }
 
     fn room(&self) -> Room {
@@ -494,20 +549,33 @@ impl State {
         }
     }
 
+    /// How many blocks are taken. As on Linux, a deleted file keeps its own until the last one closes it.
+    fn used(&self) -> usize {
+        let named = self.names.values().collect::<BTreeSet<_>>();
+        let there = self.nodes.iter().filter(|(id, n)| n.open > 0 || named.contains(id));
+        there.map(|(_, n)| n.space.iter().filter(|s| **s).count()).sum()
+    }
+
+    /// How many more blocks have a place.
+    fn room(&self) -> usize {
+        match self.blocks {
+            _ if self.full => 0,
+            usize::MAX => usize::MAX,
+            blocks => blocks.saturating_sub(self.used()),
+        }
+    }
+
     /// Writes as much as there is space for.
     fn write(&mut self, node: u64, at: usize, mut bytes: Vec<u8>, direct: bool) -> io::Result<()> {
+        let room = self.room();
         let n = self.nodes.get_mut(&node).unwrap();
         // Before a direct write the system takes the pages out of its memory, and whatever is on its way keeps them.
         let changes = !direct && n.sent.iter().any(|p| p.start < at + bytes.len() && at < p.end);
         assert!(!changes, "records change while they are on their way to a client");
-        let blocks = at / BLOCK..(at + bytes.len()).div_ceil(BLOCK);
-        let none = |b: &usize| !n.space.get(*b).is_some_and(|s| *s);
-        let missing = if self.full { blocks.clone().find(none) } else { None };
+        let missing = n.take(at / BLOCK..(at + bytes.len()).div_ceil(BLOCK), room);
         if let Some(m) = missing {
             bytes.truncate((m * BLOCK).saturating_sub(at));
         }
-        n.space.resize(n.space.len().max(missing.unwrap_or(blocks.end)), false);
-        n.space[blocks.start..missing.unwrap_or(blocks.end)].fill(true);
         n.write(at, &bytes, false);
         if missing.is_some() { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
     }
@@ -525,6 +593,16 @@ impl State {
 }
 
 impl Node {
+    /// Gives these blocks their space in their order, as far as there is room. Returns the first one without.
+    fn take(&mut self, blocks: Range<usize>, room: usize) -> Option<usize> {
+        let none = |b: &usize| !self.space.get(*b).is_some_and(|s| *s);
+        let missing = if room < usize::MAX { blocks.clone().filter(none).nth(room) } else { None };
+        let end = missing.unwrap_or(blocks.end);
+        self.space.resize(self.space.len().max(end), false);
+        self.space[blocks.start..end].fill(true);
+        missing
+    }
+
     /// Somebody still uses the file as memory.
     fn is_held(&self) -> bool {
         self.maps.iter().any(|m| m.strong_count() > 0)
@@ -599,13 +677,13 @@ impl File for Handle {
     fn reserve(&self, size: u64, empty: bool) -> io::Result<bool> {
         if self.model.reserves {
             self.model.simple(|s| {
+                let room = s.room();
                 let (n, blocks) = (s.nodes.get_mut(&self.node).unwrap(), (size as usize).div_ceil(BLOCK));
                 assert!(!empty || !n.is_held(), "a file is used again while somebody still uses its memory");
-                if s.full && (n.space.len() < blocks || n.space.contains(&false)) {
+                // As on ext4, the file keeps what it got before the disk was full.
+                if n.take(0..blocks.max(n.space.len()), room).is_some() {
                     return Err(io::ErrorKind::StorageFull.into());
                 }
-                n.space.resize(blocks.max(n.space.len()), true);
-                n.space.fill(true);
                 if size as usize > n.now.len() {
                     n.now.resize(size as usize, 0);
                     n.sizes.push(size as usize);
@@ -755,5 +833,27 @@ impl Handle {
     fn check(&self, at: u64, bytes: &[u8]) {
         let right = [at as usize, bytes.as_ptr() as usize, bytes.len()].iter().all(|n| n.is_multiple_of(BLOCK));
         assert!(right || !self.direct, "a direct write takes whole blocks");
+    }
+}
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_has_an_end() {
+        let model = Model::new(1, Turns::new(), false, true);
+        model.set_size(4);
+        let (disk, block) = (Disk(model.clone()), BLOCK as u64);
+        let (first, second) = (Path::new("first"), Path::new("second"));
+        let (a, b) = (disk.open(first, false).unwrap(), disk.open(second, false).unwrap());
+        assert!(a.reserve(3 * block, false).unwrap());
+        assert_eq!(b.reserve(2 * block, false).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(model.has_space(second, 0, BLOCK) && !model.has_space(second, block, BLOCK));
+        assert_eq!(disk.space(second).map(|s| s.0), Some(0));
+        disk.remove(first).unwrap();
+        assert_eq!(disk.space(second).map(|s| s.0), Some(0), "the first one is still open");
+        drop(a);
+        assert_eq!(disk.space(second).map(|s| s.0), Some(3 * block));
+        b.write(block, &vec![1; 3 * BLOCK], false).unwrap();
     }
 }

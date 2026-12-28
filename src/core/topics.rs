@@ -419,6 +419,7 @@ impl Core {
             responses.push(match found {
                 Ok((id, text)) => {
                     self.change(&Change::NoTopic { id });
+                    self.loosen();
                     (Some(text), id, Error::None)
                 }
                 Err(e) => (name.map(Into::into), id, e),
