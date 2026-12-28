@@ -12,6 +12,7 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 export KAFKA_TEST_SERVER KAFKA_TEST_FOLDER
+export LC_ALL=C.UTF-8  # Java 17 reads the source in the encoding of whoever starts it, and Kafka's is UTF-8
 KAFKA_TEST_SERVER=$(realpath -e "${VELOCIOR:-$here/../../target/release/velocior}") || exit 2
 KAFKA_TEST_FOLDER=$(realpath -m "${WORK:-${TMPDIR:-/tmp}/velocior-kafka-clients}")
 [ $# -gt 0 ] || set -- $(< "$here/tests.txt")
