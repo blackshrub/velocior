@@ -1448,10 +1448,11 @@ impl Disk {
             let f = self.flights.lock().unwrap();
             f.all.first_key_value().map_or(f.count + 1, |w| *w.0)
         };
-        let now = self.files.clock();
         {
             let mut b = self.behind.lock().unwrap();
             let b = &mut *b;
+            // Not before the lock: while this waits for it, somebody can have noted a later time.
+            let now = self.files.clock();
             // The files up to the last segment are those that belong to one.
             let last = b.segments.last().map_or(0, Closed::id);
             for (number, file) in b.files.extract_if(.., |n, f| *n <= last || now - f.0 >= YOUNG) {
@@ -1865,5 +1866,30 @@ impl Sink for Growing<'_> {
         let since = disk.files.clock();
         disk.closed.lock().unwrap().push(Closed { chunks, index, path, file, old: Vec::new(), since });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::files::System, *};
+    use crate::core::Settings;
+
+    #[test]
+    fn a_chunk_can_be_younger_than_the_flush() {
+        let folder = std::env::temp_dir().join(format!("velocior-young-{}", std::process::id()));
+        let files = Arc::new(System::default());
+        let disk = Disk::open(files.clone(), &folder, &Settings::default().shape()).unwrap();
+        let file = files.open(&folder.join("chunk"), false).unwrap();
+        thread::scope(|s| {
+            let mut behind = disk.behind.lock().unwrap();
+            let flush = s.spawn(|| disk.flush_now(&mut Behind::default()));
+            // The flush has begun and waits for the others, and one of them writes to a chunk for the first time.
+            thread::sleep(Duration::from_millis(50));
+            behind.files.insert(1, (disk.files.clock(), file));
+            drop(behind);
+            flush.join().expect("a time before zero ends the server").unwrap();
+        });
+        assert!(disk.behind.lock().unwrap().files.contains_key(&1), "the next flush brings it to the disk");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
