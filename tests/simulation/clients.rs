@@ -832,6 +832,8 @@ impl Clients {
         for _ in 0..12 {
             w.pass(10_000_000);
             self.settle(w);
+            // The others have left. What still arrives for them would keep the memory of old files.
+            w.answers.retain(|a| self.asks(a.0));
         }
     }
 

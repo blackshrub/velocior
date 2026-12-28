@@ -49,6 +49,9 @@ struct Member {
     replaced: bool,
     /// It has asked once more to join, on a new connection. The older question may still be on its way, and then it takes its own place.
     twice: bool,
+    /// Its requests to join since it last knew what to read, without those on connections of which the server knows that they broke. The time to ask
+    /// for its part begins with the first answer to one of them, also if nobody heard that one.
+    joins: Vec<u64>,
     /// What it reads.
     part: Vec<(String, i32)>,
 }
@@ -269,6 +272,7 @@ impl Groups {
             doubt: false,
             replaced: false,
             twice: false,
+            joins: Vec::new(),
             part: Vec::new(),
         });
     }
@@ -292,6 +296,7 @@ impl Groups {
                     self.ghosts.push((m.group, w.now.steady + 60_000));
                     trace!("member {} of group {} breaks off request {number}", m.number, m.group);
                     if w.random.below(3) > 0 {
+                        m.joins.retain(|n| *n != number);
                         w.break_off(number);
                     }
                 }
@@ -354,6 +359,7 @@ impl Groups {
         let times = (m.session, m.rebalance);
         trace!("member {} of group {} joins as {:?} {times:?}, request {number}", m.number, m.group, m.id);
         (m.state, m.waits) = (State::Joining, Some(number));
+        m.joins.push(number);
         self.asked.insert(number, (v, Asked::Join(m.number)));
     }
 
@@ -672,6 +678,7 @@ impl Groups {
         trace!("member {} of group {} hears {} {} {:?}", m.number, m.group, r.error_code, r.generation_id, r.member_id);
         if r.error_code != 0 {
             m.state = State::Out;
+            m.joins.clear();
             if r.error_code == Error::MemberIdRequired.code() {
                 assert!(m.id.is_empty() && !r.member_id.is_empty());
                 m.id = r.member_id.into();
@@ -682,7 +689,8 @@ impl Groups {
         }
         assert!(!r.member_id.is_empty() && r.generation_id > 0, "{r:?}");
         // From then on the server waits for the next sign of life.
-        (m.id, m.generation, m.seen) = (r.member_id.into(), r.generation_id, given);
+        let first = m.joins.iter().filter_map(|n| w.given.get(n)).fold(given, |t, g| t.min(*g));
+        (m.id, m.generation, m.seen) = (r.member_id.into(), r.generation_id, first);
         let (group, leads) = (m.group, r.leader == r.member_id);
         let decides = leads && !r.skip_assignment;
         let at = self.round(group, r, w.starts, given);
@@ -749,6 +757,7 @@ impl Groups {
 
     fn synced(&mut self, w: &mut World, c: &mut Clients, i: usize, sent: i64, r: &SyncGroupResponse) {
         let m = &mut self.members[i];
+        m.joins.clear();
         if r.error_code != 0 {
             m.state = State::Out;
             return self.turned_away(i, r.error_code, w.now.steady);
@@ -942,6 +951,7 @@ impl Groups {
         for m in &mut self.members {
             m.doubt |= m.excused(w.now.steady);
             m.waits = None;
+            m.joins.clear();
             if m.state != State::Stable {
                 m.state = State::Out;
             }
