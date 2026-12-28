@@ -14,6 +14,8 @@
 servers acknowledged records before they were on disk, as Kafka does by default. For velocior this is the option `--confirm system`. Without it, velocior waits
 for the disk. 27 December 2026.
 
+On 28 December 2026, velocior began to write its log in a new way. The results on this page are from the version before. They will be measured again on the same machine.
+
 ## Result
 
 Seven loads were measured: constant load, consumers without lag, consumers that start 8 seconds late, small batches, bursts, and maximum throughput
