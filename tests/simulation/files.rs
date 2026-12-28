@@ -111,7 +111,7 @@ struct State {
 pub struct Model {
     state: Mutex<State>,
     turns: Arc<Turns>,
-    direct: bool,
+    pub direct: bool,
     /// Files can get their space before anything is written to them.
     reserves: bool,
     /// Milliseconds since the server began.

@@ -3,7 +3,10 @@ use crate::{
     files,
     world::{HONEST, Role, World, frame, read},
 };
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 use velocior::{
     core::Answer,
     protocol::{
@@ -65,18 +68,22 @@ fn a_new_partition_is_not_taken_for_a_deleted_one() {
     assert!(worlds.next().is_some(), "too few of them keep everything on the disk");
 }
 
+/// Stores one batch, of a length that pays to leave it where it is: with what comes around it, it fills two blocks of the journal.
+fn store(w: &mut World, name: &str) -> Vec<u8> {
+    let value: Vec<u8> = (0..1000).flat_map(|_| w.random.draw().to_le_bytes()).collect();
+    let one = batch::build(&[(w.now.wall, b"", &value)], -1, -1, -1);
+    let partition_data = vec![PartitionProduceData { index: 0, records: Records::Here(&one) }];
+    let topic_data = vec![TopicProduceData { name, partition_data, ..Default::default() }];
+    let bytes = w.ask(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 7);
+    assert_eq!(hear::<ProduceResponse<'_>>(&bytes, 7).unwrap().1.responses[0].partition_responses[0].error_code, 0);
+    one
+}
+
 /// Writes records that are all different to the first partition of a topic, until there are so many more segments.
 fn fill(w: &mut World, name: &str, more: usize) -> Vec<Vec<u8>> {
     let (end, mut all) = (w.segments() + more, Vec::new());
     while w.segments() < end {
-        // With what comes around them, they fill two blocks of the journal. So it pays to leave them where they are.
-        let value: Vec<u8> = (0..1000).flat_map(|_| w.random.draw().to_le_bytes()).collect();
-        let one = batch::build(&[(w.now.wall, b"", &value)], -1, -1, -1);
-        let partition_data = vec![PartitionProduceData { index: 0, records: Records::Here(&one) }];
-        let topic_data = vec![TopicProduceData { name, partition_data, ..Default::default() }];
-        let bytes = w.ask(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 7);
-        assert_eq!(hear::<ProduceResponse<'_>>(&bytes, 7).unwrap().1.responses[0].partition_responses[0].error_code, 0);
-        all.push(one);
+        all.push(store(w, name));
     }
     all
 }
@@ -96,9 +103,17 @@ fn is_right(bytes: &[u8], sent: &[Vec<u8>]) -> bool {
 /// A client can take its time to read an answer. Until then its records can become too old, and their file is used for new ones.
 #[test]
 fn records_on_their_way_outlast_their_file() {
-    let mut count = 0;
-    for seed in 1..=16 {
-        let mut w = World::new(seed);
+    // How a file gets its next use depends on the promise and on the file system. How often each kind had its turn, and how often it was the file of
+    // a chunk.
+    let mut kinds: BTreeMap<_, (usize, usize)> = BTreeMap::new();
+    for mut w in (1..).map(World::new) {
+        let count = kinds.entry((w.durable(), w.model.direct)).or_default();
+        if count.0 == 8 {
+            if kinds.len() == 4 && kinds.values().all(|c| c.0 == 8) {
+                break;
+            }
+            continue;
+        }
         w.start(true);
         w.hold(Role::Cleaner, true);
         let (name, configs) = ("old", vec![CreatableTopicConfig { name: "retention.bytes", value: Some("1") }]);
@@ -120,16 +135,18 @@ fn records_on_their_way_outlast_their_file() {
         let is_there =
             |a: &Answer| matches!(a, Answer::Fetched(f) if f.slices().iter().any(|s| matches!(s, Slice::There(_))));
         let stays = w.model.names().iter().any(|p| p.extension().is_some_and(|x| x == "index"));
-        count += (stays && w.answers.iter().all(|a| is_there(&a.1))) as usize;
+        // Some of them have it by then, or all. Then the system may still be sending it.
+        let some = count.0 % 2 == 0;
+        count.0 += 1;
+        count.1 += (stays && w.answers.iter().all(|a| is_there(&a.1))) as usize;
 
-        // Some of them have it by then.
-        asked.retain(|n| w.random.below(2) == 0 || !is_right(&w.hear(*n), &all));
+        asked.retain(|n| some && w.random.below(2) == 0 || !is_right(&w.hear(*n), &all));
         w.hold(Role::Cleaner, false);
         // The next chunks take the files that were free last.
         for _ in 0..4 {
             w.pass(11_000);
             // Others come while the records are deleted.
-            asked.extend((0..3).map(|_| ask(&mut w)));
+            asked.extend((0..if some { 3 } else { 0 }).map(|_| ask(&mut w)));
             while w.turn() {}
             fill(&mut w, name, 2);
         }
@@ -137,7 +154,7 @@ fn records_on_their_way_outlast_their_file() {
             is_right(&w.hear(number), &all);
         }
     }
-    assert!(count >= 3, "only {count} times they came right from the file of a chunk");
+    assert!(kinds.values().all(|c| c.1 >= 2), "how often they came right from the file of a chunk: {kinds:?}");
 }
 
 /// In a power cut a file system can lose the name of a segment and still have that of a later one. Nothing behind such a gap counts.
@@ -319,6 +336,35 @@ fn a_record_without_a_time_is_not_found_by_time() {
         let topics = vec![DeleteRecordsTopic { name: "old", partitions }];
         t.0.ask(&DeleteRecordsRequest { topics, timeout_ms: 1000 }, 1);
         assert_eq!(t.find(-3), (4, begin + 40));
+        // Of several that are equally new, the first one counts.
+        t.store(0, &[begin + 40]);
+        assert_eq!(t.find(-3), (4, begin + 40));
+    }
+}
+
+/// A consumer that waits for many bytes gets them as soon as they are there, also if the server has already let go of them.
+#[test]
+fn long_batches_count_in_full_for_whoever_waits() {
+    for mut w in (1..=16).map(World::new) {
+        w.start(true);
+        let topic = CreatableTopic { name: "wait", num_partitions: 1, replication_factor: 1, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        let partitions = vec![FetchPartition { partition_max_bytes: 1 << 20, ..Default::default() }];
+        let topics = vec![FetchTopic { topic: "wait", partitions, ..Default::default() }];
+        let wait =
+            FetchRequest { max_bytes: 1 << 20, min_bytes: 8000, max_wait_ms: 1_000_000, topics, ..Default::default() };
+        let number = w.send(&wait, 11);
+        while w.turn() {}
+        assert!(w.answers.iter().all(|a| a.0 != number), "there is nothing yet");
+        let begin = w.now.steady;
+        let all = [store(&mut w, "wait")];
+        while w.answers.iter().all(|a| a.0 != number) {
+            if !w.turn() {
+                w.pass(1);
+            }
+            assert!(w.now.steady < begin + 100_000, "it still waits");
+        }
+        assert!(is_right(&w.hear(number), &all));
     }
 }
 
