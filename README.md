@@ -17,7 +17,7 @@ access control or compaction of topics. [Project status](docs/ROADMAP.md#project
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/files/features-phone-night.svg">
   <source media="(max-width: 640px)" srcset="brand/files/features-phone-day.svg">
   <source media="(prefers-color-scheme: dark)" srcset="brand/files/features-night.svg">
-  <img src="brand/files/features-day.svg" width="100%" alt="Disk-First Writes: on disk, then acknowledged. Crash-Tested: 2,490 simulated crashes, no acknowledged record lost. Gapless Scaling: 41 of 41 records received while partitions are added, Kafka 16. Lean Core: 7.4 s of CPU time, Kafka 20.2. Small Footprint: 92 MB of memory, Kafka 1,007. Instant Recovery: 0.15 s without an answer after a crash, Kafka 15.1. Drop-In Switch: clients for Java, Python, Go, Node.js, .NET and C/C++ keep their code. One-Command Migration: 18,219 of 18,219 records identical. One Edition: every feature under Apache 2.0.">
+  <img src="brand/files/features-day.svg" width="100%" alt="Disk-First Writes: on disk, then acknowledged. Crash-Tested: 65,735 simulated crashes, no acknowledged record lost. Gapless Scaling: 41 of 41 records received while partitions are added, Kafka 16. Lean Core: 7.4 s of CPU time, Kafka 20.2. Small Footprint: 92 MB of memory, Kafka 1,007. Instant Recovery: 0.15 s without an answer after a crash, Kafka 15.1. Drop-In Switch: clients for Java, Python, Go, Node.js, .NET and C/C++ keep their code. One-Command Migration: 18,219 of 18,219 records identical. One Edition: every feature under Apache 2.0.">
 </picture>
 </a>
 

@@ -24,7 +24,7 @@ with `--confirm system`. [Comparison](COMPARISON.md)
 ### Crash-Tested
 
 **No acknowledged record lost.** Before every change, the server code runs on a simulated disk. A number, the seed, determines when the power fails, which sectors
-of a write survive and in which order threads continue. The 200 runs of 27 December 2026 contained 2,490 crashes and 34,242 batches.
+of a write survive and in which order threads continue. In the 10,000 runs of 28 December 2026, a server with the default setting crashed 65,735 times.
 `SEED=117 cargo test --test simulation` repeats run 117, and `bench/lab.sh kill` ends a real server twice under load.
 
 ### Gapless Scaling

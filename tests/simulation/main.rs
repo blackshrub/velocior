@@ -40,7 +40,7 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 static CLOCK: AtomicI64 = AtomicI64::new(0);
 
 /// One life of a server, with everything that happens to it.
-fn run(seed: u64) -> [u64; 4] {
+fn run(seed: u64) -> [u64; 5] {
     let mut w = World::new(seed);
     // In some runs the disk is full of records sooner or later, and nothing may be lost by that either.
     if w.random.below(4) == 0 {
@@ -129,12 +129,12 @@ fn run(seed: u64) -> [u64; 4] {
     g.leave_all(&mut w);
     c.leave(&mut w);
     g.gone(&mut w, &mut c);
-    [w.starts, c.checked, g.commits, h.answers]
+    [w.starts, w.crashes, c.checked, g.commits, h.answers]
 }
 
 /// Much more is sent than the disk can take, and every partition may only keep a little. Nobody helps the server, so it has to make room by itself, every
 /// time, also after a power cut.
-fn small_disk(seed: u64) -> [u64; 4] {
+fn small_disk(seed: u64) -> [u64; 5] {
     let mut w = World::new(seed);
     let mut c = Clients::new(&mut w);
     (w.same, w.settings.auto_create) = (true, false);
@@ -178,15 +178,17 @@ fn small_disk(seed: u64) -> [u64; 4] {
         assert_eq!(c.refusals, before, "there is still no space for new records");
     }
     c.leave(&mut w);
-    [w.starts, c.checked, c.refusals, c.stored / size as u64]
+    [w.starts, w.crashes, c.checked, c.refusals, c.stored / size as u64]
 }
 
 /// After so many failures the other runs would tell nothing new.
 const MANY: usize = 20;
+/// What is counted there may not cost one acknowledged record.
+const DEFAULT: &str = "crashes with the default setting";
 
 /// Many runs of one story. Each returns how much there was of these things. A run that fails does so again, because it follows from its
 /// number. Only the limits on the time are different: on a busy machine one of them can be reached once, and that says nothing.
-fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
+fn runs<const N: usize>(run: fn(u64) -> [u64; N], what: [&str; N]) {
     let number = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     if let Some(seed) = number("SEED") {
         eprintln!("{:?}", run(seed));
@@ -194,7 +196,7 @@ fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
     }
     let (runs, first) = (number("RUNS").unwrap_or(200), number("FIRST").unwrap_or(1));
     let threads = number("THREADS").unwrap_or(4);
-    let (next, sums, failed) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; 4], Mutex::new(Vec::new()));
+    let (next, sums, failed) = (AtomicU64::new(first), [const { AtomicU64::new(0) }; N], Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         let work = || {
             while failed.lock().unwrap().len() < MANY {
@@ -228,12 +230,12 @@ fn runs(run: fn(u64) -> [u64; 4], what: [&str; 4]) {
 
 #[test]
 fn nothing_that_was_promised_is_ever_lost() {
-    runs(run, ["starts", "batches", "offsets", "hostile requests"]);
+    runs(run, ["starts", DEFAULT, "batches", "offsets", "hostile requests"]);
 }
 
 #[test]
 fn a_full_disk_makes_room_by_itself() {
-    runs(small_disk, ["starts", "batches", "refusals", "times as much as the disk can take"]);
+    runs(small_disk, ["starts", DEFAULT, "batches", "refusals", "times as much as the disk can take"]);
 }
 
 #[test]

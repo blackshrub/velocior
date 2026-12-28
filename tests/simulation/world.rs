@@ -130,6 +130,8 @@ pub struct World {
     /// The same for the files that are ahead without need.
     quiet: bool,
     pub starts: u64,
+    /// How often a server ended that acknowledges nothing before it is on the disk. The others may lose something when the power goes.
+    pub crashes: u64,
     /// How often the core had its turn.
     pub rounds: u64,
     turns: Arc<Turns>,
@@ -179,6 +181,7 @@ impl World {
             flushed: 1,
             quiet: false,
             starts: 0,
+            crashes: 0,
             rounds: 0,
             turns,
             speeds,
@@ -231,6 +234,7 @@ impl World {
         self.solid = false;
         loop {
             if let Some(end) = self.model.ended() {
+                self.crashes += self.settings.durable as u64;
                 lost |= self.model.restart() || end == End::Power;
                 // After a power cut there is only what the disk has.
                 self.solid |= end == End::Power;

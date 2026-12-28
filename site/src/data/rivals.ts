@@ -114,7 +114,7 @@ const nats = (): Rival => {
     bars: { heading: 'Acknowledged before the disk write', note: `${CORES} With every record on disk first, NATS did not keep up with this load.`, pairs: FOUR.map((what) => pair(what, at, (s) => steady(what, s))), most: most(at) },
     facts: [
       ['Acknowledgement by default', 'After the disk write', ['Before the disk write, flushed every 2 minutes', source('docs.nats.io/learn/clustering')]],
-      ['Simulated power failures', ['No acknowledged record lost in 2,490 crashes, own test', '/features#crash-tested'], ['131,418 of 930,005 messages lost, Jepsen test of version 2.12.1', source('jepsen.io')]],
+      ['Simulated power failures', ['No acknowledged record lost in 65,735 crashes and power failures, own test', '/features#crash-tested'], ['131,418 of 930,005 messages lost, Jepsen test of version 2.12.1', source('jepsen.io')]],
       ['Licence', 'Apache License 2.0', 'Apache License 2.0'],
       ['Protocol', 'Kafka', 'NATS'],
       ['NATS clients', 'Planned', 'Available'],
