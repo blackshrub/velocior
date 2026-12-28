@@ -254,6 +254,7 @@ dependencies = [
 name = "load"
 version = "0.0.0"
 dependencies = [
+ "crc32c",
  "velocior",
 ]
 

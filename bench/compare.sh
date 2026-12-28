@@ -25,6 +25,8 @@
 #          redpanda: its write caching confirms what only the process itself has, for up to 100 ms. And except with
 #          iggy: with the durability it comes with (`replicated`), the end of what was confirmed can be missing after that. ":disk" is `persisted`.
 #          With ":disk" behind the name a record is on the disk before it is confirmed.
+#          pulsar confirms a batch when its storage has given it to the system. The settings that it brings for one process leave out the flush
+#          of the journal, which a cluster does before it answers. ":disk" switches it on again (`journalSyncData`).
 #          The consumers of iggy ask again 1 ms after an answer without records. They do not use its other poll, which waits in the server.
 #          automq is the open source edition. It confirms a record when its object store has confirmed the object with this record. The store is
 #          SeaweedFS, which confirms before the object is on the disk. ":disk" is its option `fsync`: then the object and its entry are there.

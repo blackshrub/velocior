@@ -1,4 +1,4 @@
-//! Load for any server that speaks the Kafka protocol, and for NATS and Iggy, and what the clients see of it.
+//! Load for any server that speaks the Kafka protocol, and for NATS, Iggy and Pulsar, and what the clients see of it.
 //!
 //! With `--rate`, every batch is due at a fixed time. Latency counts from that time and not from when the batch could be sent, so a server
 //! that stalls for a moment cannot hide it: everything that was due during the stall counts as late. Without `--rate` each producer sends as
@@ -18,10 +18,11 @@ use velocior::protocol::{batch, messages::*, request, wire::Records};
 
 mod iggy;
 mod nats;
+mod pulsar;
 
 const HELP: &str = "Usage: load [--server HOST:PORT] [--topic NAME] [--partitions N] [--producers N] [--consumers N]
             [--size BYTES] [--batch RECORDS] [--window REQUESTS] [--rate RECORDS_PER_SECOND] [--seconds N] [--warm N]
-            [--behind N] [--speaks kafka|nats|nats-fast|iggy|iggy-disk]
+            [--behind N] [--speaks kafka|nats|nats-fast|iggy|iggy-disk|pulsar]
 
   --rate 0     as fast as possible (default)
   --warm 2     seconds at the start that do not count
@@ -70,6 +71,7 @@ enum Speaks {
     Kafka,
     Nats(nats::Pipe),
     Iggy(iggy::Pipe),
+    Pulsar(pulsar::Pipe),
 }
 
 /// The side of a producer that hears what is confirmed.
@@ -77,6 +79,7 @@ enum Ears {
     Kafka(Client),
     Nats(nats::Ears),
     Iggy(iggy::Ears),
+    Pulsar(pulsar::Ears),
 }
 
 type Values<'a> = [(i64, &'a [u8], &'a [u8])];
@@ -88,6 +91,7 @@ impl Speaks {
             Speaks::Kafka => {}
             Speaks::Nats(pipe) => return pipe.batch(partition, i, values),
             Speaks::Iggy(pipe) => return pipe.batch(partition, i, values),
+            Speaks::Pulsar(pipe) => return pipe.batch(partition, i, values),
         }
         let records = batch::build(values, -1, -1, -1);
         let topic_data = vec![produce_request::TopicProduceData {
@@ -110,6 +114,7 @@ impl Ears {
             Ears::Kafka(c) => c,
             Ears::Nats(ears) => return ears.hear(i),
             Ears::Iggy(ears) => return ears.hear(i),
+            Ears::Pulsar(ears) => return ears.hear(i),
         };
         let (_, r): (_, ProduceResponse<'_>) = request::hear(c.hear()?, 7).map_err(|_| io::ErrorKind::InvalidData)?;
         let parts = r.responses.iter().flat_map(|t| &t.partition_responses);
@@ -229,7 +234,9 @@ fn main() -> io::Result<()> {
         match (name.as_str(), place, args.next()) {
             ("--server", _, Some(v)) => server = v,
             ("--topic", _, Some(v)) => topic = v,
-            ("--speaks", _, Some(v)) if ["kafka", "nats", "nats-fast", "iggy", "iggy-disk"].contains(&v.as_str()) => {
+            ("--speaks", _, Some(v))
+                if ["kafka", "nats", "nats-fast", "iggy", "iggy-disk", "pulsar"].contains(&v.as_str()) =>
+            {
                 speaks = v
             }
             (_, Some(i), Some(v)) if v.parse::<f64>().is_ok_and(|n| n >= 0.0) => numbers[i] = v.parse().unwrap(),
@@ -259,6 +266,7 @@ fn main() -> io::Result<()> {
             admin.hear()?;
         }
         "iggy" | "iggy-disk" => iggy::create(&server, &topic, partitions, speaks == "iggy-disk")?,
+        "pulsar" => pulsar::create(&server, &topic, partitions)?,
         _ => nats::create(&server, &topic, partitions)?,
     }
     thread::sleep(Duration::from_millis(500));
@@ -285,6 +293,7 @@ fn main() -> io::Result<()> {
                     match speaks {
                         "kafka" => consume(server, topic, &mut reads, stop, now)?,
                         "iggy" | "iggy-disk" => iggy::consume(server, topic, &mut reads, stop, now)?,
+                        "pulsar" => pulsar::consume(server, topic, &mut reads, stop, now)?,
                         _ => nats::consume(server, topic, &mut reads, stop, now)?,
                     }
                     Ok(reads)
@@ -303,6 +312,11 @@ fn main() -> io::Result<()> {
                         "iggy" | "iggy-disk" => {
                             let (stream, pipe, ears) = iggy::connect(server, topic, partitions)?;
                             (stream, Speaks::Iggy(pipe), Ears::Iggy(ears))
+                        }
+                        "pulsar" => {
+                            let (stream, pipe, ears) =
+                                pulsar::producer(server, topic, n, producers, partitions, count)?;
+                            (stream, Speaks::Pulsar(pipe), Ears::Pulsar(ears))
                         }
                         _ => {
                             let (stream, pipe, ears) =
@@ -372,6 +386,7 @@ fn main() -> io::Result<()> {
                         }
                         match &how {
                             Speaks::Iggy(pipe) => pipe.send(ask)?,
+                            Speaks::Pulsar(pipe) => pipe.send(&ask)?,
                             _ => stream.write_all(&ask)?,
                         }
                     }
