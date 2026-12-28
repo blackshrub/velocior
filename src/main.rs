@@ -50,6 +50,8 @@ Usage: velocior [options]
                         before stays connected
   --admin NAME          this user may do everything, and may be given more than once. All others then need an access
                         rule for what they do, as kafka-acls.sh makes them. Needs --users
+  --without-rule deny|allow
+                        what counts for a topic, a group or the server while no access rule is about it (deny)
   --threads NUMBER      threads for connections (as many as processors, at most 4)
   --metrics ADDRESS     where /live, /ready and /metrics for Prometheus answer over HTTP (nowhere)
   --version, --help";
@@ -97,6 +99,11 @@ fn main() {
             },
             "--users" => options.users = Some(UserFile { path: value.into(), look, patience: Duration::from_secs(30) }),
             "--admin" => options.settings.admins.push(value),
+            "--without-rule" => match value.as_str() {
+                "deny" => options.settings.open = false,
+                "allow" => options.settings.open = true,
+                _ => wrong(),
+            },
             "--data" => options.data = value.into(),
             "--confirm" => match value.as_str() {
                 "disk" => options.settings.durable = true,
@@ -145,6 +152,9 @@ fn main() {
     };
     if options.settings.guarded() && options.users.is_none() {
         stop("--admin needs --users")
+    }
+    if options.settings.open && !options.settings.guarded() {
+        stop("--without-rule needs --admin")
     }
     if !chosen && !has_ipv6() {
         options.listen.set_ip(Ipv4Addr::UNSPECIFIED.into());

@@ -73,7 +73,7 @@ public class Compare {
         allow cluster kafka-cluster ALL; deny cluster kafka-cluster DESCRIBE
         allow topic * ALL; allow group * ALL; allow cluster kafka-cluster ALL
         """;
-    static final int WORKERS = 16;
+    static int workers = 16;
     static String server, mechanism, node;
 
     interface Act { Object run() throws Exception; }
@@ -321,19 +321,21 @@ public class Compare {
     public static void main(String[] args) throws Exception {
         server = args[0];
         mechanism = args[1];
+        // Where everything is open that no rule is about, a rule for one of them closes it for the others.
+        if (args.length > 3 && args[3].equals("alone")) workers = 1;
         try (var boss = Admin.create(of("admin"))) {
             node = boss.describeCluster().nodes().get().iterator().next().idString();
         }
         var rules = RULES.lines().toList();
         var said = new String[rules.size()];
-        var pool = Executors.newFixedThreadPool(WORKERS);
+        var pool = Executors.newFixedThreadPool(workers);
         var parts = new ArrayList<Future<?>>();
-        for (int n = 0; n < WORKERS; n++) {
+        for (int n = 0; n < workers; n++) {
             int mine = n;
             parts.add(pool.submit(() -> {
                 var w = new Worker(mine);
                 w.prepare();
-                for (int i = mine; i < rules.size(); i += WORKERS) {
+                for (int i = mine; i < rules.size(); i += workers) {
                     w.lines.clear();
                     w.round(rules.get(i));
                     said[i] = String.join("\n", w.lines);

@@ -148,7 +148,7 @@ impl Core {
         let c = g.share();
         if !known || r.subscribed_topic_names.is_some() || pattern.is_some() {
             // As in Kafka, a pattern finds what the member may see whose request led to this look.
-            let pass = Pass::new(&call.peer, self.settings.guarded().then_some(&*self.rules.now));
+            let pass = Pass::new(&call.peer, self.settings.guarded().then_some(&*self.rules.now), self.settings.open);
             let seen = |name: &&str| pass.may(Action::Describe, Kind::Topic, name);
             let found = |p: &str| (p.to_string(), self.patterns.names(p).filter(seen).map(String::from).collect());
             let matches: BTreeMap<String, BTreeSet<String>> =

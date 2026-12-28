@@ -129,6 +129,10 @@ Users with the same task can share a role. A line in the file of users gives it 
 echo 'anna:ROLE:readers' >> users
 ```
 
+What no rule is about is closed to everyone but the administrators. In Kafka, `allow.everyone.if.no.acl.found=true` opens it, and that is the
+[default of Amazon MSK](https://docs.aws.amazon.com/msk/latest/developerguide/msk-default-configuration.html). Here the option `--without-rule allow` does the same:
+everyone who has signed in may use a topic or a group until there is a rule about it.
+
 A rule counts as soon as the command ends, and a change of roles within a minute, both also for clients that are connected already. Rules are stored in the log
 like the records, so they are still there after a restart. With `--metrics`, the address for monitoring asks nobody for a name.
 

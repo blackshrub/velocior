@@ -118,11 +118,12 @@ pub enum State {
 pub struct Permit {
     peer: Arc<Peer>,
     rules: Option<Arc<Rules>>,
+    open: bool,
 }
 
 impl Permit {
     fn pass(&self) -> Pass<'_> {
-        Pass::new(&self.peer, self.rules.as_deref())
+        Pass::new(&self.peer, self.rules.as_deref(), self.open)
     }
 }
 
@@ -245,7 +246,8 @@ impl Front {
     }
 
     fn permit(&self, peer: &Arc<Peer>) -> Permit {
-        Permit { peer: peer.clone(), rules: self.settings.guarded().then(|| self.rules.clone()) }
+        let rules = self.settings.guarded().then(|| self.rules.clone());
+        Permit { peer: peer.clone(), rules, open: self.settings.open }
     }
 
     /// Starts to work on a request.

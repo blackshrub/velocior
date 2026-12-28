@@ -27,7 +27,7 @@ impl Front {
         let (now, largest) = (self.now.wall, self.settings.batch());
         let follower = self.settings.follower.as_deref();
         let placed = follower.is_some() && r.transactional_id == follower;
-        let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules));
+        let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules), self.settings.open);
         let mut begun = results.len();
         'all: for t in &r.topic_data {
             if begun >= t.partition_data.len() {
@@ -103,7 +103,7 @@ impl Front {
         kind: fn(Vec<(u32, u64, i64)>) -> Ask,
     ) -> (Vec<Result<T, Error>>, usize) {
         let (mut results, mut asked) = (Vec::new(), Vec::new());
-        let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules));
+        let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules), self.settings.open);
         for (name, partitions) in topics {
             let topic = pass
                 .check(action, name, self.topics.find(name, Uuid::ZERO))

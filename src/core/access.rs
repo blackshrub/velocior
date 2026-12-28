@@ -280,22 +280,23 @@ impl Rules {
         self.version
     }
 
-    /// Without any rule the answer is no.
-    pub fn allows(&self, question: &Question) -> bool {
+    /// `None` if no rule is about this thing, not for anybody.
+    pub fn verdict(&self, question: &Question) -> Option<bool> {
         let Question { who, action, kind, name } = *question;
         let shelf = &self.kinds[kind as usize];
-        let mut allowed = false;
+        let mut verdict = None;
         for rule in shelf.named(name).iter().chain(shelf.named("*")).chain(shelf.beginnings(name)) {
+            let allowed = verdict.get_or_insert(false);
             if !rule.is_for(who) {
                 continue;
             }
             if rule.allow {
-                allowed |= rule.action.includes(action) || rule.action.brings(action);
+                *allowed |= rule.action.includes(action) || rule.action.brings(action);
             } else if rule.action.includes(action) {
-                return false;
+                return Some(false);
             }
         }
-        allowed
+        verdict
     }
 
     /// Is there at least one thing of this kind to which this client may do this? As in Kafka, no action brings another
@@ -394,7 +395,7 @@ mod tests {
             let action = called(action);
             let who = Who { user: "User:anna", roles: &["Role:readers".into()], host: "10.0.0.1" };
             let question = Question { who: &who, action, kind: Kind::Topic, name };
-            assert_eq!(rules.allows(&question), *answer, "{asked} with {lines:?}");
+            assert_eq!(rules.verdict(&question).unwrap_or(false), *answer, "{asked} with {lines:?}");
         }
     }
 
@@ -477,7 +478,8 @@ mod tests {
             let fitting = || about.iter().filter(|rule| covers(rule, question.name));
             let allowed = fitting().any(|rule| rule.allow && (exact(rule) || implied(rule)));
             let denied = fitting().any(|rule| !rule.allow && exact(rule));
-            assert_eq!(rules.allows(&question), allowed && !denied, "{question:?} with {plain:?}");
+            let any = plain.iter().any(|rule| rule.kind == kind && covers(rule, question.name));
+            assert_eq!(rules.verdict(&question), any.then_some(allowed && !denied), "{question:?} with {plain:?}");
 
             about.retain(|rule| exact(rule));
             let some = !about.is_empty()

@@ -43,6 +43,7 @@ impl Guard {
     /// Some servers have an administrator, and rules for all others.
     pub fn new(w: &mut World) -> Guard {
         w.settings.admins = if w.random.below(3) == 0 { vec!["admin".into()] } else { Vec::new() };
+        w.settings.open = w.settings.guarded() && w.random.below(3) == 0;
         let guest = Peer::new("/test".into(), Default::default());
         guest.user.set(user(GUEST)).unwrap();
         let (rules, asked) = (vec![Rules::default()], BTreeMap::new());
@@ -226,7 +227,7 @@ impl Guard {
                     _ => Error::GroupNotAllowed,
                 };
                 let fits = |rules: &Rules| {
-                    let pass = Pass::new(&self.guest, Some(rules));
+                    let pass = Pass::new(&self.guest, Some(rules), w.settings.open);
                     let may = match (q.kind, q.action) {
                         (Kind::Cluster, _) => true,
                         // Whoever may see topics learns that there is none.

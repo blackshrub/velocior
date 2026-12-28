@@ -102,6 +102,8 @@ pub struct Settings {
     pub most: Option<u64>,
     /// The users who may do everything. If there are any, all others may do only what a rule allows.
     pub admins: Vec<String>,
+    /// What no rule is about is open to everybody, as with `allow.everyone.if.no.acl.found` of Kafka.
+    pub open: bool,
     /// How much work is done in one go, in steps of about a quarter of a microsecond. After that the results go out and new events come in.
     pub slice: u64,
 }
@@ -133,6 +135,7 @@ impl Default for Settings {
             check: 300_000,
             most: None,
             admins: Vec::new(),
+            open: false,
             slice: 4000,
         }
     }
@@ -941,7 +944,7 @@ impl Core {
 
     /// What this client may do.
     fn pass<'a>(&'a self, call: &'a Call) -> Pass<'a> {
-        Pass::new(&call.peer, self.settings.guarded().then_some(&*self.rules.now))
+        Pass::new(&call.peer, self.settings.guarded().then_some(&*self.rules.now), self.settings.open)
     }
 
     /// For an answer that tells nothing the journal could still lose.

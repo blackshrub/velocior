@@ -34,11 +34,13 @@ pub struct User {
 pub struct Pass<'a> {
     peer: &'a Peer,
     rules: Option<&'a Rules>,
+    /// It may do everything with a thing that no rule is about.
+    open: bool,
 }
 
 impl<'a> Pass<'a> {
-    pub fn new(peer: &'a Peer, rules: Option<&'a Rules>) -> Pass<'a> {
-        Pass { peer, rules: rules.filter(|_| !peer.user.get().is_some_and(|u| u.admin)) }
+    pub fn new(peer: &'a Peer, rules: Option<&'a Rules>, open: bool) -> Pass<'a> {
+        Pass { peer, rules: rules.filter(|_| !peer.user.get().is_some_and(|u| u.admin)), open }
     }
 
     /// Asks the rules about this client, if there are any.
@@ -51,7 +53,7 @@ impl<'a> Pass<'a> {
     }
 
     pub fn may(&self, action: Action, kind: Kind, name: &str) -> bool {
-        self.ask(|rules, who| rules.allows(&Question { who, action, kind, name }))
+        self.ask(|rules, who| rules.verdict(&Question { who, action, kind, name }).unwrap_or(self.open))
     }
 
     pub fn topic(&self, action: Action, name: &str) -> Result<(), Error> {
@@ -73,7 +75,11 @@ impl<'a> Pass<'a> {
 
     /// Whether there is at least one topic to which it may do this.
     pub fn some_topic(&self, action: Action) -> bool {
-        self.ask(|rules, who| rules.allows_some(who, action, Kind::Topic))
+        self.ask(|rules, who| {
+            // No topic has an empty name, so only a rule about all of them is about this one.
+            let every = Question { who, action, kind: Kind::Topic, name: "" };
+            self.open && rules.verdict(&every).is_none() || rules.allows_some(who, action, Kind::Topic)
+        })
     }
 
     /// The topic that was found under this name or an id, if the client may do this to it. About a name that is none of its business it does not
@@ -132,18 +138,28 @@ mod tests {
             assert!(rules.add(Rule { kind: Kind::Topic, name, prefix: false, user, host, action, allow: true }));
         }
         let (anna, ben, nobody) = (peer(Some("User:anna"), false), peer(Some("User:ben"), false), peer(None, false));
-        let may = |peer: &Peer| Pass::new(peer, Some(&rules)).actions(true, Kind::Topic, "orders");
+        let may = |peer: &Peer| Pass::new(peer, Some(&rules), false).actions(true, Kind::Topic, "orders");
         assert_eq!([may(&anna), may(&ben), may(&nobody)], [1 << 3 | 1 << 8, 0, 1 << 4 | 1 << 8]);
         // The rules do not count for an administrator, and nobody needs one where there are none.
         assert_eq!(may(&peer(Some("User:ben"), true)), operation::TOPIC);
-        assert_eq!(Pass::new(&ben, None).actions(true, Kind::Cluster, CLUSTER), operation::CLUSTER);
-        assert_eq!(Pass::new(&anna, Some(&rules)).actions(false, Kind::Topic, "orders"), i32::MIN);
+        assert_eq!(Pass::new(&ben, None, false).actions(true, Kind::Cluster, CLUSTER), operation::CLUSTER);
+        assert_eq!(Pass::new(&anna, Some(&rules), false).actions(false, Kind::Topic, "orders"), i32::MIN);
+
+        // If that is wanted, what no rule is about is open to everybody. One rule for somebody else closes it.
+        let open = Pass::new(&ben, Some(&rules), true);
+        assert_eq!(open.actions(true, Kind::Topic, "orders"), 0);
+        assert_eq!(open.actions(true, Kind::Topic, "wages"), operation::TOPIC);
+        assert!(open.some_topic(Action::Write) && open.group(Action::Read, "app").is_ok());
+        let mut closed = rules.clone();
+        assert!(closed.add(Rule { name: "*".into(), ..rules.find(&Default::default())[0].clone() }));
+        let closed = Pass::new(&ben, Some(&closed), true);
+        assert!(!closed.some_topic(Action::Write) && closed.group(Action::Read, "app").is_ok());
 
         // A role counts for those who are connected already, and so does its end.
         let writers =
             Rule { user: "Role:writers".into(), action: Action::Write, ..rules.find(&Default::default())[0].clone() };
         assert!(rules.add(writers));
-        let may = || Pass::new(&ben, Some(&rules)).topic(Action::Write, "orders");
+        let may = || Pass::new(&ben, Some(&rules), false).topic(Action::Write, "orders");
         let roles = &ben.user.get().unwrap().roles;
         assert_eq!(may(), Err(Error::TopicNotAllowed));
         roles.write().unwrap().insert("User:ben".into(), vec!["Role:others".into(), "Role:writers".into()]);
@@ -151,7 +167,7 @@ mod tests {
         roles.write().unwrap().clear();
         assert_eq!(may(), Err(Error::TopicNotAllowed));
 
-        let pass = Pass::new(&anna, Some(&rules));
+        let pass = Pass::new(&anna, Some(&rules), false);
         let none: Result<&Topic, Error> = Err(Error::UnknownTopicOrPartition);
         assert_eq!(pass.check(Action::Read, "orders", none).unwrap_err(), Error::UnknownTopicOrPartition);
         assert_eq!(pass.check(Action::Read, "wages", none).unwrap_err(), Error::TopicNotAllowed);
