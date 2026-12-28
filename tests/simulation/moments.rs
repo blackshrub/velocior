@@ -782,7 +782,10 @@ fn beat(w: &mut World, member_epoch: i32, pattern: Option<&str>) -> (i16, i32, O
 #[test]
 fn a_pattern_finds_topics_that_come_later() {
     for mut w in (1..100).map(World::new).filter(World::durable).take(5) {
+        // The first server keeps what it confirmed.
+        w.same = true;
         w.start(true);
+        w.same = false;
         let make = |w: &mut World, name, num_partitions| {
             let topic = CreatableTopic { name, num_partitions, replication_factor: 1, ..Default::default() };
             w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);

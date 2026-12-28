@@ -769,6 +769,8 @@ pub struct Journal {
     pub signs: Arc<Signs>,
     /// Bytes that wait for their write.
     queued: AtomicUsize,
+    /// Bytes that are on their way into files.
+    leaving: AtomicUsize,
     /// Groups up to this one do not have to stay in memory.
     forget: AtomicU64,
 }
@@ -820,6 +822,7 @@ impl Journal {
             complete: Condvar::new(),
             signs,
             queued: AtomicUsize::new(0),
+            leaving: AtomicUsize::new(0),
             forget: AtomicU64::new(0),
         }
     }
@@ -885,6 +888,11 @@ impl Journal {
     /// Bytes that wait for their write.
     pub fn queued(&self) -> usize {
         self.queued.load(Relaxed)
+    }
+
+    /// Bytes that wait for their write or are on their way into files.
+    pub fn unwritten(&self) -> usize {
+        self.queued.load(Relaxed) + self.leaving.load(Relaxed)
     }
 
     /// The chunk for new groups.
@@ -1018,6 +1026,7 @@ impl Journal {
         (c.waiting, c.end) = (c.waiting - 1, place.pos + len);
         c.writes.push(Begun { pos: place.pos, len, way });
         drop(s);
+        self.leaving.fetch_add(len as usize, Relaxed);
         self.queued.fetch_sub(group.payload, Relaxed);
         Some(close(self.run, self.shape.cells as u64, time, (place, way), group))
     }
@@ -1130,6 +1139,7 @@ impl Journal {
     pub fn done(&self, group: Kept) -> Arc<Kept> {
         let mut s = self.state();
         let Begun { len, way, .. } = s.of(group.place.chunk).over(group.place.pos);
+        self.leaving.fetch_sub(len as usize, Relaxed);
         if way != Way::Write {
             s.there += len;
         }

@@ -16,7 +16,7 @@ use std::{
 use velocior::{
     archive::{Archive, Merge, Settle},
     buf::{BLOCK, Buf, Bytes},
-    core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings, pass::User},
+    core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings, Share, pass::User},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
     journal::{BATCH, CHANGE, Hand, Job, Journal, Kept, Next, Way},
@@ -1056,6 +1056,12 @@ fn shape(random: &mut Random, settings: Settings) -> Settings {
         // Short batches go through files that lie in memory, nearly always or hardly ever.
         heavy: [0, 0, 60_000_000][random.below(3) as usize],
         queue: 16384 << random.below(5),
+        few: [1, 4096, 65536, 1 << 20][random.below(4) as usize],
+        turns: Share {
+            cost: [0, 1000, 10_000][random.below(3) as usize],
+            pieces: [100, 250, 1000][random.below(3) as usize],
+            keep: 1 + random.below(4) as usize,
+        },
         ..settings
     }
 }

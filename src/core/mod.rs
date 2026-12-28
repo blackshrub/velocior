@@ -18,6 +18,7 @@ pub mod quota;
 mod rules;
 mod topics;
 
+pub use crate::turns::Share;
 use crate::{
     archive::{Archive, Merge, Row, Snapshot},
     buf::Bytes,
@@ -94,6 +95,10 @@ pub struct Settings {
     pub heavy: u64,
     /// While more than this is queued for the journal, batches wait outside, and those who sent them take turns.
     pub queue: usize,
+    /// The turns of connections that send batches, if those are confirmed before the disk has them.
+    pub turns: Share,
+    /// While more than this waits for its write or is being written, no such turn begins.
+    pub few: usize,
     pub auto_create: bool,
     pub partitions: u32,
     /// The server holds at most this many partitions.
@@ -132,6 +137,10 @@ impl Default for Settings {
             long: 32 << 10,
             heavy: 60_000_000,
             queue: 2 << 20,
+            // A connection has a few batches on their way at a time, five with most clients. The first five of a turn have waited for it, and the
+            // others are done at once. So more than half of all batches do not wait.
+            turns: Share { cost: 16_000, pieces: 300, keep: 8 },
+            few: 256 << 10,
             auto_create: true,
             partitions: 1,
             most_partitions: 200_000,
@@ -597,7 +606,7 @@ impl Core {
             hand: Hand::new(journal),
             held: BTreeMap::new(),
             stored: VecDeque::new(),
-            records: Turns::new(seed, settings.slice),
+            records: Turns::with(seed, if settings.durable { Share::short(settings.slice) } else { settings.turns }),
             others: Turns::new(seed, 0),
             spent: 0,
             busy: false,
@@ -713,7 +722,10 @@ impl Core {
 
     /// Too much waits for the disk, or there is no space for more.
     fn stuck(&self) -> bool {
-        !self.refuses && (self.space == Space::Nothing || self.hand.journal.queued() >= self.settings.queue)
+        let (journal, s) = (&self.hand.journal, &self.settings);
+        let goes_on = s.durable || self.records.goes_on();
+        let full = journal.queued() >= s.queue || !goes_on && journal.unwritten() >= s.few;
+        !self.refuses && (self.space == Space::Nothing || full)
     }
 
     pub fn handle(&mut self, now: Now, event: Event, out: &mut Out) {
