@@ -563,8 +563,7 @@ impl Net {
                 Ok((0, _)) => c.leave(&mut self.front),
                 Ok((n, full)) => {
                     turn += n;
-                    // Less than asked for means the socket is empty. The next bytes raise a new event.
-                    c.readable = full || cfg!(windows);
+                    c.readable = full || c.has_more();
                     if c.missing == 0 {
                         let used = c.split(&self.scratch[..n], &self.shared, &mut self.front);
                         c.behind.extend_from_slice(&self.scratch[used..n]);
@@ -767,6 +766,12 @@ impl Connection {
         !self.ending && !self.is_full() && (self.used < self.behind.len() || self.readable && !self.gone)
     }
 
+    /// Whether there may be more after a read that found less than it asked for. Usually the socket is empty then, and the next bytes raise a new
+    /// event. But the last event has come if it said that the client has ended, and only one more read finds the end.
+    fn has_more(&self) -> bool {
+        self.talk.is_gone() || cfg!(windows)
+    }
+
     /// The client is gone. The requests that wait here are still done, and then the connection goes too.
     fn leave(&mut self, front: &mut Front) {
         (self.readable, self.gone, self.deaf) = (false, true, true);
@@ -791,7 +796,7 @@ impl Connection {
             }
             Err(_) => 0,
         };
-        self.readable = have + n == scratch.len() || cfg!(windows);
+        self.readable = have + n == scratch.len() || self.has_more();
         if n > 0 && t.hear(&mut scratch[..have + n], &mut words, |b| self.take(b, shared, front)) {
             if !words.is_empty() {
                 let sealed = self.out.iter().take_while(|p| matches!(p, Piece::Sealed(..))).count();

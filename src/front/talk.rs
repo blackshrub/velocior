@@ -221,6 +221,10 @@ impl Talk {
         Some((w.bytes, answer))
     }
 
+    pub fn is_gone(&self) -> bool {
+        self.peer.is_gone()
+    }
+
     /// The client is gone. What it asked for is still done if it changes anything for others.
     pub fn hang_up(&mut self, front: &mut Front) {
         if self.peer.is_gone() {

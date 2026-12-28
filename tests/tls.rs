@@ -15,7 +15,7 @@ use rustls::{
 use std::{
     fs,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -526,5 +526,30 @@ fn half_a_record_holds_up_nobody() {
     for (c, last) in late.iter_mut().zip(last) {
         c.stream.sock.write_all(&[last]).unwrap();
         assert!(c.answer().unwrap() == c.answer().unwrap());
+    }
+}
+
+/// The last request and the end of the connection can arrive together, also in an encrypted one.
+#[test]
+fn whoever_goes_at_once_is_gone() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let metrics = listener.local_addr().unwrap();
+    let server = Server::new("gone", |o| o.metrics = Some(listener));
+    let mut all: Vec<_> = (0..100).map(|_| server.client()).collect();
+    for c in &mut all {
+        c.ask(&MetadataRequest::default(), 4).unwrap();
+        c.answer().unwrap();
+    }
+    all.into_iter().for_each(|mut c| c.ask(&MetadataRequest::default(), 4).unwrap());
+    let begin = Instant::now();
+    loop {
+        let (mut stream, mut text) = (TcpStream::connect(metrics).unwrap(), String::new());
+        stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: here\r\n\r\n").unwrap();
+        stream.read_to_string(&mut text).unwrap();
+        let left = text.lines().find(|l| l.starts_with("velocior_connections ")).unwrap();
+        if left.ends_with(" 0") {
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(10), "all clients are gone: {left}");
     }
 }

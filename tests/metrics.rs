@@ -235,3 +235,20 @@ fn every_metric_is_documented() {
         "docs/MONITORING.md explains what the server does not report"
     );
 }
+
+/// A client may send its last request and go without an answer. Then its words and its end can arrive together.
+#[test]
+fn whoever_goes_at_once_is_gone() {
+    let (address, metrics) = server("metrics-gone");
+    let ask = request::ask(&MetadataRequest::default(), 4, 1, "test");
+    let all: Vec<_> = (0..500).map(|_| TcpStream::connect(address).unwrap()).collect();
+    // The server has seen all of them, so it hears of each again only when something comes.
+    std::thread::sleep(Duration::from_millis(100));
+    all.into_iter().for_each(|mut c| c.write_all(&ask).unwrap());
+    let (begin, mut text) = (Instant::now(), String::new());
+    while !text.contains("\nvelocior_connections 0\n") {
+        text = get(metrics, "/metrics").1;
+        let left = text.lines().find(|l| l.starts_with("velocior_connections ")).unwrap();
+        assert!(begin.elapsed() < Duration::from_secs(10), "all clients are gone: {left}");
+    }
+}
