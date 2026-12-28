@@ -1,17 +1,23 @@
-// Started by run.sh. Kafka runs at OLD. This fills it, starts velocior at NEW with --follow, makes the switch and compares.
+// Started by run.sh. Kafka runs at OLD, or the SOURCE that stands in its place. This fills it, starts velocior at NEW with --follow, makes the switch and compares.
 import java.time.Duration;
 import java.util.concurrent.atomic.*;
 import org.apache.kafka.clients.admin.*;
 import org.apache.kafka.clients.consumer.*;
 import org.apache.kafka.clients.producer.*;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.protocol.ApiKeys;
+import org.apache.kafka.common.requests.AbstractResponse;
+import org.apache.kafka.common.requests.FetchRequest;
+import org.apache.kafka.common.requests.FetchResponse;
+import org.apache.kafka.common.requests.RequestHeader;
 import org.apache.kafka.common.serialization.*;
 
-String OLD = "127.0.0.1:9092", NEW = "127.0.0.1:9192", S = System.getProperty("folder");
+String OLD = "127.0.0.1:9092", NEW = "127.0.0.1:9192", S = System.getProperty("folder"), SOURCE = System.getProperty("source");
 Map<String, Integer> TOPICS = new TreeMap<>(Map.of("plain", 3, "packed", 2, "cut", 1));
 Map<String, List<String>> GROUPS = new TreeMap<>(Map.of("one", List.of("plain", "packed", "cut"), "two", List.of("packed", "cut")));
-Map<String, String> PROTOCOL = Map.of("one", "classic", "two", "consumer"); // at Kafka. velocior has only the classic one
+Map<String, String> PROTOCOL = new TreeMap<>(Map.of("one", "classic", "two", "consumer")); // at the source. velocior has only the classic one
 long CUT = 2010, START = System.currentTimeMillis() - 3 * 86_400_000L;
 int wrong = 0;
 void check(boolean ok, String what) { if (!ok) wrong++; System.out.println((ok ? "OK     " : "WRONG  ") + what); }
@@ -106,6 +112,24 @@ List<String> tool(String name, String... args) {
         var p = new ProcessBuilder(c).redirectErrorStream(true).start(); var out = new String(p.getInputStream().readAllBytes()); p.waitFor(); return out.lines().toList();
     } catch (Exception e) { throw new RuntimeException(e); }
 }
+/** The batches as the source sends them, in the words of kafka-dump-log. */
+List<String> sent(Map<TopicPartition, Long> starts, Map<TopicPartition, Long> ends) throws Exception {
+    var out = new ArrayList<String>(); short version = 11; var header = new RequestHeader(ApiKeys.FETCH, version, "batches", 1);
+    try (var s = new Socket("127.0.0.1", 9092)) {
+        var to = new DataOutputStream(s.getOutputStream()); var from = new DataInputStream(s.getInputStream());
+        for (var t : starts.keySet()) {
+            out.add("Dumping /" + t);
+            for (long at = starts.get(t), next; at < ends.get(t); at = next) {
+                var ask = FetchRequest.Builder.forConsumer(version, 1000, 1, Map.of(t, new FetchRequest.PartitionData(Uuid.ZERO_UUID, at, -1, 1 << 20, Optional.empty()))).build(version).serializeWithHeader(header);
+                to.writeInt(ask.remaining()); to.write(ask.array(), ask.position(), ask.remaining()); to.flush(); next = at;
+                var part = ((FetchResponse) AbstractResponse.parseResponse(java.nio.ByteBuffer.wrap(from.readNBytes(from.readInt())), header)).data().responses().get(0).partitions().get(0);
+                for (var b : FetchResponse.recordsOrFail(part).batches()) { out.add("baseOffset: " + b.baseOffset() + " lastOffset: " + b.lastOffset() + " compresscodec: " + b.compressionType().name); next = b.nextOffset(); }
+                if (next == at) throw new IllegalStateException(SOURCE + " sends no batch of " + t + " at " + at + ", error " + part.errorCode());
+            }
+        }
+    }
+    return out;
+}
 TreeSet<String> described(String server) {
     var out = new TreeSet<String>();
     for (var l : tool("kafka-consumer-groups.sh", "--bootstrap-server", server, "--describe", "--all-groups")) {
@@ -124,6 +148,9 @@ Thread run(Runnable r) { var t = new Thread(() -> { try { r.run(); } catch (Thro
 void all() throws Exception {
     // 1. The source.
     var there = Admin.create(props(OLD)); var all = parts(TOPICS.keySet());
+    if (tool("kafka-broker-api-versions.sh", "--bootstrap-server", OLD).stream().noneMatch(l -> l.contains("ConsumerGroupHeartbeat(68)") && !l.contains("UNSUPPORTED"))) {
+        PROTOCOL.put("two", "classic"); System.out.println("NOTE   " + SOURCE + " lacks the consumer protocol for groups (ConsumerGroupHeartbeat), so the group two is a classic one there");
+    }
     there.createTopics(TOPICS.entrySet().stream().map(t -> new NewTopic(t.getKey(), t.getValue(), (short) 1)).toList()).all().get();
     write("plain", 5000, 0, "none"); write("packed", 4500, 0, "zstd", "lz4", "gzip", "snappy"); write("cut", 4000, 0, "none");
     for (int i = 0; i < 8; i++) for (var t : TOPICS.keySet()) write(t, TOPICS.get(t), 0, "none"); // programs that wrote one record per partition and ended
@@ -150,7 +177,8 @@ void all() throws Exception {
     since.merge(all.get(3), 0L, Long::sum); since.merge(new TopicPartition("plain", 0), 1L, Long::sum); since.merge(new TopicPartition("plain", 1), 1L, Long::sum);
     for (int i = 0; i < 12; i++) try (var p = producer(NEW, "none")) { for (var t : all) { p.send(make(t.topic(), t.partition()), heard); since.merge(t, 1L, Long::sum); } } // new programs, one record per partition each
     // What was there.
-    var dump = tool("kafka-dump-log.sh", "--files", all.stream().map(t -> S + "/kafka/" + t + "/00000000000000000000.log").collect(Collectors.joining(",")));
+    boolean own = SOURCE.equals("Redpanda"); if (own) System.out.println("NOTE   " + SOURCE + " lacks files that kafka-dump-log can read, so its batches are looked at as it sends them");
+    var dump = own ? sent(offsets(there, OffsetSpec.earliest()), ends) : tool("kafka-dump-log.sh", "--files", all.stream().map(t -> S + "/kafka/" + t + "/00000000000000000000.log").collect(Collectors.joining(",")));
     var codecs = new TreeMap<String, Integer>(); String file = ""; boolean inside = false;
     for (var l : dump) {
         if (l.startsWith("Dumping")) file = l;
@@ -160,9 +188,9 @@ void all() throws Exception {
     }
     var starts = offsets(there, OffsetSpec.earliest());
     check(codecs.keySet().containsAll(List.of("zstd", "lz4", "gzip")) && starts.get(new TopicPartition("cut", 0)) == CUT && inside, "source: batches of packed " + codecs + ", cut begins at " + starts.get(new TopicPartition("cut", 0)) + (inside ? ", inside a batch" : ", NOT inside a batch"));
-    check(live > 3000 && atKafka - before > 1000 && atKafka < made.get() - CUT - 1000, "while it copied, programs wrote " + live + " records at Kafka and the group one read " + (atKafka - before) + ", it stopped in the middle");
+    check(live > 3000 && atKafka - before > 1000 && atKafka < made.get() - CUT - 1000, "while it copied, programs wrote " + live + " records at " + SOURCE + " and the group one read " + (atKafka - before) + ", it stopped in the middle");
     check(code == 0 && said, "velocior ended with " + code + " after SIGTERM" + (said ? " and said that all records are here" : ""));
-    check(waited, "a record sent to velocior before the switch had to wait, it was accepted " + ms(last, through) + " ms after the last one at Kafka");
+    check(waited, "a record sent to velocior before the switch had to wait, it was accepted " + ms(last, through) + " ms after the last one at " + SOURCE);
     // 3. Everything is the same.
     int same = 0, sum = 0, added = 0; String other = ""; var newEnds = offsets(here, OffsetSpec.latest()); var newStarts = offsets(here, OffsetSpec.earliest()); var exist = new HashMap<TopicPartition, Set<Long>>();
     for (var t : all) {
@@ -172,9 +200,9 @@ void all() throws Exception {
         exist.put(t, b.keySet()); a.keySet().forEach(o -> { if (!b.containsKey(o)) exist.get(t).add(o); });
     }
     check(same == sum && other.isEmpty(), same + " of " + sum + " records are the same in offset, timestamp, key, value and headers" + other);
-    check(newStarts.equals(starts), "begin of the partitions: Kafka " + new TreeMap<>(text(starts)) + ", velocior " + new TreeMap<>(text(newStarts)));
+    check(newStarts.equals(starts), "begin of the partitions: " + SOURCE + " " + new TreeMap<>(text(starts)) + ", velocior " + new TreeMap<>(text(newStarts)));
     var minus = new HashMap<TopicPartition, Long>(); newEnds.forEach((t, e) -> minus.put(t, e - since.get(t)));
-    check(minus.equals(ends), "end of the partitions: Kafka " + new TreeMap<>(text(ends)) + ", velocior " + new TreeMap<>(text(minus)) + " and what was written there since");
+    check(minus.equals(ends), "end of the partitions: " + SOURCE + " " + new TreeMap<>(text(ends)) + ", velocior " + new TreeMap<>(text(minus)) + " and what was written there since");
     long want = since.values().stream().mapToLong(x -> x).sum(); check(added == want && refused.get() == 0, added + " of " + want + " records written to velocior after the switch are there, by 14 new programs");
     int positions = 0, equal = 0; String off = "";
     for (var g : GROUPS.keySet()) {
@@ -194,7 +222,7 @@ void all() throws Exception {
             for (var o : exist.get(t)) if (!set.contains(o)) missing++;
             for (var o : set) if (!exist.get(t).contains(o)) strange++;
         }
-        check(twice == 0 && missing == 0 && strange == 0, "group " + g + " (" + PROTOCOL.get(g) + " at Kafka): " + should + " records, " + kafka.get(g) + " read at Kafka, " + (count(g) - kafka.get(g)) + " at velocior, repeated " + twice + ", missing " + missing + (strange > 0 ? ", unknown " + strange : ""));
+        check(twice == 0 && missing == 0 && strange == 0, "group " + g + " (" + PROTOCOL.get(g) + " at " + SOURCE + "): " + should + " records, " + kafka.get(g) + " read at " + SOURCE + ", " + (count(g) - kafka.get(g)) + " at velocior, repeated " + twice + ", missing " + missing + (strange > 0 ? ", unknown " + strange : ""));
     }
     // 4. The pause.
     check(true, "producers stood still for " + ms(last, accepted) + " ms: the group stops " + ms(last, quiet) + ", velocior brings the rest and ends " + ms(quiet, gone) + ", starts " + ms(gone, up) + ", takes the first record " + ms(up, accepted));
@@ -204,5 +232,5 @@ long begin = System.nanoTime();
 try { all(); } catch (Throwable e) { check(false, "it stopped: " + e); for (var l : e.getStackTrace()) if (l.toString().contains("REPL")) System.out.println("  " + l); }
 if (velocior != null) velocior.destroyForcibly();
 if (Files.exists(Path.of(S, "velocior.log"))) for (var l : Files.readAllLines(Path.of(S, "velocior.log"))) System.out.println("log:   " + l);
-System.out.println((wrong == 0 ? "All right" : wrong + " WRONG") + ", " + (System.nanoTime() - begin) / 1_000_000_000L + " s without the start of Kafka");
+System.out.println((wrong == 0 ? "All right" : wrong + " WRONG") + ", " + (System.nanoTime() - begin) / 1_000_000_000L + " s without the start of " + SOURCE);
 /exit wrong
