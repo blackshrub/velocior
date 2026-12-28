@@ -1,6 +1,6 @@
 //! Moments that chance hardly ever finds. Each is told from beginning to end here, in worlds that differ in everything else.
 use crate::{
-    files,
+    files::{self, End},
     world::{HONEST, Role, World, frame, read},
 };
 use std::{
@@ -68,13 +68,19 @@ fn a_new_partition_is_not_taken_for_a_deleted_one() {
     assert!(worlds.next().is_some(), "too few of them keep everything on the disk");
 }
 
-/// Stores one batch, of a length that pays to leave it where it is: with what comes around it, it fills two blocks of the journal.
-fn store(w: &mut World, name: &str) -> Vec<u8> {
+/// Sends one batch, of a length that pays to leave it where it is: with what comes around it, it fills two blocks of the journal.
+fn give(w: &mut World, name: &str) -> (u64, Vec<u8>) {
     let value: Vec<u8> = (0..1000).flat_map(|_| w.random.draw().to_le_bytes()).collect();
     let one = batch::build(&[(w.now.wall, b"", &value)], -1, -1, -1);
     let partition_data = vec![PartitionProduceData { index: 0, records: Records::Here(&one) }];
     let topic_data = vec![TopicProduceData { name, partition_data, ..Default::default() }];
-    let bytes = w.ask(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 7);
+    (w.send(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 7), one)
+}
+
+/// The same, and waits until it is stored.
+fn store(w: &mut World, name: &str) -> Vec<u8> {
+    let (number, one) = give(w, name);
+    let bytes = w.hear(number);
     assert_eq!(hear::<ProduceResponse<'_>>(&bytes, 7).unwrap().1.responses[0].partition_responses[0].error_code, 0);
     one
 }
@@ -366,6 +372,76 @@ fn long_batches_count_in_full_for_whoever_waits() {
         }
         assert!(is_right(&w.hear(number), &all));
     }
+}
+
+/// The numbers of all segments that are there.
+fn segments(w: &World) -> Vec<u64> {
+    let is_segment = |p: &PathBuf| p.extension().is_some_and(|x| x == "segment" || x == "index");
+    let all = w.model.names().into_iter().filter(is_segment);
+    all.map(|p| p.file_stem().unwrap().to_str().unwrap().parse().unwrap()).collect()
+}
+
+/// Enough time for everything that is done behind the scenes.
+fn rest(w: &mut World) {
+    for _ in 0..6 {
+        w.pass(11_000);
+        while w.turn() {}
+    }
+}
+
+/// A server notes up to which segment everything is on disk. If it is killed right then, only the system may have that note. Old segments go because
+/// of it, and then a power cut must not bring back the note before it: without them, nothing would count any more.
+#[test]
+fn a_note_that_only_the_system_had_is_certain_after_a_start() {
+    let mut count = 0;
+    for mut w in (1..80).map(World::new) {
+        w.start(true);
+        if w.durable() {
+            continue;
+        }
+        let (name, configs) = ("old", vec![CreatableTopicConfig { name: "retention.bytes", value: Some("1") }]);
+        let topic = CreatableTopic { name, num_partitions: 1, replication_factor: 1, configs, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        w.hold(Role::Cleaner, true);
+        fill(&mut w, name, 4);
+        rest(&mut w);
+        w.hold(Role::Cleaner, false);
+        w.end_with(End::Kill);
+        w.model.restart();
+        // Two segments came to the disk with one flush, so the note before was that of the one before both.
+        let all = segments(&w);
+        let disk = files::Disk(w.model.clone());
+        let note = disk.open(Path::new("/data/flushed"), false).unwrap();
+        let mut last = [0; 12];
+        note.read(0, &mut last).unwrap();
+        if last[..8] != all[all.len() - 1].to_le_bytes() {
+            continue;
+        }
+        let mut before = all[all.len() - 3].to_le_bytes().to_vec();
+        before.extend(crc32c::crc32c(&before).to_le_bytes());
+        note.write(0, &before, false).unwrap();
+        note.sync().unwrap();
+        note.write(0, &last, false).unwrap();
+
+        w.start(true);
+        // The next segment would come with a new note.
+        w.hold(Role::Settler, true);
+        rest(&mut w);
+        w.hold(Role::Settler, false);
+        count += (segments(&w).len() == 1) as usize;
+        // Any flush of the names makes certain that the old segments are gone.
+        disk.sync_folder(Path::new("/data/log")).unwrap();
+        w.end_with(End::Power);
+        w.start(true);
+        let partitions = vec![FetchPartition { partition_max_bytes: 1 << 20, ..Default::default() }];
+        let topics = vec![FetchTopic { topic: name, partitions, ..Default::default() }];
+        let bytes = w.ask(&FetchRequest { max_bytes: 1 << 20, topics, ..Default::default() }, 11);
+        let r: FetchResponse<'_> = hear(&bytes, 11).unwrap().1;
+        // The first records are too old by now.
+        let error = r.responses[0].partitions[0].error_code;
+        assert!([Error::None, Error::OffsetOutOfRange].iter().any(|e| e.code() == error), "nothing is left: {error}");
+    }
+    assert!(count >= 5, "only {count} times the old segments were gone");
 }
 
 /// Somebody in a group: the id it got, and the name it gave itself.

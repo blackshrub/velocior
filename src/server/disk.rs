@@ -388,12 +388,16 @@ impl Disk {
         let flushed = match files.size(&path)? {
             Some(_) => {
                 let mut b = [0; 12];
-                files.look(&path)?.read(0, &mut b)?;
+                let file = files.look(&path)?;
+                file.read(0, &mut b)?;
                 let (number, crc) = b.split_at(8);
                 if crc32c::crc32c(number).to_le_bytes() != crc {
                     let why = format!("the file {} is damaged", path.display());
                     return Err(io::Error::new(io::ErrorKind::InvalidData, why));
                 }
+                // The last run can have been killed before it was on the disk. Old segments go because of it, and after a power cut nothing would count
+                // any more if the number before it came back.
+                file.sync()?;
                 u64::from_le_bytes(number.try_into().unwrap())
             }
             None => u64::MAX,
