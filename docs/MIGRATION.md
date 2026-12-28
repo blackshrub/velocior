@@ -1,4 +1,4 @@
-# Migration
+# Migration from Kafka
 
 Kafka, Confluent, Redpanda, WarpStream and AutoMQ use the Kafka protocol. Applications keep their client library, code, topics and consumer groups. Only the address
 of the server changes, and the data is copied while the existing system remains in use.

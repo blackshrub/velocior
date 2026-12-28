@@ -2,7 +2,7 @@
 import Base from '../layouts/Base.astro';
 import { GROUPS } from '../data/pages';
 ---
-<Base title="Documentation | velocior" description="Documentation of velocior: installation, migration, configuration, monitoring, troubleshooting, design, benchmarks and roadmap.">
+<Base title="Documentation | velocior" description="Documentation of velocior, an open source Kafka alternative: installation, local development, migration, configuration, monitoring, benchmarks and design.">
   <main id="main" class="doc index"><h1>Documentation</h1>
     {GROUPS.map(([name, pages]) => <section><h2>{name}</h2><ul>{pages.map((p) => <li><a href={`/${p.to}`}><b>{p.name}</b><span>{p.line}</span></a></li>)}</ul></section>)}
   </main>

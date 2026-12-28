@@ -3,9 +3,9 @@
   <img src="brand/files/wordmark-day.svg" width="240" alt="velocior">
 </picture>
 
-# Kafka-compatible event streaming on one log
+# Open source Kafka alternative on one log
 
-Open source server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.
+Kafka-compatible server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.
 
 **Version 1.0 is in development.** Ready for evaluation, not for production data. Today velocior runs on one server, without replication, transactions, encryption
 or access control. [Project status](docs/ROADMAP.md#project-status)

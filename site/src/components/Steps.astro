@@ -1,0 +1,11 @@
+---
+// The three steps from a running system to velocior, with the address of one of its brokers.
+import Code from './Code.astro';
+interface Props { from: string; name: string }
+const { from, name } = Astro.props;
+---
+<ol class="steps">
+  <li><h3>Copy</h3><p>{name} keeps running.</p><Code text={`velocior --follow ${from}`} /></li>
+  <li><h3>Stop the applications</h3><p>The last records follow.</p><p class="said"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="12" /><path d="M7 12.5l3.4 3.7l6.8-7.8" /></svg>All records are here</p></li>
+  <li><h3>Change the address</h3><p>The code stays the same.</p><Code text={`- ${from}\n+ velocior:9092`} /></li>
+</ol>

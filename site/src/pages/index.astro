@@ -3,8 +3,11 @@ import Base from '../layouts/Base.astro';
 import Bars from '../components/Bars.astro';
 import Code from '../components/Code.astro';
 import State from '../components/State.astro';
+import Status from '../components/Status.astro';
+import Steps from '../components/Steps.astro';
 import { SERVERS, tests, board, others, sorted, lines, won, equal, behind, type Line } from '../data/results';
 import { HOME, groups, next } from '../data/repo';
+import { RIVALS } from '../data/rivals';
 import paths from '../../../brand/files/paths-day.svg?url';
 import pathsPhone from '../../../brand/files/paths-phone-day.svg?url';
 
@@ -14,15 +17,17 @@ const field = (l: Line) => ({ type: 'button' as const, role: 'radio' as const, c
 /** The value of velocior where it is first or equal. Otherwise the best value with its system, and that of velocior below. */
 const circle = (l: Line) => `${l.rank === 'behind' ? `<b>${l.shown[l.first]}</b><i>${SERVERS[l.first]}</i><em>${l.shown[0]}</em>` : `<b>${l.shown[0]}</b>${l.rank === 'equal' ? '<i>Equal</i>' : ''}`}<small>${l.rank === 'equal' ? '=' : l.place}</small>`;
 const today = ['Kafka', 'Confluent', 'Redpanda', 'WarpStream', 'AutoMQ'], later = ['NATS', 'Pulsar', 'RabbitMQ', 'MQTT', 'ZeroMQ', 'Iggy'];
+/** Three of them have a page that compares them with velocior. */
+const compared = (name: string) => RIVALS.find((r) => r.name === name)?.to;
 ---
-<Base title="velocior: Kafka-compatible event streaming on one log" description={`Open source event streaming server. Records are on disk before they are acknowledged. Kafka applications connect after one changed address. First in ${won} of ${lines} measurements against Kafka, Confluent, NATS and Redpanda.`}>
+<Base title="velocior: open source Kafka alternative on one log" description="Open source alternative to Apache Kafka. Applications keep their code and change one address. Records are on disk before they are acknowledged.">
   <main id="main">
     <section class="hero"><div class="in">
-      <h1>Kafka-compatible event streaming on one log</h1>
+      <h1>Open source Kafka alternative on one log</h1>
       <div class="intro">
-        <p>Open source server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.</p>
+        <p>Kafka-compatible server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.</p>
         <div class="act"><a class="button" href="#start">Get started</a><a class="button quiet" href={HOME}>GitHub</a></div>
-        <p class="note"><b>Version 1.0 is in development.</b> Ready for evaluation, not for production data. Today velocior runs on one server, without replication, transactions, encryption or access control. <a href="/roadmap#project-status">Project status</a></p>
+        <Status />
       </div>
       <picture class="drawing"><source media="(max-width: 700px)" srcset={pathsPhone} width="720" height="886" /><img src={paths} width="1280" height="362" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.2 s of CPU time. velocior: 1 log, 1 flush, 7.4 s of CPU time." /></picture>
     </div></section>
@@ -56,14 +61,10 @@ const today = ['Kafka', 'Confluent', 'Redpanda', 'WarpStream', 'AutoMQ'], later 
 
     <section id="migration"><div class="in">
       <div class="head"><h2>Switch from Kafka</h2></div>
-      <ol class="steps">
-        <li><h3>Copy</h3><p>Kafka keeps running.</p><Code text="velocior --follow kafka-1:9092" /></li>
-        <li><h3>Stop the applications</h3><p>The last records follow.</p><p class="said"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><circle cx="12" cy="12" r="12" /><path d="M7 12.5l3.4 3.7l6.8-7.8" /></svg>All records are here</p></li>
-        <li><h3>Change the address</h3><p>The code stays the same.</p><Code text={'- kafka-1:9092\n+ velocior:9092'} /></li>
-      </ol>
+      <Steps from="kafka-1:9092" name="Kafka" />
       <div class="systems">
-        <h3>From these systems today</h3><ul>{today.map((name) => <li>{name}</li>)}</ul>
-        <h3>After version 1.0</h3><ul class="later">{later.map((name) => <li>{name}</li>)}</ul>
+        <h3>From these systems today</h3><ul>{today.map((name) => <li>{compared(name) ? <a href={`/${compared(name)}`}>{name}</a> : name}</li>)}</ul>
+        <h3>After version 1.0</h3><ul class="later">{later.map((name) => <li>{compared(name) ? <a href={`/${compared(name)}`}>{name}</a> : name}</li>)}</ul>
       </div>
       <p class="ways"><a href="/migration">Migration guide</a><a href="/migration#the-way-back">The way back</a><a href="/comparison">Comparison with ten systems</a></p>
     </div></section>

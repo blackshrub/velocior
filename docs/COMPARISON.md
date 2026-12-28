@@ -1,8 +1,10 @@
-# Comparison with ten systems
+# Kafka and its alternatives compared
 
 The table names one documented limitation of each system, with its source, and the corresponding property of velocior. Where the vendor documents an option that
 removes the limitation, the table names it. It is not a complete comparison: what velocior does not offer yet is listed under [project status](ROADMAP.md#project-status).
 Sources accessed on 27 December 2026.
+
+In detail, with measurements: [Redpanda](https://velocior.io/redpanda-alternative), [Confluent](https://velocior.io/confluent-alternative), [NATS JetStream](https://velocior.io/nats-alternative)
 
 | System | Documented limitation | velocior |
 | --- | --- | --- |

@@ -1,4 +1,4 @@
-# Installation
+# Installation on Linux
 
 This page is for administrators. It describes how to install one velocior server on Linux, check it, update it and remove it.
 

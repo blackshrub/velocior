@@ -1,4 +1,4 @@
-# Design
+# Design: one log for all partitions
 
 velocior is one program that receives records from producers, stores them and delivers them to consumers. It uses the Kafka protocol, so existing Kafka clients
 and tools work with it unchanged. Further protocols for the same data are planned.

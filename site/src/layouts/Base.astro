@@ -2,9 +2,15 @@
 import '../styles/site.css';
 import Top from '../components/Top.astro';
 import Foot from '../components/Foot.astro';
-interface Props { title: string; description: string; index?: boolean }
-const { title, description, index = true } = Astro.props;
-const address = new URL(Astro.url.pathname.replace(/(.)\/$/, '$1'), Astro.site);
+import { HOME } from '../data/repo';
+/** `trail`: the pages above this one and the page itself, for search engines. */
+interface Props { title: string; description: string; index?: boolean; trail?: [name: string, to: string][] }
+const { title, description, index = true, trail } = Astro.props;
+const address = new URL(Astro.url.pathname.replace(/(.)\/$/, '$1'), Astro.site), home = address.pathname === '/';
+const about = home ? { '@graph': [
+  { '@type': 'WebSite', name: 'velocior', url: address },
+  { '@type': 'SoftwareApplication', name: 'velocior', url: address, description, applicationCategory: 'DeveloperApplication', operatingSystem: 'Linux', license: 'https://www.apache.org/licenses/LICENSE-2.0', isAccessibleForFree: true, offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' }, sameAs: HOME },
+] } : trail && { '@type': 'BreadcrumbList', itemListElement: [['velocior', '/'], ...trail].map(([name, to], i) => ({ '@type': 'ListItem', position: i + 1, name, item: new URL(to!, Astro.site) })) };
 ---
 <!doctype html>
 <html lang="en">
@@ -30,7 +36,7 @@ const address = new URL(Astro.url.pathname.replace(/(.)\/$/, '$1'), Astro.site);
     <meta property="og:image:height" content="640" />
     <meta property="og:image:alt" content="velocior: Kafka-compatible event streaming with one log for all partitions. Bar chart of the CPU time of five systems under the same load." />
     <meta name="twitter:card" content="summary_large_image" />
-    {address.pathname === '/' && <script is:inline type="application/ld+json" set:html={JSON.stringify({ '@context': 'https://schema.org', '@type': 'WebSite', name: 'velocior', url: address })} />}
+    {about && <script is:inline type="application/ld+json" set:html={JSON.stringify({ '@context': 'https://schema.org', ...about })} />}
     <noscript><style is:inline>.copy{display:none!important}</style></noscript>
   </head>
   <body><a class="skip" href="#main">Skip to content</a><Top /><slot /><Foot /></body>

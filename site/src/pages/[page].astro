@@ -8,7 +8,7 @@ type Doc = MarkdownInstance<Record<string, unknown>>;
 const docs = { ...import.meta.glob<Doc>('../../../docs/*.md', { eager: true }), ...import.meta.glob<Doc>('../../../bench/results/*.md', { eager: true }) };
 const art = import.meta.glob<string>('../../../brand/files/*.svg', { eager: true, query: '?url', import: 'default' });
 export const getStaticPaths = async () => (await import('../data/pages')).PAGES.map((p) => ({ params: { page: p.to }, props: p }));
-const { to, file, title, description } = Astro.props as Page, doc = docs[`../../../${file}`]!;
+const { to, file, name, title, description } = Astro.props as Page, doc = docs[`../../../${file}`]!;
 
 // The states get the marks of the home page. On a phone the cells of a table stand below each other, each with the name of its column. Tables of numbers stay as they are.
 const plain = (h: string) => h.replace(/<[^>]+>/g, '').trim();
@@ -28,7 +28,7 @@ if (to === 'features') html = html.replace(/<h3 id="([^"]+)">(.*?)<\/h3>(.*?)(?=
 });
 const parts = doc.getHeadings().filter((h) => h.depth === 2), toc = parts.length > 2;
 ---
-<Base title={title} description={description}><div class:list={['paper', { toc }]}>
+<Base title={title} description={description} trail={[['Documentation', '/docs'], [name, `/${to}`]]}><div class:list={['paper', { toc }]}>
   {toc && <nav class="parts" aria-label="On this page"><b>On this page</b>{parts.map((h) => <a href={`#${h.slug}`}>{h.text}</a>)}</nav>}
-  <main id="main" class="doc" set:html={html} />
+  <main id="main" class:list={['doc', 'sheet', { faq: to === 'faq' }]}><nav class="crumbs" aria-label="Breadcrumb"><a href="/docs">Documentation</a><span aria-current="page">{name}</span></nav><Fragment set:html={html} /></main>
 </div></Base>
