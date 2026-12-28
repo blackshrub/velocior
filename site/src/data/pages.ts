@@ -14,6 +14,7 @@ const START = [
 ];
 const OPERATION = [
   page('configuration', 'docs/CONFIGURATION.md', 'Configuration', 'Options and topic settings', 'Configuration: server options and topic settings | velocior', 'Every option of the velocior server and every Kafka topic setting with its default, its meaning and a reason to change it.'),
+  page('encryption', 'docs/ENCRYPTION.md', 'Encryption and access', 'TLS, sign-in, access rules', 'Encryption, sign-in and access rules for Kafka clients | velocior', 'Encrypt connections with TLS 1.3 and a post-quantum key exchange, let clients sign in with SCRAM, and set access rules with kafka-acls.sh.'),
   page('monitoring', 'docs/MONITORING.md', 'Monitoring', 'Metrics, alerts, health checks', 'Monitoring with Prometheus: metrics and alerts | velocior', 'Prometheus metrics, alert rules and health checks of velocior, a Kafka-compatible server: consumer lag, throughput, latency, disk space and errors.'),
   page('troubleshooting', 'docs/TROUBLESHOOTING.md', 'Troubleshooting', 'Messages and what to do', 'Troubleshooting: messages, causes, remedies | velocior', 'Messages of velocior and of Kafka clients that connect to it, with the cause of each message and what to do.'),
 ];

@@ -1,10 +1,7 @@
 # Tests of librdkafka 2.16.0 that need something velocior does not have yet. docs/ROADMAP.md says when it comes.
 0011_produce_batch compacted topics: a record without a key has to be refused
 0077_compaction compacted topics
-0081_admin access control: CreateAcls
+0081_admin settings of the server and of consumer groups that change while it runs, and users that a request creates
 0103_transactions transactions
-0109_auto_create_topics access control: kafka-acls.sh
-0115_producer_auth access control: kafka-acls.sh
-0119_consumer_auth access control: kafka-acls.sh
 0129_fetch_aborted_msgs transactions
 0184_share_consumer_topic_recreate share groups

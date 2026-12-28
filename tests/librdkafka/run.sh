@@ -1,31 +1,53 @@
 #!/bin/bash
 # Do the tests of librdkafka pass with velocior? confluent-kafka for Python and Go, Confluent.Kafka for .NET and rdkafka for Rust are built on this library. Its
-# tests that need a server run here, eight beside each other, each of the eight with a server of its own.
+# tests that need a server run here, eight (LANES) beside each other, each of them with a server of its own.
 #
 #   sudo LIBRDKAFKA=/path/to/librdkafka KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/librdkafka/run.sh [TEST...]
 #
 # LIBRDKAFKA is its source, version 2.16.0, built with `./configure && make && make -C tests build`. KAFKA is an unpacked release of Apache Kafka 4 (needs Java):
 # some of the tests call its tools.
+# The tests about access rules have servers on which clients sign in, and on which everything is allowed that no rule is about.
 # missing.txt names each test that needs something velocior does not have yet, and what that is. Left out are the test of speed and the two that wait for a person.
 # Everything runs in a network of its own. One line for each test with an unexpected result, the logs in $WORK/logs. Ends with 1 if a test fails that is not in
 # missing.txt, or if one of those passes: then its line has to go.
-set -u
+set -u; shopt -s extglob
 here=$(cd "$(dirname "$0")" && pwd)
 export LIBRDKAFKA=$(realpath "${LIBRDKAFKA:?the source of librdkafka}") KAFKA_PATH=$(realpath "${KAFKA:?the folder of Apache Kafka}")
-export VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-librdkafka} KAFKA
+export VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-librdkafka} KAFKA LANES=${LANES:-8}
+access="0081_admin 0109_auto_create_topics 0115_producer_auth 0119_consumer_auth"
 
-# The server number $1, with an empty folder.
+# The server number $1, with an empty folder. From number LANES on clients have to sign in.
 server() {
-  local s=$WORK/$1; rm -rf "$s"; mkdir -p "$s"; echo "bootstrap.servers=127.0.0.1:$((19092 + $1))" > "$s/conf"
-  "$VELOCIOR" --listen 127.0.0.1:$((19092 + $1)) --data "$s/data" --partitions 4 >> "$WORK/logs/server-$1" 2>&1 & echo $! > "$s/pid"
+  local s=$WORK/$1 users=(); rm -rf "$s"; mkdir -p "$s"; echo "bootstrap.servers=127.0.0.1:$((19092 + $1))" > "$s/conf"
+  [ "$1" -lt "$LANES" ] || { cat "$WORK/sign-in" >> "$s/conf"; users=(--users "$WORK/users" --admin admin --without-rule allow); }
+  "$VELOCIOR" --listen 127.0.0.1:$((19092 + $1)) --data "$s/data" --partitions 4 "${users[@]}" >> "$WORK/logs/server-$1" 2>&1 & echo $! > "$s/pid"
   for _ in $(seq 100); do (exec 3<> /dev/tcp/127.0.0.1/$((19092 + $1))) 2> /dev/null && return; sleep 0.1; done
   echo "server $1 does not answer"
 }
 
+# Two users, and what clients need to sign in as one of them. Three of the tests about access rules leave that part out as soon as clients sign in, because
+# kafka-acls.sh would need a password too. Here it has one, so these tests are built once more without that question.
+sign_in() {
+  local again=$WORK/again
+  for name in admin anna; do "$VELOCIOR" user $name <<< secret; done > "$WORK/users"
+  printf '%s\n' security.protocol=SASL_PLAINTEXT sasl.mechanism=SCRAM-SHA-256 > "$WORK/admin"
+  # Twice the time: some of these tests start kafka-acls.sh four times, and Java needs seconds for that.
+  { cat "$WORK/admin"; printf '%s\n' sasl.username=anna sasl.password=secret test.timeout.multiplier=2; } > "$WORK/sign-in"
+  echo 'sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="admin" password="secret";' >> "$WORK/admin"
+  mkdir -p "$again" "$WORK/kafka/bin"
+  printf '#!/bin/sh\nexec "%s/bin/kafka-acls.sh" --command-config "%s/admin" "$@"\n' "$KAFKA_PATH" "$WORK" > "$WORK/kafka/bin/kafka-acls.sh"
+  chmod +x "$WORK/kafka/bin/kafka-acls.sh"
+  ln -s "$LIBRDKAFKA"/* "$again" && rm "$again/tests" && cp -r "$LIBRDKAFKA/tests" "$again"
+  sed -i 's/return strcmp(sec, "plaintext");/return 0;/' "$again/tests/test.c"
+  make -C "$again/tests" build > "$WORK/logs/build" 2>&1 || echo "the tests about access rules cannot be built, see $WORK/logs/build"
+}
+
 # One test at the server number $LANE. Its name and PASSED, SKIPPED, FAILED or DIED (the server did) go into the list.
 one() {
-  local log=$WORK/logs/$1 s=$WORK/$LANE result
-  cd "$LIBRDKAFKA/tests" || return
+  local log=$WORK/logs/$1 s=$WORK/$LANE from=$LIBRDKAFKA result
+  [ "$LANE" -lt "$LANES" ] || export KAFKA_PATH=$WORK/kafka
+  [ "$LANE" -le "$LANES" ] || from=$WORK/again
+  cd "$from/tests" || return
   { BROKERS=127.0.0.1:$((19092 + LANE)) RDKAFKA_TEST_CONF=$s/conf TESTS=$1 TEST_KAFKA_VERSION=4.4.0.0 LD_LIBRARY_PATH=../src:../src-cpp \
     timeout -k 3 150 ./test-runner -Q -L -p1 > "$log" 2>&1; } 2> /dev/null  # bash would report each test that aborts
   result=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | awk -F'|' -v name="$1" '{ gsub(/ /, "") } $2 == name { r = $3 } END { print r }')
@@ -39,11 +61,17 @@ one) one "$1"; exit;;
 '') INSIDE=net exec unshare --net "$0" "$@";;
 esac
 ip link set lo up; ulimit -c 0; ulimit -n 65536; rm -rf "$WORK"; mkdir -p "$WORK/logs"; : > "$WORK/list"
-trap 'kill $(cat "$WORK"/?/pid) 2> /dev/null' EXIT
-for lane in 0 1 2 3 4 5 6 7; do server $lane & done; wait
+trap 'kill $(cat "$WORK"/*/pid) 2> /dev/null' EXIT
 [ $# -gt 0 ] || set -- $(sed -n '/^struct test tests\[\]/,/^};/p' "$LIBRDKAFKA/tests/test.c" | tr '\n' ' ' | grep -oE '_TEST\([^)]*\)' |
   grep -vE 'TEST_F_LOCAL|TEST_F_MANUAL|0038_performance|_TEST\(main' | sed -E 's/_TEST\(([0-9a-z_]+).*/\1/')
-printf '%s\n' "$@" | INSIDE=one xargs -P 8 --process-slot-var=LANE -n 1 "$0"
+
+jobs=() last=$((LANES - 1))
+[[ " $* " != *" "+(${access// /|})" "* ]] || { sign_in; last=$((LANES + 3)); }
+for lane in $(seq 0 $last); do server $lane & jobs+=($!); done; wait "${jobs[@]}"
+printf '%s\n' "$@" | grep -vxF "${access// /$'\n'}" | INSIDE=one xargs -r -P "$LANES" --process-slot-var=LANE -n 1 "$0" & jobs=($!)
+# 0081 is the only one that signs in by itself in the way it was made, so it has the first of the servers with users.
+lane=$LANES; for t in $access; do [[ " $* " != *" $t "* ]] || { LANE=$lane INSIDE=one "$0" "$t" & jobs+=($!); }; lane=$((lane + 1)); done
+wait "${jobs[@]}"
 
 sort "$WORK/list" | awk -v missing="$here/missing.txt" '
   BEGIN { while ((getline line < missing) > 0) if (line !~ /^#/) { split(line, w, " "); why[w[1]] = substr(line, length(w[1]) + 2) } }
