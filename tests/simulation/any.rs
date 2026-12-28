@@ -35,6 +35,8 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         42 => p.ask::<DeleteGroupsRequest>(),
         44 => p.ask::<IncrementalAlterConfigsRequest>(),
         47 => p.ask::<OffsetDeleteRequest>(),
+        48 => p.ask::<DescribeClientQuotasRequest>(),
+        49 => p.ask::<AlterClientQuotasRequest>(),
         55 => p.ask::<DescribeQuorumRequest>(),
         60 => p.ask::<DescribeClusterRequest>(),
         68 => p.ask::<ConsumerGroupHeartbeatRequest>(),
@@ -75,6 +77,8 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         42 => check::<DeleteGroupsResponse>(bytes, version),
         44 => check::<IncrementalAlterConfigsResponse>(bytes, version),
         47 => check::<OffsetDeleteResponse>(bytes, version),
+        48 => check::<DescribeClientQuotasResponse>(bytes, version),
+        49 => check::<AlterClientQuotasResponse>(bytes, version),
         55 => check::<DescribeQuorumResponse>(bytes, version),
         60 => check::<DescribeClusterResponse>(bytes, version),
         68 => check::<ConsumerGroupHeartbeatResponse>(bytes, version),
@@ -642,6 +646,49 @@ impl<'a> Any<'a> for offset_delete_request::OffsetDeleteRequestPartition {
 impl<'a> Any<'a> for offset_delete_request::OffsetDeleteRequestTopic<'a> {
     fn any(p: &mut Pool<'a>) -> Self {
         Self { name: p.str("OffsetDeleteRequestTopic", "name"), partitions: p.list(|p| Any::any(p)) }
+    }
+}
+
+impl<'a> Any<'a> for describe_client_quotas_request::ComponentData<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            entity_type: p.str("ComponentData", "entity_type"),
+            match_type: p.number("match_type") as i8,
+            r#match: p.maybe(|p| p.str("ComponentData", "r#match")),
+        }
+    }
+}
+
+impl<'a> Any<'a> for describe_client_quotas_request::DescribeClientQuotasRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { components: p.list(|p| Any::any(p)), strict: p.bool() }
+    }
+}
+
+impl<'a> Any<'a> for alter_client_quotas_request::AlterClientQuotasRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { entries: p.list(|p| Any::any(p)), validate_only: p.bool() }
+    }
+}
+
+impl<'a> Any<'a> for alter_client_quotas_request::EntityData<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            entity_type: p.str("EntityData", "entity_type"),
+            entity_name: p.maybe(|p| p.str("EntityData", "entity_name")),
+        }
+    }
+}
+
+impl<'a> Any<'a> for alter_client_quotas_request::EntryData<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { entity: p.list(|p| Any::any(p)), ops: p.list(|p| Any::any(p)) }
+    }
+}
+
+impl<'a> Any<'a> for alter_client_quotas_request::OpData<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { key: p.str("OpData", "key"), value: p.number("value") as f64, remove: p.bool() }
     }
 }
 

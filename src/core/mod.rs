@@ -27,7 +27,7 @@ use crate::{
         batch::Batch,
         error::Error,
         messages::*,
-        request::{Body, Request, respond},
+        request::{Body, Request, answered, respond},
         wire::{Malformed, Message, Reader, Uuid, Writer},
     },
     slice::Slice,
@@ -1230,7 +1230,7 @@ pub fn api_versions(error: i16) -> ApiVersionsResponse<'static> {
     let one = |a: &(i16, &str, i16, i16, i16)| ApiVersion { api_key: a.0, min_version: a.2, max_version: a.3 };
     ApiVersionsResponse {
         error_code: error,
-        api_keys: APIS.iter().map(one).collect(),
+        api_keys: APIS.iter().filter(|a| answered(a.0)).map(one).collect(),
         supported_features: FEATURES
             .map(|(name, n)| SupportedFeatureKey { name, min_version: n, max_version: n })
             .into(),

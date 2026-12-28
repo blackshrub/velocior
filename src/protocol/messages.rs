@@ -33,6 +33,8 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (42, "DeleteGroups", 0, 3, 2),
     (44, "IncrementalAlterConfigs", 0, 1, 1),
     (47, "OffsetDelete", 0, 0, 32767),
+    (48, "DescribeClientQuotas", 0, 1, 1),
+    (49, "AlterClientQuotas", 0, 1, 1),
     (55, "DescribeQuorum", 0, 2, 0),
     (60, "DescribeCluster", 0, 2, 0),
     (68, "ConsumerGroupHeartbeat", 0, 1, 0),
@@ -44,6 +46,8 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
 macro_rules! every_message {
     ($call:ident) => {
         $call!(
+            AlterClientQuotasRequest,
+            AlterClientQuotasResponse,
             AlterConfigsRequest,
             AlterConfigsResponse,
             ApiVersionsRequest,
@@ -68,6 +72,8 @@ macro_rules! every_message {
             DeleteTopicsResponse,
             DescribeAclsRequest,
             DescribeAclsResponse,
+            DescribeClientQuotasRequest,
+            DescribeClientQuotasResponse,
             DescribeClusterRequest,
             DescribeClusterResponse,
             DescribeConfigsRequest,
@@ -112,6 +118,293 @@ macro_rules! every_message {
             SyncGroupResponse
         );
     };
+}
+
+pub use alter_client_quotas_request::AlterClientQuotasRequest;
+pub mod alter_client_quotas_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AlterClientQuotasRequest<'a> {
+        /// The quota configuration entries to alter.
+        pub entries: Vec<EntryData<'a>>,
+        /// Whether the alteration should be validated, but not performed.
+        pub validate_only: bool,
+    }
+    impl Default for AlterClientQuotasRequest<'_> {
+        fn default() -> Self {
+            Self { entries: Vec::new(), validate_only: false }
+        }
+    }
+    impl<'a> AlterClientQuotasRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.entries = r.list(compact, |r| Ok(EntryData::read(r, v)?))?;
+            s.validate_only = r.bool()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.list(Some(&self.entries[..]), compact, |w, x| x.write(w, v));
+            w.bool(self.validate_only);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntityData<'a> {
+        /// The entity type.
+        pub entity_type: &'a str,
+        /// The name of the entity, or null if the default.
+        pub entity_name: Option<&'a str>,
+    }
+    impl Default for EntityData<'_> {
+        fn default() -> Self {
+            Self { entity_type: "", entity_name: Some("") }
+        }
+    }
+    impl<'a> EntityData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.entity_type = r.str(compact)?;
+            s.entity_name = r.maybe_str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.str(self.entity_type, compact);
+            w.maybe_str(self.entity_name, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntryData<'a> {
+        /// The quota entity to alter.
+        pub entity: Vec<EntityData<'a>>,
+        /// An individual quota configuration entry to alter.
+        pub ops: Vec<OpData<'a>>,
+    }
+    impl Default for EntryData<'_> {
+        fn default() -> Self {
+            Self { entity: Vec::new(), ops: Vec::new() }
+        }
+    }
+    impl<'a> EntryData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.entity = r.list(compact, |r| Ok(EntityData::read(r, v)?))?;
+            s.ops = r.list(compact, |r| Ok(OpData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.list(Some(&self.entity[..]), compact, |w, x| x.write(w, v));
+            w.list(Some(&self.ops[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct OpData<'a> {
+        /// The quota configuration key.
+        pub key: &'a str,
+        /// The value to set, otherwise ignored if the value is to be removed.
+        pub value: f64,
+        /// Whether the quota configuration value should be removed, otherwise set.
+        pub remove: bool,
+    }
+    impl Default for OpData<'_> {
+        fn default() -> Self {
+            Self { key: "", value: 0.0, remove: false }
+        }
+    }
+    impl<'a> OpData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.key = r.str(compact)?;
+            s.value = r.f64()?;
+            s.remove = r.bool()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.str(self.key, compact);
+            w.f64(self.value);
+            w.bool(self.remove);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for AlterClientQuotasRequest<'a> {
+        const KEY: i16 = 49;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 1;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use alter_client_quotas_response::AlterClientQuotasResponse;
+pub mod alter_client_quotas_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AlterClientQuotasResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The quota configuration entries to alter.
+        pub entries: Vec<EntryData<'a>>,
+    }
+    impl Default for AlterClientQuotasResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, entries: Vec::new() }
+        }
+    }
+    impl<'a> AlterClientQuotasResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.entries = r.list(compact, |r| Ok(EntryData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.list(Some(&self.entries[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntityData<'a> {
+        /// The entity type.
+        pub entity_type: &'a str,
+        /// The name of the entity, or null if the default.
+        pub entity_name: Option<&'a str>,
+    }
+    impl Default for EntityData<'_> {
+        fn default() -> Self {
+            Self { entity_type: "", entity_name: Some("") }
+        }
+    }
+    impl<'a> EntityData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.entity_type = r.str(compact)?;
+            s.entity_name = r.maybe_str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.str(self.entity_type, compact);
+            w.maybe_str(self.entity_name, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntryData<'a> {
+        /// The error code, or `0` if the quota alteration succeeded.
+        pub error_code: i16,
+        /// The error message, or `null` if the quota alteration succeeded.
+        pub error_message: Option<&'a str>,
+        /// The quota entity to alter.
+        pub entity: Vec<EntityData<'a>>,
+    }
+    impl Default for EntryData<'_> {
+        fn default() -> Self {
+            Self { error_code: 0, error_message: Some(""), entity: Vec::new() }
+        }
+    }
+    impl<'a> EntryData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.entity = r.list(compact, |r| Ok(EntityData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.list(Some(&self.entity[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for AlterClientQuotasResponse<'a> {
+        const KEY: i16 = 49;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 1;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
 }
 
 pub use alter_configs_request::AlterConfigsRequest;
@@ -3161,6 +3454,262 @@ pub mod describe_acls_response {
         const KEY: i16 = 29;
         const VERSIONS: (i16, i16) = (1, 3);
         const FLEXIBLE: i16 = 2;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_client_quotas_request::DescribeClientQuotasRequest;
+pub mod describe_client_quotas_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ComponentData<'a> {
+        /// The entity type that the filter component applies to.
+        pub entity_type: &'a str,
+        /// How to match the entity {0 = exact name, 1 = default name, 2 = any specified name}.
+        pub match_type: i8,
+        /// The string to match against, or null if unused for the match type.
+        pub r#match: Option<&'a str>,
+    }
+    impl Default for ComponentData<'_> {
+        fn default() -> Self {
+            Self { entity_type: "", match_type: 0, r#match: Some("") }
+        }
+    }
+    impl<'a> ComponentData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.entity_type = r.str(compact)?;
+            s.match_type = r.i8()?;
+            s.r#match = r.maybe_str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.str(self.entity_type, compact);
+            w.i8(self.match_type);
+            w.maybe_str(self.r#match, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeClientQuotasRequest<'a> {
+        /// Filter components to apply to quota entities.
+        pub components: Vec<ComponentData<'a>>,
+        /// Whether the match is strict, i.e. should exclude entities with unspecified entity types.
+        pub strict: bool,
+    }
+    impl Default for DescribeClientQuotasRequest<'_> {
+        fn default() -> Self {
+            Self { components: Vec::new(), strict: false }
+        }
+    }
+    impl<'a> DescribeClientQuotasRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.components = r.list(compact, |r| Ok(ComponentData::read(r, v)?))?;
+            s.strict = r.bool()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.list(Some(&self.components[..]), compact, |w, x| x.write(w, v));
+            w.bool(self.strict);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeClientQuotasRequest<'a> {
+        const KEY: i16 = 48;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 1;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_client_quotas_response::DescribeClientQuotasResponse;
+pub mod describe_client_quotas_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeClientQuotasResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The error code, or `0` if the quota description succeeded.
+        pub error_code: i16,
+        /// The error message, or `null` if the quota description succeeded.
+        pub error_message: Option<&'a str>,
+        /// A result entry.
+        pub entries: Option<Vec<EntryData<'a>>>,
+    }
+    impl Default for DescribeClientQuotasResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, error_code: 0, error_message: Some(""), entries: Some(Vec::new()) }
+        }
+    }
+    impl<'a> DescribeClientQuotasResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.entries = r.maybe_list(compact, |r| Ok(EntryData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.list(self.entries.as_deref(), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntityData<'a> {
+        /// The entity type.
+        pub entity_type: &'a str,
+        /// The entity name, or null if the default.
+        pub entity_name: Option<&'a str>,
+    }
+    impl Default for EntityData<'_> {
+        fn default() -> Self {
+            Self { entity_type: "", entity_name: Some("") }
+        }
+    }
+    impl<'a> EntityData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.entity_type = r.str(compact)?;
+            s.entity_name = r.maybe_str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.str(self.entity_type, compact);
+            w.maybe_str(self.entity_name, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntryData<'a> {
+        /// The quota entity description.
+        pub entity: Vec<EntityData<'a>>,
+        /// The quota values for the entity.
+        pub values: Vec<ValueData<'a>>,
+    }
+    impl Default for EntryData<'_> {
+        fn default() -> Self {
+            Self { entity: Vec::new(), values: Vec::new() }
+        }
+    }
+    impl<'a> EntryData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.entity = r.list(compact, |r| Ok(EntityData::read(r, v)?))?;
+            s.values = r.list(compact, |r| Ok(ValueData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.list(Some(&self.entity[..]), compact, |w, x| x.write(w, v));
+            w.list(Some(&self.values[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ValueData<'a> {
+        /// The quota configuration key.
+        pub key: &'a str,
+        /// The quota configuration value.
+        pub value: f64,
+    }
+    impl Default for ValueData<'_> {
+        fn default() -> Self {
+            Self { key: "", value: 0.0 }
+        }
+    }
+    impl<'a> ValueData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 1;
+            let _ = v;
+            let mut s = Self::default();
+            s.key = r.str(compact)?;
+            s.value = r.f64()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 1;
+            let _ = v;
+            w.str(self.key, compact);
+            w.f64(self.value);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeClientQuotasResponse<'a> {
+        const KEY: i16 = 48;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 1;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)

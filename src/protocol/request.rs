@@ -9,6 +9,11 @@ macro_rules! bodies {
         #[derive(Debug)]
         pub enum Body<'a> { $($name($request<'a>)),* }
 
+        /// Whether the server answers requests of this kind. It announces no others.
+        pub fn answered(key: i16) -> bool {
+            matches!(key, $(<$request as Message>::KEY)|*)
+        }
+
         fn body<'a>(key: i16, version: i16, r: &mut Reader<'a>) -> Result<Body<'a>, Malformed> {
             match key {
                 $(<$request as Message>::KEY => Ok(Body::$name($request::decode(r, version)?)),)*

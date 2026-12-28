@@ -46,7 +46,7 @@ fn snake(name: &str) -> String {
         }
         o.extend(x.to_lowercase());
     }
-    if o == "type" { "r#type".into() } else { o }
+    if matches!(&*o, "type" | "match") { format!("r#{o}") } else { o }
 }
 
 fn fields(list: &Value, structs: &mut BTreeMap<String, Vec<Field>>) -> Vec<Field> {
