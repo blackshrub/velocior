@@ -32,7 +32,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{
-            AtomicBool, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicU8, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release},
         },
     },
@@ -588,6 +588,8 @@ pub struct Shape {
     /// The load is heavy from so many bytes a second on, until it was less than half of that for some time. If the changes are short then, the files of
     /// the next chunks lie in memory and go round.
     pub heavy: u64,
+    /// See `Settings::queue`.
+    pub queue: u64,
     pub cells: u32,
 }
 
@@ -611,6 +613,29 @@ pub struct Signs {
     pub disk: AtomicU64,
     /// Chunks whose file is there, and how groups get into it.
     pub files: Mutex<BTreeMap<u64, Way>>,
+    space: AtomicU8,
+}
+
+/// How much space the disk has left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Space {
+    #[default]
+    Enough,
+    /// Old records should go now, and nobody has to wait for that.
+    Little,
+    /// The rest is needed for what is stored already.
+    Nothing,
+}
+
+impl Signs {
+    pub fn space(&self) -> Space {
+        [Space::Enough, Space::Little, Space::Nothing][self.space.load(Relaxed) as usize]
+    }
+
+    /// Returns whether it was different before.
+    pub fn set_space(&self, space: Space) -> bool {
+        self.space.swap(space as u8, Relaxed) != space as u8
+    }
 }
 
 /// The state of one cell at the end of a chunk.
@@ -676,6 +701,8 @@ struct State {
     segment: u64,
     /// Chunks of earlier runs, for the settlers.
     old: VecDeque<Settle>,
+    /// Everybody who makes a segment has one more of it.
+    settles: Arc<()>,
     /// In the order of their chunks.
     queue: VecDeque<Group>,
     /// Writes that are on their way, and their bytes. And how many groups the system copies.
@@ -738,6 +765,7 @@ impl Journal {
             chunks: VecDeque::new(),
             segment,
             old: VecDeque::new(),
+            settles: Arc::default(),
             queue: VecDeque::new(),
             flights: 0,
             copies: 0,
@@ -781,7 +809,7 @@ impl Journal {
         let c = s.of(chunk);
         (c.hands, c.settling) = (0, true);
         let groups = std::mem::take(&mut c.written);
-        s.old.push_back(Settle { chunks: chunk..=chunk, groups, snapshot, mark });
+        s.old.push_back(Settle { chunks: chunk..=chunk, groups, snapshot, mark, hold: Arc::default() });
     }
 
     /// Goes on in the next chunk. Its first group lies there already.
@@ -1116,8 +1144,12 @@ impl Journal {
     }
 
     fn settling(&self, s: &mut State) -> Next {
+        // The halves of two segments would take the space that the first one needs to give some back.
+        if self.signs.space() != Space::Enough && Arc::strong_count(&s.settles) > 1 {
+            return Next::Nothing;
+        }
         if let Some(old) = s.old.pop_front() {
-            return Next::Settle(old);
+            return Next::Settle(Settle { hold: s.settles.clone(), ..old });
         }
         let mut first = 0;
         for i in 0..(s.chunk - s.segment).saturating_sub(1) as usize {
@@ -1146,7 +1178,7 @@ impl Journal {
                 groups.append(&mut c.written);
             }
             let chunks = s.segment + 1 + first as u64..=s.segment + 1 + i as u64;
-            return Next::Settle(Settle { chunks, groups, snapshot, mark });
+            return Next::Settle(Settle { chunks, groups, snapshot, mark, hold: s.settles.clone() });
         }
         Next::Nothing
     }

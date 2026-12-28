@@ -42,6 +42,7 @@ errors! {
     PolicyViolation = 44, "The topic keeps the last record of each key, so nothing can be cut off.";
     OutOfOrderSequence = 45, "The producer skipped a sequence number.";
     InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
+    KafkaStorageError = 56, "The disk has no space for more records at the moment.";
     NonEmptyGroup = 68, "The group still has members.";
     GroupIdNotFound = 69, "This group does not exist.";
     UnknownLeaderEpoch = 75, "The leader epoch is newer than the one the server knows.";

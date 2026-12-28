@@ -168,6 +168,9 @@ impl Core {
     pub(super) fn take_batch(&mut self, a: Append, out: &mut Out) {
         self.spent += EVENT;
         let to = a.to;
+        if self.refuses {
+            return self.reply(to, Answer::Stored(Err(Error::KafkaStorageError)), out);
+        }
         match self.append(a) {
             // It may be one that came before and is still on its way to the disk, so this waits for everything.
             Ok(stored) if self.log.added > self.log.durable => self.stored.push_back((self.log.added, to, stored)),
@@ -412,6 +415,7 @@ impl Core {
         let start = part.start.max(offset);
         if start > part.start {
             self.change(&Change::Start { slot, offset });
+            self.loosen();
         }
         Ok(start)
     }

@@ -15,7 +15,7 @@ use std::{
 };
 use velocior::{
     archive::{Archive, Settle},
-    buf::Buf,
+    buf::{BLOCK, Buf},
     core::{Address, Answer, Ask, Clean, Core, Event, Now, Out, Peer, Reply, Settings},
     front::{Front, Helped, Slow, talk::Talk},
     hash::Random,
@@ -129,6 +129,8 @@ pub struct World {
     /// How often the core had its turn.
     pub rounds: u64,
     turns: Arc<Turns>,
+    /// Whether the server has the same options at every start.
+    pub same: bool,
     /// How often each role has its turn, and at the end the threads that run the core.
     speeds: [u64; CORE + 1],
     hands: u64,
@@ -176,6 +178,7 @@ impl World {
             turns,
             speeds,
             settings,
+            same: false,
             chunk,
             server: None,
             done: Arc::default(),
@@ -235,7 +238,7 @@ impl World {
             trace!("START {}, {:?}", self.starts, self.now);
             (self.settings.seed, self.settings.run) = (self.random.draw(), self.random.draw());
             // Another version, or other options.
-            if self.random.below(4) == 0 {
+            if !self.same && self.random.below(4) == 0 {
                 self.settings = shape(&mut self.random, self.settings.clone());
                 self.chunk = self.chunk.max(self.settings.chunk);
             }
@@ -628,7 +631,11 @@ impl World {
     fn finished(&mut self, number: u64, done: Done) {
         let s = self.server.as_mut().unwrap();
         trace!("  {:?} is done", s.tasks[&number]);
-        s.tasks.remove(&number);
+        let role = s.tasks.remove(&number).unwrap();
+        if matches!(role, Role::Maker | Role::Settler | Role::Cleaner) && s.disk.look_for_space() {
+            trace!("  the disk has {:?}, free {:?}", s.journal.signs.space(), s.disk.free());
+            s.inbox.push(Event::Space);
+        }
         let full = |e: &io::Error| e.kind() == io::ErrorKind::StorageFull;
         let written = |group: Kept| {
             let path = format!("/data/log/{:020}.chunk", group.place.chunk);
@@ -758,6 +765,10 @@ impl World {
         }
         if let Some(s) = &mut self.server {
             s.fronts.iter_mut().for_each(|f| s.inbox.append(&mut f.events));
+            if s.disk.look_for_space() {
+                trace!("  the disk has {:?}, free {:?}", s.journal.signs.space(), s.disk.free());
+                s.inbox.push(Event::Space);
+            }
         }
         (self.now.wall, self.now.steady) = (self.now.wall + time, self.now.steady + time);
         self.late |= time > 10_000;
@@ -793,7 +804,13 @@ impl World {
             c.check
         ) + &format!(", slice {}, pieces of {}, {} events, ", c.slice, self.piece, s.inbox.len())
             + &format!("tired {:?}, full hands {}, ", s.tired, s.hands.iter().filter(|h| !h.is_empty()).count())
-            + &format!("fronts {:?}", s.fronts.iter().map(|f| (f.events.len(), f.slow.len())).collect::<Vec<_>>())
+            + &format!("fronts {:?}, ", s.fronts.iter().map(|f| (f.events.len(), f.slow.len())).collect::<Vec<_>>())
+            + &format!(
+                "space {:?} {:?} in blocks of {BLOCK}, {:?}",
+                s.journal.signs.space(),
+                s.disk.free().map(|f| f as usize / BLOCK),
+                self.model.sizes()
+            )
     }
 
     /// Gives threads another try that stopped because the disk was full.

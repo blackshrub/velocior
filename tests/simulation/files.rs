@@ -191,6 +191,11 @@ impl Model {
         self.state.lock().unwrap().blocks = blocks;
     }
 
+    /// Whether the disk can be full of files.
+    pub fn has_an_end(&self) -> bool {
+        self.state.lock().unwrap().blocks < usize::MAX
+    }
+
     /// Whether these bytes of a file have their place, however full the disk is.
     pub fn has_space(&self, path: &Path, at: u64, len: usize) -> bool {
         let (s, at) = (self.state.lock().unwrap(), at as usize);
@@ -201,6 +206,15 @@ impl Model {
     /// How many files were deleted so far.
     pub fn gone(&self) -> u64 {
         self.state.lock().unwrap().gone
+    }
+
+    /// All files with the blocks that they take, also deleted ones that are still open.
+    pub fn sizes(&self) -> Vec<(String, usize)> {
+        let s = self.state.lock().unwrap();
+        let name = |id: &u64| s.names.iter().find(|n| n.1 == id).map(|n| n.0.file_name().unwrap().to_string_lossy());
+        let there = s.nodes.iter().map(|(id, n)| (name(id), n.open, n.space.iter().filter(|b| **b).count()));
+        let there = there.filter(|n| n.2 > 0 && (n.1 > 0 || n.0.is_some()));
+        there.map(|(name, open, size)| (format!("{} open {open}", name.unwrap_or("deleted".into())), size)).collect()
     }
 
     pub fn names(&self) -> Vec<PathBuf> {
@@ -476,9 +490,9 @@ impl Files for Disk {
         Duration::from_millis(self.0.clock.load(Relaxed) as u64)
     }
 
-    fn free(&self, _: &Path) -> Option<u64> {
+    fn space(&self, _: &Path) -> Option<(u64, u64)> {
         let s = self.0.state.lock().unwrap();
-        (s.blocks < usize::MAX).then(|| s.room() as u64 * BLOCK as u64)
+        (s.blocks < usize::MAX).then(|| ((s.room() * BLOCK) as u64, (s.blocks * BLOCK) as u64))
     }
 
     fn room(&self) -> Room {
@@ -830,11 +844,11 @@ mod tests {
         assert!(a.reserve(3 * block, false).unwrap());
         assert_eq!(b.reserve(2 * block, false).unwrap_err().kind(), io::ErrorKind::StorageFull);
         assert!(model.has_space(second, 0, BLOCK) && !model.has_space(second, block, BLOCK));
-        assert_eq!(disk.free(second), Some(0));
+        assert_eq!(disk.space(second).map(|s| s.0), Some(0));
         disk.remove(first).unwrap();
-        assert_eq!(disk.free(second), Some(0), "the first one is still open");
+        assert_eq!(disk.space(second).map(|s| s.0), Some(0), "the first one is still open");
         drop(a);
-        assert_eq!(disk.free(second), Some(3 * block));
+        assert_eq!(disk.space(second).map(|s| s.0), Some(3 * block));
         b.write(block, &vec![1; 3 * BLOCK], false).unwrap();
     }
 }
