@@ -8,7 +8,7 @@ of the server changes, and the data is copied while the existing system remains 
 | Requirement | Test migration possible today | Wait for version 1.0 |
 | --- | --- | --- |
 | Servers | One server | Several brokers |
-| Network | Isolated network | TLS, SASL or access control lists |
+| Network | Any network, with TLS and SASL | Access control lists |
 | Processing | At least once, idempotent producers | Transactions, including exactly-once processing in Kafka Streams |
 | Topics | Retention by age or size | Compaction that removes old versions of a key |
 
@@ -79,8 +79,9 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | kafka_exporter 1.12, kcat 1.7, Kafbat UI 1.5 | Show brokers, topics, consumer groups and records. kafka_exporter reports the lag of each group | Available |
 | Compacted topics | Accepted, and every version of a key is kept. Applications work, and the topic only grows. Removing old versions is planned | Planned |
 | Transactions, exactly-once processing | Not supported. Applications that use them cannot move yet | Planned |
-| TLS | Not supported yet. Part of version 1.0 | In development |
-| SASL, client certificates, access control lists | Not supported yet. Part of version 1.0 | Planned |
+| TLS | TLS 1.3, with the settings of the clients: `tests/tls.rs` | Available |
+| SASL, client certificates | SCRAM-SHA-256, SCRAM-SHA-512 and PLAIN: `tests/sign_in.rs` | Available |
+| Access control lists | Not supported yet. Part of version 1.0 | In development |
 | Clusters of several brokers | One velocior server takes the place of the cluster | Planned |
 
 ## Tested client libraries

@@ -91,7 +91,7 @@ All features work with existing Kafka clients.
 | --- | --- | --- |
 | Transactions, also together with a database (two-phase commit) | Transactions since 0.11. [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw) for databases is accepted and in no release | Planned |
 | Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Planned |
-| The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Planned |
+| The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Available: `tests/groups/run.sh` |
 | Queues (share groups) | Since 4.2 | Planned |
 | Queues that keep the order of records with the same key | [KIP-1414](https://cwiki.apache.org/confluence/x/t4bcGw) is a draft | Planned |
 | Queues with a longer delay after each failed attempt | [KIP-1395](https://cwiki.apache.org/confluence/x/KgeWGw) is accepted and in no release | Planned |
@@ -100,17 +100,20 @@ All features work with existing Kafka clients.
 
 ### Security
 
-velocior has no encryption, authentication or access control yet. Logs are stored for years, and connections that are recorded today could be decrypted by future
-quantum computers. The encryption of connections and the post-quantum key exchange are therefore developed together.
+Connections can be encrypted, and clients can be required to sign in: [Encryption and sign-in](ENCRYPTION.md). Access control is not available yet. Logs are stored
+for years, and connections that are recorded today could be decrypted by future quantum computers. The post-quantum key exchange is therefore part of the encryption
+from its first version on.
 
 | Feature | Method | Status |
 | --- | --- | --- |
-| Encryption of connections | TLS, with the settings that Kafka clients already have | In development |
-| Post-quantum key exchange | X25519MLKEM768 according to [RFC 10024](https://www.rfc-editor.org/info/rfc10024) is preferred. X25519 remains available for clients without support. [Java 27](https://openjdk.org/jeps/527), [Go 1.24](https://go.dev/doc/go1.24) and [OpenSSL 3.5](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md) offer it by default. The server reports how many clients connect without it | In development |
+| Encryption of connections | TLS 1.3, with the settings that Kafka clients already have | Available: `tests/tls.rs` |
+| Post-quantum key exchange | X25519MLKEM768 according to [RFC 10024](https://www.rfc-editor.org/info/rfc10024) is preferred. X25519 remains available for clients without support. [Java 27](https://openjdk.org/jeps/527), [Go 1.24](https://go.dev/doc/go1.24) and [OpenSSL 3.5](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md) offer it by default. | Available: `tests/tls.rs` |
 | Certificates signed with ML-DSA | For the internal certificates of a company. Public authorities do not issue them yet | Planned |
-| Authentication and access control as in Kafka | SASL (PLAIN, SCRAM and OAUTHBEARER), client certificates, access control lists and roles | Planned |
-| New TLS certificates are used when the file changes | In Kafka, an administrator has to notify the server. [KAFKA-10731](https://issues.apache.org/jira/browse/KAFKA-10731), open since 2020 | Planned |
-| A client without TLS on a TLS port receives a closed connection | With Kafka, Java clients run out of memory. [KAFKA-4090](https://issues.apache.org/jira/browse/KAFKA-4090), open since 2016 | Planned |
+| Sign-in as in Kafka | SCRAM-SHA-256, SCRAM-SHA-512, PLAIN on encrypted connections, or client certificates | Available: `tests/sign_in.rs` |
+| Sign-in with OAUTHBEARER | For companies that manage their users in one place | Planned |
+| Access control as in Kafka | Access control lists and roles | In development |
+| New TLS certificates are used when the file changes | In Kafka, an administrator has to notify the server. [KAFKA-10731](https://issues.apache.org/jira/browse/KAFKA-10731), open since 2020 | Available: `tests/tls.rs` |
+| A client without TLS on a TLS port receives a closed connection | With Kafka, Java clients run out of memory. [KAFKA-4090](https://issues.apache.org/jira/browse/KAFKA-4090), open since 2016 | Available: `tests/tls.rs` |
 | Replaceable algorithms | Each part of a segment names its algorithm. A new algorithm receives a new number, and existing segments remain readable | Planned |
 
 ### Monitoring, updates and packages
@@ -120,7 +123,7 @@ quantum computers. The encryption of connections and the post-quantum key exchan
 | Version and controller for the tools of Kafka | `kafka-features.sh` and `kafka-metadata-quorum.sh` receive the same kind of answer as from Kafka 4.4. Verified by `tests/connections.rs` | Available |
 | Metrics, health checks and alerts | Reported by the server for Prometheus with `--metrics`, under the names of kafka_exporter where it has them. `/live` and `/ready` for health checks. [Six alert rules](alerts.yml), verified with `promtool test rules tests/alerts.yml` | Available |
 | Container image and systemd unit | The image has 40 MB and contains no shell. Image and service run without root privileges, and systemd restarts the service after a fault. Verified by `packaging/test.sh`: the server stops within a second, and a second container returns every record of the first | Available |
-| List of connected clients | Name, version, address and use of each client, in the answer to an administrator | Planned |
+| List of connected clients | Name, version, address, encryption and use of each client, in the answer to an administrator | Planned |
 | Audit log | Every change is an entry in the log, with its position and its author | Planned |
 | Identity of each cluster | Created at the first start and stored in every segment. Clients see it, so two clusters cannot be confused | Available: `tests/connections.rs` |
 | Documented storage format | Published with test files. A second, independent reader has to agree with the server in every test run | Planned |
@@ -196,7 +199,7 @@ velocior has one edition. The following features belong to a paid edition or ser
 | Audit log | Confluent, Redpanda, Synadia, AutoMQ | Every change is an entry with its position and its author | Version 1.0 |
 | Restoration of a topic or of the whole server, recovery of deleted topics | Redpanda, WarpStream | Every position can be opened again while its records exist | Version 1.0 |
 | Alerts, health, connected clients | Confluent, Redpanda, Synadia, Aeron | The lag of a group is one subtraction | Version 1.0 |
-| Encryption of connections | Aeron | TLS, as in Kafka | Version 1.0 |
+| Encryption of connections | Aeron | TLS, as in Kafka | Available |
 | Access by role | Confluent, Redpanda, Synadia, AutoMQ | Rights are entries in the log. A change takes effect everywhere at one position, and the rights of an earlier date can be queried | Version 1.0 |
 | Automatic distribution of the load | Confluent, Redpanda, AutoMQ | Partition leadership moves without copying data | Version 1.0 |
 | Groups from the directory of the company, single sign-on, Kerberos | Redpanda, Synadia, AutoMQ | Sign-in with OIDC is part of version 1.0 | After version 1.0 |

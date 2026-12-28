@@ -82,7 +82,7 @@ velocior --data /var/lib/velocior --follow kafka-1:9092
 
 | Version 1.0 | After version 1.0 |
 | --- | --- |
-| Quantum-Safe TLS, Role-Based Access, Audit Trail | Tamper-Evident Log, Key-Based Erasure |
+| Role-Based Access, Audit Trail | Tamper-Evident Log, Key-Based Erasure |
 | Quorum Replication, Exactly-Once, Global Order | Tiered Storage, Iceberg Tables |
 | Live Backup, Point-in-Time Recovery | Mirror Cluster, Web Console |
 
@@ -90,7 +90,7 @@ velocior --data /var/lib/velocior --follow kafka-1:9092
 
 ## Documentation
 
-[Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md)
+[Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Encryption and sign-in](docs/ENCRYPTION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md)
 
 *Velocior* is Latin for "faster" and is pronounced veh-LOH-see-or. [Apache License 2.0](LICENSE). Kafka, Pulsar and Iggy are trademarks of the Apache Software
 Foundation. All other names belong to their respective owners. velocior is not affiliated with any of them.

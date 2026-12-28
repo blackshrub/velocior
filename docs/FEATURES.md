@@ -32,6 +32,12 @@ of a write survive and in which order threads continue. In the 10,000 runs of 28
 **Added partitions, no missed records.** While a topic grew from 1 to 4 partitions, a Kafka consumer group with `auto.offset.reset=latest` received 16 of 41 records.
 With velocior it received all 41. `bench/lab.sh grow` repeats the test.
 
+### Quantum-Safe TLS
+
+**Recorded today, unreadable later.** The encrypted port agrees on its keys with X25519MLKEM768, a classical and a post-quantum method together. As far as research
+knows, a future quantum computer cannot decrypt a connection that is recorded today. Clients with OpenSSL 3.5, Java 27 or Go 1.24 use it by default.
+[Encryption and sign-in](ENCRYPTION.md)
+
 ## Efficiency
 
 ### Lean Core
@@ -81,11 +87,10 @@ None of these features is available yet. The [roadmap](ROADMAP.md) contains the 
 
 | Name | Purpose | Version | Status |
 | --- | --- | --- | --- |
-| **Quantum-Safe TLS** | Post-quantum encryption | 1.0 | In development |
 | **Global Order** | One position for every change | 1.0 | In development |
 | **Quorum Replication** | Replication to several servers | 1.0 | Planned |
 | **Exactly-Once** | Transactions as in Kafka | 1.0 | Planned |
-| **Role-Based Access** | Sign-in and access control | 1.0 | Planned |
+| **Role-Based Access** | Who may read and write what | 1.0 | In development |
 | **Live Backup** | Copy during operation | 1.0 | Planned |
 | **Point-in-Time Recovery** | Back to before an error | 1.0 | Planned |
 | **Audit Trail** | Every change with its author | 1.0 | Planned |

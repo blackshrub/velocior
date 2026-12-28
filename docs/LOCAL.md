@@ -46,4 +46,4 @@ docker compose -f packaging/compose.yml down --volumes
 
 ## What cannot be tested yet
 
-Transactions, compacted topics, TLS and SASL. [Compatibility today](MIGRATION.md#compatibility-today)
+Transactions, compacted topics and access control. [Compatibility today](MIGRATION.md#compatibility-today)
