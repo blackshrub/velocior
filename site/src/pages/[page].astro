@@ -21,7 +21,8 @@ const table = (all: string) => {
 /** A picture of the repository, for a light page. */
 const drawing = (path: string) => { const found = art[`../../../brand/files/${path.split('/').pop()}`]; if (!found) throw new Error(`${file}: no picture ${path}`); return found; };
 let html = (await doc.compiledContent()).replace(/href="([^"]+)"/g, (_: string, link: string) => `href="${lead(link, file)}"`).replace(/<table.*?<\/table>/gs, table)
-  .replace(/<source media="[^"]*dark[^"]*"[^>]*>\s*/g, '').replace(/(src|srcset)="((?:\.\.\/)*brand\/files\/[^"]+)"/g, (_: string, name: string, path: string) => `${name}="${drawing(path)}"`);
+  .replace(/<source media="[^"]*dark[^"]*"[^>]*>\s*/g, '').replace(/(src|srcset)="((?:\.\.\/)*brand\/files\/[^"]+)"/g, (_: string, name: string, path: string) => `${name}="${drawing(path)}"`)
+  .replace(/<code>([^<\s]{1,26})<\/code>/g, '<code class="one">$1</code>'); // `--key` does not break behind its hyphens.
 // On the page of the features the picture stands beside its feature.
 if (to === 'features') html = html.replace(/<h3 id="([^"]+)">(.*?)<\/h3>(.*?)(?=<h[23] |$)/gs, (_: string, id: string, name: string, text: string) => {
   const f = features.find((f) => f.to.endsWith(`#${id}`)); return f?.picture ? `<div class="feature"><img src="${f.picture}" alt="${f.alt}" width="344" height="112" loading="lazy" decoding="async"><div><h3 id="${id}">${name}</h3>${text}</div></div>` : `<div class="feature"><span></span><div><h3 id="${id}">${name}</h3>${text}</div></div>`;

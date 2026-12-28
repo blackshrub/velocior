@@ -34,7 +34,7 @@ const compared = (name: string) => RIVALS.find((r) => r.name === name)?.to;
 
     <section class="shelf" aria-labelledby="features"><div class="in">
       <h2 id="features" class="unseen">Features</h2>
-      {groups.map((g) => <><h3 class="group">{g.name}</h3><div class="tiles">{g.features.filter((f) => f.picture).map((f) => <a class="tile" href={f.to}><img src={f.picture} alt={f.alt} width="344" height="112" loading="lazy" decoding="async" /><h4>{f.name}</h4><p>{f.line}</p></a>)}</div></>)}
+      {groups.filter((g) => g.features.some((f) => f.picture)).map((g) => <><h3 class="group">{g.name}</h3><div class="tiles">{g.features.filter((f) => f.picture).map((f) => <a class="tile" href={f.to}><img src={f.picture} alt={f.alt} width="344" height="112" loading="lazy" decoding="async" /><h4>{f.name}</h4><p>{f.line}</p></a>)}</div></>)}
     </div></section>
 
     <section id="performance"><div class="in">

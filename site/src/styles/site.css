@@ -14,7 +14,7 @@ h1, h2, h3, h4, p, ul, ol, dl, dd, figure, pre { margin: 0; padding: 0; } ul, ol
 h1, h2 { font-weight: 700; letter-spacing: -.018em; text-wrap: balance; } h1 { font-size: clamp(var(--t5), 3.7vw, var(--t6)); line-height: 1.12; } h2 { font-size: var(--t5); line-height: 1.2; }
 h3 { font-size: var(--t3); font-weight: 700; line-height: 1.35; } h4 { font-size: var(--t2); font-weight: 700; }
 a { color: inherit; text-decoration-color: var(--rule); text-underline-offset: .2em; transition: color .12s, text-decoration-color .12s; } a:hover { color: var(--foxink); text-decoration-color: currentColor; }
-code { font: 500 .9em/1.5 var(--mono); } :not(pre) > code { background: var(--panel); border-radius: 3px; padding: 1px 5px; overflow-wrap: break-word; }
+code { font: 500 .9em/1.5 var(--mono); } :not(pre) > code { background: var(--panel); border-radius: 3px; padding: 1px 5px; overflow-wrap: break-word; } .one { white-space: nowrap; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 :focus-visible { outline: 3px solid var(--foxink); outline-offset: 3px; border-radius: 3px; }
 .skip { position: absolute; left: -999px; } .skip:focus { left: 16px; top: 12px; z-index: 9; background: #fff; padding: 10px 16px; }
