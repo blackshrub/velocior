@@ -358,6 +358,7 @@ fn fair(r: &Request, c: &Clients) -> bool {
         Body::OffsetCommit(r) => named(r.group_id),
         Body::OffsetDelete(r) => named(r.group_id),
         Body::JoinGroup(r) => named(r.group_id),
+        Body::ConsumerGroupHeartbeat(r) => named(r.group_id),
         Body::DeleteGroups(r) => r.groups_names.iter().all(|n| named(n)),
         // Whoever knows the fixed name of a member may say that it leaves.
         Body::LeaveGroup(r) => r.members.iter().all(|m| m.group_instance_id.is_none_or(named)),
