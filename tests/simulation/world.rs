@@ -27,6 +27,7 @@ use velocior::{
     server::{
         self, Opened,
         disk::{Begun, Behind, Disk, Load},
+        files::is_full,
     },
 };
 
@@ -652,7 +653,6 @@ impl World {
             trace!("  the disk has {:?}, free {:?}", s.journal.signs.space(), s.disk.free());
             s.inbox.push(Event::Space);
         }
-        let full = |e: &io::Error| e.kind() == io::ErrorKind::StorageFull;
         let written = |group: Kept| {
             let path = format!("/data/log/{:020}.chunk", group.place.chunk);
             let safe = self.model.has_space(Path::new(&path), group.place.pos, group.len);
@@ -673,7 +673,7 @@ impl World {
             }
             Done::Again(_, Ok(group)) => vec![written(group)],
             // The next try comes when there is space.
-            Done::Again(number, Err(e)) if full(&e) => {
+            Done::Again(number, Err(e)) if is_full(&e) => {
                 s.again.push(number);
                 return self.make_space();
             }
@@ -682,7 +682,7 @@ impl World {
                 last.into_iter().for_each(|id| s.journal.settled(id));
                 Vec::new()
             }
-            Done::Settled(job, Err(e)) if full(&e) => {
+            Done::Settled(job, Err(e)) if is_full(&e) => {
                 s.settles.push(job);
                 return self.make_space();
             }
@@ -716,7 +716,7 @@ impl World {
                 s.disk.stale().into_iter().for_each(|chunk| s.journal.leave(chunk));
                 return self.begin();
             }
-            Done::Made(Err(e)) if full(&e) => return,
+            Done::Made(Err(e)) if is_full(&e) => return,
             Done::Made(Err(e)) => panic!("no new file for the journal: {e}"),
             Done::Flushed(behind, result) => {
                 let whole = behind.left.is_none();
@@ -725,7 +725,7 @@ impl World {
                     // What is in a chunk that was left out can still get lost.
                     Ok(()) if whole => self.flushes.1 = self.flushes.0,
                     Ok(()) => {}
-                    Err(e) if full(&e) => {}
+                    Err(e) if is_full(&e) => {}
                     Err(e) => panic!("the journal cannot be flushed: {e}"),
                 }
                 return;

@@ -18,7 +18,7 @@ use std::{
 use velocior::{
     buf::{BLOCK, Bytes, Map},
     hash::Random,
-    server::files::{File, Files, Room},
+    server::files::{File, Files, Room, is_full},
     slice::Source,
 };
 
@@ -93,6 +93,8 @@ impl Name {
 
 struct State {
     random: Random,
+    /// What the system says when the disk is full: there is no space, or this user may not have more.
+    no_space: io::ErrorKind,
     nodes: BTreeMap<u64, Node>,
     names: BTreeMap<PathBuf, u64>,
     sure: BTreeMap<PathBuf, u64>,
@@ -145,6 +147,7 @@ impl Model {
     pub fn new(seed: u64, turns: Arc<Turns>, direct: bool, reserves: bool) -> Arc<Model> {
         let state = State {
             random: Random(seed),
+            no_space: if seed.is_multiple_of(2) { io::ErrorKind::StorageFull } else { io::ErrorKind::QuotaExceeded },
             nodes: BTreeMap::new(),
             names: BTreeMap::new(),
             sure: BTreeMap::new(),
@@ -399,7 +402,7 @@ impl Files for Disk {
                 Some(n) => *n,
                 // The folder may still have a place for a name when there is no room for another block.
                 None if s.full || (s.room() == 0 && s.random.below(2) == 0) => {
-                    return Err(io::ErrorKind::StorageFull.into());
+                    return Err(s.no_space.into());
                 }
                 None => {
                     trace!("    new file {path:?}");
@@ -577,7 +580,7 @@ impl State {
             bytes.truncate((m * BLOCK).saturating_sub(at));
         }
         n.write(at, &bytes, false);
-        if missing.is_some() { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+        if missing.is_some() { Err(self.no_space.into()) } else { Ok(()) }
     }
 
     /// These bytes are on the disk for certain, or everything that the file has.
@@ -682,7 +685,7 @@ impl File for Handle {
                 assert!(!empty || !n.is_held(), "a file is used again while somebody still uses its memory");
                 // As on ext4, the file keeps what it got before the disk was full.
                 if n.take(0..blocks.max(n.space.len()), room).is_some() {
-                    return Err(io::ErrorKind::StorageFull.into());
+                    return Err(s.no_space.into());
                 }
                 if size as usize > n.now.len() {
                     n.now.resize(size as usize, 0);
@@ -850,7 +853,7 @@ mod tests {
         let (first, second) = (Path::new("first"), Path::new("second"));
         let (a, b) = (disk.open(first, false).unwrap(), disk.open(second, false).unwrap());
         assert!(a.reserve(3 * block, false).unwrap());
-        assert_eq!(b.reserve(2 * block, false).unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert!(is_full(&b.reserve(2 * block, false).unwrap_err()));
         assert!(model.has_space(second, 0, BLOCK) && !model.has_space(second, block, BLOCK));
         assert_eq!(disk.space(second).map(|s| s.0), Some(0));
         disk.remove(first).unwrap();

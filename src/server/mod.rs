@@ -272,7 +272,7 @@ impl Shared {
     /// Ends the server, unless the disk is only full. After a failed write nobody knows what is on disk. Going on would mean to promise what cannot
     /// be kept.
     fn check(&self, e: io::Error) {
-        if e.kind() != io::ErrorKind::StorageFull {
+        if !files::is_full(&e) {
             eprintln!(
                 "The journal cannot be written: {e}. The server stops, so that nothing is confirmed that is not there."
             );
@@ -483,7 +483,7 @@ impl Shared {
                     Err(e) => e,
                 };
                 eprintln!("A segment cannot be written: {e}.");
-                if e.kind() != io::ErrorKind::StorageFull {
+                if !files::is_full(&e) {
                     // What is on disk is not known after a failed write.
                     eprintln!("The server stops. Nothing that was confirmed is lost, a start continues here.");
                     std::process::exit(1);

@@ -129,6 +129,11 @@ pub trait File: Source {
     fn expect(&self, part: &Range<u64>);
 }
 
+/// There is no space on the disk, or the user of the server may not have more of it.
+pub fn is_full(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+}
+
 /// So many threads work at the same time, or wait for flushes.
 const HANDS: usize = 16;
 /// See `Files::bring`. For a longer piece ext4 can wait for the disk in the middle of a change to its own records.

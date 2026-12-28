@@ -33,7 +33,7 @@
 //!
 //! With the second promise a thread flushes behind the segments, and also chunks that wait long for theirs. The file `flushed` says up to which
 //! segment everything is on disk, and a start checks what comes after it.
-use super::files::{File, Files, Room};
+use super::files::{File, Files, Room, is_full};
 use crate::{
     archive::{IN_CHUNK, Sink, Store},
     buf::{BLOCK, Buf, Bytes, Map, blocks},
@@ -838,8 +838,7 @@ impl Disk {
         let (mut told, mut quiet, mut waits) = (false, false, 0);
         loop {
             let result = self.tend(quiet);
-            let full = |e: &io::Error| matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded);
-            let waited = std::mem::replace(&mut waits, result.as_ref().is_err_and(full).into());
+            let waited = std::mem::replace(&mut waits, result.as_ref().is_err_and(is_full).into());
             self.full.fetch_add(waits, Relaxed);
             self.full.fetch_sub(waited, Relaxed);
             looked();
@@ -1005,7 +1004,7 @@ impl Disk {
                     c = self.chunks.lock().unwrap();
                     c.spare.extend(old.filter(|n| *n == number));
                     // Whatever nobody needs can make room for it.
-                    if e.kind() == io::ErrorKind::StorageFull {
+                    if is_full(&e) {
                         let c = &mut *c;
                         c.waste.append(&mut c.spare);
                         c.waste.extend(c.full.extract_if(.., |n| !c.memory.contains_key(n)));
@@ -1278,7 +1277,7 @@ impl Disk {
             }
             let begin = self.files.clock();
             match self.flush_now(&mut taken) {
-                Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                Err(e) if is_full(&e) => {
                     if !std::mem::replace(&mut told, true) {
                         eprintln!("The disk is full, so the last records are only safe while the system runs.");
                     }
@@ -1456,7 +1455,7 @@ impl Store for Disk {
         file.mark(true);
         // If the system knows no such thing, the writes still can work. Without space nothing stays that somebody else could need.
         if let Err(e) = file.reserve(size, false)
-            && e.kind() == io::ErrorKind::StorageFull
+            && is_full(&e)
         {
             drop(file);
             self.files.remove(&path)?;
@@ -1488,7 +1487,7 @@ impl Store for Disk {
         let path = self.path(id, if c.index { Kind::Index } else { Kind::Segment });
         while let Err(e) = self.files.rename(&c.path, &path) {
             // Maybe there is no space for a longer list of names. Whoever made it can be at the next one already, so this has to work.
-            if e.kind() != io::ErrorKind::StorageFull {
+            if !is_full(&e) {
                 return Err(e);
             }
             self.files.wait(Duration::from_secs(1));
