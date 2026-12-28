@@ -39,9 +39,14 @@ of the server changes, and the data is copied while the existing system remains 
 
 ### Verification
 
-`tests/follow/run.sh` moves a Kafka 4.4 with these steps while applications write and read. In the run of 27 December 2026, all 18,219 records had
-the same offset, timestamp, key, value and headers as in Kafka, in every compression and also in a topic with a deleted beginning. One consumer group moved in the
-middle of its work: it had read 7,076 records in Kafka and read the remaining 11,217 in velocior, none twice and none missing.
+`tests/follow/run.sh` moves a running system with these steps while applications write and read, and compares every offset, timestamp, key, value and header, in every
+compression and also in a topic with a deleted beginning. All records were identical, none twice and none missing:
+
+- Apache Kafka 4.4: 18,219 of 18,219 records, 27 December 2026
+- Confluent Community 8.4.1: 17,917 of 17,917 records, 28 December 2026
+- Redpanda 26.2.2: 18,023 of 18,023 records, 28 December 2026
+
+With Kafka, one consumer group moved in the middle of its work: it had read 7,076 records there and read the remaining 11,217 in velocior.
 
 ### The way back
 
@@ -56,7 +61,7 @@ consumer group received 476 of 12,000 records twice. If Kafka has already delete
 
 ### Not yet tested
 
-Sources with several brokers, transactions or compacted topics.
+WarpStream and AutoMQ as the source, and sources with several brokers, transactions or compacted topics.
 
 ## Compatibility today
 

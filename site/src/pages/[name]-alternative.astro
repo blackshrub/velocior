@@ -45,7 +45,7 @@ const text = (c: Cell) => (typeof c === 'string' ? c : c[0]);
     </div></section>
 
     <section id="switch"><div class="in">
-      <div class="head"><h2>Switch from {r.name}</h2>{!r.from && <p>Applications need a Kafka client today. After version 1.0, NATS clients will connect as well, and one line will change: <code>nats://velocior:4222</code></p>}</div>
+      <div class="head"><h2>Switch from {r.name}</h2>{r.proof ? <p>{r.proof}</p> : <p>Applications need a Kafka client today. After version 1.0, NATS clients will connect as well, and one line will change: <code>nats://velocior:4222</code></p>}</div>
       {r.from && <Steps from={r.from} name={r.name} />}
       <p class="ways"><a href="/migration">Migration guide</a>{r.from && <a href="/migration#the-way-back">The way back</a>}</p>
     </div></section>
