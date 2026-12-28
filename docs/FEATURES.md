@@ -8,7 +8,7 @@ Every feature has a name, one sentence and its proof. All of them belong to the 
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="../brand/files/paths-phone-night.svg">
   <source media="(max-width: 640px)" srcset="../brand/files/paths-phone-day.svg">
   <source media="(prefers-color-scheme: dark)" srcset="../brand/files/paths-night.svg">
-  <img src="../brand/files/paths-day.svg" width="100%" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.2 s of CPU time. velocior: 1 log, 1 flush, 7.4 s of CPU time.">
+  <img src="../brand/files/paths-day.svg" width="100%" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.3 s of CPU time. velocior: 1 log, 1 flush, 7.0 s of CPU time.">
 </picture>
 
 **One flush for every partition.** All topics and partitions are written to one log, and the records are sorted into segments afterwards. Kafka keeps a log for each
@@ -50,13 +50,13 @@ knows, a future quantum computer cannot decrypt a connection that is recorded to
 
 ### Lean Core
 
-**Less than half the CPU time.** At 307 MB per second, with every record on disk before it is acknowledged, velocior used 7.4 CPU-seconds, Kafka 20.2, Confluent 20.4
-and Redpanda 49.0. NATS did not keep up. If all five acknowledge before the disk write, as Kafka does by default, velocior uses the least in all seven loads.
+**Less than half the CPU time.** At 307 MB per second, with every record on disk before it is acknowledged, velocior used 7.0 CPU-seconds, Kafka 20.3, Confluent 20.1
+and Redpanda 58.4. NATS did not keep up. If all five acknowledge before the disk write, as Kafka does by default, velocior uses the least in all seven loads.
 [Benchmarks](BENCHMARKS.md)
 
 ### Small Footprint
 
-**Less than a tenth of the memory.** In the same test, velocior used 92 MB, Confluent 994, Kafka 1,007 and Redpanda 7,261, which it reserves at the start.
+**Less than a tenth of the memory.** In the same test, velocior used 82 MB, Confluent 997, Kafka 1,002 and Redpanda 7,258, which it reserves at the start.
 [Benchmarks](BENCHMARKS.md#disk-before-acknowledgement)
 
 ### Instant Recovery

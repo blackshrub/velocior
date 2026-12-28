@@ -133,14 +133,14 @@ def paths(theme, name, phone):
     def blocks(x, y, n, fill, h=18): return ''.join(f'<rect x="{num(x + j * 21)}" y="{num(y - h / 2)}" width="18" height="{h}" rx="3" fill="{fill}"/>' for j in range(n))
     def half(ours):
         fill = c['ours' if ours else 'other']; ys = [first + i * step for i in range(count)]; disk = drum(wide - 54, middle, 54, (count - 1) * step + 8, fill)
-        out = text('velocior' if ours else 'Kafka', 0, 24, 32 if phone else 27, c['text'], 700) + text('1 log, 1 flush' if ours else f'{count} logs, {count} flushes', 0, 56, 25 if phone else 20, c['soft'], 500) + text('7.4 s' if ours else '20.2 s', wide, 24, 32 if phone else 27, c['text'], 700, 'end') + text('of CPU time', wide, 56, 25 if phone else 20, c['soft'], 500, 'end') + ''.join(f'<circle cx="6" cy="{num(y)}" r="6" fill="{fill}"/>' for y in ys)
+        out = text('velocior' if ours else 'Kafka', 0, 24, 32 if phone else 27, c['text'], 700) + text('1 log, 1 flush' if ours else f'{count} logs, {count} flushes', 0, 56, 25 if phone else 20, c['soft'], 500) + text('7.0 s' if ours else '20.3 s', wide, 24, 32 if phone else 27, c['text'], 700, 'end') + text('of CPU time', wide, 56, 25 if phone else 20, c['soft'], 500, 'end') + ''.join(f'<circle cx="6" cy="{num(y)}" r="6" fill="{fill}"/>' for y in ys)
         if not ours: return out + ''.join(line(f'M20 {num(y)}H{start - 10}', c['other']) + blocks(start, y, 3, fill) + way(start + 74, y, wide - 66, c['other']) for y in ys) + disk
         return out + ''.join(line(f'M20 {num(y)}C72 {num(y)} 62 {num(middle)} {start - 10} {num(middle)}', c['ours']) for y in ys) + blocks(start, middle, 18, fill, 30) + way(start + 388, middle, wide - 66, c['ours']) + disk
     lines = [f'{count} partitions, 307 MB per second,', 'every record on disk before it is acknowledged']; top = 108 if phone else 58
     if not phone: lines = [' '.join(lines)]
     body = ''.join(text(t, 0, 24 + i * 38, 30 if phone else 20, c['soft'], 500) for i, t in enumerate(lines))
     body += f'<g transform="translate(0 {top}) scale(1.2)">{half(False)}</g><g transform="translate(0 {top + 412}) scale(1.2)">{half(True)}</g>' if phone else f'<g transform="translate(0 {top})">{half(False)}</g><g transform="translate(680 {top})">{half(True)}</g>'
-    picture(name, 720 if phone else 1280, top + (778 if phone else 304), f'{" ".join(lines)}. Kafka: {count} logs, {count} flushes, 20.2 s of CPU time. velocior: 1 log, 1 flush, 7.4 s of CPU time.', body)
+    picture(name, 720 if phone else 1280, top + (778 if phone else 304), f'{" ".join(lines)}. Kafka: {count} logs, {count} flushes, 20.3 s of CPU time. velocior: 1 log, 1 flush, 7.0 s of CPU time.', body)
 
 
 # --- 4. The features: a name, one line and one small picture each. Every number is in docs/FEATURES.md with its test
@@ -171,12 +171,12 @@ def gapless(c):
     def dots(there, y, fill): return ''.join(f'<circle cx="{num(4 + i * 8.4)}" cy="{y + 5}" r="3" fill="{fill}"/>' if i < there else f'<circle cx="{num(4 + i * 8.4)}" cy="{y + 5}" r="2.4" fill="none" stroke="{c["other"]}" stroke-width="1.2"/>' for i in range(41))
     return pair(c, 'Topic grows from 1 to 4 partitions', [('velocior', 41, '41 of 41 records'), ('Kafka', 16, '16 of 41 records')], dots)
 
-def lean(c): return pair(c, 'CPU time', [('velocior', 7.4 / 20.2, '7.4 s'), ('Kafka', 1, '20.2 s')], lambda part, y, fill: bar(0, y, part * W, 12, fill))
+def lean(c): return pair(c, 'CPU time', [('velocior', 7.0 / 20.3, '7.0 s'), ('Kafka', 1, '20.3 s')], lambda part, y, fill: bar(0, y, part * W, 12, fill))
 
 def footprint(c):
-    big, x = 84, 134; small = big * (92 / 1007) ** .5
-    return text('Peak memory', 0, 15, 18, c['soft'], 500) + bar(0, 110 - small, small, small, c['ours']) + text('92 MB', small + 12, 88, 18, c['text'], 700) + text('velocior', small + 12, 108, 16, c['soft']) \
-        + bar(x, 110 - big, big, big, c['other']) + text('1,007 MB', x + big + 14, 88, 18, c['soft'], 500) + text('Kafka', x + big + 14, 108, 16, c['soft'])
+    big, x = 84, 134; small = big * (82 / 1002) ** .5
+    return text('Peak memory', 0, 15, 18, c['soft'], 500) + bar(0, 110 - small, small, small, c['ours']) + text('82 MB', small + 12, 88, 18, c['text'], 700) + text('velocior', small + 12, 108, 16, c['soft']) \
+        + bar(x, 110 - big, big, big, c['other']) + text('1,002 MB', x + big + 14, 88, 18, c['soft'], 500) + text('Kafka', x + big + 14, 108, 16, c['soft'])
 
 def recovery(c):
     start, scale = 60, 13.2

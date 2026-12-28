@@ -20,7 +20,7 @@ No. velocior is one program, without a Java runtime, ZooKeeper or a separate met
 
 ## How much memory does velocior need?
 
-4 MB without load, and 92 MB at 307 MB per second. Kafka used 1,007 MB for the same load. [Benchmarks](BENCHMARKS.md#disk-before-acknowledgement)
+4 MB without load, and 82 MB at 307 MB per second. Kafka used 1,002 MB for the same load. [Benchmarks](BENCHMARKS.md#disk-before-acknowledgement)
 
 ## Can an acknowledged record be lost?
 

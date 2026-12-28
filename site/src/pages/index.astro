@@ -29,7 +29,7 @@ const compared = (name: string) => RIVALS.find((r) => r.name === name)?.to;
         <div class="act"><a class="button" href="#start">Get started</a><a class="button quiet" href={HOME}>GitHub</a></div>
         <Status />
       </div>
-      <picture class="drawing"><source media="(max-width: 700px)" srcset={pathsPhone} width="720" height="886" /><img src={paths} width="1280" height="362" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.2 s of CPU time. velocior: 1 log, 1 flush, 7.4 s of CPU time." /></picture>
+      <picture class="drawing"><source media="(max-width: 700px)" srcset={pathsPhone} width="720" height="886" /><img src={paths} width="1280" height="362" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.3 s of CPU time. velocior: 1 log, 1 flush, 7.0 s of CPU time." /></picture>
     </div></section>
 
     <section class="shelf" aria-labelledby="features"><div class="in">
@@ -54,7 +54,7 @@ const compared = (name: string) => RIVALS.find((r) => r.name === name)?.to;
           <h3>{first.name}</h3><p class="about">{first.about}. Lower is better.</p>
           <Bars rows={sorted(first)} />
         </div></div>
-        <div class="basis"><p>All five acknowledge before the disk write here, as Kafka does by default. With the <a href="/benchmarks#disk-before-acknowledgement">disk first</a> on all five, velocior used 7.4 s of CPU time and Kafka 20.2 s.</p>
+        <div class="basis"><p>All five acknowledge before the disk write here, as Kafka does by default. With the <a href="/benchmarks#disk-before-acknowledgement">disk first</a> on all five, velocior used 7.0 s of CPU time and Kafka 20.3 s.</p>
           <p class="ways"><a href="/benchmarks#conditions">Conditions</a><a href="/benchmarks#where-other-systems-are-faster">Where other systems are faster</a><a href="/results">Every run</a></p></div></div>
       </div>
     </div></section>
@@ -77,7 +77,7 @@ const compared = (name: string) => RIVALS.find((r) => r.name === name)?.to;
     </div></section>
 
     <section id="start"><div class="in begin">
-      <div><h2>Start</h2><p>Linux, Git and Rust 1.93 or later. The build takes about two minutes, and the server listens on port 9092.</p><p>velocior has no access control yet. Run it in an isolated network.</p><p class="ways"><a href="/install">Installation</a><a href="/docs">Documentation</a></p></div>
+      <div><h2>Start</h2><p>Linux, Git and Rust 1.93 or later. The build takes about two minutes, and the server listens on port 9092.</p><p>By default, everyone who reaches this port may do everything. <a href="/encryption">Encryption and access</a> shows how to change that.</p><p class="ways"><a href="/install">Installation</a><a href="/docs">Documentation</a></p></div>
       <div class="tries"><Code name="Build and start" text={`git clone ${HOME}\ncd velocior\ncargo install --locked --path .\nvelocior`} />
       <Code name="First record with kcat" text={'echo hello | kcat -b 127.0.0.1:9092 -t first -P\nkcat -b 127.0.0.1:9092 -t first -C -e'} /></div>
     </div></section>

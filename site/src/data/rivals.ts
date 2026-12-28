@@ -45,7 +45,7 @@ export interface Rival {
   from?: string; proof?: string;
   better: string[];
 }
-const missing = 'Replication, transactions, encryption or access control are required today.';
+const missing = 'Replication or transactions are required today.';
 const FOUR = ['CPU time', 'Peak memory', 'Latency, 99%', 'Latency, median'], CORES = 'Each server had 8 cores and 8 GB of memory.';
 const most = (system: string) => pair('Batches of 128 KB', system, (s) => disk('Batches of 128 KB', s));
 const first = (system: string, note = '') => ({ heading: 'Every record on disk first', note: `${CORES}${note}`, pairs: FOUR.map((what) => pair(what, system, (s) => disk(what, s))), most: most(system) });
@@ -68,17 +68,18 @@ const redpanda = (): Rival => {
       ['Source code', 'Public', ['Public repository archived on 12 November 2026', source('github.com/redpanda-data/redpanda')]],
       ['Acknowledgement by default', 'After the disk write', 'After the disk write'],
       ['Memory without load', other('Idle memory', 'velocior'), other('Idle memory', at)],
-      ['Role-based access, audit log', 'Planned', 'Available, paid licence'],
+      ['Role-based access', ['Available', '/encryption'], 'Available, paid licence'],
+      ['Audit log', 'Planned', 'Available, paid licence'],
       ['Tiered storage', 'Planned', 'Available, paid licence'],
       ['Schema registry', ['Separate program, tested', '/migration#tested-client-libraries'], 'Included'],
-      ['TLS', 'In development', 'Available'],
-      ['Sign-in and access control', 'Planned', 'Available'],
+      ['TLS', ['Available', '/encryption'], 'Available'],
+      ['Sign-in and access control', ['Available', '/encryption'], 'Available'],
       ['Replication on several servers', 'Planned', 'Available'],
       ['Transactions', 'Planned', 'Available'],
       ['Compaction of topics', 'Planned', 'Available'],
     ],
     from: 'redpanda-1:9092', proof: moved('Redpanda 26.2.2'),
-    better: [missing, versus('Lowest median latency decides, above all at maximum throughput', at, full('Latency, median')), versus('Maximum throughput in batches of 128 KB decides', at, (s) => disk('Batches of 128 KB', s))],
+    better: [missing, versus('Lowest median latency decides, above all at maximum throughput', at, full('Latency, median')), versus('Consumers that start late have to be up to date as soon as possible', at, (s) => disk('Up to date after', s))],
   };
 };
 const confluent = (): Rival => {
@@ -90,19 +91,20 @@ const confluent = (): Rival => {
     bars: first(at),
     facts: [
       ['Licence', 'Apache License 2.0, one edition', ['Community licence, and a paid Enterprise licence', source('docs.confluent.io/platform/current/installation/license')]],
-      ['Role-based access, audit log', 'Planned', 'Available, paid licence'],
+      ['Role-based access', ['Available', '/encryption'], 'Available, paid licence'],
+      ['Audit log', 'Planned', 'Available, paid licence'],
       ['Tiered storage, second cluster', 'Planned', 'Available, paid licence'],
       ['Runtime', 'One program', 'Java'],
       ['Memory without load', other('Idle memory', 'velocior'), other('Idle memory', at)],
       ['Kafka Connect, Kafka Streams, Schema Registry', ['Tested with velocior', '/migration#tested-client-libraries'], 'Included'],
-      ['TLS', 'In development', 'Available'],
-      ['Sign-in and access control', 'Planned', 'Available'],
+      ['TLS', ['Available', '/encryption'], 'Available'],
+      ['Sign-in and access control', ['Available', '/encryption'], 'Available'],
       ['Replication on several servers', 'Planned', 'Available'],
       ['Transactions', 'Planned', 'Available'],
       ['Compaction of topics', 'Planned', 'Available'],
     ],
     from: 'broker-1:9092', proof: moved('Confluent Community 8.4.1'),
-    better: [missing, versus('The latency of 99% decides', at, (s) => disk('Latency, 99%', s), ', with every record on disk first'), versus('Maximum throughput in batches of 128 KB decides', at, (s) => disk('Batches of 128 KB', s))],
+    better: [missing, versus('Consumers that start late have to be up to date as soon as possible', at, (s) => disk('Up to date after', s))],
   };
 };
 const nats = (): Rival => {
@@ -110,7 +112,7 @@ const nats = (): Rival => {
   return {
     name: at, to: 'nats-alternative', line: 'Durability, performance, limits', title: 'NATS JetStream alternative, durable by default | velocior', heading: 'NATS JetStream alternative, durable by default',
     description: `Every record on disk before it is acknowledged, at ${ours} against ${theirs} for NATS JetStream with the same promise. Kafka protocol, Apache License 2.0.`,
-    intro: `Every record is on disk before it is acknowledged, and velocior writes ${Math.round(number(ours) / number(theirs)) === 6 ? 'six' : (number(ours) / number(theirs)).toFixed(1)} times as much as JetStream with the same promise.`,
+    intro: `Every record is on disk before it is acknowledged, and velocior writes ${Math.round(number(ours) / number(theirs))} times as much as JetStream with the same promise.`,
     bars: { heading: 'Acknowledged before the disk write', note: `${CORES} With every record on disk first, NATS did not keep up with this load.`, pairs: FOUR.map((what) => pair(what, at, (s) => steady(what, s))), most: most(at) },
     facts: [
       ['Acknowledgement by default', 'After the disk write', ['Before the disk write, flushed every 2 minutes', source('docs.nats.io/learn/clustering')]],
@@ -119,11 +121,11 @@ const nats = (): Rival => {
       ['Protocol', 'Kafka', 'NATS'],
       ['NATS clients', 'Planned', 'Available'],
       ['Request and reply, wildcards', 'Planned', 'Available'],
-      ['TLS', 'In development', 'Available'],
-      ['Sign-in and access control', 'Planned', 'Available'],
+      ['TLS', ['Available', '/encryption'], 'Available'],
+      ['Sign-in and access control', ['Available', '/encryption'], 'Available'],
       ['Replication on several servers', 'Planned', 'Available'],
     ],
-    better: ['Replication, encryption or access control are required today.', 'Applications depend on request and reply, or on subjects with wildcards.', versus('Maximum throughput in batches of 4 KB decides', at, throughput, ', acknowledged before the disk write')],
+    better: ['Replication is required today.', 'Applications depend on request and reply, or on subjects with wildcards.', versus('Maximum throughput in batches of 4 KB decides', at, throughput, ', acknowledged before the disk write')],
   };
 };
 export const RIVALS = [redpanda(), confluent(), nats()];

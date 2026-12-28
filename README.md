@@ -17,7 +17,7 @@ or compaction of topics. [Project status](docs/ROADMAP.md#project-status)
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/files/features-phone-night.svg">
   <source media="(max-width: 640px)" srcset="brand/files/features-phone-day.svg">
   <source media="(prefers-color-scheme: dark)" srcset="brand/files/features-night.svg">
-  <img src="brand/files/features-day.svg" width="100%" alt="Disk-First Writes: on disk, then acknowledged. Crash-Tested: 65,735 simulated crashes, no acknowledged record lost. Gapless Scaling: 41 of 41 records received while partitions are added, Kafka 16. Lean Core: 7.4 s of CPU time, Kafka 20.2. Small Footprint: 92 MB of memory, Kafka 1,007. Instant Recovery: 0.15 s without an answer after a crash, Kafka 15.1. Drop-In Switch: clients for Java, Python, Go, Node.js, .NET and C/C++ keep their code. One-Command Migration: 18,219 of 18,219 records identical. One Edition: every feature under Apache 2.0.">
+  <img src="brand/files/features-day.svg" width="100%" alt="Disk-First Writes: on disk, then acknowledged. Crash-Tested: 65,735 simulated crashes, no acknowledged record lost. Gapless Scaling: 41 of 41 records received while partitions are added, Kafka 16. Lean Core: 7.0 s of CPU time, Kafka 20.3. Small Footprint: 82 MB of memory, Kafka 1,002. Instant Recovery: 0.15 s without an answer after a crash, Kafka 15.1. Drop-In Switch: clients for Java, Python, Go, Node.js, .NET and C/C++ keep their code. One-Command Migration: 18,219 of 18,219 records identical. One Edition: every feature under Apache 2.0.">
 </picture>
 </a>
 
@@ -29,7 +29,7 @@ Each name leads to its test in [Features](docs/FEATURES.md).
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/files/paths-phone-night.svg">
   <source media="(max-width: 640px)" srcset="brand/files/paths-phone-day.svg">
   <source media="(prefers-color-scheme: dark)" srcset="brand/files/paths-night.svg">
-  <img src="brand/files/paths-day.svg" width="100%" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.2 s of CPU time. velocior: 1 log, 1 flush, 7.4 s of CPU time.">
+  <img src="brand/files/paths-day.svg" width="100%" alt="8 partitions, 307 MB per second, every record on disk before it is acknowledged. Kafka: 8 logs, 8 flushes, 20.3 s of CPU time. velocior: 1 log, 1 flush, 7.0 s of CPU time.">
 </picture>
 
 ## Performance
@@ -44,7 +44,7 @@ Each name leads to its test in [Features](docs/FEATURES.md).
 </picture>
 
 All five acknowledge before the disk write here, as Kafka does by default. With the [disk first](docs/BENCHMARKS.md#disk-before-acknowledgement) on all five,
-velocior used 7.4 s of CPU time and Kafka 20.2 s. [All results, and where other systems are faster](docs/BENCHMARKS.md)
+velocior used 7.0 s of CPU time and Kafka 20.3 s. [All results, and where other systems are faster](docs/BENCHMARKS.md)
 
 ## Start
 

@@ -41,7 +41,7 @@ Version 1.0 is released when all its features are available and every criterion 
 | Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 97 of 103 tests pass (`tests/librdkafka`). The other six need compaction, transactions, share groups, or settings that change while the server runs. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
 | Update | An update to the next version and the return to the previous one, with the same data | `tests/update/run.sh` carries it out. Between two states of the development version it found all 73,100 records and every position of a group, also after the process was terminated. It has to be repeated with the first two released versions |
 | Malformed input | 24 hours of fuzzing without a fault | 125.7 million random batches in 10 minutes and 11.6 million random requests in 50 seconds without a fault, after repairs, and 4,045,150 malformed requests in the simulation. `fuzz/run.sh` runs it for any number of hours |
-| Performance | The default setting is compared with four other systems on dedicated hardware. No result is worse than the published one | 49 measurements with the option `--confirm system` |
+| Performance | On dedicated hardware, velocior is clearly ahead of every other system in throughput, CPU time, memory and latency, with the default setting and with `--confirm system`. No other system is ahead in any measurement | Four systems [measured](BENCHMARKS.md). With the default setting, velocior is ahead in throughput, CPU time and memory under every load. Kafka is ahead with consumers that start late and, at maximum throughput, with the slowest answers. Pulsar, Iggy and AutoMQ are not measured yet |
 | Documentation | Installation, configuration, monitoring, backup, recovery, update and storage format | [Installation and update](INSTALL.md), [configuration](CONFIGURATION.md), [monitoring](MONITORING.md), [troubleshooting](TROUBLESHOOTING.md) and the [design document](DESIGN.md) |
 | Packages | Signed programs for x86-64 and ARM64, a container image and a list of all components | `packaging/build.sh` builds the programs, the image for both and the list. They are neither signed nor published yet |
 
@@ -192,7 +192,7 @@ Later: access to the same records through the protocols of Redis, a search engin
 velocior has one edition. The following features belong to a paid edition or service of another vendor, according to these pages on 27 December 2026:
 [Confluent](https://docs.confluent.io/platform/current/installation/license.html), [Redpanda](https://docs.redpanda.com/current/get-started/licensing/overview/),
 [AutoMQ](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features), [Synadia](https://www.synadia.com/platform) for NATS and
-[Aeron Premium](https://aeron.io/aeron-premium/). All of them are planned for velocior. Encryption of connections is in development.
+[Aeron Premium](https://aeron.io/aeron-premium/). Two of them are available in velocior, all others are planned.
 
 | Feature | Licensed by | Implementation in velocior | Planned for |
 | --- | --- | --- | --- |
