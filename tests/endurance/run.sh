@@ -6,8 +6,8 @@
 # HOURS can be a fraction, from 0.05 (3 minutes) on. PYTHON needs the package confluent-kafka. RATE is the number of records a second (2000), DISK the size of the
 # disk in MB (1000), and SEED brings back the times of an earlier run: log.txt begins with it.
 # One producer and two consumers (clients.py) work all the time. Every 30 to 90 seconds there is one disturbance, each kind in turn: the server is killed and
-# started again, it is ended and started again, it is stopped for 5 seconds, its disk is full for 10 seconds, all its connections are cut. In the second half no
-# server is started again, so that memory which slowly grows shows.
+# started again, it is ended and started again, it is stopped for 5 seconds, its disk is full for 10 seconds, all its connections are cut. In the first half it is
+# also killed and started again while its disk is full. In the second half no server is started again, so that memory which slowly grows shows.
 # Everything runs in a network of its own, and the data lies on a memory disk that only this script sees. WORK keeps log.txt (each disturbance and each
 # fault with its second of the run), samples.csv (a line every 10 seconds), server.log and clients.log. One line for each check, OK or WRONG. Ends with the number
 # of wrong ones.
@@ -56,7 +56,10 @@ disturb() {
        kill -9 "$server" 2> /dev/null && note "$at" 'still there 60 s after SIGTERM, killed'
        wait "$server" 2> /dev/null; what="ended with code $? and started again"; start; what+=", $ready" ;;
     2) kill -STOP "$server"; sleep 5; kill -CONT "$server"; what='stopped for 5 s' ;;
-    3) cat /dev/zero > "$WORK/disk/filler" 2> /dev/null; sleep 10; rm "$WORK/disk/filler"; what='disk full for 10 s' ;;
+    3) cat /dev/zero > "$WORK/disk/filler" 2> /dev/null; sleep 5; what='disk full for 10 s'
+       { sleep 5; rm "$WORK/disk/filler"; } & local space=$!
+       if [ "$at" -lt $((duration / 2)) ]; then kill -9 "$server"; wait "$server" 2> /dev/null; start; what+=", killed and started again after 5 s, $ready"; fi
+       wait "$space" ;;
     4) what=$(ss -HtnK state established '( sport = :9092 or dport = :9092 )' 2> /dev/null | wc -l)
        if [ "$what" -gt 0 ]; then what="all connections cut, $what sockets"
        else ip link set lo down; sleep 3; ip link set lo up; what='network down for 3 s, because the kernel cannot cut connections'; fi ;;
