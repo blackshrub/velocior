@@ -132,6 +132,13 @@ struct Seen {
     /// Microseconds, one for each batch.
     late: Vec<u32>,
     records: u64,
+    occupied: u64,
+}
+
+/// How long the producer's window was occupied, in batch-microseconds. Count only the part of each wait inside
+/// the measured interval, including requests sent during warm-up. Only at full speed is the due time the send time.
+fn occupied(times: &[(u64, u64)], from: u64, to: u64) -> u64 {
+    times.iter().map(|&(sent, heard)| heard.min(to).saturating_sub(sent.max(from))).sum()
 }
 
 fn report(what: &str, all: Vec<Seen>, size: usize, seconds: f64) {
@@ -410,7 +417,8 @@ fn main() -> io::Result<()> {
                     let (all, bad) = answers.join().unwrap()?;
                     failed.fetch_add(bad, Relaxed);
                     let late: Vec<u32> = all.iter().filter(|a| counts(a.0)).map(|a| (a.1 - a.0) as u32).collect();
-                    Ok(Seen { records: (late.len() * count) as u64, late })
+                    let occupied = if gap == 0 { occupied(&all, from, to) } else { 0 };
+                    Ok(Seen { records: (late.len() * count) as u64, late, occupied })
                 })
             })
             .collect();
@@ -420,7 +428,13 @@ fn main() -> io::Result<()> {
         let got: io::Result<Vec<Reads>> = consumers.into_iter().map(|c| c.join().unwrap()).collect();
         (sent, got)
     });
-    report("produce", sent?, size, seconds);
+    let sent = sent?;
+    let occupied = sent.iter().map(|s| s.occupied).sum::<u64>();
+    report("produce", sent, size, seconds);
+    if gap == 0 && from < to {
+        let mean = occupied as f64 / (to - from) as f64;
+        println!("in flight: {mean:.2} batches on average");
+    }
     let again = iggy::AGAIN.load(Relaxed);
     if again > 0 {
         println!("again: {again} times a batch was refused at first and sent once more");
@@ -445,4 +459,11 @@ fn main() -> io::Result<()> {
         0 => Ok(()),
         n => Err(io::Error::other(format!("{n} batches were refused"))),
     }
+}
+
+#[test]
+fn only_the_time_in_flight_inside_the_interval_counts() {
+    // Two requests overlap the beginning, a third the end. Those fully outside contribute nothing.
+    let times = [(2, 9), (5, 12), (6, 29), (12, 16), (18, 27), (25, 31)];
+    assert_eq!(occupied(&times, 10, 20), 2 + 10 + 4 + 2);
 }
