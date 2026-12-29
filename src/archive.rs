@@ -567,6 +567,8 @@ pub struct Archive {
     /// What consumers got from here since the start. Whoever has read an answer adds it once, so producers never touch this.
     pub sent_records: AtomicU64,
     pub sent_bytes: AtomicU64,
+    /// Of those, the bytes from the journal in replies that also needed a segment.
+    pub sent_hot: AtomicU64,
     /// So many of these bytes came from the memory for recent records.
     pub sent_recent: AtomicU64,
     /// The bytes of the records that the compaction has read, without compression.
@@ -748,6 +750,7 @@ impl Archive {
             cluster,
             sent_records,
             sent_bytes,
+            sent_hot: AtomicU64::new(0),
             sent_recent,
             opened,
         }
@@ -1079,6 +1082,17 @@ impl Archive {
     /// They follow each other without a gap. Records can become too old while somebody is on the way to them. Then this ends before the gap, and
     /// the client hears with its next request that they are gone.
     pub fn read(&self, slot: u64, offsets: Range<i64>, limit: usize) -> io::Result<Vec<Slice>> {
+        self.read_part(slot, offsets, limit, true)
+    }
+
+    /// A fetch shares a byte limit across partitions. Only its first batch may exceed it.
+    pub(crate) fn read_part(
+        &self,
+        slot: u64,
+        offsets: Range<i64>,
+        limit: usize,
+        first_batch: bool,
+    ) -> io::Result<Vec<Slice>> {
         let (mut found, mut bytes, mut offset) = (Vec::new(), 0, offsets.start);
         let (i, list) = self.first_from(slot, offset, |_| true)?;
         for id in list.way(slot, offset, i).take(SPAN) {
@@ -1114,7 +1128,7 @@ impl Archive {
                     continue;
                 }
                 // Often there is only a little left at the end, and the next batch is too long for that.
-                if bytes > 0 && marks[first].first == offset {
+                if (!first_batch || bytes > 0) && marks[first].first == offset {
                     let mut start = [0; 12];
                     match self.store.recent(id, from, 12) {
                         Some(b) => start.copy_from_slice(&b),
@@ -1141,7 +1155,8 @@ impl Archive {
                         start += one.len();
                         continue;
                     }
-                    full = bytes + len + one.len() > limit && bytes + len > 0 || b.base >= offsets.end;
+                    full =
+                        bytes + len + one.len() > limit && (!first_batch || bytes + len > 0) || b.base >= offsets.end;
                     if full {
                         break;
                     }

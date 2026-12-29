@@ -49,6 +49,7 @@ pub struct Fetched {
     /// How much `slices` holds from memory.
     hot: Amount,
     cold: Vec<Cold>,
+    limit: usize,
 }
 
 /// So many bytes of records may be in the answer.
@@ -108,13 +109,28 @@ impl Fetched {
         let mut read = std::mem::take(&mut self.cold).into_iter().peekable();
         let old = std::mem::take(&mut self.slices);
         let (mut cold, mut recent) = (Amount::default(), 0);
+        let (mut left, mut hot) = (self.limit, Amount::default());
         for (i, p) in self.parts.iter_mut().enumerate() {
             let from = self.slices.len();
-            self.slices.extend_from_slice(&old[p.slices.clone()]);
+            // A first batch from a segment can be larger than the space reserved for its partition.
+            for slice in &old[p.slices.clone()] {
+                if slice.len() > left && !self.slices.is_empty() {
+                    break;
+                }
+                hot.add(slice.records(), slice.len());
+                left = left.saturating_sub(slice.len());
+                self.slices.push(slice.clone());
+            }
             while let Some(c) = read.next_if(|c| c.part == i) {
+                let first_batch = self.slices.is_empty();
+                let limit = left.min(c.limit);
+                if limit == 0 && !first_batch {
+                    continue;
+                }
                 let mut next = c.offsets.start;
-                for slice in unless_gone(archive.read(c.slot, c.offsets.clone(), c.limit))? {
+                for slice in unless_gone(archive.read_part(c.slot, c.offsets.clone(), limit, first_batch))? {
                     next += slice.records();
+                    left = left.saturating_sub(slice.len());
                     cold.add(slice.records(), slice.len());
                     recent +=
                         if matches!(&slice, Slice::Here(b) if b.place().is_some()) { slice.len() as u64 } else { 0 };
@@ -128,8 +144,9 @@ impl Fetched {
             }
             p.slices = from..self.slices.len();
         }
-        archive.sent_records.fetch_add(cold.records, Relaxed);
-        archive.sent_bytes.fetch_add(cold.bytes, Relaxed);
+        archive.sent_records.fetch_add(cold.records + hot.records, Relaxed);
+        archive.sent_bytes.fetch_add(cold.bytes + hot.bytes, Relaxed);
+        archive.sent_hot.fetch_add(hot.bytes, Relaxed);
         archive.sent_recent.fetch_add(recent, Relaxed);
         Ok(())
     }
@@ -297,6 +314,7 @@ impl Core {
             slices: Vec::new(),
             hot: Amount::default(),
             cold: Vec::new(),
+            limit: most(call, r),
         };
         let (mut slots, mut bytes, mut done) = (Vec::with_capacity(count), 0, false);
         let pass = self.pass(call);
@@ -316,7 +334,7 @@ impl Core {
                             one.error = Error::OffsetOutOfRange;
                             one.high = -1;
                         } else {
-                            let left = most(call, r).saturating_sub(bytes);
+                            let left = found.limit.saturating_sub(bytes);
                             let limit = left.min(p.partition_max_bytes.max(0) as usize);
                             if p.fetch_offset < part.near() {
                                 if limit > 0 || bytes == 0 {
@@ -409,9 +427,13 @@ impl Core {
     }
 
     fn fetched(&mut self, to: Address, found: Fetched, out: &mut Out) {
-        self.traffic.sent.records += found.hot.records;
-        self.traffic.sent.bytes += found.hot.bytes;
-        let list = if found.cold.is_empty() { &mut out.replies } else { &mut out.slow };
+        let list = if found.cold.is_empty() {
+            self.traffic.sent.records += found.hot.records;
+            self.traffic.sent.bytes += found.hot.bytes;
+            &mut out.replies
+        } else {
+            &mut out.slow
+        };
         list.push(Reply { to, answer: Answer::Fetched(Box::new(found)) });
     }
 

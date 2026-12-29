@@ -919,3 +919,50 @@ fn a_group_lookup_makes_one_internal_partition_even_without_auto_creation() {
         }
     }
 }
+
+/// A partition read from a segment must share the answer with all the others. Only the first batch can be larger.
+#[test]
+fn old_records_and_new_ones_share_one_fetch_limit() {
+    let settings = Settings { chunk: 1 << 20, cache: 1 << 20, recent: 0, ..Default::default() };
+    let mut c = Client::new(server("fetch-limit", settings));
+    let b = batch::build(&[(now(), b"", &[1; 64 << 10])], -1, -1, -1);
+    // The first two partitions leave the cache while the third stays in it.
+    for i in [0, 1] {
+        c.produce_all(TOPIC, -1, [(i, &b[..])]);
+        assert_eq!(c.stored(), 0);
+    }
+    for _ in 0..64 {
+        c.produce_all(TOPIC, -1, [(3, &b[..])]);
+        c.stored();
+    }
+    c.produce_all(TOPIC, -1, [(2, &b[..])]);
+    assert_eq!(c.stored(), 0);
+    let size = b.len() as i32;
+    for (order, max_bytes, partition_max_bytes) in [
+        ([0, 1, 2], size + 1, size * 3),
+        ([2, 0, 1], size + 1, size * 3),
+        ([0, 1, 2], size + 1, 1),
+        ([0, 2, 1], size + 1, 1),
+        ([0, 1, 2], 1, 1),
+        ([2, 1, 0], size * 3, size),
+    ] {
+        let partitions = order
+            .into_iter()
+            .map(|partition| fetch_request::FetchPartition { partition, partition_max_bytes, ..Default::default() })
+            .collect();
+        let topics = vec![fetch_request::FetchTopic { topic: TOPIC, partitions, ..Default::default() }];
+        c.say(&FetchRequest { max_bytes, topics, ..Default::default() }, 11);
+        let r: FetchResponse<'_> = c.hear(11);
+        let lengths: Vec<_> = r.responses[0]
+            .partitions
+            .iter()
+            .map(|p| {
+                assert_eq!(p.error_code, 0);
+                let Records::Here(records) = p.records else { panic!("missing records") };
+                records.len() as i32
+            })
+            .collect();
+        let expected = if max_bytes == size * 3 { [size; 3] } else { [size, 0, 0] };
+        assert_eq!(lengths, expected, "{order:?} max {max_bytes} per partition {partition_max_bytes}");
+    }
+}

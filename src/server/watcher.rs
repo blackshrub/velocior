@@ -408,9 +408,10 @@ impl Report {
                 text.line(RecordsOut, &[], t.sent.records + old.sent_records.load(Relaxed));
                 text.line(BytesIn, &[], t.stored.bytes);
                 let (recent, all) = (old.sent_recent.load(Relaxed), old.sent_bytes.load(Relaxed));
+                let hot = old.sent_hot.load(Relaxed);
                 text.line(BytesOut, &[], t.sent.bytes + all);
                 text.line(OldBytesOut, &[("from", "memory")], recent);
-                text.line(OldBytesOut, &[("from", "disk")], all.saturating_sub(recent));
+                text.line(OldBytesOut, &[("from", "disk")], all.saturating_sub(recent + hot));
                 text.line(Recent, &[], server.disk.recent.as_ref().map_or(0, |r| r.ring.used()));
                 text.line(Connections, &[], server.open.load(Relaxed));
                 text.line(Brokers, &[], 1);
