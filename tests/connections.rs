@@ -730,19 +730,25 @@ fn whoever_hangs_up_while_joining_is_not_waited_for() {
     }
 }
 
-/// The program with these options, asked for a topic that is not there: how many partitions it has a moment later, and what the last answer says.
-fn asked_for_a_new_topic(name: &str, options: &[&str]) -> (usize, i16) {
-    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-    let _ = std::fs::remove_dir_all(&data);
+fn program(data: &std::path::Path, options: &[&str]) -> (broker::Running, SocketAddr) {
     let mut server = broker::start(
         std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
             .args(["--listen", "127.0.0.1:0", "--data"])
-            .arg(&data)
+            .arg(data)
             .args(options),
     );
     let mut line = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(server.0.stdout.take().unwrap()), &mut line).unwrap();
-    let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
+    let address = line.split(' ').nth(2).unwrap().parse().unwrap();
+    (server, address)
+}
+
+/// The program with these options, asked for a topic that is not there: how many partitions it has a moment later, and what the last answer says.
+fn asked_for_a_new_topic(name: &str, options: &[&str]) -> (usize, i16) {
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&data);
+    let (_server, address) = program(&data, options);
+    let mut c = Client::new(address);
     let mut seen = (0, 0);
     for _ in 0..50 {
         let topics = Some(vec![topic("new")]);
@@ -823,14 +829,8 @@ fn a_cluster_keeps_its_identity() {
     let _ = std::fs::remove_dir_all(&home);
     let said = |data: &str| {
         let data = home.join(data);
-        let mut server = broker::start(
-            std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
-                .args(["--listen", "127.0.0.1:0", "--data"])
-                .arg(&data),
-        );
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut std::io::BufReader::new(server.0.stdout.take().unwrap()), &mut line).unwrap();
-        let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
+        let (server, address) = program(&data, &[]);
+        let mut c = Client::new(address);
         c.say(&MetadataRequest { topics: Some(Vec::new()), ..Default::default() }, 9);
         let id = c.hear::<MetadataResponse<'_>>(9).cluster_id.unwrap().to_string();
         c.say(&DescribeClusterRequest::default(), 0);
@@ -858,5 +858,36 @@ fn even_an_unknown_version_reports_only_enabled_group_protocols() {
         assert_eq!(reply.error_code, if version == 0 { 0 } else { 35 });
         assert!(reply.api_keys.iter().any(|api| api.api_key == 11));
         assert!(!reply.api_keys.iter().any(|api| matches!(api.api_key, 68 | 69)));
+    }
+}
+
+/// A whole round of local answers can finish before some of the ready clients get a turn.
+/// They must still get their answers without having to send anything else.
+#[cfg(unix)]
+#[test]
+fn a_read_left_for_the_next_round_still_gets_its_answer() {
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("next-round");
+    let _ = std::fs::remove_dir_all(&data);
+    let (server, address) = program(&data, &["--threads", "1"]);
+    let mut clients: Vec<_> = (0..512).map(|_| Client::new(address)).collect();
+    for c in &mut clients {
+        c.say(&ApiVersionsRequest::default(), 0);
+        assert_eq!(c.hear::<ApiVersionsResponse>(0).error_code, 0);
+    }
+    // All requests are ready together, independent of which process runs first.
+    let pid = server.0.id() as libc::pid_t;
+    let mut status = 0;
+    // SAFETY: the child belongs to this test and the status points at a live integer.
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+        assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+    }
+    assert!(libc::WIFSTOPPED(status));
+    for c in &mut clients {
+        c.say(&ApiVersionsRequest::default(), 0);
+    }
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    for c in &mut clients {
+        assert_eq!(c.hear::<ApiVersionsResponse>(0).error_code, 0);
     }
 }

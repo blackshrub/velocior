@@ -624,6 +624,11 @@ impl Net {
                 c.waits[step] = false;
             }
             let steps = 1 + act(self, i);
+            // A read left over from an earlier round may answer at once. That connection
+            // is no longer on this round's list for writing unless we put it there.
+            if step == READ {
+                self.queue(i);
+            }
             self.waiting[step].charge(steps as u64);
             spent += steps;
         }
