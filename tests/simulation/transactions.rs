@@ -1,7 +1,7 @@
 //! Transactions: whatever goes wrong, each one is there as a whole or not at all, and nobody who reads only what is committed sees anything else.
 //!
 //! Several producers use the same few names, lose their patience, and come back. Others write without transactions in between.
-use crate::world::{HONEST, World};
+use crate::world::{HONEST, Role, World};
 use std::collections::{BTreeMap, BTreeSet};
 use velocior::protocol::{batch, messages::*, request, wire::Message, wire::Records};
 
@@ -58,6 +58,8 @@ struct Teller {
     failed: bool,
     /// It has asked for this and heard nothing.
     ending: Option<bool>,
+    /// Nothing that it has sent can arrive any more.
+    alone: bool,
 }
 
 /// Somebody who reads on from where it was.
@@ -170,6 +172,7 @@ impl Story {
             deal: 0,
             failed: false,
             ending: None,
+            alone: false,
         };
         let reader = || Reader { asked: None, next: [0; PARTS as usize], seen: BTreeMap::new() };
         Story {
@@ -278,8 +281,11 @@ impl Story {
             (Some(_), _) => {}
             (None, None) => self.begin(w, n),
             _ if t.renew => self.begin(w, n),
-            // It does not know how its last transaction ended, and asks again or forgets it.
-            _ if t.ending.is_some() && chance < 80 => self.end(w, n, t.ending.unwrap()),
+            // It does not know how its last transaction ended, and asks again or forgets it. With an epoch that stays the same, only a server that
+            // has started since then can be asked again: the first question could still arrive, and end the next transaction. Kafka has that too.
+            _ if t.ending.is_some() && (t.newer || t.line.is_none() && t.alone) && chance < 80 => {
+                self.end(w, n, t.ending.unwrap())
+            }
             _ if t.ending.is_some() || chance < 2 => self.forget(n),
             _ if t.failed => self.end(w, n, false),
             _ if chance < 60 => self.send(w, n),
@@ -297,6 +303,7 @@ impl Story {
     /// It does not wait any longer. What it has sent can still arrive.
     fn give_up(&mut self, w: &mut World, n: usize) {
         let t = &mut self.tellers[n];
+        t.alone = !w.runs();
         let line = t.line.take();
         if let Some(line) = line.filter(|_| w.runs() && w.random.below(2) == 0) {
             w.hang_up(line);
@@ -314,6 +321,21 @@ impl Story {
             let number = w.send(&fetch(part, r.next[part as usize], true, bytes, wait), 11);
             r.asked = Some((number, part));
         }
+    }
+
+    /// The server ends while a commit is on its way to the disk. Until then everybody reads, and nobody may have seen what is gone after that.
+    fn cut_off(&mut self, w: &mut World) {
+        if !self.tellers.iter().any(|t| matches!(t.asked, Some((_, _, Asked::End(true, _))))) {
+            return;
+        }
+        w.hold(Role::Writer, true);
+        for _ in 0..60 {
+            self.read_on(w);
+            w.turn();
+            self.hear(w);
+        }
+        w.hold(Role::Writer, false);
+        w.end();
     }
 
     /// What was read has to be something that its producer wanted.
@@ -578,7 +600,12 @@ pub fn run(seed: u64) -> [u64; 7] {
     for _ in 0..steps {
         match w.random.below(100) {
             0..50 => drop(w.turn()),
-            50..80 => s.act(&mut w),
+            50..80 => {
+                s.act(&mut w);
+                if w.runs() && w.random.below(30) == 0 {
+                    s.cut_off(&mut w);
+                }
+            }
             80..88 => s.read_on(&mut w),
             88..96 => {
                 let time = w.random.below(4) as i64;

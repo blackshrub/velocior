@@ -528,9 +528,10 @@ impl Core {
     /// Somebody who reads only what is committed finds nothing beyond that, and the end is there.
     pub(super) fn find(&self, slot: u64, time: i64, committed: bool) -> Result<Found, Error> {
         let part = self.partition(slot).ok_or(Error::UnknownTopicOrPartition)?;
-        let (start, end) = (part.start, if committed { part.stable() } else { part.durable });
+        // What is looked for in the files later can be newer than this moment. Only readers of what is committed may not hear of it.
+        let (start, end) = (part.start, if committed { part.stable() } else { i64::MAX });
         let at = match time {
-            -1 => Some((end, -1)),
+            -1 => Some((end.min(part.durable), -1)),
             -2 | -4 => Some((start, -1)),
             _ => None,
         };
