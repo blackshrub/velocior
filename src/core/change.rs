@@ -130,6 +130,7 @@ changes! {
     13 NoRules { list: Vec<Rule<'a>> }
     /// How much clients may send and read, as in `quota`.
     14 Limits { list: Vec<Limit<'a>> }
+    30 GroupSettings { kind: i8, name: &'a str, configs: Vec<(&'a str, &'a str)> }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
     22 Slots { next: u64 }
     /// Only in a snapshot. The batches are first sequence, number of records and first offset.

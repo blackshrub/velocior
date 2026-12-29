@@ -102,6 +102,7 @@ struct Tables {
 }
 
 pub struct Directory {
+    pub(crate) group_settings: RwLock<super::group_settings::View>,
     tables: RwLock<Tables>,
     /// So many changes are on disk with everything before them, counted from the start of the server.
     safe: AtomicU64,
@@ -137,7 +138,14 @@ impl Directory {
     pub fn new(seed: Seed) -> Directory {
         let tables = Tables { names: BTreeMap::new(), ids: Map::with_hasher(seed), partitions: 0 };
         let (tables, safe) = (RwLock::new(tables), AtomicU64::new(0));
-        Directory { tables, safe, rules: Default::default(), limits: Default::default(), meters: Default::default() }
+        Directory {
+            group_settings: Default::default(),
+            tables,
+            safe,
+            rules: Default::default(),
+            limits: Default::default(),
+            meters: Default::default(),
+        }
     }
 
     /// A topic is new, or has changed.

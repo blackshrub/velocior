@@ -7,6 +7,7 @@ mod change;
 pub mod configs;
 mod data;
 pub mod directory;
+pub mod group_settings;
 mod groups;
 mod limits;
 pub mod look;
@@ -104,6 +105,7 @@ pub struct Settings {
     pub turns: Share,
     /// While more than this waits for its write or is being written, no such turn begins.
     pub few: usize,
+    pub group_config: directory::Configs,
     pub auto_create: bool,
     pub partitions: u32,
     /// The server holds at most this many partitions.
@@ -147,6 +149,7 @@ impl Default for Settings {
             // others are done at once. So more than half of all batches do not wait, also when groups get their room in steps, see `server::STEPS`.
             turns: Share { cost: 16_000, pieces: 400, keep: 4 },
             few: 256 << 10,
+            group_config: Vec::new(),
             auto_create: true,
             partitions: 1,
             most_partitions: 200_000,
@@ -589,6 +592,7 @@ pub struct Core {
     /// The entry in the journal that last removed a group.
     groups_gone: u64,
     /// Who may do what.
+    group_settings: group_settings::Book,
     rules: rules::Book,
     /// How much clients may send and read.
     limits: limits::Book,
@@ -643,6 +647,7 @@ impl Core {
             groups: Map::with_hasher(seed),
             names: BTreeSet::new(),
             groups_gone: 0,
+            group_settings: group_settings::Book::new(&settings.group_config),
             rules: Default::default(),
             limits: Default::default(),
             log: Log::default(),
@@ -683,7 +688,7 @@ impl Core {
     pub fn restore(&mut self, snapshot: &Snapshot) -> Result<(), Malformed> {
         let mut r = Reader::new(&snapshot.changes);
         while r.left() > 0 {
-            self.apply(&Change::read(&mut r)?);
+            self.apply(&Change::read(&mut r)?)?;
         }
         for row in &snapshot.table {
             // Older snapshots have a row even for partitions that never received a batch.
@@ -722,6 +727,7 @@ impl Core {
             Change::Producer { slot: p.slot, id: p.id, epoch: p.epoch, time: p.time, batches: p.batches().to_vec() }
                 .write(&mut w);
         }
+        self.group_settings.write(&mut w, self.settings.node);
         self.write_groups(&mut w);
         self.rules.write(&mut w);
         self.limits.write(&mut w);
@@ -735,7 +741,7 @@ impl Core {
         // Those of several cells do not come back in the order of their moments.
         self.log.moment = self.log.moment.max(e.moment.saturating_add(moments(batch.as_ref())));
         let Some(batch) = batch else {
-            self.apply(&Change::read(&mut Reader::new(payload))?);
+            self.apply(&Change::read(&mut Reader::new(payload))?)?;
             return Ok(());
         };
         if let Some(p) = self.part_mut(e.slot) {
@@ -759,6 +765,7 @@ impl Core {
         self.topics.publish(u64::MAX, &self.directory);
         self.rules.publish(u64::MAX, &self.directory);
         self.limits.publish(u64::MAX, &self.directory);
+        self.group_settings.publish(u64::MAX, &self.directory);
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
         // What is there already becomes a segment by itself.
@@ -1244,7 +1251,8 @@ impl Core {
         self.make_room(bytes.len());
         self.push(CHANGE, 0, None, crc32c::crc32c(bytes), bytes.into());
         // What takes effect is what a start of the server would read.
-        self.apply(&Change::read(&mut Reader::new(bytes)).expect("a change was written that cannot be read"));
+        self.apply(&Change::read(&mut Reader::new(bytes)).expect("a change was written that cannot be read"))
+            .expect("an invalid change was written");
         true
     }
 
@@ -1256,7 +1264,7 @@ impl Core {
     }
 
     /// The only place where a change takes effect, now and after a start.
-    fn apply(&mut self, change: &Change<'_>) {
+    fn apply(&mut self, change: &Change<'_>) -> Result<(), Malformed> {
         let entry = self.log.added;
         match change {
             Change::NewTopic { id, name, first, count, configs } => {
@@ -1280,6 +1288,13 @@ impl Core {
                     }
                 }
                 self.forget_topic(*id);
+            }
+            Change::GroupSettings { kind, name, configs } => {
+                self.group_settings.apply(&self.settings.group_config, *kind, name, configs, entry)?;
+                // During recovery, do not queue every historical revision until the end of the log.
+                if entry == 0 {
+                    self.group_settings.publish(0, &self.directory);
+                }
             }
             Change::Configs { id, configs } => {
                 let own = configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect();
@@ -1305,6 +1320,7 @@ impl Core {
             | Change::Consumer { .. }
             | Change::NoConsumer { .. } => self.apply_group(change, entry),
         }
+        Ok(())
     }
 
     fn partition(&self, slot: u64) -> Option<&Part> {
@@ -1350,6 +1366,7 @@ impl Core {
         self.topics.publish(self.log.durable, &self.directory);
         self.rules.publish(self.log.durable, &self.directory);
         self.limits.publish(self.log.durable, &self.directory);
+        self.group_settings.publish(self.log.durable, &self.directory);
         self.directory.set_safe(self.log.durable);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {

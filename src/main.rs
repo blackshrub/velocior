@@ -42,6 +42,8 @@ Usage: velocior [options]
   --follow ADDRESS      copy all topics and groups of the Kafka at this address, with their offsets, while it runs.
                         Until you start without this option, producers here are told to wait
   --partitions NUMBER   partitions of a topic when nobody says how many (1)
+  --node-id N           broker number (1)
+  --group-config KEY=VALUE  set a group option, for example group.max.size=50. Repeat for more options
   --auto-create yes|no  whether a topic is made when a client asks for one that is not there (yes)
   --tls ADDRESS         where to listen for encrypted connections, for example [::]:9093
   --cert FILE           the certificate for them, followed by those that vouch for it (PEM)
@@ -126,6 +128,14 @@ fn main() {
                 Ok(n) if (1..=options.settings.most_partitions).contains(&n) => options.settings.partitions = n,
                 _ => wrong(),
             },
+            "--node-id" => match value.parse() {
+                Ok(n) if n >= 0 => options.settings.node = n,
+                _ => wrong(),
+            },
+            "--group-config" => match value.split_once('=') {
+                Some((name, value)) => options.settings.group_config.push((name.into(), value.into())),
+                None => wrong(),
+            },
             "--auto-create" => match value.as_str() {
                 "yes" => options.settings.auto_create = true,
                 "no" => options.settings.auto_create = false,
@@ -143,6 +153,9 @@ fn main() {
             }
             _ => stop(&format!("there is no option {name}, see --help")),
         }
+    }
+    if let Err(reason) = velocior::core::group_settings::validate(&options.settings.group_config) {
+        stop::<()>(&reason);
     }
     options.settings.most = most.map(|text: String| match size(&text, || disk(&options.data)) {
         Some(most) if most >= 1_000_000_000 => most,

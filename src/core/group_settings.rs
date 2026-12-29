@@ -1,0 +1,399 @@
+//! Settings for group membership. On a heartbeat only the parsed policy and a single group lookup are needed.
+use super::{
+    change::Change,
+    configs::{DEFAULT, GIVEN_AT_START, Kind, Known, OF_SERVER, known},
+    directory::Configs,
+    directory::Directory,
+};
+use crate::protocol::wire::{Malformed, Writer};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
+
+pub const OF_GROUP: i8 = 32;
+const BROKER: i8 = 2;
+const CLUSTER: i8 = 3;
+const GROUP: i8 = 8;
+
+const SERVER_OPTIONS: &[Known] = known! {
+    "group.min.session.timeout.ms" Kind::Int(1), "6000", "Shortest session allowed in a classic group, in milliseconds.";
+    "group.max.session.timeout.ms" Kind::Int(1), "1800000", "Longest session allowed in a classic group, in milliseconds.";
+    "group.max.size" Kind::Int(1), "2147483647", "Maximum members in a classic group.";
+    "group.consumer.max.size" Kind::Int(1), "2147483647", "Maximum members in a consumer group.";
+    "group.consumer.session.timeout.ms" Kind::Int(1), "45000", "How long a consumer can be silent, in milliseconds.";
+    "group.consumer.min.heartbeat.interval.ms" Kind::Int(1), "5000", "Shortest allowed consumer heartbeat interval, in milliseconds.";
+    "group.consumer.heartbeat.interval.ms" Kind::Int(1), "5000", "Milliseconds between consumer heartbeats.";
+    "group.consumer.assignment.interval.ms" Kind::Int(0), "1000", "Minimum milliseconds between assignments when consumers join.";
+    "group.coordinator.rebalance.protocols" Kind::Some(&["classic", "consumer"]), "classic,consumer", "Group protocols available to new clients.";
+};
+
+const GROUP_OPTIONS: &[Known] = known! {
+    "consumer.session.timeout.ms" Kind::Int(1), "45000", "How long a consumer can be silent, in milliseconds.";
+    "consumer.heartbeat.interval.ms" Kind::Int(1), "5000", "Milliseconds between consumer heartbeats.";
+    "consumer.assignment.interval.ms" Kind::Int(0), "1000", "Minimum milliseconds between assignments when consumers join.";
+    "share.auto.offset.reset" Kind::OneOf(&["earliest", "latest"]), "latest", "Initial offset preference for a share group. Share consumption is not available yet.";
+};
+
+pub fn options(kind: i8) -> &'static [Known] {
+    match kind {
+        OF_SERVER => SERVER_OPTIONS,
+        OF_GROUP => GROUP_OPTIONS,
+        _ => &[],
+    }
+}
+
+pub fn find(kind: i8, key: &str) -> Option<&'static Known> {
+    options(kind).iter().find(|k| k.name == key)
+}
+
+fn value<'a>(set: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    set.iter().find(|c| c.0 == key).map(|c| c.1.as_str())
+}
+
+fn check(kind: i8, set: &Configs) -> Result<(), String> {
+    for (i, (key, v)) in set.iter().enumerate() {
+        let k = find(kind, key).ok_or_else(|| format!("Unknown group setting {key}."))?;
+        if value(&set[..i], key).is_some() {
+            return Err(format!("The setting {key} is given twice."));
+        }
+        if v.len() > 64 || !k.kind.allows(v) {
+            return Err(format!("Invalid value for {key}. {}", k.about));
+        }
+        if key == "group.coordinator.rebalance.protocols" {
+            let mut protocols: Vec<_> = v.split(',').map(str::trim).collect();
+            protocols.sort_unstable();
+            if protocols != ["classic"] && protocols != ["classic", "consumer"] {
+                return Err("Enable classic alone or classic,consumer.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate(start: &Configs) -> Result<(), String> {
+    check(OF_SERVER, start)?;
+    Layers::default().policy(start).validate()
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Policy {
+    pub min: i32,
+    pub max: i32,
+    pub classic_size: usize,
+    pub consumer_size: usize,
+    pub session: i32,
+    pub heartbeat: i32,
+    min_heartbeat: i32,
+    pub assignment: i32,
+    pub consumer: bool,
+}
+
+impl Policy {
+    fn validate(self) -> Result<(), String> {
+        if self.min > self.max {
+            return Err("group.min.session.timeout.ms exceeds group.max.session.timeout.ms.".into());
+        }
+        if self.heartbeat < self.min_heartbeat || self.heartbeat >= self.session {
+            return Err("group.consumer.heartbeat.interval.ms must reach the minimum and be shorter than group.consumer.session.timeout.ms.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Layers {
+    broker: Arc<Configs>,
+    cluster: Arc<Configs>,
+}
+
+impl Layers {
+    fn policy(&self, start: &Configs) -> Policy {
+        let get = |key| {
+            value(&self.broker, key)
+                .or_else(|| value(&self.cluster, key))
+                .or_else(|| value(start, key))
+                .unwrap_or_else(|| find(OF_SERVER, key).unwrap().default)
+        };
+        let number = |key| get(key).parse::<i32>().unwrap();
+        Policy {
+            min: number("group.min.session.timeout.ms"),
+            max: number("group.max.session.timeout.ms"),
+            classic_size: number("group.max.size") as usize,
+            consumer_size: number("group.consumer.max.size") as usize,
+            session: number("group.consumer.session.timeout.ms"),
+            heartbeat: number("group.consumer.heartbeat.interval.ms"),
+            min_heartbeat: number("group.consumer.min.heartbeat.interval.ms"),
+            assignment: number("group.consumer.assignment.interval.ms"),
+            consumer: get("group.coordinator.rebalance.protocols").split(',').any(|v| v.trim() == "consumer"),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Overrides {
+    set: Arc<Configs>,
+    assignment: Option<i32>,
+    session: Option<i32>,
+    heartbeat: Option<i32>,
+}
+
+impl Overrides {
+    fn new(set: Arc<Configs>) -> Self {
+        let number = |key| value(&set, key).and_then(|v| v.parse().ok());
+        Self {
+            assignment: number("consumer.assignment.interval.ms"),
+            session: number("consumer.session.timeout.ms"),
+            heartbeat: number("consumer.heartbeat.interval.ms"),
+            set,
+        }
+    }
+
+    fn on(&self, mut policy: Policy) -> Policy {
+        policy.assignment = self.assignment.unwrap_or(policy.assignment);
+        policy.session = self.session.unwrap_or(policy.session);
+        policy.heartbeat = self.heartbeat.unwrap_or(policy.heartbeat);
+        policy
+    }
+}
+
+/// Changing a broker setting must not invalidate even one group. Keep the extremes so a change never scans all groups.
+#[derive(Default)]
+struct Bounds {
+    sessions_with_default_heartbeat: BTreeMap<i32, usize>,
+    heartbeats_with_default_session: BTreeMap<i32, usize>,
+    heartbeats: BTreeMap<i32, usize>,
+}
+
+impl Bounds {
+    fn count(&mut self, group: &Overrides, add: bool) {
+        let adjust = |counts: &mut BTreeMap<i32, usize>, n| {
+            let count = counts.entry(n).or_default();
+            if add {
+                *count += 1;
+            } else {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&n);
+                }
+            }
+        };
+        if let Some(n) = group.heartbeat {
+            adjust(&mut self.heartbeats, n);
+            if group.session.is_none() {
+                adjust(&mut self.heartbeats_with_default_session, n);
+            }
+        } else if let Some(n) = group.session {
+            adjust(&mut self.sessions_with_default_heartbeat, n);
+        }
+    }
+
+    fn check(&self, policy: Policy) -> Result<(), String> {
+        if self.sessions_with_default_heartbeat.first_key_value().is_some_and(|(&s, _)| policy.heartbeat >= s)
+            || self.heartbeats_with_default_session.last_key_value().is_some_and(|(&h, _)| h >= policy.session)
+            || self.heartbeats.first_key_value().is_some_and(|(&h, _)| h < policy.min_heartbeat)
+        {
+            return Err("The new broker settings conflict with a group's session timeout or heartbeat interval.".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct View {
+    layers: Layers,
+    groups: BTreeMap<Arc<str>, Overrides>,
+}
+
+#[derive(Clone)]
+struct Update {
+    name: Arc<str>,
+    kind: i8,
+    overrides: Overrides,
+}
+
+impl Layers {
+    fn put(&mut self, name: &str, new: Arc<Configs>) {
+        if name.is_empty() {
+            self.cluster = new;
+        } else {
+            self.broker = new;
+        }
+    }
+
+    fn valid(&self, start: &Configs) -> Result<(), String> {
+        // The cluster defaults must also work without the local override.
+        Self { cluster: self.cluster.clone(), ..Default::default() }.policy(start).validate()?;
+        self.policy(start).validate()
+    }
+}
+
+impl View {
+    fn put(&mut self, update: Update) {
+        let Update { kind, name, overrides } = update;
+        if kind == OF_SERVER {
+            self.layers.put(&name, overrides.set);
+        } else if overrides.set.is_empty() {
+            self.groups.remove(&name);
+        } else {
+            self.groups.insert(name, overrides);
+        }
+    }
+
+    pub fn enabled(&self, start: &Configs) -> bool {
+        let key = "group.coordinator.rebalance.protocols";
+        value(&self.layers.broker, key)
+            .or_else(|| value(&self.layers.cluster, key))
+            .or_else(|| value(start, key))
+            .is_none_or(|v| v.split(',').any(|s| s.trim() == "consumer"))
+    }
+
+    // The front never holds the directory lock while formatting a response.
+    pub fn read(&self, kind: i8, name: &str) -> Read {
+        let group = (kind == OF_GROUP).then(|| self.groups.get(name)).flatten().map(|g| g.set.clone());
+        let mut layers = self.layers.clone();
+        if kind == OF_SERVER && name.is_empty() {
+            layers.broker = Arc::default();
+        }
+        Read { group, layers }
+    }
+}
+
+pub(crate) struct Read {
+    layers: Layers,
+    group: Option<Arc<Configs>>,
+}
+
+impl Read {
+    pub fn sources<'a>(&'a self, start: &'a Configs, kind: i8, k: &'static Known) -> Vec<(&'static str, &'a str, i8)> {
+        let mut all = Vec::new();
+        if let Some(v) = self.group.as_ref().and_then(|set| value(set, k.name)) {
+            all.push((k.name, v, GROUP));
+        }
+        let parent = match (kind, k.name) {
+            (OF_GROUP, "consumer.session.timeout.ms") => find(OF_SERVER, "group.consumer.session.timeout.ms"),
+            (OF_GROUP, "consumer.heartbeat.interval.ms") => find(OF_SERVER, "group.consumer.heartbeat.interval.ms"),
+            (OF_GROUP, "consumer.assignment.interval.ms") => find(OF_SERVER, "group.consumer.assignment.interval.ms"),
+            (OF_GROUP, _) => None,
+            _ => Some(k),
+        };
+        if let Some(p) = parent {
+            for (set, source) in
+                [(&*self.layers.broker, BROKER), (&*self.layers.cluster, CLUSTER), (start, GIVEN_AT_START)]
+            {
+                if let Some(v) = value(set, p.name) {
+                    all.push((p.name, v, source));
+                }
+            }
+        }
+        let k = parent.unwrap_or(k);
+        all.push((k.name, k.default, DEFAULT));
+        all
+    }
+}
+
+pub(super) struct Book {
+    pub policy: Policy,
+    pub changed: u64,
+    now: View,
+    bounds: Bounds,
+    pending: VecDeque<(u64, Update)>,
+}
+
+impl Book {
+    pub fn new(start: &Configs) -> Self {
+        Self {
+            policy: Layers::default().policy(start),
+            changed: 0,
+            now: View::default(),
+            bounds: Bounds::default(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    pub fn for_group(&self, id: &str) -> Policy {
+        self.now.groups.get(id).map_or(self.policy, |g| g.on(self.policy))
+    }
+
+    pub fn current(&self, kind: i8, name: &str) -> &[(String, String)] {
+        match kind {
+            OF_GROUP => self.now.groups.get(name).map_or(&[], |g| &g.set[..]),
+            _ if name.is_empty() => &self.now.layers.cluster,
+            _ => &self.now.layers.broker,
+        }
+    }
+
+    pub fn check(&self, start: &Configs, kind: i8, name: &str, new: &Configs) -> Result<(), String> {
+        check(kind, new)?;
+        if kind == OF_SERVER {
+            let mut layers = self.now.layers.clone();
+            layers.put(name, Arc::new(new.clone()));
+            layers.valid(start)?;
+            self.bounds.check(layers.policy(start))?;
+        } else {
+            Overrides::new(Arc::new(new.clone())).on(self.policy).validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn apply(
+        &mut self,
+        start: &Configs,
+        kind: i8,
+        name: &str,
+        configs: &[(&str, &str)],
+        entry: u64,
+    ) -> Result<(), Malformed> {
+        if !matches!(kind, OF_SERVER | OF_GROUP)
+            || kind == OF_GROUP && name.is_empty()
+            || kind == OF_SERVER && !name.is_empty() && !name.parse::<i32>().is_ok_and(|n| n >= 0)
+        {
+            return Err(Malformed);
+        }
+        let set: Configs = configs.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        check(kind, &set).map_err(|_| Malformed)?;
+        let overrides = Overrides::new(Arc::new(set));
+        if kind == OF_GROUP {
+            if let Some(previous) = self.now.groups.get(name) {
+                self.bounds.count(previous, false);
+            }
+            self.bounds.count(&overrides, true);
+        }
+        let update = Update { kind, name: name.into(), overrides };
+        self.now.put(update.clone());
+        if kind == OF_SERVER {
+            self.policy = self.now.layers.policy(start);
+        }
+        self.pending.push_back((entry, update));
+        self.changed = entry;
+        Ok(())
+    }
+
+    pub fn publish(&mut self, durable: u64, directory: &Directory) {
+        while self.pending.front().is_some_and(|(entry, _)| *entry <= durable) {
+            let (_, update) = self.pending.pop_front().unwrap();
+            directory.group_settings.write().unwrap().put(update);
+        }
+    }
+
+    pub fn write(&self, w: &mut Writer, node: i32) {
+        let mut write = |kind, name: &str, set: &Configs| {
+            if !set.is_empty() {
+                let configs = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                Change::GroupSettings { kind, name, configs }.write(w);
+            }
+        };
+        write(OF_SERVER, "", &self.now.layers.cluster);
+        write(OF_SERVER, &node.to_string(), &self.now.layers.broker);
+        for (name, group) in &self.now.groups {
+            write(OF_GROUP, name, &group.set);
+        }
+    }
+}
+
+impl super::Core {
+    pub(crate) fn check_group_settings(&self) -> Result<(), String> {
+        self.group_settings.now.layers.valid(&self.settings.group_config)?;
+        self.group_settings.bounds.check(self.group_settings.policy)
+    }
+}

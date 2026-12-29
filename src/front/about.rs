@@ -7,6 +7,7 @@ use crate::{
         allowed, api_versions,
         configs::{self, DEFAULT, GIVEN_AT_START, Kind, OF_SERVER, OF_TOPIC, Shown},
         directory::{Directory, Entry, Topic},
+        group_settings::{self, OF_GROUP},
         pass::{CLUSTER, Pass},
     },
     protocol::{
@@ -80,7 +81,15 @@ impl Front {
             },
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &permit, r)),
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, permit.pass(), &request, r),
-            _ => answer(&request, &api_versions(0)),
+            _ => {
+                let mut versions = api_versions(0);
+                if !directory.group_settings.read().unwrap().enabled(&settings.group_config) {
+                    versions.api_keys.retain(|a| !matches!(a.api_key, 68 | 69));
+                    versions.supported_features.retain(|f| f.name != "group.version");
+                    versions.finalized_features.retain(|f| f.name != "group.version");
+                }
+                answer(&request, &versions)
+            }
         })
     }
 
@@ -370,22 +379,62 @@ fn describe_configs(
     let found = resources.iter().zip(&topics).map(|(x, topic)| match (x.0, topic) {
         (_, Some(Ok((_, set)))) => Ok(configs::of_topic(set)),
         (_, Some(Err(e))) => Err((*e, e.text().to_string())),
+        (OF_GROUP, _) => pass.group(Action::DescribeConfigs, x.1).map_err(|e| (e, e.text().into())).and_then(|()| {
+            if x.1.is_empty() {
+                Err((Error::InvalidGroupId, Error::InvalidGroupId.text().into()))
+            } else {
+                Ok(Vec::new())
+            }
+        }),
         (OF_SERVER, _) if may.is_err() => Err((Error::ClusterNotAllowed, Error::ClusterNotAllowed.text().into())),
         (OF_SERVER, _) if x.1.is_empty() || x.1 == node => Ok(server.to_vec()),
         (OF_SERVER, _) => Err((Error::InvalidRequest, format!("There is no server {}.", x.1))),
         (n, _) => Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),
     });
     let found: Vec<_> = found.collect();
-    let results = resources.iter().zip(&found).map(|((resource_type, resource_name, keys), found)| {
-        let wanted = |s: &&Shown<'_>| keys.is_none_or(|k| k.contains(&s.name));
-        let base = DescribeConfigsResult { resource_type: *resource_type, resource_name, ..Default::default() };
-        match found {
-            Err((e, text)) => DescribeConfigsResult { error_code: e.code(), error_message: Some(text), ..base },
-            Ok(all) => {
-                DescribeConfigsResult { configs: all.iter().filter(wanted).map(|s| shown(s, r)).collect(), ..base }
+    let settings_for: Vec<_> = resources
+        .iter()
+        .zip(&found)
+        .map(|((kind, name, _), found)| {
+            (found.is_ok() && matches!(*kind, OF_GROUP | OF_SERVER))
+                .then(|| directory.group_settings.read().unwrap().read(*kind, name))
+        })
+        .collect();
+    let results =
+        resources.iter().zip(&found).zip(&settings_for).map(|(((resource_type, resource_name, keys), found), view)| {
+            let wanted = |s: &&Shown<'_>| keys.is_none_or(|k| k.contains(&s.name));
+            let base = DescribeConfigsResult { resource_type: *resource_type, resource_name, ..Default::default() };
+            match found {
+                Err((e, text)) => DescribeConfigsResult { error_code: e.code(), error_message: Some(text), ..base },
+                Ok(all) => {
+                    let mut configs: Vec<_> = all.iter().filter(wanted).map(|s| shown(s, r)).collect();
+                    if let Some(view) = view {
+                        for k in group_settings::options(*resource_type) {
+                            if keys.is_some_and(|keys| !keys.contains(&k.name)) {
+                                continue;
+                            }
+                            let sources = view.sources(&settings.group_config, *resource_type, k);
+                            let (_, value, config_source) = sources[0];
+                            let synonym = |(name, v, source)| DescribeConfigsSynonym { name, value: Some(v), source };
+                            configs.push(DescribeConfigsResourceResult {
+                                name: k.name,
+                                value: Some(value),
+                                config_source,
+                                config_type: k.kind.code(),
+                                documentation: r.include_documentation.then_some(k.about),
+                                synonyms: if r.include_synonyms {
+                                    sources.into_iter().map(synonym).collect()
+                                } else {
+                                    Vec::new()
+                                },
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    DescribeConfigsResult { configs, ..base }
+                }
             }
-        }
-    });
+        });
     answer(request, &DescribeConfigsResponse { results: results.collect(), ..Default::default() })
 }
 

@@ -15,6 +15,7 @@ mod any;
 mod clients;
 mod files;
 mod follow;
+mod group_settings;
 mod groups;
 mod hostile;
 mod limits;

@@ -55,6 +55,7 @@ errors! {
     GroupIdNotFound = 69, "This group does not exist.";
     UnknownLeaderEpoch = 75, "The leader epoch is newer than the one the server knows.";
     MemberIdRequired = 79, "Join again with the member id from this response.";
+    GroupMaxSizeReached = 81, "The group has reached its configured maximum size.";
     FencedInstanceId = 82, "Another member took over this group instance id.";
     GroupSubscribedToTopic = 86, "Consumers in this group still read from the topic.";
     InvalidRecord = 87, "The record batch is not valid. In a compacted topic every record needs a key.";

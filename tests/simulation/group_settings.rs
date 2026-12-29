@@ -1,0 +1,208 @@
+//! Changes on a running server and what remains after a power cut.
+use crate::{
+    files::End,
+    world::{GUEST, HONEST, Role, World},
+};
+use velocior::{
+    core::{configs::OF_SERVER, group_settings::OF_GROUP},
+    protocol::{error::Error, messages::*, request::hear},
+};
+
+const MIN: &str = "group.min.session.timeout.ms";
+const MAX: &str = "group.max.session.timeout.ms";
+const SIZE: &str = "group.consumer.max.size";
+const BEAT: &str = "group.consumer.heartbeat.interval.ms";
+const ASSIGN: &str = "consumer.assignment.interval.ms";
+
+fn change<'a>(
+    resource_type: i8,
+    resource_name: &'a str,
+    set: &[(&'a str, Option<&'a str>)],
+) -> IncrementalAlterConfigsRequest<'a> {
+    use incremental_alter_configs_request::*;
+    let configs = set
+        .iter()
+        .map(|&(name, value)| AlterableConfig { name, config_operation: i8::from(value.is_none()), value })
+        .collect();
+    let resources = vec![AlterConfigsResource { resource_type, resource_name, configs }];
+    IncrementalAlterConfigsRequest { resources, ..Default::default() }
+}
+
+fn code(answer: &[u8]) -> i16 {
+    hear::<IncrementalAlterConfigsResponse<'_>>(answer, 0).unwrap().1.responses[0].error_code
+}
+
+fn read<'a>(kind: i8, name: &'a str, key: &'a str) -> DescribeConfigsRequest<'a> {
+    let resources = vec![describe_configs_request::DescribeConfigsResource {
+        resource_type: kind,
+        resource_name: name,
+        configuration_keys: Some(vec![key]),
+    }];
+    DescribeConfigsRequest { resources, include_synonyms: true, ..Default::default() }
+}
+
+fn expect(w: &mut World, kind: i8, name: &str, key: &str, expected: &str, source: i8) {
+    let bytes = w.ask(&read(kind, name, key), 4);
+    let r = hear::<DescribeConfigsResponse<'_>>(&bytes, 4).unwrap().1;
+    let result = &r.results[0];
+    assert_eq!(result.error_code, 0, "{result:?}");
+    assert_eq!(result.configs.len(), 1);
+    let c = &result.configs[0];
+    assert_eq!((c.name, c.value, c.config_source, c.read_only), (key, Some(expected), source, false));
+    assert_eq!((c.synonyms[0].value, c.synonyms[0].source), (Some(expected), source));
+}
+
+#[test]
+fn a_group_setting_is_visible_only_after_it_is_safe() {
+    let mut w = World::new(48);
+    w.settings.durable = true;
+    w.settings.group_config = vec![(MIN.into(), "3000".into())];
+    w.first_start();
+    let line = w.connect(HONEST);
+    let update = change(OF_SERVER, "", &[(MIN, Some("300"))]);
+    w.hold(Role::Writer, true);
+    let n = w.send_on(line, &update, 0);
+    while w.turn() {}
+    expect(&mut w, OF_SERVER, "1", MIN, "3000", 4);
+    assert!(!w.given.contains_key(&n));
+    w.hold(Role::Writer, false);
+    assert_eq!(code(&w.hear(n)), 0);
+    let check = w.send_on(line, &read(OF_SERVER, "1", MIN), 4);
+    let bytes = w.hear(check);
+    let r = hear::<DescribeConfigsResponse<'_>>(&bytes, 4).unwrap().1;
+    assert_eq!(r.results[0].configs[0].value, Some("300"));
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "1", &[(MIN, Some("600"))]), 0)), 0);
+    assert_eq!(code(&w.ask(&change(OF_GROUP, "g", &[(ASSIGN, Some("777"))]), 0)), 0);
+    w.end_with(End::Power);
+    w.start(true);
+    expect(&mut w, OF_SERVER, "1", MIN, "600", 2);
+    expect(&mut w, OF_GROUP, "g", ASSIGN, "777", 8);
+    expect(&mut w, OF_GROUP, "h", ASSIGN, "1000", 5);
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "1", &[(MIN, None)]), 0)), 0);
+    expect(&mut w, OF_SERVER, "1", MIN, "300", 3);
+    assert_eq!(code(&w.ask(&change(OF_GROUP, "g", &[(ASSIGN, None)]), 0)), 0);
+    w.end_with(End::Kill);
+    w.start(true);
+    expect(&mut w, OF_GROUP, "g", ASSIGN, "1000", 5);
+}
+
+#[test]
+fn wrong_group_settings_leave_the_old_values_alone() {
+    let mut w = World::new(184);
+    w.settings.admins = vec!["admin".into()];
+    w.first_start();
+    let mut valid = change(OF_SERVER, "1", &[(MIN, Some("100")), (MAX, Some("900"))]);
+    valid.validate_only = true;
+    assert_eq!(code(&w.ask(&valid, 0)), 0);
+    expect(&mut w, OF_SERVER, "1", MIN, "6000", 5);
+    valid.validate_only = false;
+    assert_eq!(code(&w.ask(&valid, 0)), 0);
+    for set in [
+        vec![(MIN, Some("200")), (MAX, Some("150"))],
+        vec![(MIN, Some("1000"))],
+        vec![(MIN, Some("-1"))],
+        vec![(MIN, None)],
+        vec![(MIN, Some("1")), (SIZE, Some("0"))],
+        vec![(MIN, Some("1")), ("unknown", None)],
+        vec![(MIN, Some("1")), (MIN, Some("2"))],
+    ] {
+        assert_ne!(code(&w.ask(&change(OF_SERVER, "1", &set), 0)), 0);
+        expect(&mut w, OF_SERVER, "1", MIN, "100", 2);
+        expect(&mut w, OF_SERVER, "1", MAX, "900", 2);
+    }
+    assert_ne!(code(&w.ask(&change(OF_SERVER, "2", &[(SIZE, Some("5"))]), 0)), 0);
+    for (kind, name, key, error) in
+        [(OF_SERVER, "", MIN, Error::ClusterNotAllowed), (OF_GROUP, "g", ASSIGN, Error::GroupNotAllowed)]
+    {
+        let n = w.send_from(GUEST, &change(kind, name, &[(key, Some("450"))]), 0);
+        assert_eq!(code(&w.hear(n)), error.code());
+        let n = w.send_from(GUEST, &read(kind, name, key), 4);
+        let bytes = w.hear(n);
+        let r = hear::<DescribeConfigsResponse<'_>>(&bytes, 4).unwrap().1;
+        assert_eq!(r.results[0].error_code, error.code());
+        assert!(r.results[0].configs.is_empty());
+    }
+}
+
+fn beat(w: &mut World, member_id: &str, member_epoch: i32) -> (i16, i32, i32) {
+    let request = ConsumerGroupHeartbeatRequest {
+        group_id: "g",
+        member_id,
+        member_epoch,
+        rebalance_timeout_ms: 60_000,
+        subscribed_topic_names: (member_epoch == 0).then(Vec::new),
+        topic_partitions: (member_epoch == 0).then(Vec::new),
+        ..Default::default()
+    };
+    let bytes = w.ask(&request, 1);
+    let r = hear::<ConsumerGroupHeartbeatResponse<'_>>(&bytes, 1).unwrap().1;
+    (r.error_code, r.member_epoch, r.heartbeat_interval_ms)
+}
+
+#[test]
+fn a_live_consumer_keeps_its_place_and_gets_the_new_interval() {
+    let mut w = World::new(87);
+    w.first_start();
+    let (error, epoch, interval) = beat(&mut w, "one", 0);
+    assert_eq!((error, interval), (0, 5000));
+    let settings = [(BEAT, Some("7000")), (SIZE, Some("1"))];
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "", &settings), 0)), 0);
+    assert_eq!(beat(&mut w, "two", 0).0, Error::GroupMaxSizeReached.code());
+    assert_eq!(beat(&mut w, "one", epoch), (0, epoch, 7000));
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "", &[(SIZE, None)]), 0)), 0);
+    assert_eq!(code(&w.ask(&change(OF_GROUP, "g", &[(ASSIGN, Some("2600"))]), 0)), 0);
+    let (error, same, next) = beat(&mut w, "two", 0);
+    assert_eq!((error, same), (0, epoch));
+    assert!((1..=2600).contains(&next), "{next}");
+    w.pass(2601);
+    assert_eq!(beat(&mut w, "two", same), (0, epoch + 1, 7000));
+}
+
+#[test]
+fn even_one_group_can_make_a_broker_change_invalid() {
+    const SESSION: &str = "consumer.session.timeout.ms";
+    const HEARTBEAT: &str = "consumer.heartbeat.interval.ms";
+    let mut w = World::new(414);
+    w.settings.durable = true;
+    w.first_start();
+    let set = |w: &mut World, name: &str, key: &str, v| {
+        code(&w.ask(&change(if name.is_empty() { OF_SERVER } else { OF_GROUP }, name, &[(key, v)]), 0))
+    };
+    for name in ["g", "h"] {
+        assert_eq!(set(&mut w, name, SESSION, Some("9000")), 0);
+    }
+    let invalid = Error::InvalidConfig.code();
+    assert_eq!(set(&mut w, "g", HEARTBEAT, Some("9500")), invalid);
+    assert_eq!(set(&mut w, "g", HEARTBEAT, Some("6000")), 0);
+    assert_eq!(set(&mut w, "", BEAT, Some("9500")), invalid);
+    expect(&mut w, OF_GROUP, "g", HEARTBEAT, "6000", 8);
+    expect(&mut w, OF_GROUP, "h", HEARTBEAT, "5000", 5);
+    assert_eq!(set(&mut w, "h", SESSION, None), 0);
+    assert_eq!(set(&mut w, "", BEAT, Some("9500")), 0);
+    assert_eq!(beat(&mut w, "one", 0).2, 6000);
+    w.end_with(End::Power);
+    w.start(true);
+    assert_eq!(set(&mut w, "g", HEARTBEAT, None), invalid);
+    assert_eq!(set(&mut w, "", "group.consumer.min.heartbeat.interval.ms", Some("6500")), invalid);
+    assert_eq!(set(&mut w, "g", SESSION, Some("50000")), 0);
+    assert_eq!(set(&mut w, "", "group.consumer.session.timeout.ms", Some("5000")), invalid);
+    assert_eq!(set(&mut w, "g", HEARTBEAT, None), 0);
+    expect(&mut w, OF_GROUP, "g", HEARTBEAT, "9500", 3);
+}
+
+#[test]
+fn a_provider_request_never_echoes_the_file_or_its_contents() {
+    let mut w = World::new(39);
+    w.first_start();
+    let set = [
+        ("config.providers", Some("file")),
+        ("config.providers.file.class", Some("org.apache.kafka.common.config.provider.FileConfigProvider")),
+        (MIN, Some("${file:/private/location:secret}")),
+    ];
+    let answer = w.ask(&change(OF_SERVER, "", &set), 0);
+    let r = hear::<IncrementalAlterConfigsResponse<'_>>(&answer, 0).unwrap().1;
+    assert_eq!(r.responses[0].error_code, Error::InvalidRequest.code());
+    let message = r.responses[0].error_message.unwrap();
+    assert!(!message.contains("/private") && !message.contains("secret"));
+    expect(&mut w, OF_SERVER, "1", MIN, "6000", 5);
+}

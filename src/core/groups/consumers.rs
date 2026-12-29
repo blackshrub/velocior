@@ -100,7 +100,7 @@ impl Core {
             }
         };
         let answer = answer(call, &message);
-        self.reply_after(after, call.from, answer, out);
+        self.reply_after(after.max(self.group_settings.changed), call.from, answer, out);
     }
 
     /// With the entry in the journal that the reply has to wait for.
@@ -115,6 +115,10 @@ impl Core {
         pass.group(Action::Read, r.group_id)?;
         r.subscribed_topic_names.iter().flatten().try_for_each(|name| pass.topic(Action::Describe, name))?;
         let (now, joins) = (self.now.steady, r.member_epoch == 0);
+        let policy = self.group_settings.for_group(r.group_id);
+        if joins && !policy.consumer {
+            return Err(Error::UnsupportedVersion);
+        }
         // Its member may already have said something newer on another connection. Whoever leaves does not wait for the answer.
         if call.peer.is_gone() && r.member_epoch > LEAVES {
             return Err(Error::UnknownMember);
@@ -125,7 +129,11 @@ impl Core {
             None if joins => {}
             _ => return Err(Error::UnknownMember),
         }
-        let has = self.groups.get(r.group_id).and_then(Group::consumers).and_then(|c| c.pattern(member));
+        let consumers = self.groups.get(r.group_id).and_then(Group::consumers);
+        if joins && consumers.is_some_and(|c| c.full(policy.consumer_size, member, r.instance_id)) {
+            return Err(Error::GroupMaxSizeReached);
+        }
+        let has = consumers.and_then(|c| c.pattern(member));
         // Some clients send an empty pattern beside their names, and that means none.
         let new = |p: &&str| !p.is_empty() && has != Some(*p) && r.member_epoch >= 0;
         let pattern = r.subscribed_topic_regex.filter(new);
@@ -146,6 +154,7 @@ impl Core {
         let last = Some(self.topics.last.max(self.rules.changed));
         let known = std::mem::replace(&mut g.shared.topics, last) == last;
         let c = g.share();
+        c.configure(policy);
         if !known || r.subscribed_topic_names.is_some() || pattern.is_some() {
             // As in Kafka, a pattern finds what the member may see whose request led to this look.
             let pass = Pass::new(&call.peer, self.settings.guarded().then_some(&*self.rules.now), self.settings.open);
@@ -260,6 +269,7 @@ impl Core {
 
     pub(super) fn wake_consumers(&mut self, id: &Arc<str>) {
         let Some(c) = self.groups.get_mut(id).and_then(|g| g.shared.members.as_mut()) else { return };
+        c.configure(self.group_settings.for_group(id));
         c.wake(self.now.steady, self.settings.durable);
         let end = c.next_end();
         self.watch(id, end);

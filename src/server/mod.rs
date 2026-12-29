@@ -620,6 +620,7 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
         let why = "a newer version wrote it, or it is damaged. Start the newest version of velocior";
         io::Error::other(format!("cannot read the data in {}: {why}", data.display()))
     };
+    crate::core::group_settings::validate(&settings.group_config).map_err(io::Error::other)?;
     let (shape, run) = (settings.shape(), settings.run);
     let disk = Arc::new(Disk::open(files, data, &shape)?);
     let (archive, last) = Archive::open(disk.clone(), (settings.long, 4 * settings.chunk), settings.cluster)?;
@@ -633,6 +634,7 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
         mark = old.mark;
         journal.adopted(old.chunk, mark.clone(), core.snapshot());
     }
+    core.check_group_settings().map_err(io::Error::other)?;
     disk.go_on(segment, journal.chunk())?;
     let first = Mark { run, span: shape.span, counts: vec![0; shape.cells as usize] };
     let (write, group) = journal::begin(journal.chunk() + 1, now.wall, &first, &mark).write(None);

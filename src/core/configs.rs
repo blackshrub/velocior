@@ -1,4 +1,5 @@
-//! Topic settings: the names Kafka knows, their defaults, which values are allowed, and the requests that show and change them.
+//! Topic and group settings: the names Kafka knows, their defaults, which values are allowed, and the requests that show and change them.
+use super::group_settings::{self, OF_GROUP};
 use super::{Call, Core, Out, access::Action, answer, change::Change, directory::Configs, topics::twice};
 use crate::protocol::{error::Error, messages::*, wire::Uuid};
 use Kind::*;
@@ -28,7 +29,7 @@ impl Kind {
         }
     }
 
-    fn allows(self, v: &str) -> bool {
+    pub(super) fn allows(self, v: &str) -> bool {
         match self {
             Bool => v == "true" || v == "false",
             Int(least) => v.parse::<i32>().is_ok_and(|n| n as i64 >= least),
@@ -55,6 +56,7 @@ macro_rules! known {
     };
 }
 
+pub(super) use known;
 const FOREVER: &str = "9223372036854775807";
 const NO_EFFECT: &str = "Accepted so that existing tools and scripts work. This server has no use for it.";
 
@@ -199,8 +201,35 @@ fn combine(k: &Known, old: &str, operation: i8, value: Option<&str>) -> Result<O
     }
 }
 
+/// A broker request may not install a Java provider or use it to resolve a file or environment variable.
+/// Name only public classes and the placeholder syntax. Never echo a value, a path, or the key inside a placeholder.
+fn providers<'a>(kind: i8, settings: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> Result<(), Refusal> {
+    if kind != OF_SERVER {
+        return Ok(());
+    }
+    let mut provider = false;
+    for (key, v) in settings {
+        if key == "config.providers" || key.starts_with("config.providers.") {
+            provider = true;
+            if key.ends_with(".class")
+                && v == Option::Some("org.apache.kafka.common.config.provider.FileConfigProvider")
+            {
+                return Err((Error::InvalidRequest,
+                    "org.apache.kafka.common.config.provider.FileConfigProvider is not allowed. Replace file references such as ${file:...} with literal settings.".into()));
+            }
+        }
+    }
+    if provider {
+        return Err((
+            Error::InvalidRequest,
+            "External configuration providers are not allowed. Use literal settings.".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Core {
-    /// Gives a topic new settings. `plan` gets the old ones, and says which there will be or what is wrong.
+    /// Gives a resource new settings. `plan` gets the old ones, and says which there will be or what is wrong.
     fn configure(
         &mut self,
         call: &Call,
@@ -211,10 +240,35 @@ impl Core {
     ) -> Result<(), Refusal> {
         match kind {
             OF_TOPIC => {}
-            OF_SERVER => {
-                self.pass(call).cluster(Action::AlterConfigs).map_err(|e| (e, e.text().to_string()))?;
-                let text = "The settings of the server are given when it starts and cannot change while it runs.";
-                return Err((Error::InvalidRequest, text.into()));
+            OF_SERVER | OF_GROUP => {
+                let pass = self.pass(call);
+                let allowed = if kind == OF_SERVER {
+                    pass.cluster(Action::AlterConfigs)
+                } else {
+                    pass.group(Action::AlterConfigs, name)
+                };
+                allowed.map_err(|e| (e, e.text().to_string()))?;
+                if kind == OF_SERVER && !name.is_empty() && name != self.settings.node.to_string() {
+                    return Err((Error::InvalidRequest, format!("There is no server {name}.")));
+                }
+                if kind == OF_GROUP && name.is_empty() {
+                    return Err((Error::InvalidGroupId, Error::InvalidGroupId.text().into()));
+                }
+                let old = self.group_settings.current(kind, name);
+                let mut new = plan(old)?;
+                new.sort_unstable();
+                self.group_settings
+                    .check(&self.settings.group_config, kind, name, &new)
+                    .map_err(|reason| (Error::InvalidConfig, reason))?;
+                if old != new && !check_only {
+                    let configs = new.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                    let mut w = crate::protocol::wire::Writer::default();
+                    Change::GroupSettings { kind, name, configs }.write(&mut w);
+                    if !self.record(&w.buf) {
+                        return Err((Error::InvalidRequest, "The settings do not fit in a journal entry.".into()));
+                    }
+                }
+                return Ok(());
             }
             n => return Err((Error::InvalidRequest, format!("Nothing of type {n} has settings here."))),
         }
@@ -237,9 +291,17 @@ impl Core {
     pub(super) fn alter_configs(&mut self, call: &Call, r: &AlterConfigsRequest<'_>, out: &mut Out) {
         use alter_configs_response::*;
         let mut results = Vec::new();
+        let twice_there = twice(r.resources.iter().map(|x| (x.resource_type, x.resource_name)));
         for x in &r.resources {
             let new = |c: &alter_configs_request::AlterableConfig<'_>| Option::Some((c.name.into(), c.value?.into()));
             let result = self.configure(call, x.resource_type, x.resource_name, r.validate_only, |_| {
+                if twice_there.contains(&(x.resource_type, x.resource_name)) {
+                    return Err((Error::InvalidRequest, "The request names this resource twice.".into()));
+                }
+                providers(x.resource_type, x.configs.iter().map(|c| (c.name, c.value)))?;
+                if x.resource_type != OF_TOPIC && x.configs.iter().any(|c| c.value.is_none()) {
+                    return Err((Error::InvalidRequest, "Each setting needs a value.".into()));
+                }
                 Ok(x.configs.iter().filter_map(new).collect())
             });
             results.push((x.resource_type, x.resource_name, result));
@@ -251,7 +313,7 @@ impl Core {
             resource_name,
         });
         let answer = answer(call, &AlterConfigsResponse { responses: responses.collect(), ..Default::default() });
-        self.reply_after(self.topics.last, call.from, answer, out);
+        self.reply_after(self.topics.last.max(self.group_settings.changed), call.from, answer, out);
     }
 
     pub(super) fn change_configs(&mut self, call: &Call, r: &IncrementalAlterConfigsRequest<'_>, out: &mut Out) {
@@ -263,14 +325,27 @@ impl Core {
                 Err((Error::InvalidRequest, "The request names this resource twice.".to_string()))
             } else {
                 self.configure(call, x.resource_type, x.resource_name, r.validate_only, |old| {
+                    providers(x.resource_type, x.configs.iter().map(|c| (c.name, c.value)))?;
                     let mut new = old.to_vec();
                     let twice = twice(x.configs.iter().map(|c| c.name));
                     for c in &x.configs {
                         if twice.contains(c.name) {
                             return Err((Error::InvalidRequest, format!("The request names {} twice.", c.name)));
                         }
-                        let k = find(c.name)
-                            .ok_or_else(|| (Error::InvalidConfig, format!("Unknown topic config name: {}", c.name)))?;
+                        let k = if x.resource_type == OF_TOPIC {
+                            find(c.name).ok_or_else(|| {
+                                (Error::InvalidConfig, format!("Unknown topic config name: {}", c.name))
+                            })?
+                        } else {
+                            if c.value.is_some_and(|v| v.len() > 64) {
+                                return Err((Error::InvalidConfig, format!("Value too long for {}.", c.name)));
+                            }
+                            if c.config_operation == 1 && c.value.is_some_and(|v| !v.is_empty()) {
+                                return Err((Error::InvalidRequest, "Deleting a setting takes no value.".into()));
+                            }
+                            group_settings::find(x.resource_type, c.name)
+                                .ok_or_else(|| (Error::InvalidConfig, format!("Unknown group setting {}.", c.name)))?
+                        };
                         let at = new.iter().position(|n| n.0 == c.name);
                         let value = combine(k, at.map_or(k.default, |i| &new[i].1), c.config_operation, c.value)?;
                         match (at, value) {
@@ -293,7 +368,7 @@ impl Core {
         });
         let answer =
             answer(call, &IncrementalAlterConfigsResponse { responses: responses.collect(), ..Default::default() });
-        self.reply_after(self.topics.last, call.from, answer, out);
+        self.reply_after(self.topics.last.max(self.group_settings.changed), call.from, answer, out);
     }
 }
 

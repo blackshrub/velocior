@@ -181,6 +181,10 @@ pub struct Members {
     held: Partitions,
     session: i32,
     interval: i32,
+    /// Coalesce bursts of new members. Leaves and changes of subscription still take effect immediately.
+    assignment_interval: i32,
+    last_assignment: i64,
+    pending: bool,
     /// Until then nobody gets anything new. See `wake`.
     calm: i64,
     /// Members with something new to write down, also those that are gone.
@@ -193,7 +197,28 @@ impl Members {
     /// The epochs go on from this one. A member may be silent for so long and should come so often, in milliseconds.
     pub fn new(epoch: i32, session: i32, interval: i32) -> Members {
         let (all, topics, matches, uses, held, news) = Default::default();
-        Members { epoch, all, topics, matches, uses, held, session, interval, calm: i64::MIN, news, work: 0 }
+        Members {
+            epoch,
+            all,
+            topics,
+            matches,
+            uses,
+            held,
+            session,
+            interval,
+            assignment_interval: 0,
+            last_assignment: i64::MIN,
+            pending: false,
+            calm: i64::MIN,
+            news,
+            work: 0,
+        }
+    }
+
+    pub(super) fn configure(&mut self, policy: super::group_settings::Policy) {
+        self.session = policy.session;
+        self.interval = policy.heartbeat;
+        self.assignment_interval = policy.assignment;
     }
 
     pub fn epoch(&self) -> i32 {
@@ -231,6 +256,13 @@ impl Members {
         if changed {
             self.share_out();
         }
+    }
+
+    /// Reject a new id before looking up topics or compiling patterns. A static member may return with another id.
+    pub(super) fn full(&self, size: usize, member: &str, instance: Option<&str>) -> bool {
+        self.all.len() >= size
+            && !self.all.contains_key(member)
+            && !instance.is_some_and(|id| self.all.values().any(|m| m.instance.as_deref() == Some(id)))
     }
 
     pub fn heartbeat(&mut self, beat: &Heartbeat<'_>, now: i64) -> Result<Reply, Error> {
@@ -291,16 +323,20 @@ impl Members {
         let pattern = |p| Some(p).filter(|p: &&str| !p.is_empty());
         let other_pattern = beat.pattern.is_some_and(|p| m.set_pattern(pattern(p), &mut self.uses));
         let reads_others = is_new || other_names || other_pattern;
-        if reads_others {
+        let due = self.last_assignment.saturating_add(self.assignment_interval as i64);
+        self.pending |= is_new;
+        if (!is_new && reads_others) || (self.pending && (now >= due || self.all.len() == 1)) {
             self.share_out();
+            self.last_assignment = now;
         }
+        let interval = if self.pending { (due - now).min(self.interval as i64) as i32 } else { self.interval };
         let m = self.all.get_mut(beat.member).ok_or(Error::UnknownMember)?;
         let changed = m.settle(beat.owned.as_ref(), &mut self.held, self.epoch, now, now < self.calm);
         let assignment = (changed || joins || beat.owned.is_some()).then(|| m.owned.clone());
         if joins || reads_others || changed || m.state() != before {
             self.news.push(beat.member.into());
         }
-        Ok(Reply { epoch: m.epoch, interval: self.interval, assignment })
+        Ok(Reply { epoch: m.epoch, interval, assignment })
     }
 
     /// Whether a member can store offsets with this epoch.
@@ -342,6 +378,7 @@ impl Members {
 
     /// Begins a new epoch with new targets. A member keeps what it has, and of two that read the same topics none has two partitions more.
     fn share_out(&mut self) {
+        self.pending = false;
         self.epoch += 1;
         let topics = &self.topics;
         let mut free: Partitions = topics.values().flat_map(|&(id, count)| (0..count).map(move |n| (id, n))).collect();
@@ -469,7 +506,7 @@ impl Members {
         let settled = |m: &Member| m.epoch == self.epoch && m.returns.is_empty() && m.owned == m.target;
         match self.all.is_empty() {
             true => "Empty",
-            false if self.all.values().all(settled) => "Stable",
+            false if !self.pending && self.all.values().all(settled) => "Stable",
             false => "Reconciling",
         }
     }

@@ -36,13 +36,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::{
         Bound::{Excluded, Unbounded},
-        Deref, Range, RangeInclusive,
+        Deref, Range,
     },
     sync::Arc,
 };
 
-/// The shortest and the longest session a member can ask for, in milliseconds. The same as in Kafka.
-const SESSION: RangeInclusive<i32> = 6_000..=1_800_000;
 /// When a member joins an empty group, others are probably on their way. The group begins once nobody came for a while: at least the first of
 /// these times, and longer if it took longer until now. The second is the end of it, and the time that Kafka always waits.
 const QUIET: i64 = 100;
@@ -464,7 +462,7 @@ impl Core {
 
     pub(super) fn join_group(&mut self, call: &Call, r: &JoinGroupRequest<'_>, out: &mut Out) {
         if let Err((error, id)) = self.join(call, r, out) {
-            self.reply(call.from, not_joined(call.asked(), error, &id), out);
+            self.reply_after(self.group_settings.changed, call.from, not_joined(call.asked(), error, &id), out);
         }
     }
 
@@ -476,7 +474,8 @@ impl Core {
         if r.group_id.is_empty() {
             return Err(no(Error::InvalidGroupId));
         }
-        if !SESSION.contains(&r.session_timeout_ms) {
+        let policy = self.group_settings.policy;
+        if !(policy.min..=policy.max).contains(&r.session_timeout_ms) {
             return Err(no(Error::InvalidSessionTimeout));
         }
         if r.protocols.len() > PROTOCOLS {
@@ -492,6 +491,20 @@ impl Core {
         let g = self.group(&id);
         if !g.accepts(r) {
             return Err(no(Error::InconsistentGroupProtocol));
+        }
+        // An invitation does not reserve a place. Never count a rejoin or a replacement as another member.
+        if g.members.len() >= policy.classic_size
+            && (given.is_empty() || g.invited.contains_key(&given))
+            && !r.group_instance_id.is_some_and(|name| g.with_instance(name).is_some())
+        {
+            if let Some(at) = g.invited.remove(&given) {
+                let waiting = g.phase == Phase::Joining;
+                self.timers.remove(&at);
+                if waiting {
+                    self.gather(&id, out);
+                }
+            }
+            return Err(no(Error::GroupMaxSizeReached));
         }
         g.unshare();
         if given.is_empty() {
@@ -557,7 +570,7 @@ impl Core {
             if first && g.timer.is_none_or(|t| t.0 > now + after) {
                 self.wait_for_group(id, after, Timer::Assigning);
             }
-            return self.reply(call.from, answer, out);
+            return self.reply_after(self.group_settings.changed, call.from, answer, out);
         }
         let (member, old) = g.members.take(member).unwrap();
         g.members.put(member.clone(), Member { assignment: old.assignment, timer: old.timer, ..next });
@@ -747,7 +760,7 @@ impl Core {
         let answers: Vec<_> = waiting.into_iter().map(|(id, asked)| (asked.from, g.joined(&id, asked))).collect();
         self.wait_for_group(id, after, Timer::Assigning);
         for (to, answer) in answers {
-            self.reply(to, answer, out);
+            self.reply_after(self.group_settings.changed, to, answer, out);
         }
     }
 
