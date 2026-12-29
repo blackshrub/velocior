@@ -461,6 +461,38 @@ impl Door {
     }
 }
 
+/// A transient error while comparing the last batch is no evidence that the two logs agree.
+#[test]
+fn a_retry_compares_the_local_records_again() {
+    let (listen, door) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Door::default()));
+    let address = listen.local_addr().unwrap();
+    let advertised = Some((address.ip().to_string(), address.port() as i32));
+    let source = server("retry-source", Settings { advertised, ..Default::default() });
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("retry-here");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_file(data.with_extension("out"));
+    let here = Program::start(&data, None);
+    for at in [source, here.1] {
+        new_topic(at, "lonely", 1, &[]);
+    }
+    let other = batch::build(&[(now(), b"key".as_slice(), b"other".as_slice())], -1, -1, -1);
+    put(&mut TcpStream::connect(here.1).unwrap(), None, "lonely", 0, &other);
+    put_some(source, "lonely", 0, 1);
+    put_some(source, "lonely", 0, 1);
+    drop(here);
+    door.error.store(6, Relaxed);
+    let d = door.clone();
+    spawn(move || d.open(listen, source));
+    let here = Program::start(&data, Some(address));
+    until("the first comparison failed", || door.refused.load(Relaxed) > 0);
+    door.error.store(0, Relaxed);
+    until("the second comparison found the difference", || {
+        end_of(here.1, "lonely") > 1
+            || std::fs::read_to_string(&here.2).unwrap().contains("did not come from this source")
+    });
+    assert_eq!(end_of(here.1, "lonely"), 1);
+}
+
 #[test]
 fn a_partition_that_cannot_be_read_stops_no_other() {
     let (listen, door) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Door::default()));
@@ -544,6 +576,40 @@ fn delete_all(at: SocketAddr, name: &str) {
 }
 
 #[test]
+fn a_live_copy_advances_past_a_deleted_prefix() {
+    let source = server("trim-source", Settings::default());
+    let here = server("trim-here", Settings { follower: Some("w".into()), ..Default::default() });
+    new_topic(source, "trim", 1, &[]);
+    put_some(source, "trim", 0, 4);
+    follow::start(here, source.to_string(), "w".into(), Duration::from_millis(200)).unwrap();
+    same(source, here, "trim", 0);
+    delete_all(source, "trim");
+    put_some(source, "trim", 0, 2);
+    same(source, here, "trim", 0);
+}
+
+#[test]
+fn deleted_records_do_not_prove_that_the_copy_matches() {
+    let source = server("unrelated-source", Settings::default());
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unrelated-copy");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_file(data.with_extension("out"));
+    let here = Program::start(&data, None);
+    for at in [source, here.1] {
+        new_topic(at, "old", 1, &[]);
+        put_some(at, "old", 0, 2);
+    }
+    let before = read(here.1, "old", 0).unwrap();
+    drop(here);
+    delete_all(source, "old");
+    let mut here = Program::start(&data, Some(source));
+    until("the comparison is over", || std::fs::read_to_string(&here.2).unwrap().contains("caught up"));
+    assert_eq!(read(here.1, "old", 0).unwrap(), before);
+    let (complete, log) = here.end();
+    assert!(!complete && !log.contains(": all records are here"), "{log}");
+}
+
+#[test]
 fn groups_are_where_they_were() {
     let source = server("groups-source", Settings::default());
     let here = server("groups-here", Settings { follower: Some("w".into()), ..Default::default() });
@@ -576,6 +642,7 @@ fn groups_are_where_they_were() {
         position(here, "reads", "orders", 0) == 4 && position(here, "rests", "orders", 0) == 10
     });
     until("a partition without any record left goes on where it was", || position(here, "rests", "gone", 0) == 10);
+    same(source, here, "gone", 0);
     put_some(source, "gone", 0, 3);
     until("its next records are here", || end_of(here, "gone") == 13);
     // One of them reads on while it is copied.

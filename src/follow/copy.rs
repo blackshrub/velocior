@@ -198,20 +198,26 @@ impl Copy<'_> {
             self.parts[i].new = false;
             self.parts[i].start = start;
             self.parts[i].go_on(mine);
+            // Only an offset we confirmed on this run can stand in for a comparison. If the
+            // comparison fails, the next attempt still has to check where these records came from.
+            let confirmed = self.parts[i].copied.swap(-1, AcqRel);
             if mine > end {
                 self.end(i, "there is more in it here than in the source");
-            } else if mine > 0 && !self.is_copy(i, from, mine)? {
+            } else if mine > 0 && mine != confirmed && !self.is_copy(i, from, mine)? {
                 self.end(i, "what is in it here did not come from this source");
-            } else if mine == 0 && start == end && start > 0 {
+            } else if mine < start && start == end {
                 // All its records are deleted. The next one gets the same offset here, and the positions of groups stay valid.
                 let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64);
-                self.send(&[(i, &empty(start - 1, 1, time))])?;
-                self.parts[i].go_on(start);
+                let base = if mine == 0 { start - 1 } else { mine };
+                let count = (start - base).min(i32::MAX as i64) as i32;
+                self.send(&[(i, &empty(base, count, time))])?;
+                self.parts[i].go_on(base + count as i64);
+                self.parts[i].new = self.parts[i].next < start;
             } else {
-                self.parts[i].copied.store(mine, Release);
-                if from < start && mine > start {
+                if from < start && mine >= start {
                     self.trim(i)?;
                 }
+                self.parts[i].copied.store(mine, Release);
             }
         }
         Ok(())
@@ -219,15 +225,17 @@ impl Copy<'_> {
 
     fn is_copy(&mut self, i: usize, start: i64, end: i64) -> io::Result<bool> {
         let (p, mut at) = (&self.parts[i], end - 1);
-        if !self.all.is_new(p) {
-            return Ok(true);
-        }
         let mut doubt = false;
         for _ in 0..BACK {
             let Some(b) = batch_at(&mut self.here, p, at)? else { break };
             if b.records > 0 {
-                // Deleted there since then: nothing speaks against it.
-                let Some(s) = batch_at(&mut self.there, p, b.base)?.filter(|s| s.base <= b.base) else { break };
+                // Without any overlap, trimming could erase data that came from somewhere else.
+                if b.end() <= p.start {
+                    return Ok(false);
+                }
+                let Some(s) = batch_at(&mut self.there, p, b.base.max(p.start))?.filter(|s| s.base <= b.base) else {
+                    return Ok(false);
+                };
                 if (s.base, s.count, s.crc) == (b.base, b.count, b.crc) {
                     return Ok(true);
                 }
@@ -253,13 +261,16 @@ impl Copy<'_> {
     fn trim(&mut self, i: usize) -> io::Result<()> {
         use delete_records_request::*;
         let p = &self.parts[i];
-        if batch_at(&mut self.here, p, p.start)?.is_none_or(|b| b.base >= p.start) {
-            return Ok(());
-        }
         let partitions = vec![DeleteRecordsPartition { partition_index: p.index, offset: p.start }];
         let topics = vec![DeleteRecordsTopic { name: &p.topic, partitions }];
         self.here.say(&DeleteRecordsRequest { topics, timeout_ms: 10_000 }, 1)?;
-        self.here.hear::<DeleteRecordsResponse<'_>>(&mut Vec::new(), 1).map(|_| ())
+        let mut buf = Vec::new();
+        let answer: DeleteRecordsResponse<'_> = self.here.hear(&mut buf, 1)?;
+        let result = answer.topics.first().and_then(|t| t.partitions.first());
+        if result.is_none_or(|r| r.error_code != 0 || r.low_watermark < p.start) {
+            return Err(wrong(format!("{} {} cannot be trimmed to {}", p.topic, p.index, p.start)));
+        }
+        Ok(())
     }
 
     /// This partition is not copied any further.
@@ -317,6 +328,11 @@ impl Copy<'_> {
                 }
             }
             p.deleted = false;
+            // A reader at the end still gets successful fetches when the source deletes a prefix.
+            if a.log_start_offset > p.start {
+                p.new = true;
+                continue;
+            }
             let Records::Here(bytes) = a.records else { continue };
             let aborted: Vec<_> =
                 a.aborted_transactions.iter().flatten().map(|t| (t.producer_id, t.first_offset)).collect();
@@ -354,9 +370,8 @@ impl Copy<'_> {
             }
         }
         self.send(&begin)?;
-        for (i, _) in begin.into_iter().filter(|b| !self.parts[b.0].over).collect::<Vec<_>>() {
+        for (i, _) in begin {
             self.parts[i].first = false;
-            self.trim(i)?;
         }
         loop {
             rest.retain(|(i, _)| !self.parts[*i].over);
@@ -391,14 +406,25 @@ impl Copy<'_> {
         self.here.say(&ProduceRequest { transactional_id, acks: -1, timeout_ms: 30_000, topic_data }, PRODUCE)?;
         let mut buf = Vec::new();
         let r: ProduceResponse<'_> = self.here.hear(&mut buf, PRODUCE)?;
-        let results: Vec<_> = r.responses.iter().flat_map(|t| &t.partition_responses).map(|p| p.error_code).collect();
+        let results: Vec<_> = r
+            .responses
+            .iter()
+            .flat_map(|t| &t.partition_responses)
+            .map(|p| (p.error_code, p.log_start_offset))
+            .collect();
         if results.len() != batches.len() {
             return Err(wrong("the server here has not answered for every batch"));
         }
-        for ((i, b), result) in batches.iter().zip(results) {
+        for ((i, b), (result, start)) in batches.iter().zip(results) {
             match result {
                 0 => {
                     let b = Batch::read(b).ok_or_else(|| wrong("a batch that was stored cannot be read"))?;
+                    // The first batch can overlap a deleted prefix or just stand for an empty partition.
+                    // Do not report progress to groups until the local beginning is correct too.
+                    let wanted = self.parts[*i].start;
+                    if start < wanted && b.end() >= wanted && self.parts[*i].copied() < wanted {
+                        self.trim(*i)?;
+                    }
                     self.all.records.fetch_add(b.records as u64, Relaxed);
                     self.parts[*i].copied.fetch_max(b.base + b.count as i64, Release);
                 }

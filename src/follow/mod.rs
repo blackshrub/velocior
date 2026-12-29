@@ -44,8 +44,7 @@ pub struct Following {
     look: Duration,
     /// The round is over: every thread ends, and the next round goes on from what is here.
     again: AtomicBool,
-    /// Partitions that were compared with the source, and those that are left out.
-    compared: Mutex<HashSet<(String, i32)>>,
+    /// Partitions that cannot be copied.
     left_out: Mutex<HashSet<(String, i32)>>,
     /// Up to where the partitions are here, -1 as long as that was not compared.
     copied: Mutex<HashMap<(String, i32), Arc<AtomicI64>>>,
@@ -93,7 +92,6 @@ pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> 
         word,
         look,
         again: AtomicBool::new(false),
-        compared: Default::default(),
         left_out: Default::default(),
         copied: Default::default(),
         groups: Default::default(),
@@ -274,8 +272,13 @@ impl Following {
                 }
                 match leader(&r, p.leader_id) {
                     Some(address) => {
-                        let copied = Arc::new(AtomicI64::new(-1));
-                        self.copied.lock().unwrap().insert(key.clone(), copied.clone());
+                        let copied = self
+                            .copied
+                            .lock()
+                            .unwrap()
+                            .entry(key.clone())
+                            .or_insert_with(|| Arc::new(AtomicI64::new(-1)))
+                            .clone();
                         let part = Part::new(name.into(), p.partition_index, copied);
                         free.entry(address).or_default().push(part);
                     }
@@ -396,7 +399,11 @@ impl Following {
                 let (Ok(begin), Ok(end)) = (begin, end) else {
                     return Err(wrong(format!("{} cannot be read", name())));
                 };
-                let left = end - p.copied().max(begin);
+                let copied = p.copied();
+                if begin == end && copied != end {
+                    return Err(wrong(format!("{} has no records and its end at {end} is not confirmed here", name())));
+                }
+                let left = end - copied.max(begin);
                 if left > 0 {
                     (count, records) = (count + 1, records + left as u64);
                     one = if one.is_empty() { name() } else { one };
@@ -405,11 +412,6 @@ impl Following {
         }
         let number: usize = all.values().map(|p| p.len()).sum();
         Ok((records, format!("in {count} of {number} partitions"), one))
-    }
-
-    /// Whether it still has to be compared. That is asked once, and after that it counts as compared.
-    fn is_new(&self, p: &Part) -> bool {
-        self.compared.lock().unwrap().insert((p.topic.clone(), p.index))
     }
 
     fn leave_out(&self, p: &Part, why: &str) {
