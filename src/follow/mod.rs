@@ -465,8 +465,12 @@ impl Following {
             }
         }
         // A topic may also disappear from a listing entirely when the right to describe it is lost.
-        if self.copied.lock().unwrap().keys().any(|(name, i)| !seen.contains(&(name.as_str(), *i))) {
-            return Err(wrong("the source no longer lists every partition being copied"));
+        if let Some((name, i)) =
+            self.copied.lock().unwrap().keys().find(|(name, i)| !seen.contains(&(name.as_str(), *i)))
+        {
+            return Err(wrong(format!(
+                "the source does not list {name} partition {i} any more. If it was deleted there, start this server with --follow again"
+            )));
         }
         let mut here = Link::home(&self.here, &self.word)?;
         let (mut count, mut records, mut one) = (0, 0, String::new());
