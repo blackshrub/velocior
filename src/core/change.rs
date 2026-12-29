@@ -141,6 +141,8 @@ changes! {
         keep: bool,
         time: i64,
     }
+    /// Positions of a group that belong to a transaction, as in `Offsets`. They count when it is committed.
+    16 Positions { producer: i64, epoch: i16, group: &'a str, time: i64, list: Vec<(Uuid, Vec<(i32, i64, i32, &'a str)>)> }
     /// The end of what a producer has open: all of it counts, or nothing. After that the producer has this number and epoch.
     17 End { producer: i64, next: (i64, i16), commit: bool, time: i64 }
     /// Only in a snapshot. What a producer has open: the epoch it began with, and for each partition the offsets as in `stable::Runs`. The groups
@@ -237,6 +239,13 @@ mod tests {
                 configs: vec![("retention.ms", "5")],
             },
             Change::Offsets {
+                group: "g",
+                time: 5,
+                list: vec![(Uuid([1; 16]), vec![(2, 1 << 40, -1, "é"), (3, 0, 0, "")])],
+            },
+            Change::Positions {
+                producer: 1 << 52,
+                epoch: 7,
                 group: "g",
                 time: 5,
                 list: vec![(Uuid([1; 16]), vec![(2, 1 << 40, -1, "é"), (3, 0, 0, "")])],

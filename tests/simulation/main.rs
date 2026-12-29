@@ -47,7 +47,7 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 static CLOCK: AtomicI64 = AtomicI64::new(0);
 
 /// One life of a server, with everything that happens to it.
-fn run(seed: u64) -> [u64; 10] {
+fn run(seed: u64) -> [u64; 11] {
     let mut w = World::new(seed);
     // In some runs the disk is full of records sooner or later, and nothing may be lost by that either.
     if w.random.below(4) == 0 {
@@ -172,6 +172,7 @@ fn run(seed: u64) -> [u64; 10] {
         guard.answers,
         operator.changes,
         w.compacted,
+        h.placed,
     ]
 }
 
@@ -287,8 +288,10 @@ fn nothing_that_was_promised_is_ever_lost() {
         "questions about access",
         "changes of limits",
         "compacted batches",
+        "positions in hostile transactions",
     ];
     let (runs, sums) = runs(run, what);
+    assert!(runs < 100 || sums[10] > runs / 10, "only {} positions in hostile transactions", sums[10]);
     assert!(runs < 100 || sums[9] > runs, "only {} batches were compacted", sums[9]);
     assert!(runs < 100 || sums[5] > runs, "old segments were only merged {} times", sums[5]);
     assert!(runs < 100 || sums[6] > runs / 10, "the limit for all topics was only passed {} times", sums[6]);
@@ -313,7 +316,7 @@ fn a_copy_keeps_every_offset() {
 
 #[test]
 fn a_transaction_counts_as_a_whole_or_not_at_all() {
-    let what = ["starts", DEFAULT, "batches", "commits", "aborts", "refusals", "batches that were read"];
+    let what = ["starts", DEFAULT, "batches", "commits", "aborts", "refusals", "batches that were read", "positions"];
     let (runs, sums) = runs(transactions::run, what);
     assert!(runs < 100 || sums[3] > runs * 3, "only {} transactions were committed", sums[3]);
     assert!(runs < 100 || sums[5] > runs, "only {} requests came too late", sums[5]);

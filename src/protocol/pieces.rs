@@ -106,6 +106,9 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Piece<Body<'static>>> {
         Body::OffsetCommit(mut r) => {
             parts!(OffsetCommit OffsetCommitRequest r.topics: nested(topics, most, |t| t.name, |t| &mut t.partitions, |p| 1 + steps(p.committed_metadata)))
         }
+        Body::TxnOffsetCommit(mut r) => {
+            parts!(TxnOffsetCommit TxnOffsetCommitRequest r.topics: nested(topics, most, |t| t.name, |t| &mut t.partitions, |p| 1 + steps(p.committed_metadata)))
+        }
         Body::OffsetDelete(mut r) => {
             parts!(OffsetDelete OffsetDeleteRequest r.topics: nested(topics, most, |t| t.name, |t| &mut t.partitions, |_| 1))
         }
@@ -211,6 +214,9 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
     match key {
         OffsetCommitRequest::KEY => {
             joined!(OffsetCommitResponse, |a, b, n| close_up(&mut a.topics, b.topics, n > 0, |t| &mut t.partitions))
+        }
+        TxnOffsetCommitRequest::KEY => {
+            joined!(TxnOffsetCommitResponse, |a, b, n| close_up(&mut a.topics, b.topics, n > 0, |t| &mut t.partitions))
         }
         OffsetDeleteRequest::KEY => joined!(OffsetDeleteResponse, |a, b, n| {
             worst(&mut a.error_code, b.error_code);

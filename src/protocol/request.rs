@@ -59,6 +59,7 @@ bodies! {
     DescribeGroups DescribeGroupsRequest, ListGroups ListGroupsRequest, ApiVersions ApiVersionsRequest,
     CreateTopics CreateTopicsRequest, DeleteTopics DeleteTopicsRequest, DeleteRecords DeleteRecordsRequest,
     InitProducerId InitProducerIdRequest, AddPartitionsToTxn AddPartitionsToTxnRequest, EndTxn EndTxnRequest,
+    AddOffsetsToTxn AddOffsetsToTxnRequest, TxnOffsetCommit TxnOffsetCommitRequest,
     DescribeConfigs DescribeConfigsRequest, AlterConfigs AlterConfigsRequest,
     CreatePartitions CreatePartitionsRequest, DeleteGroups DeleteGroupsRequest,
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
@@ -190,7 +191,12 @@ impl Request {
             || describes
             || matches!(
                 self.body,
-                JoinGroup(_) | Heartbeat(_) | InitProducerId(_) | AddPartitionsToTxn(_) | ApiVersions(_)
+                JoinGroup(_)
+                    | Heartbeat(_)
+                    | InitProducerId(_)
+                    | AddPartitionsToTxn(_)
+                    | AddOffsetsToTxn(_)
+                    | ApiVersions(_)
             )
     }
 

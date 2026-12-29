@@ -104,6 +104,24 @@ impl Core {
         self.reply_after(after, call.from, answer(call, &message), out);
     }
 
+    /// A producer says for which group it is going to store positions.
+    pub(super) fn add_group(&mut self, call: &Call, r: &AddOffsetsToTxnRequest<'_>, out: &mut Out) {
+        let (name, id) = (r.transactional_id, (r.producer_id, r.producer_epoch));
+        let pass = self.pass(call);
+        let result = match pass.may(Action::Write, Kind::Transaction, name) {
+            true => pass.group(Action::Read, r.group_id),
+            false => Err(Error::TransactionNotAllowed),
+        };
+        let result = result
+            .and_then(|_| self.transactions.add(name, id, [Place::Group(r.group_id)], self.now.steady))
+            .map_err(|e| known(e, call.request.version, 2));
+        let error_code = result.err().map_or(0, |e| e.code());
+        // As with partitions.
+        let after = if error_code == 0 { 0 } else { self.log.added };
+        let message = AddOffsetsToTxnResponse { error_code, ..Default::default() };
+        self.reply_after(after, call.from, answer(call, &message), out);
+    }
+
     /// A producer decides its transaction.
     pub(super) fn end_transaction(&mut self, call: &Call, r: &EndTxnRequest<'_>, out: &mut Out) {
         let (name, id, version) = (r.transactional_id, (r.producer_id, r.producer_epoch), call.request.version);
@@ -178,12 +196,16 @@ impl Core {
                     }
                 }
             }
-            _ => match self.transactions.apply(change) {
-                // What a start reads is on the disk.
-                Some((open, commit)) if entry == 0 => self.settle(&open, commit, &mut Vec::new()),
-                Some((open, commit)) => self.decided.push_back((entry, open, commit)),
-                None => {}
-            },
+            _ => {
+                let Some((open, commit)) = self.transactions.apply(change) else { return };
+                self.end_positions(&open, commit, entry);
+                if entry == 0 {
+                    // What a start reads is on the disk.
+                    self.settle(&open, commit, &mut Vec::new());
+                } else {
+                    self.decided.push_back((entry, open, commit));
+                }
+            }
         }
     }
 

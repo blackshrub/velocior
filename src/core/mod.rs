@@ -15,6 +15,7 @@ pub mod look;
 #[allow(dead_code, reason = "the server does not answer the new heartbeat yet")]
 mod members;
 pub mod pass;
+mod positions;
 mod producers;
 pub mod quota;
 mod rules;
@@ -1130,6 +1131,8 @@ impl Core {
             Body::InitProducerId(r) => self.init_producer(&call, r, out),
             Body::AddPartitionsToTxn(r) => self.add_partitions(&call, r, out),
             Body::EndTxn(r) => self.end_transaction(&call, r, out),
+            Body::AddOffsetsToTxn(r) => self.add_group(&call, r, out),
+            Body::TxnOffsetCommit(r) => self.commit_in_transaction(&call, r, out),
             Body::JoinGroup(r) => self.join_group(&call, r, out),
             Body::SyncGroup(r) => self.sync_group(&call, r, out),
             Body::Heartbeat(r) => self.heartbeat(&call, r, out),
@@ -1396,6 +1399,7 @@ impl Core {
             Change::Group { .. }
             | Change::NoGroup { .. }
             | Change::Offsets { .. }
+            | Change::Positions { .. }
             | Change::NoOffsets { .. }
             | Change::Consumer { .. }
             | Change::NoConsumer { .. } => self.apply_group(change, entry),

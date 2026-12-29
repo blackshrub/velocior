@@ -1,12 +1,19 @@
 //! Transactions: whatever goes wrong, each one is there as a whole or not at all, and nobody who reads only what is committed sees anything else.
 //!
-//! Several producers use the same few names, lose their patience, and come back. Others write without transactions in between.
+//! Several producers use the same few names, lose their patience, and come back. Others write without transactions in between. A transaction can
+//! also hold positions of a group, and those count together with its batches.
 use crate::world::{HONEST, Role, World};
 use std::collections::{BTreeMap, BTreeSet};
-use velocior::protocol::{batch, messages::*, request, wire::Message, wire::Records};
+use velocior::protocol::{
+    batch,
+    messages::*,
+    request,
+    wire::{Message, Records, Uuid},
+};
 
 const TOPIC: &str = "book";
 const PARTS: i32 = 3;
+const GROUP: &str = "ledger";
 const NAMES: [&str; 3] = ["bills", "orders", "visits"];
 /// Errors that somebody hears whose name belongs to somebody else by now, or whose time is over.
 const OVER: [i16; 5] = [47, 48, 49, 90, 120];
@@ -16,6 +23,21 @@ type Mark = (u64, u64);
 
 /// The batches that somebody can read, by partition and offset.
 type Seen = BTreeMap<(i32, i64), Mark>;
+
+/// A position of the group. Its number is the offset that it says.
+#[derive(Clone, Copy)]
+struct Stored {
+    deal: usize,
+    part: i32,
+    /// The request that brought it, and the last request before somebody heard that it is stored.
+    sent: u64,
+    heard: Option<u64>,
+    /// A power cut may have taken it.
+    lost: bool,
+}
+
+/// The positions that somebody can read, and the partitions where a transaction can still change them.
+type Places = (BTreeMap<i32, usize>, BTreeSet<i32>);
 
 /// What is known about a transaction.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,11 +55,19 @@ struct Deal {
     commit: Commit,
 }
 
+impl Deal {
+    fn new(commit: Commit) -> Deal {
+        Deal { batches: Vec::new(), commit }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Asked {
     Begin,
     Add(i32),
     Send(i32, u64),
+    AddGroup,
+    Store(usize),
     /// Whether to commit, and whether it asks for the first time.
     End(bool, bool),
 }
@@ -54,6 +84,7 @@ struct Teller {
     asked: Option<(u64, i16, Asked)>,
     next: [i32; PARTS as usize],
     added: BTreeSet<i32>,
+    group_added: bool,
     deal: usize,
     failed: bool,
     /// It has asked for this and heard nothing.
@@ -65,6 +96,9 @@ struct Teller {
 /// Somebody who reads on from where it was.
 struct Reader {
     asked: Option<(u64, i32)>,
+    /// The same for the positions, and what they were the last time.
+    asked_places: Option<u64>,
+    places: BTreeMap<i32, usize>,
     next: [i64; PARTS as usize],
     seen: Seen,
 }
@@ -76,6 +110,10 @@ pub struct Story {
     batches: u64,
     /// Batches without a transaction that are on their way: request, partition and number.
     plain: BTreeMap<u64, (i32, u64)>,
+    /// All positions by their numbers, and the requests on their way with one that belongs to no transaction.
+    stored: Vec<Stored>,
+    plain_places: BTreeMap<u64, usize>,
+    topic: Uuid,
     /// Who has a name, and the last request before that was known.
     owners: [Option<(usize, u64)>; NAMES.len()],
     commits: u64,
@@ -138,6 +176,50 @@ fn fetch(part: i32, offset: i64, committed: bool, bytes: i32, wait: i32) -> Fetc
     FetchRequest { max_wait_ms: wait, min_bytes: 1, max_bytes: 1 << 20, isolation_level, topics, ..Default::default() }
 }
 
+fn store<'a>(name: &'a str, id: (i64, i16), topic_id: Uuid, part: i32, number: usize) -> TxnOffsetCommitRequest<'a> {
+    use txn_offset_commit_request::*;
+    let p = TxnOffsetCommitRequestPartition {
+        partition_index: part,
+        committed_offset: number as i64,
+        committed_metadata: Some("a note"),
+        ..Default::default()
+    };
+    let topics = vec![TxnOffsetCommitRequestTopic { name: TOPIC, topic_id, partitions: vec![p] }];
+    let (producer_id, producer_epoch) = id;
+    TxnOffsetCommitRequest {
+        transactional_id: name,
+        group_id: GROUP,
+        producer_id,
+        producer_epoch,
+        topics,
+        ..Default::default()
+    }
+}
+
+fn places(stable: bool) -> OffsetFetchRequest<'static> {
+    use offset_fetch_request::*;
+    let topic = OffsetFetchRequestTopic { name: TOPIC, partition_indexes: (0..PARTS).collect() };
+    OffsetFetchRequest { group_id: GROUP, topics: Some(vec![topic]), require_stable: stable, ..Default::default() }
+}
+
+/// The positions in an answer.
+fn places_in(bytes: &[u8]) -> Places {
+    let r: OffsetFetchResponse<'_> = read(bytes, 7);
+    let (mut found, mut open) = (BTreeMap::new(), BTreeSet::new());
+    for p in &r.topics[0].partitions {
+        match (p.error_code, p.committed_offset) {
+            (0, -1) => {}
+            (0, n) => {
+                assert_eq!(p.metadata, Some("a note"));
+                found.insert(p.partition_index, n as usize);
+            }
+            (88, -1) => drop(open.insert(p.partition_index)),
+            other => panic!("a position is {other:?}"),
+        }
+    }
+    (found, open)
+}
+
 /// The batches in an answer with their offsets, and where to go on. The batch that only brings a client past an aborted part holds nothing.
 fn batches(bytes: &[u8], from: i64) -> (Vec<(i64, Mark)>, i64, i64, i64) {
     let r: FetchResponse<'_> = read(bytes, 11);
@@ -169,19 +251,29 @@ impl Story {
             asked: None,
             next: [0; PARTS as usize],
             added: BTreeSet::new(),
+            group_added: false,
             deal: 0,
             failed: false,
             ending: None,
             alone: false,
         };
-        let reader = || Reader { asked: None, next: [0; PARTS as usize], seen: BTreeMap::new() };
+        let reader = || Reader {
+            asked: None,
+            asked_places: None,
+            places: BTreeMap::new(),
+            next: [0; PARTS as usize],
+            seen: BTreeMap::new(),
+        };
         Story {
             // Sometimes nobody has to share a name.
             tellers: (0..3 + w.random.below(4) as usize).map(teller).collect(),
             readers: vec![reader(), reader()],
-            deals: vec![Deal { batches: Vec::new(), commit: Commit::Yes }],
+            deals: vec![Deal::new(Commit::Yes)],
             batches: 0,
             plain: BTreeMap::new(),
+            stored: Vec::new(),
+            plain_places: BTreeMap::new(),
+            topic: Uuid::ZERO,
             owners: [None; NAMES.len()],
             commits: 0,
             aborts: 0,
@@ -195,8 +287,12 @@ impl Story {
     fn create(&mut self, w: &mut World) -> Option<()> {
         use create_topics_request::*;
         let topic = CreatableTopic { name: TOPIC, num_partitions: PARTS, replication_factor: 1, ..Default::default() };
-        let bytes = ask(w, &CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5)?;
-        let error = read::<CreateTopicsResponse<'_>>(&bytes, 5).topics[0].error_code;
+        let bytes = ask(w, &CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 7)?;
+        let r: CreateTopicsResponse<'_> = read(&bytes, 7);
+        let error = r.topics[0].error_code;
+        if error == 0 {
+            self.topic = r.topics[0].topic_id;
+        }
         assert!([0, 36].contains(&error), "the topic could not be created: {error}");
         Some(())
     }
@@ -253,10 +349,8 @@ impl Story {
             let version = w.random.below(4) as i16;
             return self.say(w, n, &r, version, Asked::Add(part));
         }
-        if t.deal == 0 {
-            self.deals.push(Deal { batches: Vec::new(), commit: Commit::No });
-            t.deal = self.deals.len() - 1;
-        }
+        self.new_deal(n);
+        let t = &mut self.tellers[n];
         self.batches += 1;
         let (number, sequence) = (self.batches, t.next[part as usize]);
         t.next[part as usize] += 1;
@@ -265,9 +359,68 @@ impl Story {
         self.say(w, n, &produce(Some(name), part, &bytes), version, Asked::Send(part, number));
     }
 
+    /// The next thing of this teller belongs to a transaction.
+    fn new_deal(&mut self, n: usize) {
+        let t = &mut self.tellers[n];
+        if t.deal == 0 {
+            self.deals.push(Deal::new(Commit::No));
+            t.deal = self.deals.len() - 1;
+        }
+    }
+
+    /// A new position on its way in the next request. Returns its number.
+    fn place(&mut self, w: &mut World, deal: usize, part: i32) -> usize {
+        self.stored.push(Stored { deal, part, sent: w.last() + 1, heard: None, lost: false });
+        self.stored.len() - 1
+    }
+
+    /// One position of the group as a part of the open transaction, or of a new one.
+    fn store(&mut self, w: &mut World, n: usize, part: i32) {
+        let t = &self.tellers[n];
+        let (name, id) = (NAMES[t.name], t.id.unwrap());
+        if !t.newer && !t.group_added {
+            let (producer_id, producer_epoch) = id;
+            let r = AddOffsetsToTxnRequest { transactional_id: name, producer_id, producer_epoch, group_id: GROUP };
+            let version = w.random.below(5) as i16;
+            return self.say(w, n, &r, version, Asked::AddGroup);
+        }
+        // Version 6 names the topic by its id.
+        let version = if t.newer { 5 + w.random.below(2) } else { w.random.below(5) } as i16;
+        self.new_deal(n);
+        self.tellers[n].line.get_or_insert_with(|| w.connect(HONEST));
+        let number = self.place(w, self.tellers[n].deal, part);
+        self.say(w, n, &store(name, id, self.topic, part, number), version, Asked::Store(number));
+    }
+
+    /// Somebody without a transaction stores a position.
+    fn store_plain(&mut self, w: &mut World) {
+        use offset_commit_request::*;
+        let part = w.random.below(PARTS as u64) as i32;
+        let n = self.place(w, 0, part);
+        let p = OffsetCommitRequestPartition {
+            partition_index: part,
+            committed_offset: n as i64,
+            committed_metadata: Some("a note"),
+            ..Default::default()
+        };
+        let topics = vec![OffsetCommitRequestTopic { name: TOPIC, partitions: vec![p], ..Default::default() }];
+        let r =
+            OffsetCommitRequest { group_id: GROUP, generation_id_or_member_epoch: -1, topics, ..Default::default() };
+        let number = w.send(&r, 7);
+        self.plain_places.insert(number, n);
+    }
+
+    /// Whether the position `n` can count although `old` did: nobody knew of it before `old` was sent.
+    fn follows(&self, n: usize, old: usize) -> bool {
+        n == old || self.stored[n].heard.is_none_or(|heard| heard >= self.stored[old].sent)
+    }
+
     fn act(&mut self, w: &mut World) {
         let n = w.random.below(self.tellers.len() as u64 + 1) as usize;
         let Some(t) = self.tellers.get(n) else {
+            if w.random.below(4) == 0 {
+                return self.store_plain(w);
+            }
             let part = w.random.below(PARTS as u64) as i32;
             self.batches += 1;
             let bytes = build(w, (0, self.batches), None);
@@ -288,6 +441,10 @@ impl Story {
             }
             _ if t.ending.is_some() || chance < 2 => self.forget(n),
             _ if t.failed => self.end(w, n, false),
+            _ if chance < 15 => {
+                let part = w.random.below(PARTS as u64) as i32;
+                self.store(w, n, part)
+            }
             _ if chance < 60 => self.send(w, n),
             _ if chance < 90 => self.end(w, n, chance < 85),
             _ => {}
@@ -308,7 +465,7 @@ impl Story {
         if let Some(line) = line.filter(|_| w.runs() && w.random.below(2) == 0) {
             w.hang_up(line);
         }
-        if let Some((_, _, Asked::Send(..))) = t.asked.take() {
+        if let Some((_, _, Asked::Send(..) | Asked::Store(_))) = t.asked.take() {
             t.failed = true;
         }
     }
@@ -320,6 +477,10 @@ impl Story {
             let (bytes, wait) = (1 << w.random.below(16), w.random.below(500) as i32);
             let number = w.send(&fetch(part, r.next[part as usize], true, bytes, wait), 11);
             r.asked = Some((number, part));
+        }
+        if r.asked_places.is_none() && w.random.below(3) == 0 {
+            let stable = w.random.below(2) == 0;
+            r.asked_places = Some(w.send(&places(stable), 7));
         }
     }
 
@@ -344,6 +505,11 @@ impl Story {
         assert_ne!(deal.commit, Commit::No, "{mark:?} at {offset} was never committed");
     }
 
+    fn may_count(&self, n: usize) {
+        let s = &self.stored[n];
+        assert!(s.deal == 0 || self.deals[s.deal].commit != Commit::No, "position {n} was never committed");
+    }
+
     fn hear(&mut self, w: &mut World) {
         for (number, answer) in std::mem::take(&mut w.answers) {
             if self.waits == Some(number) {
@@ -356,6 +522,22 @@ impl Story {
                 let r: ProduceResponse<'_> = read(&bytes[4..], 9);
                 assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
                 self.deals[0].batches.push((part, mark));
+            } else if let Some(n) = self.plain_places.remove(&number) {
+                let bytes = bytes.expect("the server closed a connection");
+                let r: OffsetCommitResponse<'_> = read(&bytes[4..], 7);
+                assert_eq!(r.topics[0].partitions[0].error_code, 0);
+                self.stored[n].heard = Some(w.last());
+            } else if let Some(i) = self.readers.iter().position(|r| r.asked_places == Some(number)) {
+                self.readers[i].asked_places = None;
+                let (found, open) = places_in(&bytes.expect("the server closed a connection")[4..]);
+                // What counted once can only be replaced.
+                let there = |part: &i32| found.contains_key(part) || open.contains(part);
+                assert!(self.readers[i].places.keys().all(there), "a position is gone");
+                for (part, n) in found {
+                    self.may_count(n);
+                    let last = self.readers[i].places.insert(part, n);
+                    assert!(last.is_none_or(|last| self.follows(n, last)), "{n} comes back after {last:?} in {part}");
+                }
             } else if let Some(n) = self.tellers.iter().position(|t| t.asked.is_some_and(|a| a.0 == number)) {
                 let (_, version, what) = self.tellers[n].asked.take().unwrap();
                 self.told(w, n, number, version, what, &bytes.expect("the server closed a connection")[4..]);
@@ -384,6 +566,7 @@ impl Story {
                     (t.id, t.renew) = (Some((r.producer_id, r.producer_epoch)), false);
                     (t.next, t.deal, t.failed, t.ending) = ([0; PARTS as usize], 0, false, None);
                     t.added.clear();
+                    t.group_added = false;
                     self.owners[t.name] = Some((n, w.last()));
                 }
                 r.error_code
@@ -411,6 +594,25 @@ impl Story {
                 }
                 error
             }
+            Asked::AddGroup => {
+                let r: AddOffsetsToTxnResponse = read(bytes, version);
+                self.tellers[n].group_added |= r.error_code == 0;
+                r.error_code
+            }
+            Asked::Store(place) => {
+                let r: TxnOffsetCommitResponse<'_> = read(bytes, version);
+                let error = r.topics[0].partitions[0].error_code;
+                if error == 0 {
+                    self.stored[place].heard = Some(w.last());
+                } else {
+                    assert!(OVER.contains(&error), "a position hears {error}");
+                    self.tellers[n].failed = true;
+                    self.refused += 1;
+                    trace!("teller {n} hears {error}");
+                    return;
+                }
+                error
+            }
             Asked::End(commit, first) => {
                 let r: EndTxnResponse = read(bytes, version);
                 let t = &mut self.tellers[n];
@@ -428,6 +630,7 @@ impl Story {
                     t.renew = t.failed && !t.newer;
                     (t.deal, t.failed, t.ending) = (0, false, None);
                     t.added.clear();
+                    t.group_added = false;
                 } else if commit && first && t.deal > 0 {
                     self.deals[t.deal].commit = Commit::No;
                 }
@@ -447,10 +650,11 @@ impl Story {
         while !w.runs() {
             w.answers.clear();
             self.plain.clear();
+            self.plain_places.clear();
             for n in 0..self.tellers.len() {
                 self.give_up(w, n);
             }
-            self.readers.iter_mut().for_each(|r| r.asked = None);
+            self.readers.iter_mut().for_each(|r| (r.asked, r.asked_places) = (None, None));
             if w.start(calm) {
                 // Whatever was confirmed can be gone. But a transaction is still there as a whole or not at all.
                 self.deals[0].batches.clear();
@@ -460,7 +664,8 @@ impl Story {
                     .filter(|d| d.commit == Commit::Yes)
                     .for_each(|d| d.commit = Commit::Asked);
                 self.owners = [None; NAMES.len()];
-                self.readers.iter_mut().for_each(|r| (r.next, r.seen) = Default::default());
+                self.readers.iter_mut().for_each(|r| (r.next, r.seen, r.places) = Default::default());
+                self.stored.iter_mut().for_each(|s| s.lost = true);
             }
             if w.runs() {
                 self.create(w);
@@ -491,15 +696,34 @@ impl Story {
         Some((found, held))
     }
 
+    /// All positions that count now.
+    fn places(&self, w: &mut World, stable: bool) -> Option<Places> {
+        let found = places_in(&ask(w, &places(stable), 7)?);
+        found.0.values().for_each(|n| self.may_count(*n));
+        Some(found)
+    }
+
     /// Looks at everything twice: a transaction of which something was there at first is there as a whole after that, except where an older one
     /// that is open holds it back.
     fn check(&self, w: &mut World) -> Option<Seen> {
-        let first = self.all(w, true)?.0;
+        let (first, early) = (self.all(w, true)?.0, self.places(w, false)?.0);
         let (second, held) = self.all(w, true)?;
+        let late = self.places(w, false)?.0;
         let numbers: BTreeSet<Mark> = second.values().copied().collect();
         assert_eq!(numbers.len(), second.len(), "a batch is there twice");
         second.iter().for_each(|((_, offset), mark)| self.may_be_seen(*mark, *offset));
-        let seen: BTreeSet<u64> = first.values().map(|m| m.0).filter(|deal| *deal > 0).collect();
+        let deals = early.values().map(|n| self.stored[*n].deal as u64);
+        let seen: BTreeSet<u64> = first.values().map(|m| m.0).chain(deals).filter(|deal| *deal > 0).collect();
+        for (n, s) in self.stored.iter().enumerate().filter(|(_, s)| s.heard.is_some()) {
+            let counts = if s.deal == 0 {
+                !s.lost
+            } else {
+                self.deals[s.deal].commit == Commit::Yes || seen.contains(&(s.deal as u64))
+            };
+            let now = late.get(&s.part);
+            let fits = !counts || now.is_some_and(|now| self.follows(*now, n));
+            assert!(fits, "position {n} of {} in {} counts, but it is {now:?}", s.deal, s.part);
+        }
         for (i, deal) in (0..).zip(&self.deals) {
             if deal.commit == Commit::Yes || seen.contains(&i) {
                 for (part, number) in &deal.batches {
@@ -524,6 +748,8 @@ impl Story {
         assert!(self.tellers.iter().all(|t| t.asked.is_none()) && self.plain.is_empty(), "no answer: {}", w.state());
         let (every, held) = self.all(w, false).unwrap();
         assert!(held.is_empty(), "a transaction is open for ever in {held:?}");
+        let open = self.places(w, true).unwrap().1;
+        assert!(open.is_empty() && self.plain_places.is_empty(), "nobody decides about positions in {open:?}");
         let seen = self.check(w).unwrap();
         assert!(seen.iter().all(|(place, mark)| every.get(place) == Some(mark)), "readers see different batches");
         // Whoever has read all the time has missed nothing.
@@ -564,11 +790,21 @@ impl Story {
             done(self, w);
             let commits = self.commits;
             // The first time an older one only adds the partition.
-            while self.tellers[n].deal == 0 {
+            while self.deals[self.tellers[n].deal].batches.is_empty() || self.tellers[n].deal == 0 {
                 self.send(w, n);
                 done(self, w);
             }
-            let part = self.deals.last().unwrap().batches[0].0;
+            let deal = self.tellers[n].deal;
+            let (place, old) = (n as i32 % PARTS, self.places(w, true).unwrap().0);
+            while self.stored.last().is_none_or(|s| s.deal != deal) {
+                self.store(w, n, place);
+                done(self, w);
+            }
+            let ours = self.stored.len() - 1;
+            assert_eq!(self.places(w, false).unwrap(), (old.clone(), BTreeSet::new()), "it counts already");
+            let (found, open) = self.places(w, true).unwrap();
+            assert!(open.into_iter().eq([place]) && !found.contains_key(&place), "nobody hears that it is open");
+            let part = self.deals[deal].batches[0].0;
             let (_, _, stable, high) = batches(&ask(w, &fetch(part, 0, true, 1, 0), 11).unwrap(), 0);
             assert!(stable < high, "nobody has decided yet");
             let waiting = w.send(&fetch(part, stable, true, 1 << 20, 400), 11);
@@ -583,6 +819,9 @@ impl Story {
             self.end(w, n, commit);
             done(self, w);
             assert_eq!(self.commits, commits + commit as u64);
+            let (found, open) = self.places(w, true).unwrap();
+            let now = if commit { Some(&ours) } else { old.get(&place) };
+            assert!(open.is_empty() && found.get(&place) == now, "{found:?} counts after the end");
             let bytes = w.hear(waiting);
             let (all, ..) = batches(&bytes, stable);
             assert_eq!(all.len(), commit as usize);
@@ -591,7 +830,7 @@ impl Story {
     }
 }
 
-pub fn run(seed: u64) -> [u64; 7] {
+pub fn run(seed: u64) -> [u64; 8] {
     let mut w = World::new(seed).without_most();
     let mut s = Story::new(&mut w);
     w.start(true);
@@ -631,7 +870,7 @@ pub fn run(seed: u64) -> [u64; 7] {
     w.end();
     s.restart(&mut w, true);
     s.settle(&mut w);
-    [w.starts, w.crashes, s.batches, s.commits, s.aborts, s.refused, s.fetched]
+    [w.starts, w.crashes, s.batches, s.commits, s.aborts, s.refused, s.fetched, s.stored.len() as u64]
 }
 
 /// A full disk leaves the first record of the next run waiting. If the power goes out then,

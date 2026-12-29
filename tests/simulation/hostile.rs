@@ -26,17 +26,32 @@ pub trait Any<'a> {
 /// What a request can be about.
 struct Things {
     topics: Vec<String>,
+    /// Those of them that are there, or were.
+    made: Vec<String>,
     groups: Vec<String>,
     members: Vec<String>,
     ids: Vec<Uuid>,
     producers: Vec<i64>,
+    /// Names for transactions, with the number and the epoch that each has now.
+    owners: Vec<Owner>,
     words: Vec<String>,
     batches: Vec<Vec<u8>>,
+}
+
+#[derive(Clone)]
+struct Owner {
+    name: String,
+    producer: i64,
+    epoch: i16,
 }
 
 pub struct Pool<'a> {
     random: Random,
     things: &'a Things,
+    /// Everything in a request comes from the same producer.
+    owner: Option<&'a Owner>,
+    /// Nobody in a request is a member of a group.
+    alone: bool,
     /// So many of a hundred values make no sense.
     mad: u64,
     /// How long lists get, and how many entries are left for all of them.
@@ -85,10 +100,15 @@ impl<'a> Pool<'a> {
             "replication_factor" => 1,
             "broker_ids" => 1,
             "partition" | "partitions" | "partition_index" | "partition_indexes" | "index" => r.below(3) as i64,
+            "generation_id" if self.alone => -1,
             "generation_id" | "generation_id_or_member_epoch" => r.below(6) as i64 - 1,
+            "transaction_timeout_ms" => 1 + r.below(60_000) as i64,
             "resource_type" => [2, 2, 4][r.below(3) as usize],
             "config_operation" => r.below(4) as i64,
-            "producer_id" => *self.things.producers.last().unwrap_or(&-1),
+            "producer_id" | "v3_and_below_producer_id" => {
+                self.owner.map_or(self.things.producers.last().copied().unwrap_or(-1), |o| o.producer)
+            }
+            "producer_epoch" | "v3_and_below_producer_epoch" => self.owner.map_or(-1, |o| o.epoch as i64),
             "offset" | "fetch_offset" | "committed_offset" => r.below(20) as i64,
             "timestamp" => [-1, -2, -3, -4, 0, 1_700_000_000_000][r.below(6) as usize],
             _ => -1,
@@ -97,14 +117,21 @@ impl<'a> Pool<'a> {
 
     pub fn str(&mut self, of: &str, field: &str) -> &'a str {
         let t = self.things;
+        if let (Some(o), "transactional_id" | "v3_and_below_transactional_id") = (self.owner, field)
+            && !self.mad()
+        {
+            return &o.name;
+        }
         let list = match (of, field) {
             _ if self.mad() => &t.words,
             ("JoinGroupRequestProtocol", _) | (_, "protocol_name") => &t.words[..1],
             (_, "protocol_type") => &t.words[1..2],
             ("AlterableConfig" | "CreatableTopicConfig", "name") => &t.words[2..8],
             (_, "value") => &t.words[4..16],
+            ("TxnOffsetCommitRequestTopic", "name") if !t.made.is_empty() => &t.made,
             (_, "name" | "topic" | "topic_names" | "resource_name") => &t.topics,
             (_, "group_id" | "groups" | "groups_names" | "coordinator_keys" | "key") => &t.groups,
+            (_, "member_id") if self.alone => return "",
             (_, "member_id") => &t.members,
             _ => &t.words[..20],
         };
@@ -149,13 +176,15 @@ fn honest(name: &str) -> bool {
 
 pub struct Hostile {
     things: Things,
-    /// Requests without an answer: their connection, kind and version.
-    asked: BTreeMap<u64, (u64, i16, i16)>,
+    /// Requests without an answer: their connection, kind and version, and the name for transactions.
+    asked: BTreeMap<u64, (u64, i16, i16, Option<String>)>,
     /// Connections that stay open for more than one request.
     lines: Vec<u64>,
     /// The bytes of the last requests.
     sent: Vec<Vec<u8>>,
     pub answers: u64,
+    /// The positions that it has stored in transactions.
+    pub placed: u64,
 }
 
 impl Hostile {
@@ -200,37 +229,61 @@ impl Hostile {
         let own = |n: std::ops::Range<u32>| n.map(|i| format!("evil-{i}")).collect::<Vec<_>>();
         let things = Things {
             topics: own(0..6),
+            made: Vec::new(),
             groups: own(0..4),
             members: vec![String::new()],
             ids: Vec::new(),
             producers: Vec::new(),
+            owners: Vec::new(),
             words,
             batches: Vec::new(),
         };
-        Hostile { things, asked: BTreeMap::new(), lines: Vec::new(), sent: Vec::new(), answers: 0 }
+        Hostile { things, asked: BTreeMap::new(), lines: Vec::new(), sent: Vec::new(), answers: 0, placed: 0 }
     }
 
     pub fn act(&mut self, w: &mut World, c: &Clients) {
         let mut random = Random(w.random.draw());
         let r = &mut random;
-        self.things.batches = (0..4).map(|_| batch(r, w.now.wall, &self.things.producers)).collect();
+        let i = r.below(self.things.owners.len() as u64 + 1) as usize;
+        let owner = self.things.owners.get(i).cloned();
+        self.things.batches = (0..4).map(|_| batch(r, w.now.wall, &self.things.producers, owner.as_ref())).collect();
         let bytes = if r.below(8) == 0 && !self.sent.is_empty() {
             let i = r.below(self.sent.len() as u64) as usize;
             damaged(r, self.sent[i].clone())
         } else {
-            let keys = [0, 0, 1, 1, 8, 8, 9, 11, 11, 11, 14, 14, 12, 3, 19];
+            // For a producer with a name, those of transactions come more often.
+            let transactions = [0, 0, 1, 24, 25, 26, 28, 28];
+            let keys = [0, 0, 1, 1, 8, 8, 9, 11, 11, 11, 14, 14, 12, 3, 19, 22, 22];
             let all = APIS.len() as u64;
-            let key = if r.below(2) == 0 { keys[r.below(15) as usize] } else { APIS[r.below(all) as usize].0 };
+            let key = match r.below(4) {
+                0 if owner.is_some() => transactions[r.below(8) as usize],
+                0 | 1 => keys[r.below(keys.len() as u64) as usize],
+                _ => APIS[r.below(all) as usize].0,
+            };
             let mad = [0, 5, 20, 90][r.below(4) as usize];
             // So many that a request comes in some hundred pieces, but not in thousands.
             // Where the core takes one batch in a round, each of them can be a group and a chunk of its own.
             let most = if w.settings.slice == 1 { 1000 } else { 200 * w.piece as u64 };
             let long = [5, 5, 100, 20_000][r.below(4) as usize].min(most);
-            let mut p = Pool { random: Random(r.draw()), things: &self.things, mad, long, room: 20_000 };
+            let mut p = Pool {
+                random: Random(r.draw()),
+                things: &self.things,
+                owner: self.things.owners.get(i),
+                alone: r.below(3) == 0,
+                mad,
+                long,
+                room: 20_000,
+            };
             any::request(&mut p, key).1[4..].to_vec()
         };
         let Some(first) = read(&bytes).ok().filter(|r| fair(r, c)) else { return };
         let (key, version) = (first.key, first.version);
+        let name = match first.body() {
+            Body::InitProducerId(r) => r.transactional_id,
+            Body::EndTxn(r) => Some(r.transactional_id),
+            _ => None,
+        }
+        .map(String::from);
         // Pieces of one entry, and a hundred requests with ten thousand each, would take the whole day.
         let times = if r.below(20) == 0 { 1 + r.below(100) } else { 1 };
         let times = times.min(2_000_000 / first.work().max(1) as u64);
@@ -247,7 +300,7 @@ impl Hostile {
         let line = self.lines[r.below(self.lines.len() as u64) as usize];
         let numbers = w.hand(line, (0..times).map(|_| frame(&bytes)).collect());
         trace!("evil {key} in version {version}, {} bytes, requests {numbers:?} on {line}", bytes.len());
-        self.asked.extend(numbers.map(|n| (n, (line, key, version))));
+        self.asked.extend(numbers.map(|n| (n, (line, key, version, name.clone()))));
         if r.below(10) == 0 {
             // Gone without waiting for anything.
             let line = self.lines.swap_remove(r.below(self.lines.len() as u64) as usize);
@@ -263,16 +316,16 @@ impl Hostile {
 
     pub fn hear(&mut self, w: &mut World) {
         for (number, answer) in w.answers.extract_if(.., |a| self.asked.contains_key(&a.0)).collect::<Vec<_>>() {
-            let (_, key, version) = self.asked.remove(&number).unwrap();
+            let (_, key, version, name) = self.asked.remove(&number).unwrap();
             self.answers += 1;
             let Some(bytes) = answer.bytes() else { continue };
             any::answer(key, version, &bytes[4..]);
-            self.learn(key, version, &bytes[4..]);
+            self.learn(key, version, name, &bytes[4..]);
         }
     }
 
     /// Some answers hold what is needed to get further with the next request.
-    fn learn(&mut self, key: i16, version: i16, bytes: &[u8]) {
+    fn learn(&mut self, key: i16, version: i16, name: Option<String>, bytes: &[u8]) {
         fn read<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> M {
             hear(bytes, version).ok().unwrap().1
         }
@@ -292,12 +345,41 @@ impl Hostile {
             InitProducerIdRequest::KEY => {
                 let r: InitProducerIdResponse = read(bytes, version);
                 self.things.producers.push(r.producer_id);
+                self.owns(name, r.producer_id, r.producer_epoch, r.error_code);
+            }
+            EndTxnRequest::KEY if version >= 5 => {
+                let r: EndTxnResponse = read(bytes, version);
+                self.owns(name, r.producer_id, r.producer_epoch, r.error_code);
+            }
+            TxnOffsetCommitRequest::KEY => {
+                let r: TxnOffsetCommitResponse = read(bytes, version);
+                let all = r.topics.iter().flat_map(|t| &t.partitions);
+                self.placed += all.filter(|p| p.error_code == 0).count() as u64;
             }
             CreateTopicsRequest::KEY => {
                 let r: CreateTopicsResponse = read(bytes, version);
                 r.topics.iter().for_each(|t| keep(&mut self.things.ids, t.topic_id));
             }
+            MetadataRequest::KEY => {
+                let r: MetadataResponse = read(bytes, version);
+                for t in r.topics.iter().filter(|t| t.error_code == 0) {
+                    let name = t.name.unwrap();
+                    if !honest(name) {
+                        keep(&mut self.things.made, name.into());
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// A name has this producer now.
+    fn owns(&mut self, name: Option<String>, producer: i64, epoch: i16, error: i16) {
+        let Some(name) = name.filter(|_| error == 0) else { return };
+        self.things.owners.retain(|o| o.name != name);
+        self.things.owners.push(Owner { name, producer, epoch });
+        if self.things.owners.len() > 6 {
+            self.things.owners.remove(0);
         }
     }
 
@@ -357,6 +439,7 @@ fn fair(r: &Request, c: &Clients) -> bool {
         Body::IncrementalAlterConfigs(r) => r.resources.iter().all(|t| named(t.resource_name)),
         Body::OffsetCommit(r) => named(r.group_id),
         Body::OffsetDelete(r) => named(r.group_id),
+        Body::TxnOffsetCommit(r) => named(r.group_id),
         Body::JoinGroup(r) => named(r.group_id),
         Body::ConsumerGroupHeartbeat(r) => named(r.group_id),
         Body::DeleteGroups(r) => r.groups_names.iter().all(|n| named(n)),
@@ -367,10 +450,16 @@ fn fair(r: &Request, c: &Clients) -> bool {
 }
 
 /// A batch of records, in most cases with something wrong in it.
-fn batch(r: &mut Random, now: i64, producers: &[i64]) -> Vec<u8> {
+fn batch(r: &mut Random, now: i64, producers: &[i64], owner: Option<&Owner>) -> Vec<u8> {
     let records = vec![(now, &b"key"[..], &b"value"[..]); 1 + r.below(5) as usize];
     let producer = if r.below(2) == 0 { -1 } else { producers.last().copied().unwrap_or(5) };
-    let mut b = batch::build(&records, producer, 0, r.below(4) as i32);
+    let owner = owner.filter(|_| r.below(3) > 0);
+    let (producer, epoch) = owner.map_or((producer, 0), |o| (o.producer, o.epoch));
+    let mut b = batch::build(&records, producer, epoch, r.below(4) as i32);
+    if owner.is_some() {
+        // The bit for transactions.
+        b[22] |= 0x10;
+    }
     // Each number in the head, by its place and length.
     let fields = [
         (0, 8),

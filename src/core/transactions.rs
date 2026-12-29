@@ -47,7 +47,6 @@ fn weight(name: &str) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Place<'a> {
     Slot(u64),
-    #[allow(dead_code)] // Positions in a transaction come next.
     Group(&'a str),
 }
 
@@ -181,6 +180,13 @@ impl Transactions {
         self.named(name)?.open.as_ref()
     }
 
+    /// Whether the transaction that this producer began has positions for a group. For tests.
+    pub fn has(&self, producer: i64, group: &str) -> bool {
+        // Whoever came back for a transaction can have another number than the one who began it.
+        let mut open = self.owners.values().filter_map(|o| o.open.as_ref());
+        open.any(|o| o.id.0 == producer && o.groups.get(group) == Some(&true))
+    }
+
     // ---- The questions of clients.
 
     /// Which names have to go so that there is room for this one: those that nobody has used for longest. This comes before `begin`.
@@ -289,7 +295,6 @@ impl Transactions {
     }
 
     /// The same for positions of a group.
-    #[allow(dead_code)]
     pub fn took_positions(&mut self, id: Id, group: &str, now: i64) {
         if self.owners.get(&id.0).is_some_and(|o| o.may_add(id).is_ok()) {
             let new = self.open(id.0, now).groups.insert(group.into(), true).is_none();

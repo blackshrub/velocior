@@ -24,7 +24,9 @@ use super::{
     directory::Topic,
     members,
     pass::Pass,
+    positions::Positions,
     topics::Topics,
+    transactions::{Open, Place},
 };
 use crate::buf::Bytes;
 use crate::protocol::{
@@ -56,6 +58,11 @@ const GATHER: i64 = 3_000;
 /// Most bytes of text that can be stored with an offset, and most offsets in one change.
 const NOTE: usize = 4096;
 const OFFSETS: usize = 1000;
+/// Versions of the request that stores positions in a transaction: from which on it adds the group to the transaction by itself, knows the error
+/// after which a transaction can only be aborted, and has a word for a group or an epoch that is gone.
+const ADDS: i16 = 5;
+const ABORTABLE: i16 = 4;
+const TELLS_MORE: i16 = 6;
 /// Positions written by the local follower use the existing offsets format but never expire.
 /// A client commit gets the server's wall time and cannot supply this marker.
 const FOLLOWED: i64 = i64::MIN;
@@ -281,15 +288,84 @@ pub struct Group {
     /// The entry in the journal that last changed it or its offsets.
     changed: u64,
     offsets: BTreeMap<(Uuid, i32), Offset>,
+    /// Those that belong to transactions which are not decided yet.
+    open: Positions,
     /// If the server shares out the partitions in this group: its members, and what belongs to them. Then `members` above is empty.
     shared: consumers::Shared,
 }
 
-struct Offset {
-    offset: i64,
-    epoch: i32,
-    note: Box<str>,
-    time: i64,
+pub(super) struct Offset {
+    pub offset: i64,
+    pub epoch: i32,
+    pub note: Box<str>,
+    pub time: i64,
+}
+
+/// The positions of one change: for each topic the partition, the offset, the leader epoch and the text.
+type List<'a> = Vec<(Uuid, Vec<Position<'a>>)>;
+type Position<'a> = (i32, i64, i32, &'a str);
+
+/// Goes through the positions that somebody wants to store, and finds out which of them can be.
+struct Sorter<'s, 'a> {
+    topics: &'s Topics,
+    pass: Pass<'s>,
+    /// Why nothing at all may be stored for this group, and why not by this client now.
+    group: Result<(), Error>,
+    allowed: Result<(), Error>,
+    list: List<'a>,
+    count: usize,
+    changes: Vec<List<'a>>,
+}
+
+impl<'s, 'a> Sorter<'s, 'a> {
+    fn new(topics: &'s Topics, pass: Pass<'s>, group: Result<(), Error>, allowed: Result<(), Error>) -> Self {
+        Sorter { topics, pass, group, allowed, list: Vec::new(), count: 0, changes: Vec::new() }
+    }
+
+    /// The partitions of one topic, and what the client hears about each of them.
+    fn sort(
+        &mut self,
+        name: &str,
+        id: Uuid,
+        all: impl Iterator<Item = Position<'a>>,
+    ) -> impl Iterator<Item = (i32, i16)> {
+        let find = || self.pass.check(Action::Read, name, self.topics.find(name, id));
+        let topic = self.group.and_then(|_| find()).map(|x| (x.id, x.count() as i32));
+        let (mut answers, mut good) = (Vec::with_capacity(all.size_hint().0), Vec::new());
+        for p in all {
+            let known =
+                topic.and_then(|t| (0..t.1).contains(&p.0).then_some(t.0).ok_or(Error::UnknownTopicOrPartition));
+            let error = match (known, self.allowed) {
+                (Err(e), _) | (_, Err(e)) => e,
+                _ if p.3.len() > NOTE => Error::OffsetMetadataTooLarge,
+                (Ok(id), Ok(())) => {
+                    good.push(p);
+                    self.count += 1;
+                    if self.count == OFFSETS {
+                        self.list.push((id, std::mem::take(&mut good)));
+                        self.changes.push(std::mem::take(&mut self.list));
+                        self.count = 0;
+                    }
+                    Error::None
+                }
+            };
+            answers.push((p.0, error.code()));
+        }
+        if let Ok((id, _)) = topic
+            && !good.is_empty()
+        {
+            self.list.push((id, good));
+        }
+        answers.into_iter()
+    }
+
+    /// What is to be written down.
+    fn changes(mut self) -> Vec<List<'a>> {
+        if !self.list.is_empty() {
+            self.changes.push(self.list);
+        }
+        self.changes
+    }
 }
 
 impl Group {
@@ -703,6 +779,8 @@ impl Core {
                 ask.is_none_or(|t| g.timer.is_some_and(|at| at.0 <= t)),
                 "nobody waits until all of {id} have asked"
             );
+            g.open.audit();
+            g.open.producers().for_each(|p| assert!(self.transactions.has(p, id), "nobody ends what {p} has in {id}"));
             timers += g.members.len() + g.invited.len() + g.timer.is_some() as usize;
         }
         timers
@@ -1025,21 +1103,41 @@ impl Core {
             Change::Offsets { group, time, list } => {
                 let g = if *time == FOLLOWED && group.is_empty() { &mut self.followed } else { self.group(group) };
                 g.changed = entry;
-                for (topic, partitions) in list {
-                    for &(partition, offset, epoch, note) in partitions {
-                        g.offsets.insert((*topic, partition), Offset { offset, epoch, note: note.into(), time: *time });
-                    }
+                for (at, o) in offsets(list, *time) {
+                    g.open.overtake(&at);
+                    g.offsets.insert(at, o);
                 }
+            }
+            Change::Positions { producer, epoch, group, time, list } => {
+                self.transactions.took_positions((*producer, *epoch), group, self.now.steady);
+                let g = self.group(group);
+                g.changed = entry;
+                offsets(list, *time).for_each(|(at, o)| g.open.add(*producer, at, o));
             }
             Change::NoOffsets { group, list } => {
                 let g = self.group(group);
                 g.changed = entry;
                 for (topic, partitions) in list {
-                    partitions.iter().for_each(|p| drop(g.offsets.remove(&(*topic, *p))));
+                    for at in partitions.iter().map(|p| (*topic, *p)) {
+                        g.open.overtake(&at);
+                        g.offsets.remove(&at);
+                    }
                 }
             }
             Change::Consumer { .. } | Change::NoConsumer { .. } => self.apply_consumers(change, entry),
             _ => {}
+        }
+    }
+
+    /// A transaction has ended, and with it its positions count or go. Whoever asks for them hears that when the end is on the disk.
+    pub(super) fn end_positions(&mut self, open: &Open, commit: bool, entry: u64) {
+        for id in open.groups.iter().filter(|g| *g.1).map(|g| &**g.0) {
+            // The group can have been deleted since then.
+            let Some(g) = self.groups.get_mut(id) else { continue };
+            g.changed = entry;
+            let counts = g.open.end(open.id.0, commit);
+            self.spent += counts.len() as u64;
+            g.offsets.extend(counts);
         }
     }
 
@@ -1053,8 +1151,11 @@ impl Core {
 
     /// The offsets of a topic that was deleted mean nothing any more, even if one with the same name comes back.
     pub(super) fn forget_topic(&mut self, id: Uuid) {
-        for g in self.groups.values_mut().chain([&mut self.followed]).filter(|g| !g.offsets.is_empty()) {
-            g.offsets.retain(|o, _| o.0 != id);
+        for g in self.groups.values_mut().chain([&mut self.followed]) {
+            if !g.offsets.is_empty() {
+                g.offsets.retain(|o, _| o.0 != id);
+            }
+            g.open.forget(id);
         }
     }
 
@@ -1087,6 +1188,16 @@ impl Core {
                 });
                 Change::Offsets { group: id, time: same[0].1.time, list: list.collect() }.write(w);
             }
+            for (producer, all) in g.open.all() {
+                for same in all.chunk_by(|a, b| a.1.time == b.1.time).flat_map(|c| c.chunks(OFFSETS)) {
+                    let list = same.chunk_by(|a, b| a.0.0 == b.0.0).map(|t| {
+                        (t[0].0.0, t.iter().map(|(at, o)| (at.1, o.offset, o.epoch, &*o.note)).collect::<Vec<_>>())
+                    });
+                    let (time, list) = (same[0].1.time, list.collect());
+                    // The transaction is known already, and says itself which groups it has.
+                    Change::Positions { producer, epoch: -1, group: id, time, list }.write(w);
+                }
+            }
         }
     }
 
@@ -1118,54 +1229,78 @@ impl Core {
         let group = self.pass(call).group(Action::Read, r.group_id);
         let follow = r.group_id.is_empty() && self.settings.follower.as_deref() == Some(r.member_id);
         let allowed = if follow { group } else { group.and_then(|_| self.may_commit(call.request.version, r)) };
-        let pass = self.pass(call);
-        let (mut list, mut count, mut changes) = (Vec::new(), 0, Vec::new());
-        let mut topics = Vec::new();
-        for t in &r.topics {
-            let found = || pass.check(Action::Read, t.name, self.topics.find(t.name, t.topic_id));
-            let topic = group.and_then(|_| found()).map(|x| (x.id, x.count() as usize));
-            let (mut answers, mut good) = (Vec::with_capacity(t.partitions.len()), Vec::new());
-            for p in &t.partitions {
-                let note = p.committed_metadata.unwrap_or("");
-                let known = topic.and_then(|t| {
-                    (0..t.1 as i32).contains(&p.partition_index).then_some(t.0).ok_or(Error::UnknownTopicOrPartition)
-                });
-                let error = match (known, allowed) {
-                    (Err(e), _) | (_, Err(e)) => e,
-                    _ if note.len() > NOTE => Error::OffsetMetadataTooLarge,
-                    (Ok(id), Ok(())) => {
-                        good.push((p.partition_index, p.committed_offset, p.committed_leader_epoch, note));
-                        count += 1;
-                        if count == OFFSETS {
-                            list.push((id, std::mem::take(&mut good)));
-                            changes.push(std::mem::take(&mut list));
-                            count = 0;
-                        }
-                        Error::None
-                    }
-                };
-                answers.push(OffsetCommitResponsePartition {
-                    partition_index: p.partition_index,
-                    error_code: error.code(),
-                });
-            }
-            if let Ok((id, _)) = topic
-                && !good.is_empty()
-            {
-                list.push((id, good));
-            }
-            topics.push(OffsetCommitResponseTopic { name: t.name, topic_id: t.topic_id, partitions: answers });
-        }
-        if !list.is_empty() {
-            changes.push(list);
-        }
+        let mut sorter = Sorter::new(&self.topics, self.pass(call), group, allowed);
+        let topics = r.topics.iter().map(|t| {
+            let all = t.partitions.iter().map(|p| {
+                (p.partition_index, p.committed_offset, p.committed_leader_epoch, p.committed_metadata.unwrap_or(""))
+            });
+            let partitions = (sorter.sort(t.name, t.topic_id, all))
+                .map(|(partition_index, error_code)| OffsetCommitResponsePartition { partition_index, error_code });
+            OffsetCommitResponseTopic { name: t.name, topic_id: t.topic_id, partitions: partitions.collect() }
+        });
+        let message = OffsetCommitResponse { topics: topics.collect(), ..Default::default() };
+        let changes = sorter.changes();
         let after = if changes.is_empty() { self.topics.deleted } else { self.log.added + changes.len() as u64 };
         let time = if follow { FOLLOWED } else { self.now.wall };
         for list in changes {
             self.change(&Change::Offsets { group: r.group_id, time, list });
         }
-        let answer = answer(call, &OffsetCommitResponse { topics, ..Default::default() });
-        self.reply_after(after, call.from, answer, out);
+        self.reply_after(after, call.from, answer(call, &message), out);
+    }
+
+    /// The same as a part of a transaction: these positions count when it is committed.
+    pub(super) fn commit_in_transaction(&mut self, call: &Call, r: &TxnOffsetCommitRequest<'_>, out: &mut Out) {
+        use txn_offset_commit_response::*;
+        let (version, pass) = (call.request.version, self.pass(call));
+        let (producer, epoch) = (r.producer_id, r.producer_epoch);
+        let group = match pass.may(Action::Write, Kind::Transaction, r.transactional_id) {
+            true => pass.group(Action::Read, r.group_id),
+            false => Err(Error::TransactionNotAllowed),
+        };
+        let place = Place::Group(r.group_id);
+        let allowed = (group.and_then(|_| {
+            self.transactions.check(r.transactional_id, (producer, epoch), place, version >= ADDS)?;
+            self.may_commit_in_transaction(version, r)
+        }))
+        .map_err(|e| match e {
+            Error::InvalidTxnState if version >= ABORTABLE => Error::TransactionAbortable,
+            e => e,
+        });
+        let mut sorter = Sorter::new(&self.topics, pass, group, allowed);
+        let topics = r.topics.iter().map(|t| {
+            let all = t.partitions.iter().map(|p| {
+                (p.partition_index, p.committed_offset, p.committed_leader_epoch, p.committed_metadata.unwrap_or(""))
+            });
+            let partitions = (sorter.sort(t.name, t.topic_id, all))
+                .map(|(partition_index, error_code)| TxnOffsetCommitResponsePartition { partition_index, error_code });
+            TxnOffsetCommitResponseTopic { name: t.name, topic_id: t.topic_id, partitions: partitions.collect() }
+        });
+        let message = TxnOffsetCommitResponse { topics: topics.collect(), ..Default::default() };
+        for list in sorter.changes() {
+            self.change(&Change::Positions { producer, epoch, group: r.group_id, time: self.now.wall, list });
+        }
+        // Also an error can come from something that is not on the disk yet.
+        self.reply_after(self.log.added, call.from, answer(call, &message), out);
+    }
+
+    /// Whether a transaction may bring positions for this group. Older clients do not say who they are, so a round that has not ended is no
+    /// reason against it.
+    fn may_commit_in_transaction(&self, version: i16, r: &TxnOffsetCommitRequest<'_>) -> Result<(), Error> {
+        let (generation, newest) = (r.generation_id_or_member_epoch, version >= TELLS_MORE);
+        let Some(g) = self.groups.get(r.group_id) else {
+            let unknown = if newest { Error::GroupIdNotFound } else { Error::IllegalGeneration };
+            return if generation < 0 { Ok(()) } else { Err(unknown) };
+        };
+        let nobody = r.member_id.is_empty() && r.group_instance_id.is_none();
+        if generation < 0 && (g.is_empty() || nobody) {
+            return Ok(());
+        }
+        if let Some(c) = g.consumers() {
+            let old = |e| if e == Error::StaleMemberEpoch && !newest { Error::IllegalGeneration } else { e };
+            return c.may_store(r.member_id, generation).map_err(old);
+        }
+        g.knows(r.member_id, r.group_instance_id)?;
+        if generation == g.generation { Ok(()) } else { Err(Error::IllegalGeneration) }
     }
 
     fn may_commit(&mut self, version: i16, r: &OffsetCommitRequest<'_>) -> Result<(), Error> {
@@ -1211,11 +1346,11 @@ impl Core {
                     return OffsetFetchResponseGroup { group_id, error_code, ..Default::default() };
                 }
                 let topics = match &asked.topics {
-                    None => g.map_or(Vec::new(), |g| all_offsets(topics, g, may_see)),
+                    None => g.map_or(Vec::new(), |g| all_offsets(topics, g, r.require_stable, may_see)),
                     Some(list) => {
                         let one = |t: &offset_fetch_request::OffsetFetchRequestTopics<'_>| {
                             let topic = pass.check(Action::Describe, t.name, topics.find(t.name, t.topic_id));
-                            some_offsets(g, topic, &t.partition_indexes)
+                            some_offsets(g, r.require_stable, topic, &t.partition_indexes)
                         };
                         let named = |t| (one(t), t);
                         let all = list.iter().map(named).map(|(partitions, t)| OffsetFetchResponseTopics {
@@ -1235,14 +1370,14 @@ impl Core {
             let refused = pass.group(Action::Describe, r.group_id);
             let list: Vec<(&str, Vec<_>)> = match &r.topics {
                 None => (g.filter(|_| refused.is_ok()))
-                    .map_or(Vec::new(), |g| all_offsets(topics, g, may_see))
+                    .map_or(Vec::new(), |g| all_offsets(topics, g, r.require_stable, may_see))
                     .into_iter()
                     .map(|t| (t.name, t.partitions))
                     .collect(),
                 Some(t) => {
                     let one = |t: &offset_fetch_request::OffsetFetchRequestTopic<'_>| {
                         let topic = || pass.check(Action::Describe, t.name, topics.find(t.name, Uuid::ZERO));
-                        some_offsets(g, refused.and_then(|_| topic()), &t.partition_indexes)
+                        some_offsets(g, r.require_stable, refused.and_then(|_| topic()), &t.partition_indexes)
                     };
                     t.iter().map(|t| (t.name, one(t))).collect()
                 }
@@ -1323,6 +1458,7 @@ impl Core {
     pub(super) fn welcome(&mut self, topic: Uuid, name: &str, new: Range<i32>) {
         let reads = |g: &Group| {
             g.offsets.range((topic, 0)..=(topic, i32::MAX)).next().is_some()
+                || g.open.about(topic)
                 || g.topics().is_some_and(|t| t.contains(name))
         };
         let mut all: Vec<Arc<str>> = self.groups.iter().filter(|g| reads(g.1)).map(|g| g.0.clone()).collect();
@@ -1451,6 +1587,10 @@ impl Core {
             // While its members join, nobody knows what they will read.
             let read = if g.phase == Phase::Stable || g.consumers().is_some() { g.topics() } else { None };
             let useless = |&(topic, partition): &(Uuid, i32), o: &Offset| {
+                // Taking it away would take away what a transaction has for it, too.
+                if g.open.holds(&(topic, partition)) {
+                    return false;
+                }
                 let Some(t) = self.topics.with_id(topic) else { return true };
                 let part = t.slot(partition).and_then(|s| self.partition(s));
                 let away = if empty { g.since < old } else { read.as_ref().is_some_and(|r| !r.contains(&*t.name)) };
@@ -1463,7 +1603,8 @@ impl Core {
                     None => gone.push((at.0, vec![at.1])),
                 }
             }
-            if empty && g.invited.is_empty() && gone.iter().map(|l| l.1.len()).sum::<usize>() == g.offsets.len() {
+            let unused = empty && g.invited.is_empty() && g.open.is_empty();
+            if unused && gone.iter().map(|l| l.1.len()).sum::<usize>() == g.offsets.len() {
                 let never_stored = g.stored.is_empty() && g.offsets.is_empty() && g.consumers().is_none();
                 groups.push((id.clone(), never_stored));
             } else if !gone.is_empty() {
@@ -1483,6 +1624,14 @@ impl Core {
     }
 }
 
+/// The positions of a change, each with its place.
+fn offsets<'a>(list: &'a List<'_>, time: i64) -> impl Iterator<Item = ((Uuid, i32), Offset)> + 'a {
+    list.iter().flat_map(move |(topic, all)| {
+        let one = move |p: &Position<'_>| ((*topic, p.0), Offset { offset: p.1, epoch: p.2, note: p.3.into(), time });
+        all.iter().map(one)
+    })
+}
+
 fn one<'a>(partition: i32, o: &'a Offset) -> offset_fetch_response::OffsetFetchResponsePartitions<'a> {
     offset_fetch_response::OffsetFetchResponsePartitions {
         partition_index: partition,
@@ -1493,30 +1642,48 @@ fn one<'a>(partition: i32, o: &'a Offset) -> offset_fetch_response::OffsetFetchR
     }
 }
 
+/// Somebody who only wants positions that stay as they are has to ask again, because a transaction can still change this one.
+fn undecided<'a>(partition_index: i32) -> offset_fetch_response::OffsetFetchResponsePartitions<'a> {
+    offset_fetch_response::OffsetFetchResponsePartitions {
+        partition_index,
+        committed_offset: -1,
+        committed_leader_epoch: -1,
+        metadata: Some(""),
+        error_code: Error::UnstableOffsetCommit.code(),
+    }
+}
+
 /// Every offset that a group has, except in topics that the client may not see.
 fn all_offsets<'a>(
     topics: &'a Topics,
     g: &'a Group,
+    stable: bool,
     may_see: impl Fn(&str) -> bool,
 ) -> Vec<offset_fetch_response::OffsetFetchResponseTopics<'a>> {
     let all: Vec<_> = g.offsets.iter().collect();
     let topic = |t: &[(&(Uuid, i32), &'a Offset)]| offset_fetch_response::OffsetFetchResponseTopics {
         name: name(topics, t[0].0.0),
         topic_id: t[0].0.0,
-        partitions: t.iter().map(|(at, o)| one(at.1, o)).collect(),
+        partitions: t
+            .iter()
+            .map(|(at, o)| if stable && g.open.holds(at) { undecided(at.1) } else { one(at.1, o) })
+            .collect(),
     };
     all.chunk_by(|a, b| a.0.0 == b.0.0).map(topic).filter(|t| may_see(t.name)).collect()
 }
 
 fn some_offsets<'a>(
     g: Option<&'a Group>,
+    stable: bool,
     topic: Result<&Topic, Error>,
     partitions: &[i32],
 ) -> Vec<offset_fetch_response::OffsetFetchResponsePartitions<'a>> {
     let topic = topic.map(|t| t.id);
     // Asking for an id that does not exist is an error, asking for a name is not.
     let error_code = topic.err().filter(|e| *e != Error::UnknownTopicOrPartition).map_or(0, |e| e.code());
+    let open = |p: &i32| stable && g.is_some_and(|g| topic.is_ok_and(|t| g.open.holds(&(t, *p))));
     let find = |p: &i32| match topic.ok().and_then(|t| g?.offsets.get(&(t, *p))) {
+        _ if open(p) => undecided(*p),
         Some(o) => one(*p, o),
         None => offset_fetch_response::OffsetFetchResponsePartitions {
             partition_index: *p,

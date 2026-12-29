@@ -65,6 +65,7 @@ errors! {
     FencedInstanceId = 82, "Another member took over this group instance id.";
     GroupSubscribedToTopic = 86, "Consumers in this group still read from the topic.";
     InvalidRecord = 87, "The record batch is not valid. In a compacted topic every record needs a key.";
+    UnstableOffsetCommit = 88, "A transaction that is not decided yet has a position for this partition.";
     ThrottlingQuotaExceeded = 89, "This client changes more partitions than it may. It has to wait a while.";
     ProducerFenced = 90, "A newer producer took over this transactional id, or the transaction ran out of time.";
     ResourceNotFound = 91, "There is no user with this name.";
