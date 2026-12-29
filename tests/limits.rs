@@ -325,29 +325,37 @@ fn the_time_for_a_client_is_measured() {
     let mut line = String::new();
     BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let address = line.split(' ').nth(2).unwrap().parse().unwrap();
-    let worked = || -> u64 {
+    // How long its thread has worked, and how long it was ready to and had to wait for a processor.
+    let worked = || -> [u64; 2] {
         let threads = fs::read_dir(format!("/proc/{}/task", p.id())).unwrap().map(|t| t.unwrap().path());
-        let net = threads.filter(|t| fs::read_to_string(t.join("comm")).unwrap().starts_with("net-"));
-        net.map(|t| fs::read_to_string(t.join("schedstat")).unwrap().split(' ').next().unwrap().parse::<u64>().unwrap())
-            .sum()
+        let mut net = threads.filter(|t| fs::read_to_string(t.join("comm")).unwrap().starts_with("net-"));
+        let all = fs::read_to_string(net.next().unwrap().join("schedstat")).unwrap();
+        let mut all = all.split(' ').map(|n| n.parse().unwrap());
+        [all.next().unwrap(), all.next().unwrap()]
     };
     let mut operator = Client::new(address, "operator");
     assert_eq!(operator.create(&["t"], 1, 7), (vec![0], 0));
     assert_eq!(operator.limit(Some("app"), "request_percentage", Some(5.0)).0, 0);
     let (mut app, batch, mut buf) = (Client::new(address, "app"), records(100), Vec::new());
-    let mut work = |time: Duration| {
-        let (begin, before) = (Instant::now(), worked());
-        while begin.elapsed() < time {
-            (0..16).for_each(|_| app.send(&batch, -1));
-            (0..16).for_each(|_| drop(app.hear::<ProduceResponse<'_>>(9, &mut buf)));
-        }
-        (worked() - before) as f64 / begin.elapsed().as_nanos() as f64 * 100.0
+    let mut work = || {
+        (0..16).for_each(|_| app.send(&batch, -1));
+        (0..16).map(|_| app.hear::<ProduceResponse<'_>>(9, &mut buf).throttle_time_ms).max().unwrap()
     };
-    // At first it may use as much as in one second.
-    let (first, then) = (work(Duration::from_millis(500)), work(Duration::from_millis(1500)));
+    // At first it may use as much as in one second. The server goes by the clock, so a wait for a processor counts as well.
+    let (begin, before) = (Instant::now(), worked());
+    while work() == 0 {
+        assert!(begin.elapsed() < Duration::from_secs(30), "it never has to wait");
+    }
+    let after = worked();
+    let first = (after[0] + after[1] - before[0] - before[1]) as f64 / 1e6;
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_millis(1500) {
+        work();
+    }
+    let then = (worked()[0] - after[0]) as f64 / begin.elapsed().as_nanos() as f64 * 100.0;
     p.kill().unwrap();
     p.wait().unwrap();
-    assert!(first > 5.0 && then < 10.0, "{first:.1} % and {then:.1} % of a processor");
+    assert!(first > 40.0 && then < 10.0, "{first:.1} ms and then {then:.1} % of a processor");
 }
 
 /// Eleven seconds' worth at once, as in Kafka. Then a new client gets an error, and an old one waits.
