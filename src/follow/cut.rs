@@ -28,7 +28,7 @@ pub fn cut<'a>(
     let (mut open, mut pieces, mut end, mut read) = (Vec::new(), Vec::new(), *next, 0);
     for (b, one) in batch::split(bytes) {
         read += one.len();
-        if b.count < 1 || !(0..1 << 62).contains(&b.base) {
+        if b.count < 1 || b.records < 0 || !(0..1 << 62).contains(&b.base) {
             return Err("a batch with offsets that cannot be");
         }
         while let Some(a) = coming.pop_if(|a| a.1 < b.end()) {
@@ -36,6 +36,12 @@ pub fn cut<'a>(
         }
         let mine = open.contains(&b.producer);
         let control = b.attributes & CONTROL != 0;
+        // The receiver checks batches that are copied. Check the others here before a broken flag
+        // or transaction marker can turn records into a gap with a fresh, valid checksum.
+        let gone = control || b.records == 0 || mine && b.attributes & TRANSACTION != 0;
+        if gone && crc32c::crc32c(&one[COVERED..]) != b.crc {
+            return Err("a batch that is damaged");
+        }
         // The key of a mark at the end of a transaction: its version, then 0 for "aborted".
         if control && batch::records(one).next().and_then(|r| r.key?.get(2..4)) == Some(&[0, 0]) {
             open.retain(|p| *p != b.producer);
@@ -54,7 +60,6 @@ pub fn cut<'a>(
             pieces.push(Piece::Empty(end, count as i32));
             end += count;
         }
-        let gone = control || b.records == 0 || mine && b.attributes & TRANSACTION != 0;
         pieces.push(if gone { Piece::Empty(b.base, b.count) } else { Piece::Whole(b, one) });
         end = b.end();
     }
@@ -139,6 +144,15 @@ mod tests {
         let mut next = 16;
         assert_eq!(cut(&all[..all.len() - 1], &mut next, false, &[(5, 10)]).unwrap(), out[5..7]);
         assert_eq!(next, 22);
+    }
+
+    #[test]
+    fn a_damaged_batch_cannot_become_an_empty_one() {
+        let mut bytes = at(7, 0, 5, &[(80, b"k", b"v")]);
+        bytes[22] ^= CONTROL as u8;
+        let mut next = 7;
+        assert!(cut(&bytes, &mut next, false, &[]).is_err());
+        assert_eq!(next, 7);
     }
 
     #[test]
