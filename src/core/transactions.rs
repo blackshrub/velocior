@@ -13,7 +13,7 @@
 //! journal. Only the list of partitions that were added and got nothing yet is lost with the server, see `Owner::sure`.
 //!
 //! There is no network, no disk and no clock in here: the caller brings the time, and writes down each change before it takes effect.
-use super::{Now, change::Change, stable::Runs};
+use super::{Now, change::Change};
 use crate::{
     hash::{Map, Seed},
     protocol::{error::Error, wire::Writer},
@@ -55,8 +55,8 @@ pub struct Open {
     pub id: Id,
     /// It waits for a decision by a producer that came back for it, and takes nothing more.
     kept: bool,
-    /// The partitions, and what the transaction has stored there if there is anything yet.
-    pub slots: BTreeMap<u64, Option<Runs>>,
+    /// The partitions, and from where to where its batches are there if there are any yet. Batches of others can lie between them.
+    pub slots: BTreeMap<u64, Option<Range<i64>>>,
     /// The groups, and whether it has positions for them.
     pub groups: BTreeMap<Arc<str>, bool>,
 }
@@ -231,8 +231,8 @@ impl Transactions {
     /// Whether a producer has a name under which something was decided, and where the transaction begins that it has open in a partition.
     pub fn in_slot(&self, producer: i64, slot: u64) -> (bool, Option<i64>) {
         let Some(o) = self.owners.get(&producer) else { return (false, None) };
-        let runs = o.open.as_ref().and_then(|open| open.slots.get(&slot)?.as_ref());
-        (o.last.is_some(), runs.map(|runs| runs.first))
+        let offsets = o.open.as_ref().and_then(|open| open.slots.get(&slot)?.as_ref());
+        (o.last.is_some(), offsets.map(|offsets| offsets.start))
     }
 
     /// Somebody wants to end what a producer has open in a partition. All of its transaction ends with that. The producer gets a new epoch, as if
@@ -352,17 +352,17 @@ impl Transactions {
         use std::collections::btree_map::Entry;
         match self.open(id.0, now).slots.entry(slot) {
             Entry::Vacant(e) => {
-                e.insert(Some(Runs::new(offsets)));
+                e.insert(Some(offsets));
                 self.places += 1;
                 true
             }
             Entry::Occupied(mut e) => match e.get_mut() {
-                Some(runs) => {
-                    runs.add(offsets);
+                Some(all) => {
+                    all.end = offsets.end;
                     false
                 }
                 none => {
-                    *none = Some(Runs::new(offsets));
+                    *none = Some(offsets);
                     true
                 }
             },
@@ -446,7 +446,7 @@ impl Transactions {
                 let wall = self.owners.get(&producer)?.began;
                 let open = self.open(producer, Now { wall, steady: 0 });
                 (open.id, open.kept) = (id, kept);
-                open.slots = slots.iter().map(|s| (s.0, Some(Runs::read((s.1, s.2, s.3))))).collect();
+                open.slots = slots.iter().map(|s| (s.0, Some(s.1..s.2))).collect();
                 open.groups = groups.iter().map(|g| ((*g).into(), true)).collect();
                 let places = open.places();
                 self.places += places;
@@ -510,10 +510,7 @@ impl Transactions {
             // What was added and got nothing is not known after a start anyway.
             let used = |o: &&Open| o.slots.values().any(Option::is_some) || o.groups.values().any(|g| *g);
             if let Some(open) = o.open.as_ref().filter(used) {
-                let slots = open.slots.iter().filter_map(|(slot, runs)| {
-                    let (first, before, last) = runs.as_ref()?.parts();
-                    Some((*slot, first, before, last))
-                });
+                let slots = open.slots.iter().filter_map(|(slot, o)| o.as_ref().map(|o| (*slot, o.start, o.end)));
                 let groups = open.groups.iter().filter(|g| *g.1).map(|g| &**g.0).collect();
                 Change::Opened { producer, id: open.id, kept: open.kept, slots: slots.collect(), groups }.write(w);
             }
@@ -1003,7 +1000,7 @@ mod tests {
             // Places that got nothing are not in there.
             let open = |o: &Owner| {
                 let mut open = o.open.clone()?;
-                open.slots.retain(|_, runs| runs.is_some());
+                open.slots.retain(|_, offsets| offsets.is_some());
                 open.groups.retain(|_, used| *used);
                 (open.places() > 0).then_some(open)
             };

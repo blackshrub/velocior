@@ -298,7 +298,18 @@ fn a_tool_ends_a_transaction_as_a_whole() {
     assert_eq!(end(1, id, true), 42, "only a producer can commit");
     assert_eq!(end(1, (id.0, id.1 - 1), false), 47);
     assert_eq!([end(2, id, false), end(1, (77, 0), false)], [0, 0], "nothing is open there");
-    let visible = |w: &mut World, part| batches(&w.ask(&fetch(part, 0, true, 1 << 20, 0), 11), 0);
+    // An answer can bring a reader only past what was aborted.
+    let visible = |w: &mut World, part| {
+        let (mut all, mut at) = (Vec::new(), 0);
+        loop {
+            let (more, next, stable, high) = batches(&w.ask(&fetch(part, at, true, 1 << 20, 0), 11), at);
+            all.extend(more);
+            if next == at || next == stable {
+                return (all, next, stable, high);
+            }
+            at = next;
+        }
+    };
     assert_eq!(describe(&mut w, &["bills"]).unwrap(), [shown("Ongoing", id, &[0, 1])]);
     assert_eq!(visible(&mut w, 0).2, 0);
 

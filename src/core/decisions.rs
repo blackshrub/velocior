@@ -6,7 +6,6 @@ use super::{
     answer,
     change::Change,
     pass::Pass,
-    stable::Runs,
     transactions::{Begin, Id, NOBODY, Next, Open, Place},
 };
 use crate::protocol::{
@@ -283,9 +282,9 @@ impl Core {
 
     pub(super) fn apply_transaction(&mut self, change: &Change<'_>, entry: u64) {
         match change {
-            Change::Aborted { slot, runs } => {
+            Change::Aborted { slot, all } => {
                 if let Some(p) = self.part_mut(*slot) {
-                    runs.iter().for_each(|run| p.marks.abort(run.0..run.1));
+                    all.iter().for_each(|(producer, first, end)| p.marks.abort(*producer, *first..*end));
                 }
             }
             Change::Opened { slots, .. } => {
@@ -314,11 +313,10 @@ impl Core {
     /// aborted go on waiting.
     pub(super) fn settle(&mut self, open: &Open, commit: bool, ready: &mut Vec<u64>) {
         self.spent += open.slots.len() as u64;
-        for (slot, runs) in &open.slots {
-            let (Some(runs), Some(p)) = (runs, self.parts.get_mut(slot)) else { continue };
+        for (slot, offsets) in &open.slots {
+            let (Some(offsets), Some(p)) = (offsets, self.parts.get_mut(slot)) else { continue };
             let before = p.stable();
-            p.marks.end(runs, commit);
-            p.marks.cut(p.start);
+            p.marks.end(open.id.0, offsets, commit, p.start);
             let after = p.stable();
             if after == before || p.waiting.is_empty() {
                 continue;
@@ -338,17 +336,19 @@ impl Core {
     /// before the end of the snapshot.
     pub(super) fn write_transactions(&self, w: &mut Writer) {
         self.transactions.write(w, self.now.wall);
-        let mut aborted = |slot: u64, runs: Vec<(i64, i64)>| {
-            if !runs.is_empty() {
-                Change::Aborted { slot, runs }.write(w);
-            }
-        };
         for (&slot, p) in &self.parts {
-            aborted(slot, p.marks.aborted(0, i64::MAX).map(|run| (run.start, run.end)).collect());
+            if let Some(files) = p.marks.files() {
+                let all = files.look().all().map(|(producer, o)| (producer, o.start, o.end)).collect();
+                Change::Aborted { slot, all }.write(w);
+            }
         }
-        let undone = self.decided.iter().filter(|d| !d.2).flat_map(|d| &d.1.slots);
-        for (&slot, runs) in undone.filter(|(slot, _)| self.parts.contains_key(slot)) {
-            aborted(slot, runs.iter().flat_map(Runs::all).map(|run| (run.start, run.end)).collect());
+        for (_, open, _) in self.decided.iter().filter(|d| !d.2) {
+            for (&slot, offsets) in open.slots.iter().filter(|(slot, _)| self.parts.contains_key(slot)) {
+                let all: Vec<_> = offsets.iter().map(|o| (open.id.0, o.start, o.end)).collect();
+                if !all.is_empty() {
+                    Change::Aborted { slot, all }.write(w);
+                }
+            }
         }
     }
 }

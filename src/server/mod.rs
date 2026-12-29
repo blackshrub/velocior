@@ -552,6 +552,10 @@ impl Shared {
             let next = loop {
                 match clean.merge(&self.archive) {
                     Ok(Merge::Done) => {
+                        let left = self.archive.left();
+                        if !left.is_empty() {
+                            self.tell(Some(Event::Left(left)));
+                        }
                         self.archive.moved().chunks(1000).for_each(|c| self.tell(Some(Event::Compacted(c.to_vec()))));
                         self.look_for_space()
                     }

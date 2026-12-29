@@ -147,11 +147,11 @@ changes! {
     16 Positions { producer: i64, epoch: i16, group: &'a str, time: i64, list: Vec<(Uuid, Vec<(i32, i64, i32, &'a str)>)> }
     /// The end of what a producer has open: all of it counts, or nothing. After that the producer has this number and epoch.
     17 End { producer: i64, next: (i64, i16), commit: bool, time: i64 }
-    /// Only in a snapshot. What a producer has open: the epoch it began with, and for each partition the offsets as in `stable::Runs`. The groups
+    /// Only in a snapshot. What a producer has open: the epoch it began with, and for each partition from where to where. The groups
     /// are those for which it has positions.
-    18 Opened { producer: i64, id: (i64, i16), kept: bool, slots: Vec<(u64, i64, &'a [u8], (i64, i64))>, groups: Vec<&'a str> }
-    /// Only in a snapshot. From where to where nothing counts in a partition, because it was aborted.
-    19 Aborted { slot: u64, runs: Vec<(i64, i64)> }
+    18 Opened { producer: i64, id: (i64, i16), kept: bool, slots: Vec<(u64, i64, i64)>, groups: Vec<&'a str> }
+    /// Only in a snapshot. Transactions that were aborted and have batches in the segments of a partition: the producer, and from where to where.
+    19 Aborted { slot: u64, all: Vec<(i64, i64, i64)> }
     /// Names for transactions that nobody uses any more.
     20 NoOwners { producers: Vec<i64> }
     /// A power cut may have taken something of the names before this one that was confirmed. So nothing that they have open may be committed. Only
@@ -267,10 +267,10 @@ mod tests {
                 producer: 5,
                 id: (4, 9),
                 kept: true,
-                slots: vec![(3, 100, &[1, 2, 0x80, 1], (900, 901)), (1 << 40, 0, &[], (0, 5))],
+                slots: vec![(3, 100, 901), (1 << 40, 0, 5)],
                 groups: vec!["g", ""],
             },
-            Change::Aborted { slot: 3, runs: vec![(5, 9), (1 << 50, i64::MAX)] },
+            Change::Aborted { slot: 3, all: vec![(7, 5, 9), (1 << 52, 1 << 50, i64::MAX)] },
             Change::NoOwners { producers: vec![1 << 52, 3] },
             Change::Doubt {},
             Change::Consumer { group: "g", epoch: 7, member: consumer },

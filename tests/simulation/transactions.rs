@@ -827,6 +827,7 @@ impl Story {
             let deal = self.tellers[n].deal;
             assert!(self.tellers[n].asked.is_none());
             let (place, old) = (n as i32 % PARTS, self.places(w, true).unwrap().0);
+            let segments = w.made();
             while self.stored.last().is_none_or(|s| s.deal != deal) {
                 self.store(w, n, place);
                 done(self, w);
@@ -867,7 +868,9 @@ impl Story {
             let bytes = w.hear(waiting);
             let (all, ..) = batches(&bytes, stable);
             assert_eq!(all.len(), commit as usize);
-            assert_eq!(w.now.steady - since < 300, commit, "a commit wakes those who wait, and an abort nobody");
+            // Nobody knows what counts in a segment without a look at it, so there it does wake them.
+            let quick = w.now.steady - since < 300;
+            assert!(quick == commit || quick && w.made() > segments, "a commit wakes those who wait, an abort nobody");
         }
     }
 }

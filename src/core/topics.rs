@@ -174,6 +174,8 @@ pub struct Span {
     pub newest: Option<i64>,
     /// When its age begins to count. A search by time must not see it: a batch without a time has none to find.
     pub since: i64,
+    /// Whose transaction it belongs to, -1 if to none.
+    pub producer: i64,
     pub bytes: Slice,
 }
 
@@ -209,15 +211,13 @@ impl Part {
     /// How many bytes between these two offsets count for readers of committed records. It is a very high number if nobody has to know exactly.
     pub fn counting(&self, offsets: Range<i64>) -> usize {
         const MANY: usize = usize::MAX / 2;
-        if self.marks.after(offsets.start) >= offsets.end {
-            return 0;
-        }
         if offsets.start < self.near() {
             return MANY;
         }
         let from = self.recent.partition_point(|s| s.end <= offsets.start);
         let mut all = self.recent.range(from..).take_while(|s| s.base < offsets.end);
-        let count = all.by_ref().take(1000).filter(|s| self.marks.after(s.base) == s.base);
+        let gone = self.marks.aborted();
+        let count = all.by_ref().take(1000).filter(|s| gone.as_ref().is_none_or(|gone| !gone.has(s.producer, s.base)));
         let bytes = count.map(|s| s.bytes.len()).sum();
         if all.next().is_some() { MANY } else { bytes }
     }

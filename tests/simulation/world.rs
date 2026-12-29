@@ -139,6 +139,8 @@ pub struct World {
     pub merges: u64,
     /// How many batches had lost some of their records, or all of them, in all starts together.
     pub compacted: u64,
+    /// Segments that were made of the journal.
+    settled: u64,
     /// There are compacted topics.
     pub compacts: bool,
     /// How often records went because all topics together were too large.
@@ -208,6 +210,7 @@ impl World {
             flushes: (0, 0),
             merges: 0,
             compacted: 0,
+            settled: 0,
             compacts: false,
             full: 0,
             solid: true,
@@ -294,6 +297,11 @@ impl World {
 
     pub fn runs(&self) -> bool {
         self.server.is_some()
+    }
+
+    /// So many segments were made of the journal until now.
+    pub fn made(&self) -> u64 {
+        self.settled
     }
 
     pub fn segments(&self) -> usize {
@@ -396,7 +404,7 @@ impl World {
         let old: Vec<_> = settled.into_iter().map(|(slot, bytes, at)| (at, Some((slot, bytes)))).collect();
         let new: Vec<_> =
             changes.into_iter().map(|(e, _, bytes)| (e.moment, (e.kind == BATCH).then_some((e.slot, bytes)))).collect();
-        let (mut end, mut ends, mut seen) = (0, BTreeMap::new(), BTreeMap::new());
+        let (mut end, mut ends, mut seen, mut hole) = (0, BTreeMap::new(), BTreeMap::new(), false);
         for (from, mut all) in [(0, old), (moment, new)] {
             assert!(end <= from, "the last segment says that {from} comes next, but its batches end at {end}");
             end = from;
@@ -412,9 +420,13 @@ impl World {
                     before.is_none_or(|x| x <= b.base),
                     "{slot} has at {at} a later moment than the offsets behind it"
                 );
-                self.compacted += (b.records as i64 != b.end() - b.base) as u64;
-                if b.records == 0 && b.base < archive.compacted(slot) {
-                    // Many batches were here, and this is the moment of the last one.
+                self.compacted += (b.is_empty() || b.records != b.count) as u64;
+                hole = b.is_empty();
+                if hole {
+                    // Many batches were here that count for nobody, and this is the moment of the last one.
+                    let last = self.moments.range((slot, b.base)..(slot, b.end())).next_back();
+                    let known = last.filter(|_| b.base >= archive.compacted(slot)).map_or(at, |l| l.1.0);
+                    assert!(at >= known, "the hole at {} of {slot} has the moment {at}, before {known}", b.base);
                     end = at + 1;
                     continue;
                 }
@@ -424,8 +436,8 @@ impl World {
                 self.batches.push((bytes, at));
             }
         }
-        // Compaction leaves nothing of a batch that is deleted, and that can be the last one.
-        let right = next == end || next > end && self.compacts;
+        // Nothing is left of a batch that is deleted or was aborted, and that can be the last one.
+        let right = next == end || next > end && (self.compacts || hole);
         assert!(right, "the server goes on at {next}, and the last change that counts ends at {end}");
         trace!(
             "{} of {} batches have the moment they had",
@@ -913,6 +925,7 @@ impl World {
             }
             Done::Again(_, Err(e)) => panic!("the journal cannot be written: {e}"),
             Done::Settled(_, Ok(last)) => {
+                self.settled += last.is_some() as u64;
                 last.into_iter().for_each(|id| s.journal.settled(id));
                 Vec::new()
             }

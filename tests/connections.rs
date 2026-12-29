@@ -590,7 +590,7 @@ fn a_quiet_server_compacts_in_time() {
             let Records::Here(records) = r.responses[0].partitions[0].records else { panic!("nothing from {next} on") };
             for (b, bytes) in batch::split(records) {
                 let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
-                let records = batch::records(bytes).take(b.records as usize);
+                let records = batch::records(bytes).filter(|_| !b.is_empty());
                 found.extend(records.map(|r| (r.offset, text(r.key.unwrap()), r.value.map(<[u8]>::to_vec))));
                 next = b.end();
             }

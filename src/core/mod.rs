@@ -19,13 +19,14 @@ mod positions;
 mod producers;
 pub mod quota;
 mod rules;
-mod stable;
+pub(crate) mod stable;
 mod topics;
 pub mod transactions;
 
 pub use crate::turns::Share;
 use crate::{
-    archive::{Archive, Merge, Orders, Row, Snapshot, Want},
+    aborted::Aborted,
+    archive::{Archive, Gone, Merge, Orders, Row, Snapshot, Want},
     buf::Bytes,
     front::Front,
     hash::{Map, Random, Seed},
@@ -373,6 +374,8 @@ pub enum Event {
     Expired(Vec<(u64, i64)>, bool),
     /// Records before these offsets were compacted.
     Compacted(Vec<(u64, i64)>),
+    /// What was aborted and is in no file any more, for each partition.
+    Left(Vec<(u64, Aborted)>),
     /// The disk has more or less space than before, see `Signs`.
     Space,
 }
@@ -486,6 +489,8 @@ pub struct Clean {
     reserved: Vec<Range<u64>>,
     /// See `Settings::most`, and the slots whose records stay nevertheless, in order.
     most: Option<(u64, Vec<u64>)>,
+    /// What was aborted and has to go from the files.
+    gone: Gone,
     /// The partitions of compacted topics, in order, and what time it is.
     compact: Compaction,
     now: i64,
@@ -530,14 +535,14 @@ impl Clean {
         let start = |slot| self.start(slot);
         // Whoever waits for the disk already comes first.
         if !archive.compacts() {
-            let merged = archive.merge(&start)?;
+            let merged = archive.merge(&start, &self.gone)?;
             if merged != Merge::Nothing {
                 return Ok(merged);
             }
         }
         let done = match &self.compact {
-            Compaction::Offsets(wants) => archive.compact(wants, self.now, &start),
-            Compaction::Ordered(plan) => archive.compact_by(&plan.0, &plan.1, self.now, &start),
+            Compaction::Offsets(wants) => archive.compact_by(wants, &Orders::default(), self.now, &start, &self.gone),
+            Compaction::Ordered(plan) => archive.compact_by(&plan.0, &plan.1, self.now, &start, &self.gone),
         }?;
         if done == Merge::Done {
             // The segments may not need these records any more.
@@ -733,6 +738,7 @@ impl Core {
             let p = self.part_mut(row.slot).ok_or(Malformed)?;
             (p.start, p.end, p.durable, p.bytes, p.max_time) = (row.start, row.end, row.end, row.bytes, row.max_time);
             p.marks.cut(p.start);
+            p.marks.settle(p.end);
         }
         self.log.moment = snapshot.moment;
         Ok(())
@@ -771,7 +777,9 @@ impl Core {
         self.write_groups(&mut w);
         self.rules.write(&mut w);
         self.limits.write(&mut w);
-        Snapshot { table, changes: w.buf, moment: self.log.moment }
+        let all = self.parts.iter_mut().map(|(slot, p)| (*slot, p.marks.settle(p.end)));
+        let aborted = all.filter(|a| !a.1.is_empty()).collect();
+        Snapshot { table, changes: w.buf, moment: self.log.moment, aborted }
     }
 
     /// Takes over one of the changes in a group that an earlier run of the server wrote.
@@ -877,7 +885,17 @@ impl Core {
             Event::Compacted(all) => {
                 for (slot, offset) in all {
                     self.spent += 1;
-                    self.parts.get_mut(&slot).into_iter().for_each(|p| p.clean = p.clean.max(offset));
+                    if let Some(p) = self.parts.get_mut(&slot) {
+                        p.clean = p.clean.max(offset);
+                    }
+                }
+            }
+            Event::Left(all) => {
+                for (slot, gone) in all {
+                    self.spent += gone.len() as u64;
+                    if let Some(p) = self.parts.get_mut(&slot) {
+                        p.marks.left(&gone, p.near());
+                    }
                 }
             }
             Event::Space => {
@@ -1244,17 +1262,21 @@ impl Core {
     /// Has somebody look at these partitions in the segments, and delete the segments that nobody needs.
     fn clean(&mut self, checks: Vec<(u64, i64, i64)>, most: Option<(u64, Vec<u64>)>, out: &mut Out) {
         let mut starts = Map::with_hasher(self.settings.hashes());
-        let (mut compact, now) = (Vec::new(), self.now.wall);
+        let (mut compact, mut gone, now) = (Vec::new(), Gone::new(), self.now.wall);
+        self.parts.values_mut().for_each(|p| p.marks.cut(p.start.max(p.clean)));
         for (&slot, p) in &self.parts {
             if p.end == 0 {
                 continue;
             }
             starts.insert(slot, p.start);
+            if let Some(files) = p.marks.files() {
+                gone.insert(slot, files.clone());
+            }
             let l = self.topics.at(slot).unwrap().limits;
             if l.compact {
                 let young = if l.least_lag == 0 { i64::MAX } else { now.saturating_sub(l.least_lag) };
                 let old = if l.most_lag == i64::MAX { i64::MIN } else { now - l.most_lag + self.ahead(l.most_lag) };
-                compact.push(Want { slot, ratio: l.ratio, young, old, marks: l.marks });
+                compact.push(Want { slot, ratio: l.ratio, young, old, stable: p.stable(), marks: l.marks });
             }
         }
         compact.sort_unstable_by_key(|w| w.slot);
@@ -1277,7 +1299,7 @@ impl Core {
             Compaction::Ordered(Box::new((compact, orders)))
         };
         let reserved = self.topics.reserved();
-        let clean = Clean { checks, starts, reserved, most, compact, now, known: self.slots };
+        let clean = Clean { checks, starts, reserved, most, gone, compact, now, known: self.slots };
         // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
         if self.log.durable == self.log.added {
             out.clean = Some(clean)
@@ -1386,7 +1408,6 @@ impl Core {
             Change::Start { slot, offset } => {
                 if let Some(p) = self.parts.get_mut(slot) {
                     p.start = p.start.max(*offset);
-                    p.marks.cut(p.start);
                 }
             }
             Change::Owner { .. }
@@ -1479,8 +1500,9 @@ impl Core {
         let slot = part.0.slot;
         let (Some(p), Some(batch)) = (self.parts.get_mut(&slot), Batch::head(&part.2)) else { return };
         let (base, end, since) = (batch.base, batch.end(), batch.since(group.time));
-        let newest = (batch.records > 0).then_some(batch.max_time);
-        p.recent.push_back(Span { base, end, newest, since, bytes: group.payload(part) });
+        let newest = (!batch.is_empty()).then_some(batch.max_time);
+        let producer = if batch.in_transaction() { batch.producer } else { -1 };
+        p.recent.push_back(Span { base, end, newest, since, producer, bytes: group.payload(part) });
         self.log.recent.push_back((group.seq, slot));
         p.durable = end;
         // Who reads only what is committed hears of this batch when nothing before it is open any more.
@@ -1500,7 +1522,9 @@ impl Core {
         for _ in 0..4 * self.settings.slice {
             let Some((_, slot)) = self.log.recent.pop_front_if(|r| r.0 <= last) else { return };
             // They leave in the order in which they came, so this one is the first of its partition.
-            out.freed.extend(self.parts.get_mut(&slot).and_then(|p| p.recent.pop_front()).map(|s| s.bytes));
+            let Some(p) = self.parts.get_mut(&slot) else { continue };
+            out.freed.extend(p.recent.pop_front().map(|s| s.bytes));
+            p.marks.let_go(p.near());
         }
     }
 }

@@ -5,7 +5,6 @@ use aws_lc_rs::digest;
 use std::{
     io::{self, BufRead, ErrorKind::InvalidData, Read, Write},
     ops::Range,
-    sync::LazyLock,
 };
 
 /// Bytes before the first record.
@@ -80,7 +79,7 @@ impl Batch {
     /// When its age begins to count: at the latest time of its records, or when it was stored here if they have none.
     /// Without records it says itself in a copy: it goes with the first record after it.
     pub fn since(&self, stored: i64) -> i64 {
-        let time = if self.records == 0 { self.first_time.min(stored) } else { self.max_time };
+        let time = if self.is_empty() { self.first_time.min(stored) } else { self.max_time };
         if time < 0 { stored } else { time }
     }
 
@@ -102,6 +101,16 @@ impl Batch {
         self.attributes & 0x10 != 0
     }
 
+    /// It says how a transaction ended, or stands for offsets that hold nothing: see `skip`.
+    pub fn is_control(&self) -> bool {
+        self.attributes & 0x20 != 0
+    }
+
+    /// It has no records for anybody.
+    pub fn is_empty(&self) -> bool {
+        self.records == 0 || self.is_control()
+    }
+
     /// Everything a producer has to get right. One request holds one batch for each partition.
     pub fn check(b: &[u8]) -> Result<Batch, Error> {
         let batch = Batch::sound(b)?;
@@ -112,10 +121,15 @@ impl Batch {
 
     /// The same for a batch that was stored before, here or elsewhere: compaction may have taken records out of it, even all of them.
     pub fn sound(b: &[u8]) -> Result<Batch, Error> {
+        let batch = Batch::whole(b)?;
+        if batch.is_control() { Err(Error::InvalidRecord) } else { Ok(batch) }
+    }
+
+    /// The same for what the server has in its own files. Only there and in answers are batches that `skip` made.
+    pub fn whole(b: &[u8]) -> Result<Batch, Error> {
         let batch = Batch::read(b).ok_or(Error::InvalidRecord)?;
-        let control = batch.attributes & 0x20 != 0;
         let identity = batch.producer < 0 || (batch.epoch >= 0 && batch.sequence >= 0);
-        if batch.len as usize != b.len() || batch.count < 1 || batch.records < 0 || control || !identity {
+        if batch.len as usize != b.len() || batch.count < 1 || batch.records < 0 || !identity {
             return Err(Error::InvalidRecord);
         }
         if crc32c::crc32c(&b[COVERED..]) != batch.crc { Err(Error::CorruptMessage) } else { Ok(batch) }
@@ -439,18 +453,21 @@ pub fn hole(offsets: Range<i64>, time: i64) -> Vec<u8> {
     o
 }
 
-/// A batch that says that somebody has committed something. Clients keep it to themselves and go on after its offset. Nothing else brings all of them
-/// past offsets where nothing is left for them: some take a batch without records for one that is too long.
+/// Stands for offsets that have nothing for anybody: the end of a transaction without a producer. Clients go on behind it, and it is no record for
+/// them. Some of them do not get past a batch without records if nothing else comes with it. `time` is the latest one of what was there.
+pub fn skip(offsets: Range<i64>, time: i64) -> Vec<u8> {
+    let mut o = build_any(&[(time, Some(&[0, 0, 0, 1]), Some(&[0; 6]))], -1, -1, -1);
+    o[COVERED..COVERED + 2].copy_from_slice(&0x30i16.to_be_bytes());
+    o[23..27].copy_from_slice(&((offsets.end - offsets.start - 1) as i32).to_be_bytes());
+    let crc = crc32c::crc32c(&o[COVERED..]);
+    o[17..21].copy_from_slice(&crc.to_be_bytes());
+    o[..8].copy_from_slice(&offsets.start.to_be_bytes());
+    o
+}
+
+/// The same for one offset.
 pub fn past(offset: i64) -> Vec<u8> {
-    static ONE: LazyLock<Vec<u8>> = LazyLock::new(|| {
-        let mut o = build_any(&[(-1, Some(&[0, 0, 0, 1]), Some(&[0; 6]))], -1, -1, -1);
-        o[COVERED..COVERED + 2].copy_from_slice(&0x30i16.to_be_bytes());
-        let crc = crc32c::crc32c(&o[COVERED..]);
-        o[17..21].copy_from_slice(&crc.to_be_bytes());
-        o
-    });
-    // The checksum does not cover the offset.
-    [&offset.to_be_bytes(), &ONE[8..]].concat()
+    skip(offset..offset + 1, -1)
 }
 
 /// The same as `varint`, out of a stream.
@@ -486,7 +503,7 @@ fn pass(from: &mut impl BufRead, len: i64, mut each: impl FnMut(&[u8])) -> io::R
 /// The first record of a batch from `start` on that is at least as new as `time`: its offset and time. A compressed batch is not opened: the
 /// consumer skips to the right record itself.
 pub fn find_time(b: &[u8], start: i64, time: i64) -> Option<(i64, i64)> {
-    let head = Batch::read(b).filter(|h| h.records > 0 && h.end() > start && h.max_time >= time)?;
+    let head = Batch::read(b).filter(|h| !h.is_empty() && h.end() > start && h.max_time >= time)?;
     let found = records(b).find(|r| r.offset >= start && r.time >= time).map(|r| (r.offset, r.time));
     // The one that was meant can lie before the start, and then the search goes on in the next batch.
     let deleted = head.base < start && !head.compressed();
@@ -501,7 +518,7 @@ pub fn search(all: &[Bytes], start: i64, time: i64) -> Option<(i64, i64)> {
 
 /// The latest time of the records of a batch from `start` on.
 pub fn latest(b: &[u8], start: i64) -> Option<i64> {
-    let head = Batch::read(b).filter(|h| h.records > 0 && h.end() > start)?;
+    let head = Batch::read(b).filter(|h| !h.is_empty() && h.end() > start)?;
     if head.base >= start || head.compressed() {
         return Some(head.max_time);
     }

@@ -1324,6 +1324,7 @@ fn together(all: impl Iterator<Item = Arc<Snapshot>>) -> Snapshot {
         sum.table.extend_from_slice(&s.table);
         sum.changes.extend_from_slice(&s.changes);
         sum.moment = sum.moment.max(s.moment);
+        sum.aborted.extend(s.aborted.iter().map(|(slot, gone)| (*slot, gone.clone())));
     }
     sum.table.sort_unstable_by_key(|r: &Row| r.slot);
     sum

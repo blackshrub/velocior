@@ -36,6 +36,8 @@ pub struct Want {
     pub young: i64,
     /// Records before this time do not wait for others.
     pub old: i64,
+    /// From this offset on, records can belong to a transaction that is not decided yet. They stay as they are.
+    pub stable: i64,
     /// How long the mark of a deleted key stays, in milliseconds.
     pub marks: i64,
 }
@@ -319,6 +321,8 @@ struct Keys {
     all: KeyIndex,
     some: Scratch,
     huge: Option<Huge>,
+    /// What was aborted. It is nobody's newest record: otherwise it would remove one that counts.
+    gone: Option<Shared>,
 }
 
 /// One batch can have more keys than fit into memory. Then it is the only one of its pass, and its keys have their turns: in each of them, one part of the
@@ -356,10 +360,16 @@ fn halves(key: u128) -> (u64, u64) {
 }
 
 impl Keys {
-    fn new(order: Option<&Order>, expiry: Option<Expiry>) -> Self {
-        let Some(order) = order else { return Self::default() };
+    fn new(order: Option<&Order>, expiry: Option<Expiry>, gone: Option<&Shared>) -> Self {
+        let gone = gone.cloned();
+        let Some(order) = order else { return Self { gone, ..Self::default() } };
         let versions = Versions { order: order.clone(), expiry, winners: Vec::new(), lost: Vec::new() };
-        Self { some: Scratch::Versions(Box::new(versions)), ..Self::default() }
+        Self { some: Scratch::Versions(Box::new(versions)), gone, ..Self::default() }
+    }
+
+    /// Whether a batch has no records for anybody.
+    fn is_empty(&self, b: &Batch) -> bool {
+        b.is_empty() || self.gone.as_ref().is_some_and(|gone| gone.look().has(b))
     }
 
     fn header(&self) -> Option<&[u8]> {
@@ -379,7 +389,7 @@ impl Keys {
     /// Remembers all keys of a batch. If something in it cannot be read, a consumer may get none of its records, so older ones with these keys stay.
     /// With more than `most` keys it remembers none of them, and returns how many there may be in this batch.
     fn learn(&mut self, bytes: &[u8], most: usize, opened: &mut u64) -> Option<usize> {
-        let Keys { all, some, huge } = self;
+        let Keys { all, some, huge, .. } = self;
         let some = match some {
             Scratch::Offsets(some) => some,
             Scratch::Versions(v) => return v.learn(all, huge.as_ref(), bytes, most, opened),
@@ -595,7 +605,7 @@ impl<'a> Writer<'a> {
 
     /// The next batch, without the records that nobody needs.
     fn add(&mut self, b: &Batch, bytes: &[u8], moment: u64, see: &See<'_>) -> io::Result<()> {
-        let rest = if b.records == 0 {
+        let rest = if see.keys.is_empty(b) {
             batch::Rest::Nothing
         } else if see.needs_all(b) {
             batch::Rest::All
@@ -630,10 +640,10 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The offsets of a hole get a batch without records, so whatever else is missing is known to be lost.
+    /// The offsets of a hole get a batch that is nothing for anybody, so whatever else is missing is known to be lost.
     fn fill(&mut self) -> io::Result<()> {
         let Some((offsets, moment)) = self.hole.take() else { return Ok(()) };
-        let b = batch::hole(offsets, -1);
+        let b = batch::skip(offsets, -1);
         self.write(&Batch::head(&b).unwrap(), &b, moment)
     }
 
@@ -733,16 +743,18 @@ impl Archive {
     }
 
     pub fn compact(&self, wants: &[Want], now: i64, start: &dyn Fn(u64) -> i64) -> io::Result<Merge> {
-        self.compact_by(wants, &Orders::default(), now, start)
+        self.compact_by(wants, &Orders::default(), now, start, &Gone::new())
     }
 
-    /// Does the next step of the compaction. `start` is the one of the last cleaning.
+    /// Does the next step of the compaction. `start` is the one of the last cleaning. Everything that was aborted before the ends in `wants` is in
+    /// `gone`.
     pub(crate) fn compact_by(
         &self,
         wants: &[Want],
         orders: &Orders,
         now: i64,
         start: &dyn Fn(u64) -> i64,
+        gone: &Gone,
     ) -> io::Result<Merge> {
         let mut work = self.work.lock().unwrap();
         if work.stopped {
@@ -752,7 +764,7 @@ impl Archive {
             let list = self.segments.read().unwrap().clone();
             // Whoever writes knows the partition it is at, if something is wrong with that one.
             let (mut at, mut begun) = (None, list.sides.next);
-            match self.step(&mut work, &list, (wants, orders), now, start, (&mut at, &mut begun)) {
+            match self.step(&mut work, &list, (wants, orders, gone), now, start, (&mut at, &mut begun)) {
                 Ok(Some(None)) => return Ok(Merge::Done),
                 Ok(Some(Some(step))) => work.step = Some(step),
                 Ok(None) => return Ok(Merge::Nothing),
@@ -821,7 +833,7 @@ impl Archive {
         &self,
         work: &mut Work,
         list: &List,
-        (wants, orders): (&[Want], &Orders),
+        (wants, orders, aborted): (&[Want], &Orders, &Gone),
         now: i64,
         start: &dyn Fn(u64) -> i64,
         (at, begun): (&mut Option<u64>, &mut u64),
@@ -863,7 +875,8 @@ impl Archive {
         let is_alone = |p: &&Part| p.live > self.side() as i64 || work.heavy.contains(&p.slot);
         let large = sides.parts.iter().filter(is_alone).map(|p| p.slot);
         let alone: BTreeSet<u64> = due.iter().filter(|d| is_large(d)).map(|d| d.want.slot).chain(large).collect();
-        let step = self.together(&due, orders, &work.expiring, &alone, list, segments, now, start, (at, begun))?;
+        let keys = |slot: u64| Keys::new(orders.get(slot), work.expiring.get(&slot).copied(), aborted.get(&slot));
+        let step = self.together(&due, &keys, &alone, list, segments, now, start, (at, begun))?;
         if step.is_some() {
             return Ok(step.map(Some));
         }
@@ -876,8 +889,7 @@ impl Archive {
         };
         let share = |d: &Due| d.bytes as f64 / (d.live + d.bytes) as f64;
         let Some(d) = due.iter().filter(is_worth).max_by(|a, b| share(a).total_cmp(&share(b))) else { return Ok(None) };
-        let (keys, at, marks) =
-            (Keys::new(orders.get(d.want.slot), work.expiring.get(&d.want.slot).copied()), i64::MIN, i64::MAX);
+        let (keys, at, marks) = (keys(d.want.slot), i64::MIN, i64::MAX);
         work.pass = Some(Pass {
             slot: d.want.slot,
             keep: d.want.marks,
@@ -907,7 +919,7 @@ impl Archive {
         });
         // Nobody needs anything of these any more.
         for p in sides.parts.iter().filter(|p| start(p.slot) >= p.end) {
-            let want = Want { slot: p.slot, ratio: 1., young: i64::MIN, old: i64::MIN, marks: 0 };
+            let want = Want { slot: p.slot, ratio: 1., young: i64::MIN, old: i64::MIN, stable: 0, marks: 0 };
             all.insert(p.slot, Due { want, from: p.end, upto: p.end, bytes: 0, live: 0, must: false });
         }
         let table = segments.last().map(|id| self.peek(*id)).transpose()?;
@@ -920,6 +932,8 @@ impl Archive {
                 i64::MAX => row.end,
                 young => self.expired_there(slot, young, -1)?.min(row.end),
             };
+            // What is not decided yet can still go away again.
+            let upto = upto.min(want.stable);
             let live = part.map_or(0, |p| p.live as u64);
             let mut marks = part.is_some_and(|p| p.marks <= now);
             if marks && orders.get(slot).is_some() {
@@ -996,7 +1010,7 @@ impl Archive {
                     if b.base >= to {
                         return Ok(last);
                     }
-                    if Batch::sound(bytes).is_err() {
+                    if Batch::whole(bytes).is_err() {
                         return Err(damaged(*id, "a batch does not match its checksum"));
                     }
                     let more = each(&b, bytes, *moment)?;
@@ -1034,6 +1048,10 @@ impl Archive {
     ) -> io::Result<(i64, Option<usize>)> {
         let (mut end, mut bytes, mut too_many) = (from, 0, None);
         self.each(shelf, ids, (slot, from, to), &mut |b, all, _| {
+            if keys.is_empty(b) {
+                end = b.end();
+                return Ok(true);
+            }
             let mut more = 0;
             if let Some(h) = &mut keys.huge {
                 h.base = b.base;
@@ -1068,8 +1086,7 @@ impl Archive {
     fn together(
         &self,
         due: &[Due],
-        orders: &Orders,
-        expiring: &BTreeMap<u64, Expiry>,
+        keys: &dyn Fn(u64) -> Keys,
         alone: &BTreeSet<u64>,
         list: &List,
         segments: &[u64],
@@ -1185,7 +1202,7 @@ impl Archive {
                     *at = Some(slot);
                     let (part, begin) = (sides.part(slot), start(slot));
                     let clean = part.map_or(0, |p| p.end);
-                    let (mut to, mut keys) = (clean, Keys::new(orders.get(slot), expiring.get(&slot).copied()));
+                    let (mut to, mut keys) = (clean, keys(slot));
                     let begun = self.opened.load(Relaxed);
                     if let Some(d) = due.filter(|d| d.from < d.upto && !self.is_enough(opened)) {
                         let too_many;
@@ -1313,7 +1330,7 @@ impl Archive {
                     self.each(&mut shelf, &[f.id], (slot, begin, f.end), &mut |b, bytes, _| {
                         let until = batch::marks(b);
                         marks = marks.min(until.unwrap_or(i64::MAX));
-                        if b.records > 0 && !see.needs_all(b) {
+                        if !keys.is_empty(b) && !see.needs_all(b) {
                             let mut opened = 0;
                             let _ = batch::read_versions(bytes, true, &mut opened, keys.header(), |k, v, n| {
                                 dead = !see.needs(&k, v, n, until);
@@ -1495,6 +1512,7 @@ mod tests {
                 ratio: [0., 0.01, 0.5][random.below(3) as usize],
                 young: i64::MAX,
                 old: i64::MIN,
+                stable: i64::MAX,
                 marks: [0, 100, 100_000][random.below(3) as usize],
             };
             let wants: Vec<Want> = (0..slots).map(want).collect();
@@ -1586,7 +1604,7 @@ mod tests {
         fn clean(&mut self) {
             let start = self.start();
             self.archive.clean(&start, self.rows.len() as u64).unwrap();
-            while self.random.below(2) == 0 && self.archive.merge(&start).unwrap() != Merge::Nothing {}
+            while self.random.below(2) == 0 && self.archive.merge(&start, &Gone::new()).unwrap() != Merge::Nothing {}
         }
 
         /// So many steps at most. Returns whether there is nothing to do any more.
@@ -1630,7 +1648,7 @@ mod tests {
                     let Slice::Here(b) = piece else { unreachable!() };
                     for (b, bytes) in batch::split(&b) {
                         assert!(b.base <= offset && b.end() > offset, "slot {slot}: {} comes after {offset}", b.base);
-                        assert!(Batch::sound(bytes).is_ok());
+                        assert!(Batch::whole(bytes).is_ok());
                         offset = b.end();
                     }
                     all.extend_from_slice(&b);
@@ -1657,6 +1675,9 @@ mod tests {
                 let (mut now, mut whole) = (BTreeMap::new(), BTreeMap::new());
                 for (b, bytes) in batch::split(&read) {
                     whole.insert(b.base, bytes);
+                    if b.is_empty() {
+                        continue;
+                    }
                     let codec = crate::protocol::codec::Codec::of(b.attributes).unwrap();
                     let mut plain = bytes[..batch::HEAD].to_vec();
                     let mut opened = crate::protocol::codec::open(codec, &bytes[batch::HEAD..]).unwrap();
@@ -1707,7 +1728,7 @@ mod tests {
                 let latest = batch::split(&read).filter_map(|(_, b)| batch::latest(b, start)).max();
                 assert_eq!(self.archive.find_latest(slot, start).unwrap(), latest.and_then(first), "slot {slot}");
                 let old = self.archive.expired(slot, time, -1).unwrap();
-                let is_old = |b: &Batch| b.records == 0 || b.max_time < time;
+                let is_old = |b: &Batch| b.is_empty() || b.max_time < time;
                 assert!(batch::split(&read).filter(|b| b.0.base < old).all(|b| is_old(&b.0)), "slot {slot} is too new");
             }
         }
@@ -1768,7 +1789,7 @@ mod tests {
             for w in s.wants.clone() {
                 let (start, clean) = (s.starts[w.slot as usize], sides.end(w.slot));
                 let mut seen = BTreeSet::new();
-                for (b, bytes) in batch::split(&s.read(w.slot, start)).filter(|b| b.0.base < clean) {
+                for (b, bytes) in batch::split(&s.read(w.slot, start)).filter(|b| b.0.base < clean && !b.0.is_empty()) {
                     let _ = batch::keys(bytes, true, |k| {
                         assert!(s.all[&(w.slot, k.offset)].is_none() || seen.insert(k.key), "seed {seed}, {b:?}");
                         true
@@ -1789,7 +1810,7 @@ mod tests {
             let files = s.store.segments.lock().unwrap().keys().filter(|id| **id >= SIDE).count();
             assert_eq!(files, sides.files.len(), "seed {seed}");
             // The segments are not needed any more, and later the marks of deleted keys are not either.
-            while s.archive.merge(&s.start()).unwrap() != Merge::Nothing {}
+            while s.archive.merge(&s.start(), &Gone::new()).unwrap() != Merge::Nothing {}
             s.archive.clean(&s.start(), s.rows.len() as u64).unwrap();
             let left = s.archive.segments.read().unwrap().ids.clone();
             assert!(left.len() <= 1, "seed {seed}: the segments {left:?} are left, {:?}, {:?}", s.rows, sides.parts);
@@ -1798,7 +1819,7 @@ mod tests {
             s.check();
             for w in s.wants.clone() {
                 let (start, clean) = (s.starts[w.slot as usize], s.archive.compacted(w.slot));
-                for (_, bytes) in batch::split(&s.read(w.slot, start)).filter(|b| b.0.base < clean) {
+                for (_, bytes) in batch::split(&s.read(w.slot, start)).filter(|b| b.0.base < clean && !b.0.is_empty()) {
                     let is_whole = batch::keys(bytes, false, |_| true).is_ok();
                     let _ = batch::keys(bytes, false, |k| {
                         assert!(k.value || !is_whole, "seed {seed}, slot {}: the mark at {} stays", w.slot, k.offset);
@@ -1812,7 +1833,7 @@ mod tests {
 
     /// One partition with a long batch at the times 10, 20 and so on, each with the same key.
     /// All that is there gets compacted at once.
-    const ANY: Want = Want { slot: 0, ratio: 0., young: i64::MAX, old: i64::MIN, marks: 0 };
+    const ANY: Want = Want { slot: 0, ratio: 0., young: i64::MAX, old: i64::MIN, stable: i64::MAX, marks: 0 };
 
     fn plain(batches: i64) -> (Arc<Memory>, Archive) {
         let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
@@ -1859,7 +1880,7 @@ mod tests {
         let mut found = Vec::new();
         archive
             .each(&mut Shelf::default(), &ids, (0, 0, end), &mut |b, bytes, _| {
-                if b.records > 0 {
+                if !b.is_empty() {
                     batch::keys(bytes, true, |k| {
                         found.push(k.offset);
                         true
@@ -1876,7 +1897,7 @@ mod tests {
         let mut turns = 0;
         for _ in 0..5000 {
             let want = Want { marks: 100, ..ANY };
-            if archive.compact_by(&[want], &orders, now, &|_| 0).unwrap() == Merge::Nothing {
+            if archive.compact_by(&[want], &orders, now, &|_| 0, &Gone::new()).unwrap() == Merge::Nothing {
                 return turns;
             }
             if let Some(pass) = &archive.work.lock().unwrap().pass {
@@ -1997,7 +2018,7 @@ mod tests {
             row = Row { end: base + 2, bytes: row.bytes + bytes.len() as i64, max_time: 20, ..row };
             settle(&archive, 1 + round, &[(0, base, 0, bytes)], &[row], 1 + round);
             if round == 0 {
-                archive.compact_by(&[ANY], &orders, 1000, &|_| 0).unwrap();
+                archive.compact_by(&[ANY], &orders, 1000, &|_| 0, &Gone::new()).unwrap();
                 assert!(archive.work.lock().unwrap().pass.is_some());
             }
             finish(&archive, &changed, 1000);
@@ -2017,7 +2038,7 @@ mod tests {
         let wants = [0, 1].map(|slot| Want { slot, marks: 100, ..ANY });
         let all = |archive: &Archive, now| {
             for _ in 0..100 {
-                if archive.compact_by(&wants, &orders, now, &|_| 0).unwrap() == Merge::Nothing {
+                if archive.compact_by(&wants, &orders, now, &|_| 0, &Gone::new()).unwrap() == Merge::Nothing {
                     return;
                 }
             }
@@ -2036,7 +2057,7 @@ mod tests {
         settle(&archive, 2, &[(0, 2, 0, late)], &rows, 2);
         // Stop after rewriting the old side, before the losing record moves out of the segment.
         assert!((0..100).any(|_| {
-            archive.compact_by(&wants, &orders, 2000, &|_| 0).unwrap();
+            archive.compact_by(&wants, &orders, 2000, &|_| 0, &Gone::new()).unwrap();
             archive.work.lock().unwrap().pass.as_ref().is_some_and(|p| p.at >= 2 && p.read == 3)
         }));
         assert_eq!(archive.compacted(0), 2);
@@ -2064,7 +2085,7 @@ mod tests {
             let orders = Orders { ranges: vec![(0..1, order.clone())], ends: vec![(0, end)] };
             let want = Want { marks: 100, ..ANY };
             for now in [1100, 2000] {
-                assert_eq!(archive.compact_by(&[want], &orders, now, &|_| 0).unwrap(), Merge::Nothing);
+                assert_eq!(archive.compact_by(&[want], &orders, now, &|_| 0, &Gone::new()).unwrap(), Merge::Nothing);
                 assert_eq!(kept(&archive, 1), [0]);
             }
             drop(archive);
@@ -2104,7 +2125,7 @@ mod tests {
                     // There is always another record in the open chunk.
                     orders.ends = vec![(0, row.end + 1)];
                     let want = Want { marks: 100, ..ANY };
-                    archive.compact_by(&[want], &orders, 1000 + 10 * n, &|_| 0).unwrap();
+                    archive.compact_by(&[want], &orders, 1000 + 10 * n, &|_| 0, &Gone::new()).unwrap();
                     archive.compacted(0) > 0 && kept(&archive, archive.compacted(0)).first() != Some(&0)
                 });
                 assert!(gone.is_some(), "the mark stays for ever: {order:?}, {size} bytes");
@@ -2133,7 +2154,7 @@ mod tests {
                 let want = Want { marks: 100, young, ratio: 0.5, ..ANY };
                 let next = || archive.segments.read().unwrap().sides.next;
                 let before = next();
-                while archive.compact_by(&[want], &orders, now, &|_| 0).unwrap() != Merge::Nothing {}
+                while archive.compact_by(&[want], &orders, now, &|_| 0, &Gone::new()).unwrap() != Merge::Nothing {}
                 written += (next() != before) as usize;
                 most = most.max(kept(&archive, archive.compacted(0)).len());
             }
@@ -2174,11 +2195,13 @@ mod tests {
         let mut found = Vec::new();
         let list = archive.segments.read().unwrap().clone();
         let ids: Vec<u64> = list.sides.files.iter().map(|f| f.id).collect();
-        let mut look = |_: &Batch, bytes: &[u8], _| {
-            batch::read_keys(bytes, true, &mut 0, |k| {
-                found.push(k.offset);
-                true
-            })?;
+        let mut look = |b: &Batch, bytes: &[u8], _| {
+            if !b.is_empty() {
+                batch::read_keys(bytes, true, &mut 0, |k| {
+                    found.push(k.offset);
+                    true
+                })?;
+            }
             Ok(true)
         };
         archive.each(&mut Shelf::default(), &ids, (0, 0, row.end), &mut look).unwrap();
@@ -2252,9 +2275,8 @@ mod tests {
             let found = [0, 1].map(|at| archive.read(slot, at..2, 1).unwrap());
             for (at, found) in found.iter().enumerate() {
                 let [Slice::Here(b)] = &found[..] else { panic!("record {at} of partition {slot} is gone") };
-                let b = Batch::sound(b).unwrap();
-                let records = if (slot, at) == (slots - 1, 0) { 0 } else { 1 };
-                assert_eq!((b.base, b.records), (at as i64, records), "partition {slot}");
+                let b = Batch::whole(b).unwrap();
+                assert_eq!((b.base, b.is_empty()), (at as i64, (slot, at) == (slots - 1, 0)), "partition {slot}");
             }
         }
     }

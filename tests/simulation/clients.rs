@@ -849,8 +849,8 @@ impl Clients {
             assert!(b.end() <= a.high_watermark, "records that are not confirmed yet");
             next = b.end();
             if self.topics[&id].compact {
-                assert!(Batch::sound(one).is_ok(), "a damaged batch at {}", b.base);
-                for r in batch::records(one) {
+                assert!(Batch::whole(one).is_ok(), "a damaged batch at {}", b.base);
+                for r in batch::records(one).filter(|_| !b.is_empty()) {
                     let value = r.value.unwrap();
                     let batch = u64::from_le_bytes(value[..8].try_into().unwrap());
                     let i = u32::from_le_bytes(value[8..12].try_into().unwrap()) as usize;
