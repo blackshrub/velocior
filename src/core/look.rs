@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(restored.cut(first, 1), Err(Error::OffsetOutOfRange));
         assert!(restored.find(first - 1, -1).is_err());
         assert!(restored.find(last + 1, -1).is_err());
-        restored.apply(&Change::NoTopic { id: id(1) });
+        restored.apply(&Change::NoTopic { id: id(1) }).unwrap();
         assert!(restored.find(first, -1).is_err());
         assert!(restored.find(last, -1).is_err());
         assert!(restored.parts.is_empty());
