@@ -49,4 +49,4 @@ Signed-off-by: Your Name <you@example.com>
 ```
 
 With it you confirm the [Developer Certificate of Origin](https://developercertificate.org): you wrote the change, or you have the right to pass it on, and it may be used under the
-[Apache License 2.0](LICENSE). The line stays in the public history. Commits without it cannot be merged.
+[Elastic License 2.0](LICENSE). The line stays in the public history. Commits without it cannot be merged.

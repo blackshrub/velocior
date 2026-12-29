@@ -46,7 +46,13 @@ velocior needs the least CPU time in all seven loads. The others lead in median 
 
 ## What does velocior cost?
 
-Nothing. Every feature is under the Apache License 2.0, for any number of processor cores and without a licence key.
+Nothing. Every feature is free, for any number of processor cores and without a licence key.
+
+## What does the licence allow?
+
+velocior is source-available under the [Elastic License 2.0](../LICENSE). You may use it in your business, also in production, change it and pass it on with
+the same licence. You may not offer it to others as a hosted or managed service, and not remove the notices of the licence. The text of the licence decides,
+not this summary.
 
 ## Where does velocior run?
 

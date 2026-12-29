@@ -4,7 +4,7 @@ import { HOME } from '../data/repo';
 import { GROUPS } from '../data/pages';
 const groups = [
   ...GROUPS.map(([name, pages]) => [name, pages.map((p) => [p.name, `/${p.to}`])]),
-  ['Project', [['Source code', HOME], ['Issue tracker', `${HOME}/issues`], ['Report a vulnerability', `${HOME}/blob/main/SECURITY.md`], ['Apache License 2.0', `${HOME}/blob/main/LICENSE`]]],
+  ['Project', [['Source code', HOME], ['Issue tracker', `${HOME}/issues`], ['Report a vulnerability', `${HOME}/blob/main/SECURITY.md`], ['Elastic License 2.0', `${HOME}/blob/main/LICENSE`]]],
 ] as [string, [string, string][]][];
 ---
 <footer class="foot"><div class="in">

@@ -1,6 +1,6 @@
 # Features
 
-Every feature has a name, one sentence and its proof. All of them belong to the one open source edition.
+Every feature has a name, one sentence and its proof. All of them belong to the one edition.
 
 ## One Log
 
@@ -86,7 +86,8 @@ Kafka 4.4, all 18,219 records were identical in offset, timestamp, key, value an
 
 ### One Edition
 
-**Every feature under Apache 2.0.** There is no paid edition and no limit on processor cores. Features that other vendors sell separately are on the
+**Every feature free for your business.** There is no paid edition and no limit on processor cores. [What the licence allows](FAQ.md#what-does-the-licence-allow).
+Features that other vendors sell separately are on the
 [roadmap](ROADMAP.md#features-other-vendors-license-separately) of the same edition.
 
 ## Next

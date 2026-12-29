@@ -247,7 +247,7 @@ in the reach of the client takes the records, and the cell only gets to know whe
 
 ## Protocol
 
-The messages are generated from Kafka's own definitions (`protocol/messages`, Apache License 2.0), so that every field of every version is correct. Reading a request copies nothing: names and records point into the bytes that arrived.
+The messages are generated from Kafka's own definitions (`protocol/messages`, [Apache License 2.0](../protocol/LICENSE)), so that every field of every version is correct. Reading a request copies nothing: names and records point into the bytes that arrived.
 
 Record batches are stored exactly as the producer sent them, compressed or not. The server sets the offset, verifies the checksum and does not change the rest.
 
