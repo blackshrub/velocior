@@ -252,10 +252,14 @@ plain_load() { taskset -c "$LOAD_CORES" "$LOAD" --server 127.0.0.1:$port --speak
 # For a moment after AutoMQ has confirmed a new topic it refuses what is sent there, and the load program does not send it again. So there every load
 # gets its topic before it begins: 160 records, until none of them is refused.
 load() {
-  local topic=()
+  local topic=() attempt
   if [ "$server" = automq ]; then
     topic=(--topic "load-$(date +%s%N)")
-    for _ in $(seq 100); do plain_load "${topic[@]}" --producers 16 --batch 1 --warm 0 --seconds 0.1 --rate 1600 > /dev/null 2>&1 && break; sleep 0.1; done
+    for attempt in $(seq 100); do
+      plain_load "${topic[@]}" --producers 16 --batch 1 --warm 0 --seconds 0.1 --rate 1600 > /dev/null 2>&1 && break
+      [ "$attempt" -lt 100 ] || { echo "could not prepare the AutoMQ topic" >&2; return 1; }
+      sleep 0.1
+    done
   fi
   plain_load "${topic[@]}" "$@"
 }
@@ -273,19 +277,21 @@ each() { printf "/proc/%s/$1 " $P $(store); }
 one() {
   local server=${1%%:*}; promise=memory; [ "${1#*:}" = disk ] && promise=disk
   rm -rf "$D"; settle; start "$server"
+  # The load can print its figures before it reports a refused batch or a failed consumer.
+  failed() { echo "$test $server: load failed" >&2; exit 1; }
   local before said; before=$(processor)
   case $test in
   full)
-    load $full --warm 0.5 --seconds 2 > /dev/null; settle
-    said=$(load $full --warm 0 --seconds "$SECONDS_EACH") ;;
-  rate) said=$(load $full --warm 1 --seconds "$SECONDS_EACH" --rate "${RATE:-300000}") ;;
+    load $full --warm 0.5 --seconds 2 > /dev/null || failed; settle
+    said=$(load $full --warm 0 --seconds "$SECONDS_EACH") || failed ;;
+  rate) said=$(load $full --warm 1 --seconds "$SECONDS_EACH" --rate "${RATE:-300000}") || failed ;;
   tail | lag)
     said=$(load $full --warm 1 --seconds "$SECONDS_EACH" --rate "${RATE:-300000}" --consumers "${CONSUMERS:-2}" \
-      --behind $([ $test = lag ] && echo "${BEHIND:-8}" || echo 0)) ;;
-  small) said=$(load --producers 4 --batch 16 --warm 1 --seconds "$SECONDS_EACH" --rate 20000) ;;
+      --behind $([ $test = lag ] && echo "${BEHIND:-8}" || echo 0)) || failed ;;
+  small) said=$(load --producers 4 --batch 16 --warm 1 --seconds "$SECONDS_EACH" --rate 20000) || failed ;;
   burst)
-    load $full --warm 0.5 --seconds 2 > /dev/null
-    for _ in 1 2 3 4 5; do settle; said=${said:+$said$'\n'}$(load $full --warm 0 --seconds "${BURST:-1.5}"); done ;;
+    load $full --warm 0.5 --seconds 2 > /dev/null || failed
+    for _ in 1 2 3 4 5; do settle; said=${said:+$said$'\n'}$(load $full --warm 0 --seconds "${BURST:-1.5}") || failed; done ;;
   start)
     sleep 2; said="empty folder: first answer after $waited ms, memory without work $(memory VmRSS) MB"; stop -TERM; start "$server"
     said="$said, again after $waited ms" ;;
