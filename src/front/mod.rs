@@ -148,6 +148,8 @@ pub struct Parts<T> {
     results: Vec<Result<T, Error>>,
     /// For so many of them there is no result yet.
     left: usize,
+    /// Records that a compacted topic did not take because they have no key: the number of the result, and their places in the batch.
+    bare: Vec<(u32, Vec<i32>)>,
 }
 
 impl State {
@@ -287,7 +289,8 @@ impl Front {
             }
             Body::Produce(_) => {
                 let left = request.untaken();
-                let mut state = State::Produce(Parts { request, results: Vec::with_capacity(left), left });
+                let mut state =
+                    State::Produce(Parts { request, results: Vec::with_capacity(left), left, bare: Vec::new() });
                 self.produce(from, peer, &mut state);
                 state
             }

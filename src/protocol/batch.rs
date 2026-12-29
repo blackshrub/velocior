@@ -261,16 +261,24 @@ pub fn read_keys(b: &[u8], count: bool, opened: &mut u64, mut each: impl FnMut(K
     if all.fill_buf()?.is_empty() { Ok(()) } else { Err(InvalidData.into()) }
 }
 
-/// Whether every record of a batch has a key, as a compacted topic needs it.
-pub fn keyed(b: &[u8]) -> Result<(), Error> {
-    let mut all = true;
-    match keys(b, false, |k| {
-        all = k.key.is_some();
-        all
-    }) {
-        Ok(()) if all => Ok(()),
-        _ => Err(Error::InvalidRecord),
-    }
+/// An answer to a producer names so many wrong records. A few bytes can hold very many of them.
+pub const NAMED: usize = 1 << 16;
+
+/// Which records of a batch have no key, by their place in it: a compacted topic does not take them. Names `most` of them, and says only that there are
+/// some when that is nothing.
+pub fn bare(b: &[u8], most: usize) -> Result<Vec<i32>, Error> {
+    let (mut all, mut place, mut more) = (Vec::new(), 0, false);
+    let read = keys(b, false, |k| {
+        if k.key.is_none() {
+            more = all.len() >= most;
+            if !more {
+                all.push(place);
+            }
+        }
+        place += 1;
+        !more
+    });
+    if read.is_err() || more && all.is_empty() { Err(Error::InvalidRecord) } else { Ok(all) }
 }
 
 /// What compaction leaves of a batch.

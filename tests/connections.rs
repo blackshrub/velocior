@@ -64,12 +64,22 @@ impl Client {
     }
 
     fn produce_all<'a>(&mut self, name: &'a str, acks: i16, all: impl IntoIterator<Item = (i32, &'a [u8])>) {
+        self.produce_as(name, acks, all, 7);
+    }
+
+    fn produce_as<'a>(
+        &mut self,
+        name: &'a str,
+        acks: i16,
+        all: impl IntoIterator<Item = (i32, &'a [u8])>,
+        version: i16,
+    ) {
         use produce_request::*;
         let data = |(index, b)| PartitionProduceData { index, records: Records::Here(b) };
         let topic =
             TopicProduceData { name, partition_data: all.into_iter().map(data).collect(), ..Default::default() };
         let (transactional_id, topic_data) = (self.word, vec![topic]);
-        self.say(&ProduceRequest { transactional_id, acks, timeout_ms: 1000, topic_data }, 7);
+        self.say(&ProduceRequest { transactional_id, acks, timeout_ms: 1000, topic_data }, version);
     }
 
     fn create(&mut self, name: &str, num_partitions: i32, configs: &[(&str, &str)]) {
@@ -431,16 +441,29 @@ fn a_compacted_topic_takes_no_record_without_a_key() {
     }
     for (name, takes_all) in [("compacted", false), ("other", true)] {
         // Everything is on its way before the first answer is read.
-        all.iter().for_each(|b| c.produce_all(name, -1, [(0, &b.2[..])]));
+        all.iter().for_each(|b| c.produce_as(name, -1, [(0, &b.2[..])], 8));
         let mut next = 0;
         for (good, count, b) in &all {
-            let r: ProduceResponse<'_> = c.hear(7);
+            let r: ProduceResponse<'_> = c.hear(8);
             let p = &r.responses[0].partition_responses[0];
             let stored = *good || takes_all;
             let expected = if stored { (0, next) } else { (87, -1) };
             assert_eq!((p.error_code, p.base_offset), expected, "{name}: {good} {count}, {} bytes", b.len());
+            // The producer learns which record it was, so that it does not blame the others.
+            let wrong: Vec<_> = p.record_errors.iter().map(|e| e.batch_index).collect();
+            assert_eq!(wrong, if stored { vec![] } else { vec![*count as i32] });
             next += if stored { *count as i64 + !good as i64 } else { 0 };
         }
+    }
+    // A few bytes can hold very many such records. An answer names so many of them and no more, however the batches are packed.
+    let bare = batch::build_any(&vec![(time, None, None); batch::NAMED - 10], -1, -1, -1);
+    for codec in [None, Some(Codec::Zstd)] {
+        let b = codec.map_or(bare.clone(), |codec| batch::pack(&bare, codec).unwrap());
+        c.produce_as("compacted", -1, [(0, &b[..]), (0, &all[0].2[..]), (0, &b[..]), (0, &b[..])], 8);
+        let r: ProduceResponse<'_> = c.hear(8);
+        let found: Vec<_> =
+            r.responses[0].partition_responses.iter().map(|p| (p.error_code, p.record_errors.len())).collect();
+        assert_eq!(found, [(87, batch::NAMED - 10), (0, 0), (87, 10), (87, 0)]);
     }
 }
 

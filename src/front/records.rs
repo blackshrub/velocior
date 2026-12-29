@@ -32,7 +32,8 @@ impl Front {
     /// Begins with the batches of a request, as far as there is time and the core has not too many of them already.
     pub(super) fn produce(&mut self, to: Address, peer: &Peer, state: &mut State) {
         let State::Produce(parts) = state else { return };
-        let Parts { request, results, left } = parts;
+        let Parts { request, results, left, bare: refused } = parts;
+        let mut room = batch::NAMED - refused.iter().map(|b| b.1.len()).sum::<usize>();
         let mut untaken = request.untaken();
         let (Body::Produce(r), mut batches) = request.batches() else { unreachable!() };
         let (now, largest) = (self.now.wall, self.settings.batch());
@@ -52,7 +53,7 @@ impl Front {
                 }
                 let Some(batch) = batches.next() else { break 'all };
                 untaken -= 1;
-                let place = |b: &Batch, bytes: &[u8], keyed: bool| {
+                let mut place = |b: &Batch, bytes: &[u8], bare: Option<Vec<i32>>| {
                     let topic = topic.as_ref().map_err(|e| *e)?;
                     let slot = topic.slot(p.index).ok_or(Error::UnknownTopicOrPartition)?;
                     let limits = &topic.limits;
@@ -69,8 +70,14 @@ impl Front {
                     if !limits.stamp && (early || b.max_time > now.saturating_add(limits.late)) {
                         return Err(Error::InvalidTimestamp);
                     }
-                    if limits.compact && !keyed {
-                        batch::keyed(bytes)?;
+                    if limits.compact {
+                        let mut bare = bare.map_or_else(|| batch::bare(bytes, room), Ok)?;
+                        if !bare.is_empty() {
+                            bare.truncate(room);
+                            room -= bare.len();
+                            refused.push((results.len() as u32, bare));
+                            return Err(Error::InvalidRecord);
+                        }
                     }
                     Ok((slot, limits.stamp, limits.lag()))
                 };
@@ -84,7 +91,7 @@ impl Front {
                     // Clients take it as "not yet" and go on asking.
                     _ if follower.is_some() && !placed => Err(Error::NotLeaderOrFollower),
                     Err(e) => Err(e),
-                    Ok((batch, bytes, keyed)) => place(&batch, &bytes, keyed).map(|(slot, stamp, lag)| {
+                    Ok((batch, bytes, bare)) => place(&batch, &bytes, bare).map(|(slot, stamp, lag)| {
                         let to = Address { piece: results.len() as u32, ..to };
                         Append { to, slot, stamp, lag, placed, batch, bytes }
                     }),
@@ -102,7 +109,8 @@ impl Front {
         if let State::Produce(Parts { left: 0, .. }) = state
             && let State::Produce(p) = std::mem::replace(state, State::Whole)
         {
-            *state = self.write(to, p.results.len() > HEAVY * self.piece, move || p.stored());
+            let many = p.results.len() + p.bare.iter().map(|b| b.1.len()).sum::<usize>();
+            *state = self.write(to, many > HEAVY * self.piece, move || p.stored());
         }
     }
 
@@ -144,7 +152,7 @@ impl Front {
         let topics =
             r.topics.iter().map(|t| (t.name, t.partitions.iter().map(|p| (p.partition_index, p.timestamp)).collect()));
         let (results, left) = self.ask_each(from, peer, Action::Describe, topics, |_| Ok(()), Ask::Find);
-        let parts = Parts { request, results, left };
+        let parts = Parts { request, results, left, bare: Vec::new() };
         if left == 0 { self.found(from, parts) } else { State::List(parts) }
     }
 
@@ -168,7 +176,7 @@ impl Front {
         // Of a topic that keeps the last record of each key, nothing can be cut off.
         let only_if = |limits: &crate::core::configs::Limits| limits.delete.then_some(()).ok_or(Error::PolicyViolation);
         let (results, left) = self.ask_each(from, peer, Action::Delete, topics, only_if, Ask::Cut);
-        let parts = Parts { request, results, left };
+        let parts = Parts { request, results, left, bare: Vec::new() };
         if left == 0 { State::Ready(parts.cut()) } else { State::Cut(parts) }
     }
 }
@@ -201,8 +209,12 @@ impl Parts<Stored> {
             // Closing is the only way to tell a producer that listens to nothing.
             return if self.results.iter().any(Result::is_err) { Answer::Close } else { Answer::Nothing };
         }
-        let mut results = self.results.iter();
-        let one = |(p, result): (&produce_request::PartitionProduceData<'_>, &Result<Stored, Error>)| match result {
+        let mut results = (0..).zip(&self.results);
+        let mut bare = self.bare.iter().peekable();
+        let mut one = |(p, (n, result)): (
+            &produce_request::PartitionProduceData<'_>,
+            (u32, &Result<Stored, Error>),
+        )| match result {
             Ok(s) => PartitionProduceResponse {
                 index: p.index,
                 base_offset: s.base,
@@ -215,13 +227,16 @@ impl Parts<Stored> {
                 error_code: e.code(),
                 base_offset: -1,
                 error_message: e.message(),
+                record_errors: bare.next_if(|b| b.0 == n).map_or(Vec::new(), |b| {
+                    b.1.iter().map(|n| BatchIndexAndErrorMessage { batch_index: *n, ..Default::default() }).collect()
+                }),
                 ..Default::default()
             },
         };
         let topics = r.topic_data.iter().map(|t| TopicProduceResponse {
             name: t.name,
             topic_id: t.topic_id,
-            partition_responses: t.partition_data.iter().zip(&mut results).map(one).collect(),
+            partition_responses: t.partition_data.iter().zip(&mut results).map(&mut one).collect(),
         });
         let message = ProduceResponse { responses: topics.collect(), ..Default::default() };
         Answer::Bytes(respond(&message, self.request.version, self.request.correlation).buf)

@@ -75,8 +75,8 @@ pub type Frame = Arc<Buf>;
 #[derive(Debug, Default)]
 struct Checked {
     sound: Option<Result<(), Error>>,
-    /// Every record has a key.
-    keyed: bool,
+    /// The records without a key, if somebody has looked for them.
+    bare: Option<Vec<i32>>,
 }
 
 #[derive(Debug)]
@@ -217,13 +217,18 @@ impl Request {
         const LONG: usize = 64 << 10;
         let Body::Produce(r) = &self.body else { return };
         let mut records = self.records.as_mut_slice().iter_mut();
+        let mut room = batch::NAMED;
         for t in &r.topic_data {
             let keys = compact(t.name, t.topic_id);
             for (records, checked) in records.by_ref().take(t.partition_data.len()) {
                 let Records::Here(b) = records else { continue };
                 if keys || b.len() > LONG {
-                    let sound = Batch::sound(b).and_then(|_| if keys { batch::keyed(b) } else { Ok(()) });
-                    *checked = Checked { sound: Some(sound), keyed: keys };
+                    let sound = Batch::sound(b).and_then(|_| keys.then(|| batch::bare(b, room)).transpose());
+                    room -= sound.as_ref().map_or(0, |bare| bare.as_ref().map_or(0, Vec::len));
+                    *checked = Checked {
+                        sound: Some(sound.as_ref().map(|_| ()).map_err(|e| *e)),
+                        bare: sound.unwrap_or(None),
+                    };
                 }
             }
         }
@@ -283,8 +288,8 @@ pub struct Batches<'a> {
 }
 
 impl Iterator for Batches<'_> {
-    /// Also whether somebody has seen that every record has a key.
-    type Item = Result<(Batch, Bytes, bool), Error>;
+    /// Also the records without a key, if somebody has looked for them.
+    type Item = Result<(Batch, Bytes, Option<Vec<i32>>), Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let (records, checked) = self.records.next()?;
@@ -293,7 +298,7 @@ impl Iterator for Batches<'_> {
             None => Batch::sound(b),
             Some(result) => result.and_then(|_| Batch::read(b).ok_or(Error::InvalidRecord)),
         };
-        Some(batch.map(|batch| (batch, part_of(self.frame, b), checked.keyed)))
+        Some(batch.map(|batch| (batch, part_of(self.frame, b), checked.bare)))
     }
 }
 
