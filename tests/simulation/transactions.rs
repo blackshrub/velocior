@@ -196,6 +196,19 @@ fn store<'a>(name: &'a str, id: (i64, i16), topic_id: Uuid, part: i32, number: u
     }
 }
 
+/// The same without a transaction.
+fn plain(part: i32, number: usize) -> OffsetCommitRequest<'static> {
+    use offset_commit_request::*;
+    let p = OffsetCommitRequestPartition {
+        partition_index: part,
+        committed_offset: number as i64,
+        committed_metadata: Some("a note"),
+        ..Default::default()
+    };
+    let topics = vec![OffsetCommitRequestTopic { name: TOPIC, partitions: vec![p], ..Default::default() }];
+    OffsetCommitRequest { group_id: GROUP, generation_id_or_member_epoch: -1, topics, ..Default::default() }
+}
+
 fn places(stable: bool) -> OffsetFetchRequest<'static> {
     use offset_fetch_request::*;
     let topic = OffsetFetchRequestTopic { name: TOPIC, partition_indexes: (0..PARTS).collect() };
@@ -394,19 +407,9 @@ impl Story {
 
     /// Somebody without a transaction stores a position.
     fn store_plain(&mut self, w: &mut World) {
-        use offset_commit_request::*;
         let part = w.random.below(PARTS as u64) as i32;
         let n = self.place(w, 0, part);
-        let p = OffsetCommitRequestPartition {
-            partition_index: part,
-            committed_offset: n as i64,
-            committed_metadata: Some("a note"),
-            ..Default::default()
-        };
-        let topics = vec![OffsetCommitRequestTopic { name: TOPIC, partitions: vec![p], ..Default::default() }];
-        let r =
-            OffsetCommitRequest { group_id: GROUP, generation_id_or_member_epoch: -1, topics, ..Default::default() };
-        let number = w.send(&r, 7);
+        let number = w.send(&plain(part, n), 7);
         self.plain_places.insert(number, n);
     }
 
@@ -913,4 +916,97 @@ fn a_second_crash_before_the_first_record_keeps_the_old_producer_fenced() {
     let visible = |w: &mut World, committed| batches(&w.ask(&fetch(0, 0, committed, 1 << 20, 0), 11), 0).0;
     assert_eq!(visible(&mut w, false), [(0, (1, 1))]);
     assert!(visible(&mut w, true).is_empty());
+}
+
+/// Two transactions and somebody without one store the same position, in every order, with a start of the server while both are open.
+#[test]
+fn the_last_position_counts_whoever_decides_first() {
+    let mut w = World::new(2).without_most();
+    w.same = true;
+    w.change(true);
+    w.start(true);
+    let mut s = Story::new(&mut w);
+    s.create(&mut w).unwrap();
+    let error = |bytes: &[u8]| read::<TxnOffsetCommitResponse<'_>>(bytes, 5).topics[0].partitions[0].error_code;
+    let start = |w: &mut World, name| {
+        let init = InitProducerIdRequest {
+            transactional_id: Some(name),
+            transaction_timeout_ms: 600_000,
+            producer_id: -1,
+            producer_epoch: -1,
+            ..Default::default()
+        };
+        let r = read::<InitProducerIdResponse>(&w.ask(&init, 4), 4);
+        assert_eq!(r.error_code, 0);
+        (r.producer_id, r.producer_epoch)
+    };
+    let mut ids = [NAMES[0], NAMES[1]].map(|name| start(&mut w, name));
+
+    // Clients that do not add the group by themselves have to say it before, and only then the position is taken.
+    for (version, code) in [(3, 48), (4, 120)] {
+        let bytes = w.ask(&store(NAMES[0], ids[0], s.topic, 0, 1), version);
+        let r: TxnOffsetCommitResponse<'_> = read(&bytes, version);
+        assert_eq!(r.topics[0].partitions[0].error_code, code);
+    }
+
+    // The number of the position that counts, and of the last one that was stored.
+    let (mut counts, mut last) = (None, 0);
+    for case in 0..72 {
+        let (first, commits, between, again) =
+            (case % 2, [case / 2 % 2 == 0, case / 4 % 2 == 0], case / 8 % 3, case / 24);
+        let mut open = [None; 2];
+        let check = |w: &mut World, counts: Option<usize>, open: &[Option<usize>; 2]| {
+            let undecided = open.iter().any(|n| *n > counts);
+            let mut now = |stable| places_in(&w.ask(&places(stable), 7));
+            let (all, stable) = (now(false), now(true));
+            assert_eq!(all, (counts.map(|n| (0, n)).into_iter().collect(), BTreeSet::new()), "case {case}");
+            assert_eq!(stable.1.contains(&0), undecided, "case {case}, {open:?} after {counts:?}");
+            assert_eq!(stable.0.get(&0).copied(), counts.filter(|_| !undecided), "case {case}");
+        };
+        for i in 0..2 {
+            last += 1;
+            assert_eq!(error(&w.ask(&store(NAMES[i], ids[i], s.topic, 0, last), 5)), 0);
+            open[i] = Some(last);
+            check(&mut w, counts, &open);
+            if between == i + 1 {
+                last += 1;
+                let r = w.ask(&plain(0, last), 7);
+                assert_eq!(read::<OffsetCommitResponse<'_>>(&r, 7).topics[0].partitions[0].error_code, 0);
+                counts = Some(last);
+                check(&mut w, counts, &open);
+            }
+        }
+        if again > 0 {
+            // From the journal alone, and from a snapshot.
+            let end = w.segments() + 2;
+            while again == 2 && w.segments() < end {
+                let bytes = build(&mut w, (0, last as u64), None);
+                w.ask(&produce(None, 1, &bytes), 12);
+            }
+            w.end_with(crate::files::End::Kill);
+            w.start(true);
+            check(&mut w, counts, &open);
+        }
+        for i in [first, 1 - first] {
+            let (producer_id, producer_epoch) = ids[i];
+            let end = EndTxnRequest { transactional_id: NAMES[i], producer_id, producer_epoch, committed: commits[i] };
+            let r: EndTxnResponse = read(&w.ask(&end, 5), 5);
+            assert_eq!(r.error_code, 0);
+            ids[i] = (r.producer_id, r.producer_epoch);
+            let mine = open[i].take();
+            if commits[i] {
+                counts = counts.max(mine);
+            }
+            check(&mut w, counts, &open);
+        }
+    }
+
+    // With the group everything goes that a transaction had for it, and its end brings nothing back.
+    assert_eq!(error(&w.ask(&store(NAMES[0], ids[0], s.topic, 0, 1000), 5)), 0);
+    let delete = DeleteGroupsRequest { groups_names: vec![GROUP] };
+    assert_eq!(read::<DeleteGroupsResponse<'_>>(&w.ask(&delete, 2), 2).results[0].error_code, 0);
+    let (producer_id, producer_epoch) = ids[0];
+    let end = EndTxnRequest { transactional_id: NAMES[0], producer_id, producer_epoch, committed: true };
+    assert_eq!(read::<EndTxnResponse>(&w.ask(&end, 5), 5).error_code, 0);
+    assert_eq!(places_in(&w.ask(&places(true), 7)), Default::default());
 }
