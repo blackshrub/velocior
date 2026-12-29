@@ -12,6 +12,8 @@ use std::{
 };
 
 pub const OF_GROUP: i8 = 32;
+/// An internal replacement of only the settings brought over from another cluster.
+pub(crate) const COPIED: i8 = -OF_GROUP;
 const BROKER: i8 = 2;
 const CLUSTER: i8 = 3;
 pub(crate) const GROUP: i8 = 8;
@@ -140,8 +142,26 @@ impl Layers {
     }
 }
 
+/// The last values received from this source. A local edit must not be mistaken for a source update.
+#[derive(Debug, PartialEq)]
+pub(super) struct Source {
+    cluster: String,
+    set: Configs,
+}
+
+pub(super) fn write(w: &mut Writer, kind: i8, name: &str, set: &Configs, source: Option<&Source>) {
+    let mut configs: Vec<_> = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    if let Some(source) = source {
+        // No valid setting has an empty key. Both halves have to survive a crash together.
+        configs.push(("", &source.cluster));
+        configs.extend(source.set.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    Change::GroupSettings { kind: if source.is_some() { COPIED } else { kind }, name, configs }.write(w);
+}
+
 #[derive(Clone, Default)]
 struct Overrides {
+    source: Option<Arc<Source>>,
     set: Arc<Configs>,
     assignment: Option<i32>,
     session: Option<i32>,
@@ -152,6 +172,7 @@ impl Overrides {
     fn new(set: Arc<Configs>) -> Self {
         let number = |key| value(&set, key).and_then(|v| v.parse().ok());
         Self {
+            source: None,
             assignment: number("consumer.assignment.interval.ms"),
             session: number("consumer.session.timeout.ms"),
             heartbeat: number("consumer.heartbeat.interval.ms"),
@@ -354,6 +375,50 @@ impl Book {
         }
     }
 
+    pub fn source(&self, name: &str) -> Option<&Source> {
+        self.now.groups.get(name)?.source.as_deref()
+    }
+
+    /// Reconcile with the latest local edit under the same lock as the journal change.
+    pub fn reconcile(&self, name: &str, incoming: Configs) -> Result<(Configs, Option<Source>), String> {
+        let is = self.current(OF_GROUP, name);
+        let before = self.source(name);
+        let mut it = incoming.into_iter();
+        let Some((key, cluster)) = it.next() else {
+            // A source without ListConfigResources cannot confirm an earlier copy.
+            if before.is_some() {
+                return Err("The source no longer lists group settings.".into());
+            }
+            return Ok((is.to_vec(), None));
+        };
+        if !key.is_empty() || cluster.is_empty() || before.is_some_and(|s| s.cluster != cluster) {
+            return Err("The group settings belong to a different source.".into());
+        }
+        let mut set: Configs = it.collect();
+        set.sort_unstable();
+        check(OF_GROUP, &set)?;
+        let mut target = is.to_vec();
+        if let Some(previous) = before {
+            target.retain(|(k, _)| value(&previous.set, k).is_none());
+        }
+        for (k, v) in &set {
+            if let Some(pair) = target.iter_mut().find(|pair| pair.0 == *k) {
+                pair.1.clone_from(v);
+            } else {
+                target.push((k.clone(), v.clone()));
+            }
+        }
+        for (key, _) in target.iter().chain(is) {
+            let old = before.and_then(|s| value(&s.set, key));
+            if value(is, key) != value(&target, key) && value(is, key) != old {
+                return Err("The same group setting was changed here.".into());
+            }
+        }
+        // An identical value already set here remains local. Its removal at the source must leave it alone.
+        set.retain(|(k, _)| value(is, k).is_none() || before.is_some_and(|s| value(&s.set, k).is_some()));
+        Ok((target, (!set.is_empty()).then_some(Source { cluster, set })))
+    }
+
     pub fn check(&self, start: &Configs, kind: i8, name: &str, new: &Configs) -> Result<(), String> {
         check(kind, new)?;
         if kind == OF_SERVER {
@@ -375,6 +440,18 @@ impl Book {
         configs: &[(&str, &str)],
         entry: u64,
     ) -> Result<(), Malformed> {
+        let (kind, configs, source) = if kind == COPIED {
+            let split = configs.iter().position(|(k, _)| k.is_empty()).ok_or(Malformed)?;
+            let cluster = configs[split].1;
+            let set: Configs = configs[split + 1..].iter().map(|&(k, v)| (k.into(), v.into())).collect();
+            if cluster.is_empty() || split == 0 || set.is_empty() {
+                return Err(Malformed);
+            }
+            check(OF_GROUP, &set).map_err(|_| Malformed)?;
+            (OF_GROUP, &configs[..split], Some(Arc::new(Source { cluster: cluster.into(), set })))
+        } else {
+            (kind, configs, None)
+        };
         if !matches!(kind, OF_SERVER | OF_GROUP)
             || kind == OF_GROUP && name.is_empty()
             || kind == OF_SERVER && !name.is_empty() && !name.parse::<i32>().is_ok_and(|n| n >= 0)
@@ -383,7 +460,8 @@ impl Book {
         }
         let set: Configs = configs.iter().map(|&(k, v)| (k.into(), v.into())).collect();
         check(kind, &set).map_err(|_| Malformed)?;
-        let overrides = Overrides::new(Arc::new(set));
+        let mut overrides = Overrides::new(Arc::new(set));
+        overrides.source = source;
         if kind == OF_GROUP {
             if let Some(previous) = self.now.groups.get(name) {
                 self.bounds.count(previous, false);
@@ -420,16 +498,13 @@ impl Book {
     }
 
     pub fn write(&self, w: &mut Writer, node: i32) {
-        let mut write = |kind, name: &str, set: &Configs| {
+        for (name, set) in [("", &self.now.layers.cluster), (&*node.to_string(), &self.now.layers.broker)] {
             if !set.is_empty() {
-                let configs = set.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                Change::GroupSettings { kind, name, configs }.write(w);
+                write(w, OF_SERVER, name, set, None);
             }
-        };
-        write(OF_SERVER, "", &self.now.layers.cluster);
-        write(OF_SERVER, &node.to_string(), &self.now.layers.broker);
+        }
         for (name, group) in &self.now.groups {
-            write(OF_GROUP, name, &group.set);
+            write(w, OF_GROUP, name, &group.set, group.source.as_deref());
         }
     }
 }
@@ -510,6 +585,21 @@ mod tests {
         settings.apply(&vec![], OF_SERVER, "1", &[], 3).unwrap();
         assert!(settings.publish(3, dir));
         assert_eq!(dir.message_limit(), 1048588);
+    }
+
+    #[test]
+    fn a_snapshot_remembers_the_origin_of_a_group_setting() {
+        let mut old = server(vec![]);
+        let key = "consumer.session.timeout.ms";
+        let configs = vec![(key, "52000"), ("consumer.assignment.interval.ms", "2000"), ("", "source"), (key, "52000")];
+        old.apply(&Change::GroupSettings { kind: COPIED, name: "g", configs }).unwrap();
+        let mut new = server(vec![]);
+        new.restore(&old.snapshot()).unwrap();
+        let book = &new.group_settings;
+        assert!(book.reconcile("g", vec![]).is_err());
+        let (target, source) = book.reconcile("g", vec![("".into(), "source".into())]).unwrap();
+        assert_eq!(target, vec![("consumer.assignment.interval.ms".into(), "2000".into())]);
+        assert!(source.is_none());
     }
 
     #[test]

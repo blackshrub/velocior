@@ -23,7 +23,9 @@ of the server changes, and the data is copied while the existing system remains 
    ```
 
    If the source supports ListConfigResources version 1, the copy includes explicit group settings, even for groups without members or positions.
-   Broker defaults stay local. Avoid editing the same group on both sides. A conflicting value or an unsupported setting prevents a successful switch.
+   The source needs to allow DescribeConfigs on the cluster and on each group. Broker defaults and settings already present here stay local.
+   After a restart, changes and deletions still apply to settings copied from the same cluster. Conflicting local edits, a different source
+   cluster or an unsupported setting prevent a successful switch.
    On older sources, transfer group settings separately.
 
 2. **Stop the applications.** Wait for the message `caught up`, which says that all existing records are copied, and stop the producers and consumers. Then end

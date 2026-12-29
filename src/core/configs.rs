@@ -241,7 +241,15 @@ impl Core {
     ) -> Result<(), Refusal> {
         match kind {
             OF_TOPIC => {}
-            OF_SERVER | OF_GROUP => {
+            OF_SERVER | OF_GROUP | group_settings::COPIED => {
+                let copying = kind == group_settings::COPIED;
+                if copying
+                    && (self.settings.follower.is_none()
+                        || !call.peer.user.get().is_some_and(|u| u.admin && u.name.is_empty()))
+                {
+                    return Err((Error::InvalidRequest, "Only a running migration can copy settings.".into()));
+                }
+                let kind = if copying { OF_GROUP } else { kind };
                 let pass = self.pass(call);
                 let allowed = if kind == OF_SERVER {
                     pass.cluster(Action::AlterConfigs)
@@ -256,7 +264,14 @@ impl Core {
                     return Err((Error::InvalidGroupId, Error::InvalidGroupId.text().into()));
                 }
                 let old = self.group_settings.current(kind, name);
-                let mut new = plan(old)?;
+                let incoming = plan(old)?;
+                let prior = (kind == OF_GROUP).then(|| self.group_settings.source(name)).flatten();
+                let (mut new, imported) = if copying {
+                    self.group_settings.reconcile(name, incoming).map_err(|reason| (Error::InvalidConfig, reason))?
+                } else {
+                    (incoming, None)
+                };
+                let source = if copying { imported.as_ref() } else { prior.filter(|_| !new.is_empty()) };
                 new.sort_unstable();
                 self.group_settings
                     .check(&self.settings.group_config, kind, name, &new)
@@ -268,10 +283,9 @@ impl Core {
                 {
                     return Err((Error::InvalidConfig, "The partition count exceeds the server limit.".into()));
                 }
-                if old != new && !check_only {
-                    let configs = new.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                if (old != new || prior != source) && !check_only {
                     let mut w = crate::protocol::wire::Writer::default();
-                    Change::GroupSettings { kind, name, configs }.write(&mut w);
+                    group_settings::write(&mut w, kind, name, &new, source);
                     if !self.record(&w.buf) {
                         return Err((Error::InvalidRequest, "The settings do not fit in a journal entry.".into()));
                     }

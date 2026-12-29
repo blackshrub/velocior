@@ -1,7 +1,8 @@
 //! What is set on a topic of the source is set here too, before its first record comes: nothing is deleted here that is kept there.
 use super::{link::Link, *};
 use crate::core::configs::{Known, OF_TOPIC, SET, TOPIC, check};
-use crate::core::group_settings::{GROUP, OF_GROUP};
+use crate::core::group_settings::{COPIED, GROUP, OF_GROUP};
+use std::collections::BTreeSet;
 
 /// By name.
 pub type Set = BTreeMap<String, String>;
@@ -67,11 +68,8 @@ pub fn fit(set: Set) -> (Set, Vec<(String, String)>) {
 
 /// Makes of what is set on a topic here what should be. The error, if this server does not do it.
 pub fn change(here: &mut Link, topic: &str, is: &Set, should: &Set) -> io::Result<i16> {
-    change_kind(here, OF_TOPIC, topic, is, should)
-}
-
-fn change_kind(here: &mut Link, resource_type: i8, resource_name: &str, is: &Set, should: &Set) -> io::Result<i16> {
     use incremental_alter_configs_request::*;
+    let (resource_type, resource_name) = (OF_TOPIC, topic);
     let new = should.iter().filter(|(name, value)| is.get(*name) != Some(value));
     let new = new.map(|(name, value)| AlterableConfig { name, config_operation: 0, value: Some(value) });
     let gone = is.keys().filter(|name| !should.contains_key(*name));
@@ -90,57 +88,75 @@ fn change_kind(here: &mut Link, resource_type: i8, resource_name: &str, is: &Set
     }
 }
 
-/// The list includes groups that have no members and have never committed a position.
-/// Revisit previous names too, so a deletion of the very last setting is seen.
-pub fn groups(there: &mut Link, here: &mut Link, previous: &mut HashMap<String, Set>) -> io::Result<()> {
-    there.say(&ListConfigResourcesRequest { resource_types: vec![OF_GROUP] }, 1)?;
+/// Groups with an explicit setting include ones with no members or committed positions.
+fn listed(link: &mut Link) -> io::Result<BTreeSet<String>> {
+    link.say(&ListConfigResourcesRequest { resource_types: vec![OF_GROUP] }, 1)?;
     let mut buf = Vec::new();
-    let r: ListConfigResourcesResponse<'_> = there.hear(&mut buf, 1)?;
+    let r: ListConfigResourcesResponse<'_> = link.hear(&mut buf, 1)?;
+    if r.error_code == 31 {
+        return Err(wrong("listing group settings requires DescribeConfigs on the cluster"));
+    }
     if r.error_code != 0 {
         return Err(wrong(format!("cannot list group settings (error {})", r.error_code)));
     }
-    let mut names: Vec<String> = previous.keys().cloned().collect();
-    for item in &r.config_resources {
-        if item.resource_type != OF_GROUP || item.resource_name.is_empty() {
-            return Err(wrong("the source did not return a configured group"));
-        }
-        names.push(item.resource_name.into());
-    }
-    names.sort_unstable();
-    names.dedup();
+    r.config_resources
+        .into_iter()
+        .map(|item| {
+            if item.resource_type != OF_GROUP || item.resource_name.is_empty() {
+                return Err(wrong("the broker did not return a configured group"));
+            }
+            Ok(item.resource_name.to_string())
+        })
+        .collect()
+}
+
+/// Include local names so that a deletion of the last override is seen even after a restart.
+/// The local broker replaces only what came from this cluster, in the same step as the check for conflicts.
+pub fn groups(there: &mut Link, here: &mut Link, source: Option<&str>) -> io::Result<()> {
+    use alter_configs_request::*;
+    let remote = if source.is_some() { listed(there)? } else { BTreeSet::new() };
+    let local = listed(here)?;
+    let groups: Vec<_> = remote.union(&local).map(String::as_str).collect();
     let mut issue = None;
-    for page in names.chunks(100) {
-        let names: Vec<_> = page.iter().map(String::as_str).collect();
-        let mut source = read_kind(there, OF_GROUP, &names)?;
-        let mut local = read_kind(here, OF_GROUP, &names)?;
-        for name in names {
-            let (Some(Ok(wanted)), Some(Ok(is))) = (source.remove(name), local.remove(name)) else {
-                issue = Some(wrong(format!("cannot read settings of group {name}")));
-                continue;
-            };
-            // Only keys that came from this source may be removed. Preserve local settings,
-            // and refuse a switch if both sides changed the same key differently.
-            let before = previous.get(name);
-            let mut target = is.clone();
-            for key in before.into_iter().flat_map(Set::keys) {
-                target.remove(key);
+    for page in groups.chunks(100) {
+        let names: Vec<_> = page.iter().copied().filter(|n| remote.contains(*n)).collect();
+        let values = read_kind(there, OF_GROUP, &names)?;
+        let mut resources = Vec::new();
+        for &name in page {
+            let mut configs = Vec::new();
+            if let Some(cluster) = source {
+                configs.push(AlterableConfig { name: "", value: Some(cluster) });
             }
-            target.extend(wanted.clone());
-            let conflict = target.keys().chain(is.keys()).any(|k| {
-                let old = before.and_then(|s| s.get(k));
-                is.get(k) != target.get(k) && is.get(k) != old
-            });
-            if conflict {
-                issue = Some(wrong(format!("group {name} has different settings here")));
-                continue;
+            if remote.contains(name) {
+                let Some(Ok(set)) = values.get(name) else {
+                    issue = Some(wrong(format!("cannot read settings of group {name}")));
+                    continue;
+                };
+                configs.extend(set.iter().map(|(k, v)| AlterableConfig { name: k, value: Some(v) }));
             }
-            let error = change_kind(here, OF_GROUP, name, &is, &target)?;
-            if error != 0 {
-                issue = Some(wrong(format!("cannot apply settings of group {name} (error {error})")));
-            } else if wanted.is_empty() {
-                previous.remove(name);
-            } else {
-                previous.insert(name.into(), wanted);
+            resources.push(AlterConfigsResource { resource_type: COPIED, resource_name: name, configs });
+        }
+        if resources.is_empty() {
+            continue;
+        }
+        let change = AlterConfigsRequest { resources, validate_only: false };
+        here.say(&change, 0)?;
+        let mut buf = Vec::new();
+        let r: AlterConfigsResponse<'_> = here.hear(&mut buf, 0)?;
+        if r.responses.len() != change.resources.len() {
+            return Err(wrong("missing group settings reply"));
+        }
+        for (result, sent) in r.responses.iter().zip(&change.resources) {
+            if result.resource_type != COPIED || result.resource_name != sent.resource_name {
+                return Err(wrong("the broker did not confirm the requested group"));
+            }
+            if result.error_code != 0 {
+                issue = Some(wrong(format!(
+                    "cannot apply settings of group {} (error {}): {}",
+                    result.resource_name,
+                    result.error_code,
+                    result.error_message.unwrap_or("").trim_end_matches('.')
+                )));
             }
         }
     }

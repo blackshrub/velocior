@@ -970,3 +970,75 @@ fn a_conflicting_local_group_setting_prevents_a_silent_switch() {
     assert!(!f.finish(Duration::from_secs(1)));
     assert_eq!(configured(copy, 32, "work").unwrap()[key], "60000");
 }
+
+#[test]
+fn a_group_setting_changed_or_removed_while_the_copy_was_down() {
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("down-copy");
+    let _ = std::fs::remove_dir_all(&data);
+    let source = server("down-source", Settings::default());
+    let key = "consumer.session.timeout.ms";
+    let local = "consumer.assignment.interval.ms";
+    for group in ["changed", "deleted"] {
+        set_option(source, 32, group, key, Some("52000"));
+    }
+    let get = |at, group| configured(at, 32, group).unwrap();
+    let start = || Program::start(&data, Some(source));
+    {
+        let p = start();
+        until("the group settings before the crash", || {
+            ["changed", "deleted"].iter().all(|g| get(p.1, g).contains_key(key))
+        });
+        set_option(p.1, 32, "changed", local, Some("2000"));
+    }
+    set_option(source, 32, "deleted", key, None);
+    {
+        let mut p = start();
+        let (done, report) = p.end();
+        assert!(done, "{report}");
+        let p = Program::start(&data, None);
+        assert!(get(p.1, "deleted").is_empty());
+        assert_eq!(get(p.1, "changed")[local], "2000");
+    }
+    set_option(source, 32, "changed", key, Some("53000"));
+    let mut p = start();
+    let (done, report) = p.end();
+    assert!(done, "{report}");
+    let p = Program::start(&data, None);
+    assert_eq!(get(p.1, "changed")[key], "53000");
+    assert_eq!(get(p.1, "changed")[local], "2000");
+}
+
+#[test]
+fn a_group_setting_cannot_be_taken_over_by_another_source_or_an_ordinary_client() {
+    use alter_configs_request::*;
+    let source = server("group-one", Settings::default());
+    let other = server("group-two", Settings::default());
+    let copy = server("group-here", Settings { follower: Some("word".into()), ..Default::default() });
+    let key = "consumer.session.timeout.ms";
+    let sync = |at: SocketAddr| {
+        follow::start(copy, at.to_string(), "word".into(), Duration::from_millis(100))
+            .unwrap()
+            .finish(Duration::from_secs(2))
+    };
+    let configs =
+        vec![AlterableConfig { name: "", value: Some("fake") }, AlterableConfig { name: key, value: Some("51000") }];
+    let resources = vec![AlterConfigsResource { resource_type: -32, resource_name: "a", configs }];
+    let ask = AlterConfigsRequest { resources, validate_only: false };
+    let (mut c, mut buf) = (TcpStream::connect(copy).unwrap(), Vec::new());
+    let r: AlterConfigsResponse<'_> = call(&mut c, &mut buf, &ask, 0);
+    assert_ne!(r.responses[0].error_code, 0);
+    assert!(configured(copy, 32, "a").unwrap().is_empty());
+    set_option(source, 32, "a", key, Some("53000"));
+    set_option(source, 32, "same", key, Some("54000"));
+    set_option(copy, 32, "same", key, Some("54000"));
+    assert!(sync(source));
+    assert!(!sync(other));
+    assert_eq!(configured(copy, 32, "a").unwrap()[key], "53000");
+    set_option(source, 32, "same", key, None);
+    assert!(sync(source));
+    assert_eq!(configured(copy, 32, "same").unwrap()[key], "54000");
+    set_option(copy, 32, "a", key, Some("55000"));
+    set_option(source, 32, "a", key, None);
+    assert!(!sync(source));
+    assert_eq!(configured(copy, 32, "a").unwrap()[key], "55000");
+}

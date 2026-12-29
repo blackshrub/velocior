@@ -16,8 +16,6 @@ pub const SOON: Duration = Duration::from_millis(20);
 #[derive(Default)]
 pub struct Groups {
     links: HashMap<String, Link>,
-    /// Only explicit overrides, never the inherited defaults.
-    settings: HashMap<String, settings::Set>,
     /// By group and partition: what was written here.
     written: HashMap<String, HashMap<(String, i32), Written>>,
     /// Groups that somebody else has moved here.
@@ -103,15 +101,14 @@ impl Groups {
             .api_keys
             .iter()
             .any(|k| k.api_key == ListConfigResourcesRequest::KEY && (k.min_version..=k.max_version).contains(&1));
-        let configured = if lists {
-            settings::groups(&mut there, &mut here, &mut self.settings)
-        } else if self.settings.is_empty() {
-            Ok(())
-        } else {
-            Err(wrong("the source no longer lists the settings of its groups"))
-        };
         there.say(&MetadataRequest { topics: Some(vec![]), ..Default::default() }, METADATA)?;
         let r: MetadataResponse<'_> = there.hear(&mut buf, METADATA)?;
+        let source = if lists {
+            Some(r.cluster_id.filter(|id| !id.is_empty()).ok_or_else(|| wrong("no cluster id for group settings"))?)
+        } else {
+            None
+        };
+        let configured = settings::groups(&mut there, &mut here, source);
         self.links.insert(String::new(), there);
 
         let (mut complete, mut waiting) = (true, HashMap::new());
@@ -295,7 +292,7 @@ impl Following {
         let all = matches!(result, Ok(true));
         let why = result.err().map_or("a transaction or records are missing".into(), |e| e.to_string());
         let what = if all { "are here".into() } else { format!("may be older here than there: {why}") };
-        println!("Following {}: it ends, and the positions of the groups {what}", self.source);
+        println!("Following {}: it ends, and the group positions and settings {what}", self.source);
         all
     }
 }
