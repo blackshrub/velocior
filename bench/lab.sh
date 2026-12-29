@@ -47,14 +47,35 @@ speed)
   echo "processor seconds for 1 GB: $(echo "$(processor) - $c" | bc), memory: $(memory)"
   echo "20,000 a second: $(load t 100000 20000 0 16384)" ;;
 kill)
-  # Kills the server twice while records arrive, then compares every record the producer got a confirmation for.
-  start; topic v 1; load v 150000 -1 5 131072 | cut -c1-60
-  T=40 tool kafka-verifiable-producer --bootstrap-server $S --topic v --max-messages 400000 --acks -1 --throughput 40000 > "$D/acked" 2>/dev/null & W=$!
-  sleep 6; kill -9 $P || exit 1; sleep 0.3; start; sleep 7; kill -9 $P || exit 1; sleep 0.2; start; wait $W
-  # Up to the last confirmed record. Some before it can be stored without a confirmation, if it was on its way at a kill, so counting is not enough.
-  n=$(grep producer_send_success "$D/acked" | grep -o '"offset":[0-9]*' | cut -d: -f2 | sort -n | tail -1); n=$((n - 149999))
-  T=40 tool kafka-console-consumer --bootstrap-server $S --topic v --partition 0 --offset 150000 --max-messages "$n" --timeout-ms 5000 --formatter-property print.offset=true > "$D/read" 2>/dev/null
-  python3 -I "$here/compare.py" "$D/acked" "$D/read"; result=$? ;;
+  # Both kills must interrupt real traffic, even on a machine where starting a client takes seconds.
+  first=150000; sent=400000
+  start; trap 'kill "$P" 2>/dev/null' EXIT
+  topic v 1 || exit 1
+  load v "$first" -1 5 131072 | cut -c1-60
+  latest() { tool kafka-get-offsets --bootstrap-server $S --topic v --time -1 | awk -F: '$1=="v" && $2==0 {print $3}'; }
+  [ "$(latest)" = "$first" ] || { echo "incomplete initial load"; exit 1; }
+  : > "$D/acked"
+  T=120 tool kafka-verifiable-producer --bootstrap-server $S --topic v --max-messages "$sent" --acks -1 --throughput 40000 > "$D/acked" 2>"$D/producer.log" & W=$!
+  trap 'kill "$P" 2>/dev/null; end "$W"' EXIT
+  confirmations() { grep -c producer_send_success "$D/acked"; }
+  for pass in 1 2; do
+    target=$(( $(confirmations) + 50000 ))
+    until [ "$(confirmations)" -ge "$target" ]; do
+      kill -0 "$W" 2>/dev/null || { echo "producer stopped before kill $pass"; exit 1; }
+      sleep 0.2
+    done
+    echo "kill $pass after $(confirmations) confirmations"
+    kill -9 "$P" || exit 1; wait "$P" 2>/dev/null; start
+  done
+  after=$(confirmations)
+  wait "$W"; status=$?; trap 'kill "$P" 2>/dev/null' EXIT
+  [ "$status" -eq 0 ] && [ "$(confirmations)" -gt "$after" ] || { echo "producer did not finish after recovery"; exit 1; }
+  # Read through the actual end, including any more records that survived without a confirmation.
+  last=$(latest)
+  [[ $last =~ ^[0-9]+$ ]] && (( last > first )) || { echo "missing end of partition v-0"; exit 1; }
+  T=120 tool kafka-console-consumer --bootstrap-server $S --topic v --partition 0 --offset "$first" --max-messages "$((last-first))" --timeout-ms 10000 --formatter-property print.offset=true > "$D/read" 2>"$D/consumer.log" || exit 1
+  python3 -I "$here/compare.py" "$D/acked" "$D/read" "$first" "$last" "$sent"; result=$?
+  trap - EXIT ;;
 full)
   # The disk runs full while records arrive, and gets space again five seconds later.
   mount --make-rprivate /; mount -t tmpfs -o size=400m none "$D/data"; start; topic t 1
