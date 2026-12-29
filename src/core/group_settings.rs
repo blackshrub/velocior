@@ -264,16 +264,27 @@ impl View {
         let Update { kind, name, overrides } = update;
         if kind == OF_SERVER {
             self.layers.put(&name, overrides.set);
-        } else if overrides.set.is_empty() {
+        } else if overrides.set.is_empty() && overrides.source.is_none() {
             self.groups.remove(&name);
         } else {
             self.groups.insert(name, overrides);
         }
     }
 
-    pub fn after(&self, name: &str, most: usize) -> Vec<Arc<str>> {
+    /// A migration must still compare a group whose last imported setting was deleted locally.
+    /// Count hidden groups towards the page limit too, to bound time under the read lock.
+    pub fn after(&self, name: &str, most: usize, migrating: bool) -> (Vec<Arc<str>>, Option<Arc<str>>) {
         use std::ops::Bound::{Excluded, Unbounded};
-        self.groups.range::<str, _>((Excluded(name), Unbounded)).take(most).map(|(name, _)| name.clone()).collect()
+        let mut names = Vec::new();
+        for (i, (name, group)) in self.groups.range::<str, _>((Excluded(name), Unbounded)).enumerate() {
+            if migrating || !group.set.is_empty() {
+                names.push(name.clone());
+            }
+            if i + 1 == most {
+                return (names, Some(name.clone()));
+            }
+        }
+        (names, None)
     }
 
     pub fn broker(&self, key: &str) -> Option<&str> {
@@ -444,7 +455,7 @@ impl Book {
             let split = configs.iter().position(|(k, _)| k.is_empty()).ok_or(Malformed)?;
             let cluster = configs[split].1;
             let set: Configs = configs[split + 1..].iter().map(|&(k, v)| (k.into(), v.into())).collect();
-            if cluster.is_empty() || split == 0 || set.is_empty() {
+            if cluster.is_empty() || set.is_empty() {
                 return Err(Malformed);
             }
             check(OF_GROUP, &set).map_err(|_| Malformed)?;
@@ -600,6 +611,24 @@ mod tests {
         let (target, source) = book.reconcile("g", vec![("".into(), "source".into())]).unwrap();
         assert_eq!(target, vec![("consumer.assignment.interval.ms".into(), "2000".into())]);
         assert!(source.is_none());
+    }
+
+    #[test]
+    fn a_snapshot_keeps_a_local_deletion_out_of_the_public_group_list() {
+        let mut old = server(vec![]);
+        let key = "consumer.session.timeout.ms";
+        let configs = vec![("", "source"), (key, "52000")];
+        old.apply(&Change::GroupSettings { kind: COPIED, name: "first", configs }).unwrap();
+        old.apply(&Change::GroupSettings { kind: OF_GROUP, name: "second", configs: vec![(key, "51000")] }).unwrap();
+        let mut new = server(vec![]);
+        new.restore(&old.snapshot()).unwrap();
+        let book = &new.group_settings;
+        let (names, next) = book.now.after("", 1, false);
+        assert!(names.is_empty());
+        assert_eq!(book.now.after(&next.unwrap(), 1, false).0[0].as_ref(), "second");
+        assert_eq!(book.now.after("", 1, true).0[0].as_ref(), "first");
+        let incoming = vec![("".into(), "source".into()), (key.into(), "52000".into())];
+        assert!(book.reconcile("first", incoming).is_err());
     }
 
     #[test]

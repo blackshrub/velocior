@@ -243,10 +243,7 @@ impl Core {
             OF_TOPIC => {}
             OF_SERVER | OF_GROUP | group_settings::COPIED => {
                 let copying = kind == group_settings::COPIED;
-                if copying
-                    && (self.settings.follower.is_none()
-                        || !call.peer.user.get().is_some_and(|u| u.admin && u.name.is_empty()))
-                {
+                if copying && (self.settings.follower.is_none() || !self.pass(call).is_migration()) {
                     return Err((Error::InvalidRequest, "Only a running migration can copy settings.".into()));
                 }
                 let kind = if copying { OF_GROUP } else { kind };
@@ -271,7 +268,7 @@ impl Core {
                 } else {
                     (incoming, None)
                 };
-                let source = if copying { imported.as_ref() } else { prior.filter(|_| !new.is_empty()) };
+                let source = if copying { imported.as_ref() } else { prior };
                 new.sort_unstable();
                 self.group_settings
                     .check(&self.settings.group_config, kind, name, &new)

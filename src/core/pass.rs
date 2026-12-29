@@ -43,6 +43,10 @@ impl<'a> Pass<'a> {
         Pass { peer, rules: rules.filter(|_| !peer.user.get().is_some_and(|u| u.admin)), open }
     }
 
+    pub fn is_migration(&self) -> bool {
+        self.peer.user.get().is_some_and(|u| u.admin && u.name.is_empty())
+    }
+
     /// Asks the rules about this client, if there are any.
     fn ask(&self, question: impl Fn(&Rules, &Who) -> bool) -> bool {
         let Some(rules) = self.rules else { return true };

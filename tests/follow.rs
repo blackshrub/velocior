@@ -1042,3 +1042,40 @@ fn a_group_setting_cannot_be_taken_over_by_another_source_or_an_ordinary_client(
     assert!(!sync(source));
     assert_eq!(configured(copy, 32, "a").unwrap()[key], "55000");
 }
+
+#[test]
+fn deleting_the_only_copied_group_setting_is_a_local_edit() {
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("local-delete");
+    let _ = std::fs::remove_dir_all(&data);
+    let source = server("local-delete-source", Settings::default());
+    let key = "consumer.session.timeout.ms";
+    let get = |at| configured(at, 32, "work").unwrap();
+    set_option(source, 32, "work", key, Some("52000"));
+    {
+        let p = Program::start(&data, Some(source));
+        until("initial group setting", || get(p.1).contains_key(key));
+        set_option(p.1, 32, "work", key, None);
+    }
+    {
+        let mut p = Program::start(&data, Some(source));
+        let (done, report) = p.end();
+        assert!(!done, "{report}");
+    }
+    let p = Program::start(&data, None);
+    assert!(get(p.1).is_empty());
+    let ask = ListConfigResourcesRequest { resource_types: vec![32] };
+    let (mut c, mut buf) = (TcpStream::connect(p.1).unwrap(), Vec::new());
+    let r: ListConfigResourcesResponse<'_> = call(&mut c, &mut buf, &ask, 1);
+    assert_eq!(r.error_code, 0);
+    assert!(r.config_resources.is_empty());
+    drop(p);
+
+    // Once both sides agree on the deletion, a new setting can be copied again.
+    set_option(source, 32, "work", key, None);
+    let mut p = Program::start(&data, Some(source));
+    let (done, report) = p.end();
+    assert!(done, "{report}");
+    set_option(source, 32, "work", key, Some("53000"));
+    let p = Program::start(&data, Some(source));
+    until("new group setting", || get(p.1).get(key).is_some_and(|v| v == "53000"));
+}

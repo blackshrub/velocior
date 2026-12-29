@@ -383,17 +383,19 @@ fn list_configs(node: i32, directory: &Directory, pass: Pass<'_>, request: &Requ
             }
             // Take names in pages so a long answer never holds up a change to the directory.
             const PAGE: usize = 256;
-            let first = names.len();
+            let mut last: Option<Arc<str>> = None;
             loop {
-                let last = names[first..].last().map_or("", |(_, name)| &**name);
-                let page = if kind == OF_GROUP {
-                    directory.group_settings.read().unwrap().after(last, PAGE)
+                let cursor = last.as_deref().unwrap_or("");
+                let (page, next) = if kind == OF_GROUP {
+                    directory.group_settings.read().unwrap().after(cursor, PAGE, pass.is_migration())
                 } else {
-                    directory.after(last, PAGE).iter().map(|t| t.name.clone()).collect()
+                    let topics = directory.after(cursor, PAGE);
+                    let next = topics.get(PAGE - 1).map(|t| t.name.clone());
+                    (topics.iter().map(|t| t.name.clone()).collect(), next)
                 };
-                let done = page.len() < PAGE;
                 names.extend(page.into_iter().map(|name| (kind, name)));
-                if done {
+                last = next;
+                if last.is_none() {
                     break;
                 }
             }
