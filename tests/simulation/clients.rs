@@ -1087,13 +1087,14 @@ impl Clients {
             // A producer that has heard nothing of it can send it once more.
             p.sent.get_mut(&k.batch).unwrap().base = None;
         }
+        let mut newest = BTreeMap::new();
         if t.compact {
             let records = p
                 .known
                 .iter()
                 .flat_map(|(&base, k)| (base..k.end).map(move |o| (o, key(k.batch, (o - base) as usize))));
-            let newest: BTreeMap<_, _> = records.filter(|r| r.0 >= start).map(|(offset, key)| (key, offset)).collect();
-            let lost = newest.iter().find(|k| !self.there.contains(k.1));
+            newest.extend(records.map(|(offset, key)| (key, offset)));
+            let lost = newest.iter().find(|k| *k.1 >= start && !self.there.contains(k.1));
             assert!(lost.is_none(), "the newest record of a key is lost: {lost:?}, from {start} to {high}");
         } else {
             let mut last = start;
@@ -1107,6 +1108,11 @@ impl Clients {
         let full = (retention.is_some() || bytes.is_some()) && w.most().is_some_and(|most| 2 * w.written() > most);
         // Records may only be gone for a reason.
         for (base, k) in p.known.iter_mut().filter(|k| k.1.end <= start && !k.1.removed) {
+            // Compaction may empty a batch before it expires. Every key then has a later offset.
+            // That batch in turn must still be there or pass this same check, even below start.
+            if t.compact && (*base..k.end).all(|o| newest[&key(k.batch, (o - *base) as usize)] > o) {
+                continue;
+            }
             let old = retention.is_some_and(|r| p.sent[&k.batch].max_time < now - r);
             // As much as can ever have been there after it.
             let size = |s: &Sent| s.len as i64 * (1 + s.late as i64);
