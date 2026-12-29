@@ -138,20 +138,20 @@ fn segments(w: &mut World, more: u64) {
     }
 }
 
-fn world(seed: u64) -> World {
+pub fn world(seed: u64) -> World {
     let mut w = World::new(seed).without_most();
     w.same = true;
     w.change(true);
     w
 }
 
-fn with_topic(w: &mut World) {
+pub fn with_topic(w: &mut World) {
     w.start(true);
     Story::new(w).create(w).unwrap();
 }
 
 /// A broker setting for the whole cluster, without one the default.
-fn set(w: &mut World, name: &str, value: Option<&str>) -> i16 {
+pub fn set(w: &mut World, name: &str, value: Option<&str>) -> i16 {
     use incremental_alter_configs_request::*;
     let configs = vec![AlterableConfig { name, config_operation: value.is_none() as i8, value }];
     let resources = vec![AlterConfigsResource { resource_type: OF_SERVER, resource_name: "", configs }];

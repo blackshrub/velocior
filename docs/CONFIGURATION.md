@@ -67,6 +67,7 @@ power loss guarantee as records under `--confirm`. Incompatible startup values p
 | `message.max.bytes` | 1048588 | Largest batch in bytes for topics without their own `max.message.bytes`, including existing topics. A produce request keeps the limit it started with. |
 | `velocior.max.log.bytes` | `--max-log-size` | Retention budget in bytes, at least 1000000000, or `-1` for unlimited. Lowering it starts cleanup in the background. Allow extra disk space for journal and spare files. |
 | `transaction.max.timeout.ms` | 900000 | Longest time that a producer may ask for to finish a transaction, in milliseconds. A producer that asks for more is refused. Flink asks for 3600000 (one hour) unless its `transaction.timeout.ms` is set. |
+| `transaction.two.phase.commit.enable` | false | Whether a producer may keep a transaction open without a time limit, until it has decided together with a database ([KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw)). The producer also needs the right `TwoPhaseCommit` on its transactional id. See [Transactions together with a database](MIGRATION.md#transactions-together-with-a-database). |
 | `transactional.id.expiration.ms` | 604800000 | How long a transactional id is remembered that nobody uses, in milliseconds. After that its producer has to start again. |
 | `producer.id.expiration.ms` | 86400000 | How long a partition remembers a producer that sends nothing, in milliseconds. So long a batch that is sent again is recognized. A producer with an open transaction is never forgotten. |
 | `group.min.session.timeout.ms`, `group.max.session.timeout.ms` | 6000, 1800000 | Range of session times for classic groups in milliseconds. |
@@ -104,7 +105,7 @@ Names, defaults and allowed values are those of Kafka 4.4.
 | `message.timestamp.after.max.ms` | `3600000` (1 hour) | `0` or more | With `CreateTime`: a batch is refused if one of its records is further in the future than this, in milliseconds. |
 
 The server checks retention every five minutes and removes records in groups. Some records therefore stay longer than `retention.ms`, and a partition can be larger
-than `retention.bytes`.
+than `retention.bytes`. If a transaction is open for longer than `retention.ms`, no record of its partitions is removed for its age until the transaction ends.
 
 All partitions share the files on the disk. Once half of a file is no longer needed, the server writes the rest into a new file and deletes the old one. A topic that
 keeps its records for years therefore does not hold the disk space of the others.

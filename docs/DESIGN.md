@@ -222,6 +222,9 @@ decides all of it. Once this entry is safe the client has its answer, and so a t
 - **Memory.** For each aborted transaction the server keeps one entry per partition: the producer, the first and the last offset. As soon as no segment and no batch in
   memory needs the entry, it goes. So the memory does not grow with the number of transactions that were ever aborted.
 - **Turns.** A transaction can have very many partitions. After the decision they are told in small steps, and others are served in between.
+- **Two-phase commit.** A program that comes back to decide a transaction gets a new epoch, so the one before it can do nothing more. The transaction keeps the id it began
+  with, because that is what the database has. It can only be committed or aborted, and takes no further records. The time limit does not apply to it, and neither does the
+  age of its records.
 
 *Planned:* with several cells, the one that the name of a transaction belongs to decides it, and the partitions in the others hear about it. A partition repeats nothing
 that it has heard before, so the message may come twice.

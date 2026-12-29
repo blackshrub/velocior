@@ -1,7 +1,7 @@
 #!/bin/bash
 # Do Kafka Connect, Kafka Streams and Apache Flink work with velocior as they are?
 #
-#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [connect-once] [streams] [streams-once] [flink-once]
+#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [connect-once] [streams] [streams-once] [two-phase] [flink-once]
 #
 # connect       A worker in distributed mode makes its three topics. A source reads 1,000 lines of a file into a topic, a sink writes them into another file. The
 #               worker is killed (kill -9) while lines are on their way and started again. Every line has to arrive, and those from before the last commit only once.
@@ -10,6 +10,8 @@
 #               were, which they can only do from the topic that keeps them.
 # streams-once  The same with processing.guarantee=exactly_once_v2, on a server of its own. The program is killed (kill -9) while it counts, and what it had open is
 #               aborted. No word may count twice, and whoever reads only committed records may see no count that was taken back.
+# two-phase     A program writes to a database (a file) and to a topic, and has the same in both although it ends again and again between the two, once with the
+#               server. It uses the classes of Kafka for two-phase commit (KIP-939). What nobody comes back for is ended with kafka-transactions.sh.
 # flink-once    Flink copies one topic into another. Kill it with 700 lines in an open transaction and restore from a checkpoint after line 300.
 #               With a JDK, set FLINK to an unpacked Flink 2.3.1 and FLINK_KAFKA to flink-sql-connector-kafka-5.1.0-2.3.jar.
 #               The broker must accept Flink's default one-hour transaction timeout. Set it with the Kafka tool while the server runs.
@@ -21,7 +23,7 @@ here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092
 export KAFKA=$(realpath "${KAFKA:?the folder of Apache Kafka}") VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-tools}
 [ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net "$0" "$@"
 if [ $# = 0 ]; then
-  set -- connect connect-once streams streams-once
+  set -- connect connect-once streams streams-once two-phase
   [ -z "${FLINK:-}${FLINK_KAFKA:-}" ] || set -- "$@" flink-once
 fi
 ip link set lo up; rm -rf "$WORK"; mkdir -p "$WORK/logs"
@@ -128,10 +130,34 @@ flink-once() {
   echo "passed: 1000 lines in order, each once, killed with 700 uncommitted and restored from a checkpoint"
 }
 
+two-phase() {
+  S=127.0.0.1:9096; serve two-phase || return 1
+  trap 'kill $server; wait $server; rm -rf "$data"' EXIT
+  local d=$WORK/two-phase log=$WORK/logs/two-phase cp="$WORK/two-phase:$KAFKA/libs/*" first=1 at code
+  mkdir -p "$d"; javac -cp "$cp" -d "$d" "$here/TwoPhase.java" || return 1
+  run() { java -cp "$cp" TwoPhase $S "$d" "$@" >> "$log" 2>&1; }
+  terminate() { tool kafka-transactions forceTerminateTransaction --transactionalId transfers; }
+  tool kafka-topics --create --topic transfers --partitions 3 || return 1
+  ! run 1 sent && grep -q TransactionalIdAuthorizationException "$log" || { echo "it was not refused before it was allowed"; return 1; }
+  tool kafka-configs --alter --entity-type brokers --entity-default --add-config transaction.two.phase.commit.enable=true || return 1
+  for at in sent stored stored sent; do
+    run $first $at; code=$?; [ $code = 9 ] || { tail "$log"; return 1; }
+    [ $first != 1001 ] || { kill_ -9 $server; up two-phase || return 1; }
+    first=$((first + 1000))
+  done
+  run end || { tail "$log"; return 1; }
+  [ "$(grep -c 'and committed it' "$log") $(grep -c 'and aborted it' "$log")" = "2 2" ] || { echo "not every open transaction was found"; return 1; }
+  run $first sent; tool kafka-transactions describe --transactional-id transfers | grep -q Ongoing || { echo "the last one is not open"; return 1; }
+  terminate && run end && [ "$(grep -c ' open and ' "$log")" = 4 ] || { echo "kafka-transactions.sh did not end the last one"; return 1; }
+  echo "passed: $(tail -1 "$log") are the same in the database and the topic, 2 of 5 ends between the two were committed by the next program"
+}
+
 # Starts a server on $S that keeps its data until the end: serve NAME
 serve() {
-  data=$(mktemp -d -p /dev/shm velocior-tools.XXXXXX)
-  "$VELOCIOR" --listen $S --data "$data" > "$WORK/logs/velocior-$1" 2>&1 & server=$!
+  data=$(mktemp -d -p /dev/shm velocior-tools.XXXXXX); up "$1"
+}
+up() {
+  "$VELOCIOR" --listen $S --data "$data" >> "$WORK/logs/velocior-$1" 2>&1 & server=$!
   until (: < "/dev/tcp/${S/:/\/}") 2> /dev/null; do kill -0 $server || return 1; sleep 0.05; done
 }
 

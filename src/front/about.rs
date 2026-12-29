@@ -55,7 +55,13 @@ fn all(directory: &Directory, pass: Pass<'_>) -> Vec<Sought> {
 
 pub(super) fn versions(directory: &Directory, settings: &Settings, error: i16) -> ApiVersionsResponse<'static> {
     let mut versions = api_versions(error);
-    if !directory.group_settings.read().unwrap().enabled(&settings.group_config) {
+    let set = directory.group_settings.read().unwrap();
+    // Kafka has accepted this version but not released it. Whoever has not asked for it gets nothing that could still change.
+    if !set.two_phase(&settings.group_config) {
+        let init = versions.api_keys.iter_mut().find(|a| a.api_key == InitProducerIdRequest::KEY);
+        init.unwrap().max_version = 5;
+    }
+    if !set.enabled(&settings.group_config) {
         versions.api_keys.retain(|a| !matches!(a.api_key, 68 | 69));
         versions.supported_features.retain(|f| f.name != "group.version");
         versions.finalized_features.retain(|f| f.name != "group.version");

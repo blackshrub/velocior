@@ -22,7 +22,7 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (19, "CreateTopics", 2, 7, 5),
     (20, "DeleteTopics", 1, 6, 4),
     (21, "DeleteRecords", 0, 2, 2),
-    (22, "InitProducerId", 0, 5, 2),
+    (22, "InitProducerId", 0, 6, 2),
     (24, "AddPartitionsToTxn", 0, 3, 3),
     (25, "AddOffsetsToTxn", 0, 4, 3),
     (26, "EndTxn", 0, 5, 3),
@@ -7750,7 +7750,7 @@ pub mod init_producer_id_request {
     }
     impl<'a> Message<'a> for InitProducerIdRequest<'a> {
         const KEY: i16 = 22;
-        const VERSIONS: (i16, i16) = (0, 5);
+        const VERSIONS: (i16, i16) = (0, 6);
         const FLEXIBLE: i16 = 2;
         const REQUEST: bool = true;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {

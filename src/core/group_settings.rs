@@ -26,6 +26,7 @@ const SERVER_OPTIONS: &[Known] = known! {
     "log.cleaner.compaction.strategy.header" Kind::Header, "version", "Default name of the header containing the signed 64-bit version.";
     "velocior.max.log.bytes" Kind::Long(-1), "-1", "Total retention budget in bytes, at least 1 GB or -1 for no limit.";
     "transaction.max.timeout.ms" Kind::Int(1), "900000", "Longest time in milliseconds that a producer may ask for to finish a transaction.";
+    "transaction.two.phase.commit.enable" Kind::Bool, "false", "Whether a producer can ask for transactions that stay open until somebody decides them.";
     "transactional.id.expiration.ms" Kind::Int(1), "604800000", "How long an unused transactional id is remembered, in milliseconds.";
     "producer.id.expiration.ms" Kind::Int(1), "86400000", "How long a partition remembers a producer that sends nothing, in milliseconds.";
     "group.min.session.timeout.ms" Kind::Int(1), "6000", "Shortest session allowed in a classic group, in milliseconds.";
@@ -123,6 +124,8 @@ pub(super) struct Policy {
     pub consumer: bool,
     /// The longest time that a transaction may ask for.
     pub transaction: i32,
+    /// Whether it may ask for no limit at all.
+    pub two_phase: bool,
     /// How long a name for transactions is remembered, and a producer in a partition.
     pub name_life: i64,
     pub producer_life: i64,
@@ -162,6 +165,7 @@ impl Layers {
             assignment: set("group.consumer.assignment.interval.ms").map(|v| v.parse().unwrap()),
             consumer: get("group.coordinator.rebalance.protocols").split(',').any(|v| v.trim() == "consumer"),
             transaction: number("transaction.max.timeout.ms"),
+            two_phase: get("transaction.two.phase.commit.enable") == "true",
             name_life: number("transactional.id.expiration.ms") as i64,
             producer_life: number("producer.id.expiration.ms") as i64,
         }
@@ -335,6 +339,11 @@ impl View {
     pub fn enabled(&self, start: &Configs) -> bool {
         let key = "group.coordinator.rebalance.protocols";
         self.broker(key).or_else(|| value(start, key)).is_none_or(|v| v.split(',').any(|s| s.trim() == "consumer"))
+    }
+
+    pub fn two_phase(&self, start: &Configs) -> bool {
+        let key = "transaction.two.phase.commit.enable";
+        self.broker(key).or_else(|| value(start, key)) == Some("true")
     }
 
     // The front never holds the directory lock while formatting a response.

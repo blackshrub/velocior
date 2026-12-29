@@ -90,7 +90,8 @@ fn load(path: &Path) -> Message {
     let top = fields(&j["fields"], &mut structs);
     structs.insert(name.clone(), top);
     let mut valid = range(&j["validVersions"]).unwrap();
-    if j["latestVersionUnstable"].as_bool() == Some(true) {
+    // The version with two-phase commit is accepted (KIP-939). The server offers it only where somebody has turned that on.
+    if j["latestVersionUnstable"].as_bool() == Some(true) && name != "InitProducerIdRequest" {
         valid.1 -= 1;
     }
     Message {

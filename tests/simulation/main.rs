@@ -25,6 +25,7 @@ mod sides;
 mod tools;
 mod transactions;
 mod turns;
+mod two_phase;
 mod world;
 
 use clients::Clients;
@@ -332,4 +333,13 @@ fn a_transaction_counts_as_a_whole_or_not_at_all() {
     assert!(runs < 100 || sums[3] > runs * 3, "only {} transactions were committed", sums[3]);
     assert!(runs < 100 || sums[5] > runs, "only {} requests came too late", sums[5]);
     assert!(runs < 100 || sums[8] > runs / 2, "only {} transactions were ended by a tool", sums[8]);
+}
+
+#[test]
+fn a_database_and_a_topic_have_the_same_in_the_end() {
+    let what =
+        ["starts", "transfers", "in the database", "committed by the next program", "aborted by it", "long waits"];
+    let (runs, sums) = runs(two_phase::run, what);
+    assert!(runs < 100 || sums[3] > runs / 4, "only {} were committed by the next program", sums[3]);
+    assert!(runs < 100 || sums[4] > runs / 4, "only {} were aborted by the next program", sums[4]);
 }

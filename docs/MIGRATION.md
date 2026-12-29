@@ -9,7 +9,7 @@ of the server changes, and the data is copied while the existing system remains 
 | --- | --- | --- |
 | Servers | One server | Several brokers |
 | Network | Any network, with TLS, SASL and access control lists | Sign-in with OAUTHBEARER |
-| Processing | At least once and exactly once, with idempotent producers and transactions | Transactions together with a database |
+| Processing | At least once and exactly once, with idempotent producers and transactions, also together with a database | No need to wait |
 | Topics | Retention by age, size or offset, and compacted topics | No need to wait |
 
 ## Migration in three steps
@@ -108,6 +108,30 @@ One entry in the log decides a whole transaction, with all its partitions and co
   are followed directly by the next record. Programs that expect the additional offset count one less for each transaction.
 - **Aborted records go early.** velocior removes them when it sorts the log into segments, and Kafka keeps them until the retention or compaction of the topic. A
   consumer with `isolation.level=read_uncommitted` can therefore receive fewer aborted records. With `read_committed`, it receives none from either.
+
+### Transactions together with a database
+
+A program writes to its database and to a topic, and both have the same in the end, also if the program or the server fails between the two writes. No release of Kafka
+offers this yet. velocior follows [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw):
+
+1. The program sends its records and waits until all of them are stored.
+2. It commits in its database, and stores the producer id and the epoch of the transaction with its rows.
+3. It commits the transaction.
+
+After a failure, the program starts with `KeepPreparedTxn`, and velocior names the transaction that is still open. If the database has the same id and epoch, the program
+commits it, and otherwise it aborts it. An administrator allows this for the server and for the program:
+
+```bash
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type brokers --entity-default --add-config transaction.two.phase.commit.enable=true
+kafka-acls.sh --bootstrap-server localhost:9092 --add --allow-principal User:transfers --operation TwoPhaseCommit --operation Write --transactional-id transfers
+```
+
+- **Clients.** The program needs a client that sends version 6 of `InitProducerId`. The producer of Kafka 4.4 does not send it yet. [The test](../tests/tools/TwoPhase.java)
+  shows how a program does it today with the classes of Kafka. Kafka can still change this version until it releases it.
+- **Open transactions.** Such a transaction has no time limit, and consumers with `read_committed` wait at its first record. If the program does not return,
+  `kafka-transactions.sh --bootstrap-server localhost:9092 forceTerminateTransaction --transactionalId transfers` aborts it.
+- **Power failure.** Keep the default `--confirm disk`. With `--confirm system`, a power failure can take the newest records, and with them a transaction that the database
+  has already committed.
 
 ## Tested client libraries
 

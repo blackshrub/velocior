@@ -1236,6 +1236,7 @@ impl Core {
     fn check(&mut self, out: &mut Out) {
         let (mut checks, mut gone) = (Vec::new(), Vec::new());
         let mut most = self.max_log().map(|most| (most, Vec::new()));
+        let undecided = self.transactions.undecided();
         for (&slot, p) in &self.parts {
             if p.end == 0 {
                 continue;
@@ -1247,7 +1248,10 @@ impl Core {
                 }
                 continue;
             }
-            let time = if l.retention_ms < 0 { i64::MIN } else { self.now.wall.saturating_sub(l.retention_ms) };
+            let old = self.now.wall.saturating_sub(l.retention_ms);
+            // A transaction that is older than its records may be: they stay until somebody decides, or it could commit only a part of them.
+            let waits = undecided.get(&slot).is_some_and(|began| *began <= old);
+            let time = if l.retention_ms < 0 || waits { i64::MIN } else { old };
             let bytes = if l.retention_bytes < 0 { -1 } else { p.bytes - l.retention_bytes };
             if p.near() > p.start {
                 checks.push((slot, time, bytes));

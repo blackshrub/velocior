@@ -190,6 +190,8 @@ pub enum Next<'a> {
 
 pub struct Transactions {
     owners: Map<i64, Owner>,
+    /// The producers of kept transactions whose names have another number by now, and that number.
+    moved: Map<i64, i64>,
     /// In their order, so that a tool can ask for them bit by bit.
     names: BTreeMap<Arc<str>, i64>,
     /// Every name is in one of these, by `Owner::at` and the number of its producer.
@@ -206,11 +208,17 @@ impl Transactions {
     /// `most` is how many names there can be.
     pub fn new(seed: Seed, most: usize) -> Transactions {
         let (open, idle) = (BTreeSet::new(), BTreeSet::new());
-        Transactions { owners: Map::with_hasher(seed), names: BTreeMap::new(), open, idle, size: 0, most, places: 0 }
+        let (owners, moved) = (Map::with_hasher(seed), Map::with_hasher(seed));
+        Transactions { owners, moved, names: BTreeMap::new(), open, idle, size: 0, most, places: 0 }
     }
 
     fn named(&self, name: &str) -> Option<&Owner> {
         self.names.get(name).map(|id| &self.owners[id])
+    }
+
+    /// Who decides about the batches of this producer.
+    fn decides(&self, producer: i64) -> Option<&Owner> {
+        self.owners.get(&producer).or_else(|| self.owners.get(self.moved.get(&producer)?))
     }
 
     // ---- The questions of tools.
@@ -230,9 +238,20 @@ impl Transactions {
 
     /// Whether a producer has a name under which something was decided, and where the transaction begins that it has open in a partition.
     pub fn in_slot(&self, producer: i64, slot: u64) -> (bool, Option<i64>) {
-        let Some(o) = self.owners.get(&producer) else { return (false, None) };
+        let Some(o) = self.decides(producer) else { return (false, None) };
         let offsets = o.open.as_ref().and_then(|open| open.slots.get(&slot)?.as_ref());
         (o.last.is_some(), offsets.map(|offsets| offsets.start))
+    }
+
+    /// The partitions with something undecided, and when the oldest of these transactions began.
+    pub fn undecided(&self) -> Map<u64, i64> {
+        let mut all: Map<u64, i64> = Map::with_hasher(*self.owners.hasher());
+        for o in self.open.iter().map(|(_, producer)| &self.owners[producer]) {
+            for (slot, _) in o.open.iter().flat_map(|open| &open.slots).filter(|(_, offsets)| offsets.is_some()) {
+                all.entry(*slot).and_modify(|at| *at = o.began.min(*at)).or_insert(o.began);
+            }
+        }
+        all
     }
 
     /// Somebody wants to end what a producer has open in a partition. All of its transaction ends with that. The producer gets a new epoch, as if
@@ -244,11 +263,11 @@ impl Transactions {
         now: i64,
         fresh: impl FnOnce() -> i64,
     ) -> Result<Option<Change<'a>>, Error> {
-        let Some(o) = self.owners.get(&id.0) else { return Ok(None) };
+        let Some(o) = self.decides(id.0) else { return Ok(None) };
         match o.open.as_ref().filter(|open| open.slots.get(&slot).is_some_and(Option::is_some)) {
             None => Ok(None),
             Some(open) if id.1 < open.id.1 => Err(Error::InvalidProducerEpoch),
-            Some(_) => Ok(Some(Change::End { producer: id.0, next: o.next(fresh), commit: false, time: now })),
+            Some(_) => Ok(Some(Change::End { producer: o.id.0, next: o.next(fresh), commit: false, time: now })),
         }
     }
 
@@ -450,6 +469,7 @@ impl Transactions {
                 open.groups = groups.iter().map(|g| ((*g).into(), true)).collect();
                 let places = open.places();
                 self.places += places;
+                self.follow(producer, id);
                 None
             }
             Change::Owner { name, producer, epoch, before, timeout, two_phase, keep, time, began } => {
@@ -462,7 +482,10 @@ impl Transactions {
                     }
                 }
                 let ended = open.take_if(|_| !keep);
-                open.iter_mut().for_each(|o| o.kept = true);
+                if let Some(o) = &mut open {
+                    o.kept = true;
+                    self.follow(producer, o.id);
+                }
                 let name = name.into();
                 let (last, sure, doubtful, began) = (None, true, false, since);
                 self.put(Owner { name, id, before, timeout, two_phase, last, sure, doubtful, open, at, began });
@@ -475,6 +498,7 @@ impl Transactions {
                 list.remove(&(o.at, producer));
                 self.idle.insert((time, next.0));
                 self.places -= open.as_ref().map_or(0, Open::places);
+                open.iter().for_each(|o| _ = self.moved.remove(&o.id.0));
                 if next != o.id {
                     (o.before, o.doubtful) = (o.id, false);
                 }
@@ -553,6 +577,13 @@ impl Transactions {
         o.open.get_or_insert_with(|| Open::new(o.id))
     }
 
+    /// A name with this number has the transaction that `id` began.
+    fn follow(&mut self, producer: i64, id: Id) {
+        if id.0 != producer {
+            self.moved.insert(id.0, producer);
+        }
+    }
+
     fn put(&mut self, o: Owner) {
         let list = if o.open.is_some() { &mut self.open } else { &mut self.idle };
         list.insert((o.at, o.id.0));
@@ -567,6 +598,7 @@ impl Transactions {
         self.names.remove(&o.name);
         self.size -= weight(&o.name);
         self.places -= o.open.as_ref().map_or(0, Open::places);
+        o.open.iter().for_each(|o| _ = self.moved.remove(&o.id.0));
         let list = if o.open.is_some() { &mut self.open } else { &mut self.idle };
         list.remove(&(o.at, producer));
         Some(o)
@@ -580,6 +612,8 @@ impl Transactions {
         assert_eq!(self.owners.values().map(|o| weight(&o.name)).sum::<usize>(), self.size, "the room for names");
         let places = self.owners.values().filter_map(|o| o.open.as_ref()).map(Open::places).sum::<usize>();
         assert_eq!(places, self.places, "the room for partitions");
+        let kept = self.owners.values().filter_map(|o| Some((o.open.as_ref()?.id.0, o.id.0))).filter(|k| k.0 != k.1);
+        assert_eq!(kept.collect::<BTreeMap<_, _>>(), self.moved.iter().map(|m| (*m.0, *m.1)).collect(), "who decides");
         for (producer, o) in &self.owners {
             assert_eq!((o.id.0, self.names.get(&o.name)), (*producer, Some(producer)), "the number of {}", o.name);
             let list = if o.open.is_some() { &self.open } else { &self.idle };
@@ -1097,6 +1131,48 @@ mod tests {
             // Nobody else uses the number of a name.
             begin(&mut all, "b", None, 99, 0).unwrap();
             assert_eq!(all.check("b", (77, 0), Place::Slot(1), true), Err(Error::InvalidProducerIdMapping));
+        }
+    }
+
+    /// The batches of a kept transaction still say who began it, also when the name has another number since.
+    #[test]
+    fn a_kept_transaction_is_found_by_who_began_it() {
+        for (end_by_tool, restart) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut all = Transactions::new(Seed(1), 10);
+            let mut id = begin(&mut all, "a", None, 5, 0).unwrap();
+            while id.1 < LAST {
+                id = begin(&mut all, "a", Some(id), 6, 0).unwrap();
+            }
+            store(&mut all, id, 1, 30, 0);
+            // Two programs come back for it, one after the other.
+            for (number, next) in [(77, (77, 0)), (78, (77, 1))] {
+                let b = Begin { name: "a", timeout: TIMEOUT, keep: true, ..Begin::default() };
+                let Ok(Next::Change(new, change)) = all.begin(&b, 0, || number) else { panic!("nothing changes") };
+                all.apply(&change);
+                all.audit();
+                assert_eq!((new, all.of("a").unwrap().id), (next, id));
+            }
+            if restart {
+                let mut w = Writer::default();
+                all.write(&mut w, 0);
+                let mut r = Reader::new(&w.buf);
+                all = Transactions::new(Seed(1), 10);
+                while r.left() > 0 {
+                    all.apply(&Change::read(&mut r).unwrap());
+                }
+                all.wake(0);
+                all.audit();
+            }
+            assert_eq!((all.in_slot(5, 1).1, all.in_slot(5, 2).1), (Some(30), None));
+            if end_by_tool {
+                assert_eq!(all.abort((5, 0), 1, 0, || 79), Err(Error::InvalidProducerEpoch));
+                let change = all.abort(id, 1, 0, || 79).unwrap().unwrap();
+                assert!(all.apply(&change).is_some_and(|(open, commit)| open.id == id && !commit));
+            } else {
+                assert_eq!(end(&mut all, "a", (77, 1), true, true), Ok((77, 2)));
+            }
+            all.audit();
+            assert_eq!((all.in_slot(5, 1).1, all.named("a").unwrap().id), (None, (77, 2)));
         }
     }
 

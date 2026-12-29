@@ -25,7 +25,7 @@ production data.
 | Metrics for Prometheus with alert rules, and health checks | **Signed binaries.** velocior is built from source |
 | Container image and systemd unit, verified by one test | **Queues (share groups)** |
 | Copying a running Kafka with one command, and back with MirrorMaker 2 | **Windows and macOS** |
-| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | |
+| Kafka Connect, Kafka Streams, Apache Flink, Confluent Schema Registry and Karapace | |
 | Compacted topics, which keep the newest record of each key | |
 
 An independent audit has not been carried out.
@@ -91,7 +91,7 @@ All features work with existing Kafka clients.
 | Feature | Apache Kafka | Status |
 | --- | --- | --- |
 | Transactions, for exactly-once processing | Since 0.11 | Available: `tests/simulation/transactions.rs`, [differences](MIGRATION.md#transactions) |
-| Transactions together with a database (two-phase commit) | [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw), accepted and in no release | Planned |
+| Transactions together with a database (two-phase commit) | [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw), accepted and in no release | Available: `tests/simulation/two_phase.rs`, [how to use it](MIGRATION.md#transactions-together-with-a-database) |
 | Compacted topics, which keep the newest record of each key | Since 0.8.1 | Available: `tests/simulation` |
 | Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Available: `tests/simulation`, [settings](CONFIGURATION.md) |
 | The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Available: `tests/groups/run.sh` |

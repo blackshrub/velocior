@@ -36,7 +36,7 @@ With velocior it received all 41. `bench/lab.sh grow` repeats the test.
 
 **A transaction counts everywhere or nowhere.** One entry in the log decides it, with all partitions and consumer group offsets. Kafka Streams with
 `exactly_once_v2` counted 39,000 words without an error although it was stopped with `kill -9` at work. `tests/tools/run.sh streams-once` repeats the test.
-[Differences to Kafka](MIGRATION.md#transactions)
+It also counts [together with a database](MIGRATION.md#transactions-together-with-a-database). [Differences to Kafka](MIGRATION.md#transactions)
 
 ## Security
 

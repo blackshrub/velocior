@@ -25,28 +25,42 @@ fn known(e: Error, version: i16, since: i16) -> Error {
 impl Core {
     // ---- What clients ask for.
 
-    /// A producer begins with a name. Whatever is open under it is aborted.
+    /// A producer begins with a name. Whatever is open under it is aborted, unless the producer has come back to decide it.
     pub(super) fn begin_named(&mut self, call: &Call, r: &InitProducerIdRequest<'_>, name: &str, out: &mut Out) {
         let was = (r.producer_id, r.producer_epoch);
         let half = (was.0 == NOBODY.0) != (was.1 == NOBODY.1);
-        let result = if !self.pass(call).may(Action::Write, Kind::Transaction, name) {
+        let (policy, two_phase, keep) = (self.group_settings.policy, r.enable2_pc, r.keep_prepared_txn);
+        let may = |action| self.pass(call).may(action, Kind::Transaction, name);
+        // One that stays open for as long as it takes also holds up all who read only what is committed. So it has to be allowed twice.
+        let result = if !may(Action::Write) || two_phase && !(policy.two_phase && may(Action::TwoPhaseCommit)) {
             Err(Error::TransactionNotAllowed)
         } else if name.is_empty() || half {
             Err(Error::InvalidRequest)
-        } else if !(1..=self.group_settings.policy.transaction).contains(&r.transaction_timeout_ms) {
+        } else if !two_phase && !(1..=policy.transaction).contains(&r.transaction_timeout_ms) {
             Err(Error::InvalidTransactionTimeout)
         } else {
             if let Some(change) = self.transactions.crowded(name) {
                 self.change(&change);
             }
             let was = Some(was).filter(|was| *was != NOBODY);
-            let b = Begin { name, was, timeout: r.transaction_timeout_ms, ..Begin::default() };
+            // Whoever asks for the time that it may be open hears the longest there is, as with Kafka.
+            let timeout = if two_phase { i32::MAX } else { r.transaction_timeout_ms };
+            let b = Begin { name, was, timeout, two_phase, keep };
             let fresh = self.producer_id();
             self.transactions.begin(&b, self.now.wall, || fresh)
         };
         let (error, (producer_id, producer_epoch)) = self.follow(result, call.request.version, 4);
-        let message =
-            InitProducerIdResponse { error_code: error.code(), producer_id, producer_epoch, ..Default::default() };
+        // Whoever came back compares this with what it wrote down before it was going to commit.
+        let open = self.transactions.show(name).and_then(|s| s.2).filter(|_| keep && error == Error::None);
+        let (ongoing_txn_producer_id, ongoing_txn_producer_epoch) = open.map_or(NOBODY, |open| open.id);
+        let message = InitProducerIdResponse {
+            error_code: error.code(),
+            producer_id,
+            producer_epoch,
+            ongoing_txn_producer_id,
+            ongoing_txn_producer_epoch,
+            ..Default::default()
+        };
         // Also an answer that changes nothing tells about something that may not be on the disk yet.
         self.reply_after(self.log.added, call.from, answer(call, &message), out);
     }
