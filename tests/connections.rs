@@ -668,7 +668,7 @@ fn the_tools_of_kafka_see_a_version_and_a_leader() {
     let can: Vec<_> = about.supported_features.iter().map(|f| (f.name, f.min_version, f.max_version)).collect();
     let does: Vec<_> =
         about.finalized_features.iter().map(|f| (f.name, f.min_version_level, f.max_version_level)).collect();
-    assert_eq!(can, [("group.version", 1, 1), ("metadata.version", 33, 33)]);
+    assert_eq!(can, [("group.version", 1, 1), ("metadata.version", 33, 33), ("transaction.version", 2, 2)]);
     assert_eq!(does, can);
     assert_eq!((about.error_code, about.finalized_features_epoch), (0, 0));
 

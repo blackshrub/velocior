@@ -1515,11 +1515,12 @@ fn answer<'a, M: Message<'a>>(call: &Call, message: &M) -> Answer {
     call.asked().answer(message)
 }
 
-/// The version of Kafka that its tools show for this server, 4.4-IV2, and that groups can use the new consumer protocol.
+/// The version of Kafka that its tools show for this server, 4.4-IV2, that groups can use the new consumer protocol, and that a producer gets a new
+/// epoch with the end of each transaction and adds partitions with the first batch.
 ///
-/// Kafka names more features here, for transactions and queues. A client uses such a feature as soon as it is named, so each one is added
+/// Kafka names more features here, for queues. A client uses such a feature as soon as it is named, so each one is added
 /// together with what it stands for.
-const FEATURES: [(&str, i16); 2] = [("group.version", 1), ("metadata.version", 33)];
+const FEATURES: [(&str, i16); 3] = [("group.version", 1), ("metadata.version", 33), ("transaction.version", 2)];
 
 /// Which requests the server understands.
 pub fn api_versions(error: i16) -> ApiVersionsResponse<'static> {
