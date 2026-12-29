@@ -145,6 +145,8 @@ impl Permit {
 pub struct Parts<T> {
     request: Request,
     results: Vec<Result<T, Error>>,
+    /// The broker limit at the start of the produce request, also for its later pieces.
+    message_limit: u32,
     /// For so many of them there is no result yet.
     left: usize,
     /// Records that a compacted topic did not take because they have no key: the number of the result, and their places in the batch.
@@ -288,8 +290,13 @@ impl Front {
             }
             Body::Produce(_) => {
                 let left = request.untaken();
-                let mut state =
-                    State::Produce(Parts { request, results: Vec::with_capacity(left), left, bare: Vec::new() });
+                let mut state = State::Produce(Parts {
+                    request,
+                    results: Vec::with_capacity(left),
+                    left,
+                    bare: Vec::new(),
+                    message_limit: self.directory.message_limit(),
+                });
                 self.produce(from, peer, &mut state);
                 state
             }

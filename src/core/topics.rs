@@ -20,7 +20,7 @@ use std::{
 };
 
 /// Most partitions one request may ask for.
-const MOST: i32 = 100_000;
+pub(super) const MOST: i32 = 100_000;
 
 /// What the home knows about a topic.
 struct Known {
@@ -244,8 +244,7 @@ impl Core {
     }
 
     /// Creates topics because somebody has asked for them. The answer does not say which of them could not be created.
-    pub(super) fn make(&mut self, from: Address, names: &[Box<str>], out: &mut Out) {
-        let count = self.settings.partitions;
+    pub(super) fn make(&mut self, from: Address, names: &[Box<str>], count: u32, out: &mut Out) {
         for name in names {
             if allowed(name) && self.topics.named(name).is_none() && self.room_for(count as i64).is_ok() {
                 self.new_topic(name, count, Vec::new());
@@ -279,7 +278,7 @@ impl Core {
         ))
     }
 
-    fn plan(&self, pass: Pass<'_>, t: &create_topics_request::CreatableTopic<'_>) -> Result<u32, Refusal> {
+    fn plan(&self, pass: Pass<'_>, t: &create_topics_request::CreatableTopic<'_>, count: u32) -> Result<u32, Refusal> {
         let node = self.settings.node;
         let bad = |e: Error, text: &str| Err((e, text.to_string()));
         pass.create(t.name).map_err(|e| (e, e.text().to_string()))?;
@@ -341,7 +340,7 @@ impl Core {
             n => return Err((Error::InvalidReplicationFactor, too_many_copies(n))),
         }
         match t.num_partitions {
-            -1 => self.room_for(self.settings.partitions as i64).map(|_| self.settings.partitions),
+            -1 => self.room_for(count as i64).map(|_| count),
             n @ 1..=MOST => self.room_for(n as i64).map(|_| n as u32),
             n if n > MOST => {
                 Err((Error::InvalidPartitions, format!("One request can create up to {MOST} partitions.")))
@@ -352,6 +351,7 @@ impl Core {
 
     pub(super) fn create_topics(&mut self, call: &Call, r: &CreateTopicsRequest<'_>, out: &mut Out) {
         use create_topics_response::*;
+        let count = self.directory.group_settings.read().unwrap().partitions(self.settings.partitions);
         let twice = twice(r.topics.iter().map(|t| t.name));
         let mut changes = self.changes(call, 6);
         let results: Vec<(Uuid, Result<u32, Refusal>)> = r
@@ -364,7 +364,7 @@ impl Core {
                         Err((Error::InvalidRequest, "The request names this topic twice.".to_string())),
                     );
                 }
-                let plan = self.plan(self.pass(call), t);
+                let plan = self.plan(self.pass(call), t, count);
                 match plan.and_then(|n| if r.validate_only { Ok(n) } else { changes.take(n as usize).map(|_| n) }) {
                     Ok(count) if !r.validate_only => {
                         let own = t.configs.iter().filter_map(|c| Some((c.name, c.value?))).collect();
@@ -375,6 +375,8 @@ impl Core {
             })
             .collect();
         let pass = self.pass(call);
+        let settings = self.directory.group_settings.read().unwrap();
+        let size = settings.message();
         let topics = r
             .topics
             .iter()
@@ -396,10 +398,14 @@ impl Core {
                                 .iter()
                                 .map(|k| {
                                     let own = t.configs.iter().find(|c| c.name == k.name).and_then(|c| c.value);
-                                    let config_source = if own.is_some() { 1 } else { 5 };
+                                    let (value, config_source) = match own {
+                                        Some(v) => (v, 1),
+                                        None if k.name == "max.message.bytes" => size,
+                                        None => (k.default, configs::DEFAULT),
+                                    };
                                     CreatableTopicConfigs {
                                         name: k.name,
-                                        value: own.or(Some(k.default)),
+                                        value: Some(value),
                                         config_source,
                                         ..Default::default()
                                     }
@@ -414,6 +420,7 @@ impl Core {
             .collect();
         let after = r.topics.iter().map(|t| self.topics.based_on(t.name)).max().unwrap_or(0);
         let answer = changes.tell(answer(call, &CreateTopicsResponse { topics, ..Default::default() }));
+        drop(settings);
         self.reply_after(after, call.from, answer, out);
     }
 

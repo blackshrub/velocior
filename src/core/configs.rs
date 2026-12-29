@@ -51,12 +51,13 @@ pub struct Known {
 }
 
 macro_rules! known {
-    ($($name:literal $kind:expr, $default:literal, $about:literal;)*) => {
+    ($($name:literal $kind:expr, $default:expr, $about:literal;)*) => {
         &[$(Known { name: $name, kind: $kind, default: $default, about: $about }),*]
     };
 }
 
 pub(super) use known;
+pub(super) const MESSAGE_DEFAULT: &str = "1048588";
 const FOREVER: &str = "9223372036854775807";
 const NO_EFFECT: &str = "Accepted so that existing tools and scripts work. This server has no use for it.";
 
@@ -80,7 +81,7 @@ pub const TOPIC: &[Known] = known! {
     "local.retention.ms" Long(-2), "-2", "";
     "max.compaction.lag.ms" Long(1), "9223372036854775807", "";
     "max.decompressed.message.bytes" Int(1), "2147483639", "";
-    "max.message.bytes" Int(0), "1048588", "The largest record batch the topic accepts, in bytes.";
+    "max.message.bytes" Int(0), MESSAGE_DEFAULT, "The largest record batch the topic accepts, in bytes.";
     "message.timestamp.after.max.ms" Long(0), "3600000", "How far in the future the time of a record may be.";
     "message.timestamp.before.max.ms" Long(0), "9223372036854775807", "How far in the past the time of a record may be.";
     "message.timestamp.type" OneOf(&["CreateTime", "LogAppendTime"]), "CreateTime", "Whether records carry the producer's time or the time they arrived.";
@@ -260,6 +261,13 @@ impl Core {
                 self.group_settings
                     .check(&self.settings.group_config, kind, name, &new)
                     .map_err(|reason| (Error::InvalidConfig, reason))?;
+                if kind == OF_SERVER
+                    && new.iter().any(|(key, v)| {
+                        key == "num.partitions" && v.parse::<u32>().unwrap() > self.settings.most_partitions
+                    })
+                {
+                    return Err((Error::InvalidConfig, "The partition count exceeds the server limit.".into()));
+                }
                 if old != new && !check_only {
                     let configs = new.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                     let mut w = crate::protocol::wire::Writer::default();
@@ -375,7 +383,7 @@ impl Core {
 /// The settings the server acts on, read once and kept as numbers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Limits {
-    pub message: u32,
+    pub message: Option<u32>,
     pub retention_ms: i64,
     pub retention_bytes: i64,
     pub delete: bool,
@@ -405,7 +413,7 @@ impl Limits {
         let number = |name: &str| value(name).parse::<i64>().unwrap_or(i64::MAX);
         let policy = |p: &str| value("cleanup.policy").split(',').any(|x| x.trim() == p);
         Limits {
-            message: number("max.message.bytes") as u32,
+            message: set.iter().find(|s| s.0 == "max.message.bytes").and_then(|s| s.1.parse().ok()),
             retention_ms: number("retention.ms"),
             retention_bytes: number("retention.bytes"),
             delete: policy("delete"),
@@ -435,6 +443,6 @@ mod tests {
         );
         assert!(check("cleanup.policy", "compact,delete").is_none() && check("cleanup.policy", "shred").is_some());
         let l = Limits::new(&[("retention.ms".into(), "5".into()), ("cleanup.policy".into(), "compact".into())]);
-        assert_eq!((l.retention_ms, l.message, l.delete, l.compact), (5, 1_048_588, false, true));
+        assert_eq!((l.retention_ms, l.message, l.delete, l.compact), (5, None, false, true));
     }
 }

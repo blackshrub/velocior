@@ -315,3 +315,94 @@ fn an_unfiltered_list_includes_the_broker_its_logger_groups_and_topics() {
         assert_eq!(got, expected.into_iter().filter(wanted).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn broker_defaults_are_durable_and_a_topic_can_override_them() {
+    use velocior::core::configs::OF_TOPIC;
+    let mut w = World::new(48);
+    w.settings.durable = true;
+    w.settings.partitions = 2;
+    w.settings.auto_create = true;
+    w.settings.most = Some(2_000_000_000);
+    w.first_start();
+    let line = w.connect(HONEST);
+    let keys = ["num.partitions", "auto.create.topics.enable", "message.max.bytes", "velocior.max.log.bytes"];
+    let saved = [("3", 3), ("false", 3), ("150", 3), ("1000000000", 3)];
+    let boot = [("2", 4), ("true", 4), ("1048588", 5), ("2000000000", 4)];
+    let verify = |w: &mut World, data| {
+        for (key, (v, from)) in keys.into_iter().zip(data) {
+            expect(w, OF_SERVER, "1", key, v, from);
+        }
+    };
+    let set: Vec<_> = keys.into_iter().zip(saved.map(|(v, _)| Some(v))).collect();
+    let mut request = change(OF_SERVER, "", &set);
+    request.validate_only = true;
+    assert_eq!(code(&w.ask(&request, 0)), 0);
+    verify(&mut w, boot);
+    request.validate_only = false;
+    w.hold(Role::Writer, true);
+    let pending = w.send_on(line, &request, 0);
+    while w.turn() {}
+    assert!(!w.given.contains_key(&pending));
+    verify(&mut w, boot);
+    w.hold(Role::Writer, false);
+    assert_eq!(code(&w.hear(pending)), 0);
+    verify(&mut w, saved);
+    let update = change(OF_SERVER, "1", &[(keys[2], Some("128")), (keys[3], Some("-1"))]);
+    assert_eq!(code(&w.ask(&update, 0)), 0);
+    let t = create_topics_request::CreatableTopic {
+        name: "a",
+        num_partitions: -1,
+        replication_factor: 1,
+        ..Default::default()
+    };
+    let bytes = w.ask(&CreateTopicsRequest { topics: vec![t], ..Default::default() }, 5);
+    let r = hear::<CreateTopicsResponse<'_>>(&bytes, 5).unwrap().1;
+    let topic = &r.topics[0];
+    assert_eq!((topic.error_code, topic.num_partitions), (0, 3));
+    let size = "max.message.bytes";
+    let c = topic.configs.as_ref().unwrap().iter().find(|c| c.name == size).unwrap();
+    assert_eq!((c.value, c.config_source), (Some("128"), 2));
+    w.end_with(End::Power);
+    w.start(true);
+    verify(&mut w, [saved[0], saved[1], ("128", 2), ("-1", 2)]);
+    expect(&mut w, OF_TOPIC, "a", size, "128", 2);
+    assert_eq!(code(&w.ask(&change(OF_TOPIC, "a", &[(size, Some("512"))]), 0)), 0);
+    expect(&mut w, OF_TOPIC, "a", size, "512", 1);
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "1", &[(keys[2], None), (keys[3], None)]), 0)), 0);
+    verify(&mut w, saved);
+    expect(&mut w, OF_TOPIC, "a", size, "512", 1);
+    assert_eq!(code(&w.ask(&change(OF_TOPIC, "a", &[(size, None)]), 0)), 0);
+    expect(&mut w, OF_TOPIC, "a", size, "150", 3);
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "", &keys.map(|k| (k, None))), 0)), 0);
+    w.end_with(End::Kill);
+    w.start(true);
+    verify(&mut w, boot);
+    expect(&mut w, OF_TOPIC, "a", size, "1048588", 5);
+}
+
+#[test]
+fn bad_broker_defaults_leave_the_whole_resource_unchanged() {
+    let mut w = World::new(141);
+    w.settings.auto_create = true;
+    w.settings.most_partitions = 1000;
+    w.first_start();
+    for (key, value) in [
+        ("num.partitions", "0"),
+        ("num.partitions", "1001"),
+        ("num.partitions", "100001"),
+        ("message.max.bytes", "0"),
+        ("message.max.bytes", "2147483648"),
+        ("velocior.max.log.bytes", "-2"),
+        ("velocior.max.log.bytes", "999999999"),
+        ("velocior.max.log.bytes", "9223372036854775808"),
+        ("auto.create.topics.enable", "yes"),
+    ] {
+        let mut set = vec![(key, Some(value))];
+        if key != "auto.create.topics.enable" {
+            set.push(("auto.create.topics.enable", Some("false")));
+        }
+        assert_eq!(code(&w.ask(&change(OF_SERVER, "1", &set), 0)), Error::InvalidConfig.code(), "{key}={value}");
+        expect(&mut w, OF_SERVER, "1", "auto.create.topics.enable", "true", 4);
+    }
+}

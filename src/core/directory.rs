@@ -14,7 +14,7 @@ use std::{
     sync::{
         Arc, Mutex, RwLock,
         atomic::{
-            AtomicBool, AtomicU64,
+            AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
     },
@@ -103,6 +103,7 @@ struct Tables {
 
 pub struct Directory {
     pub(crate) group_settings: RwLock<super::group_settings::View>,
+    message_limit: AtomicU32,
     tables: RwLock<Tables>,
     /// So many changes are on disk with everything before them, counted from the start of the server.
     safe: AtomicU64,
@@ -140,12 +141,21 @@ impl Directory {
         let (tables, safe) = (RwLock::new(tables), AtomicU64::new(0));
         Directory {
             group_settings: Default::default(),
+            message_limit: AtomicU32::new(super::configs::MESSAGE_DEFAULT.parse().unwrap()),
             tables,
             safe,
             rules: Default::default(),
             limits: Default::default(),
             meters: Default::default(),
         }
+    }
+
+    pub(super) fn set_message_limit(&self, limit: u32) {
+        self.message_limit.store(limit, Release);
+    }
+
+    pub(crate) fn message_limit(&self) -> u32 {
+        self.message_limit.load(Acquire)
     }
 
     /// A topic is new, or has changed.

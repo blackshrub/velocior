@@ -1,4 +1,4 @@
-//! Settings for group membership. On a heartbeat only the parsed policy and a single group lookup are needed.
+//! Broker defaults and settings for group membership. On a heartbeat only the parsed policy and a single group lookup are needed.
 use super::{
     change::Change,
     configs::{DEFAULT, GIVEN_AT_START, Kind, Known, OF_SERVER, known},
@@ -17,6 +17,10 @@ const CLUSTER: i8 = 3;
 pub(crate) const GROUP: i8 = 8;
 
 const SERVER_OPTIONS: &[Known] = known! {
+    "num.partitions" Kind::Int(1), "1", "Number of partitions for a new topic when no count is given.";
+    "auto.create.topics.enable" Kind::Bool, "true", "Whether a metadata request can create a topic.";
+    "message.max.bytes" Kind::Int(1), super::configs::MESSAGE_DEFAULT, "Largest batch in bytes unless the topic has its own limit.";
+    "velocior.max.log.bytes" Kind::Long(-1), "-1", "Total retention budget in bytes, at least 1 GB or -1 for no limit.";
     "group.min.session.timeout.ms" Kind::Int(1), "6000", "Shortest session allowed in a classic group, in milliseconds.";
     "group.max.session.timeout.ms" Kind::Int(1), "1800000", "Longest session allowed in a classic group, in milliseconds.";
     "group.max.size" Kind::Int(1), "2147483647", "Maximum members in a classic group.";
@@ -53,12 +57,18 @@ fn value<'a>(set: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 fn check(kind: i8, set: &Configs) -> Result<(), String> {
     for (i, (key, v)) in set.iter().enumerate() {
-        let k = find(kind, key).ok_or_else(|| format!("Unknown group setting {key}."))?;
+        let k = find(kind, key).ok_or_else(|| format!("Unknown setting {key}."))?;
         if value(&set[..i], key).is_some() {
             return Err(format!("The setting {key} is given twice."));
         }
         if v.len() > 64 || !k.kind.allows(v) {
             return Err(format!("Invalid value for {key}. {}", k.about));
+        }
+        if key == "num.partitions" && v.parse::<i32>().unwrap() > super::topics::MOST {
+            return Err(format!("A topic can start with at most {} partitions.", super::topics::MOST));
+        }
+        if key == "velocior.max.log.bytes" && (0..1_000_000_000).contains(&v.parse::<i64>().unwrap()) {
+            return Err(k.about.into());
         }
         if key == "group.coordinator.rebalance.protocols" {
             let mut protocols: Vec<_> = v.split(',').map(str::trim).collect();
@@ -73,6 +83,9 @@ fn check(kind: i8, set: &Configs) -> Result<(), String> {
 
 pub fn validate(start: &Configs) -> Result<(), String> {
     check(OF_SERVER, start)?;
+    if start.iter().any(|(key, _)| !key.starts_with("group.")) {
+        return Err("Use --group-config only for group settings.".into());
+    }
     Layers::default().policy(start).validate()
 }
 
@@ -242,12 +255,28 @@ impl View {
         self.groups.range::<str, _>((Excluded(name), Unbounded)).take(most).map(|(name, _)| name.clone()).collect()
     }
 
+    pub fn broker(&self, key: &str) -> Option<&str> {
+        value(&self.layers.broker, key).or_else(|| value(&self.layers.cluster, key))
+    }
+
+    pub fn partitions(&self, start: u32) -> u32 {
+        self.broker("num.partitions").map_or(start, |n| n.parse().unwrap())
+    }
+
+    pub(super) fn message(&self) -> (&str, i8) {
+        let key = "message.max.bytes";
+        if let Some(v) = value(&self.layers.broker, key) {
+            (v, BROKER)
+        } else if let Some(v) = value(&self.layers.cluster, key) {
+            (v, CLUSTER)
+        } else {
+            (find(OF_SERVER, key).unwrap().default, DEFAULT)
+        }
+    }
+
     pub fn enabled(&self, start: &Configs) -> bool {
         let key = "group.coordinator.rebalance.protocols";
-        value(&self.layers.broker, key)
-            .or_else(|| value(&self.layers.cluster, key))
-            .or_else(|| value(start, key))
-            .is_none_or(|v| v.split(',').any(|s| s.trim() == "consumer"))
+        self.broker(key).or_else(|| value(start, key)).is_none_or(|v| v.split(',').any(|s| s.trim() == "consumer"))
     }
 
     // The front never holds the directory lock while formatting a response.
@@ -371,11 +400,23 @@ impl Book {
         Ok(())
     }
 
-    pub fn publish(&mut self, durable: u64, directory: &Directory) {
+    /// Returns whether the retention budget changed. Cleanup may start only after the write is safe.
+    pub fn publish(&mut self, durable: u64, directory: &Directory) -> bool {
+        let mut clean = false;
         while self.pending.front().is_some_and(|(entry, _)| *entry <= durable) {
             let (_, update) = self.pending.pop_front().unwrap();
-            directory.group_settings.write().unwrap().put(update);
+            let mut view = directory.group_settings.write().unwrap();
+            if update.kind == OF_SERVER {
+                let budget = |v: &View| v.broker("velocior.max.log.bytes").map(|n| n.parse::<i64>().unwrap());
+                let before = budget(&view);
+                view.put(update);
+                clean |= before != budget(&view);
+                directory.set_message_limit(view.message().0.parse().unwrap());
+            } else {
+                view.put(update);
+            }
         }
+        clean
     }
 
     pub fn write(&self, w: &mut Writer, node: i32) {
@@ -394,6 +435,13 @@ impl Book {
 }
 
 impl super::Core {
+    pub(super) fn max_log(&self) -> Option<u64> {
+        match self.directory.group_settings.read().unwrap().broker("velocior.max.log.bytes") {
+            None => self.settings.most,
+            Some(v) => v.parse::<u64>().ok(), // -1 removes the limit.
+        }
+    }
+
     pub(crate) fn check_group_settings(&self) -> Result<(), String> {
         self.group_settings.now.layers.valid(&self.settings.group_config)?;
         self.group_settings.bounds.check(self.group_settings.policy)
@@ -412,6 +460,56 @@ mod tests {
         let settings = Settings { group_config: start, ..Default::default() };
         let journal = Journal::new(settings.shape(), 1, 0, Arc::new(Signs::default()));
         Core::new(settings, Arc::new(journal))
+    }
+
+    #[test]
+    fn a_produce_request_keeps_its_limit_between_turns() {
+        use crate::{
+            buf::Buf,
+            core::{Address, Event, Peer, configs::Limits, directory::Topic},
+            front::{Front, talk::Talk},
+            protocol::{
+                batch,
+                messages::{ProduceRequest, produce_request::*},
+                request::ask,
+                wire::{Records, Uuid},
+            },
+        };
+        let mut core = server(vec![]);
+        let dir = &core.directory;
+        let topic = Topic::new(Uuid([1; 16]), "t", Limits::new(&[]), 0, 8);
+        dir.put((Arc::new(topic), Arc::default()));
+        let mut front = Front::new(Arc::new(Settings::default()), dir.clone(), 8);
+        let peer = Arc::new(Peer::new("client".into(), ("here".into(), 9092)));
+        let mut connection = Talk::new(Address::default(), peer, false);
+        let data = batch::build(&[(0, b"", &[7; 200])], -1, -1, -1);
+        let partition_data =
+            (0..8).map(|index| PartitionProduceData { index, records: Records::Here(&data) }).collect();
+        let topic_data = vec![TopicProduceData { name: "t", partition_data, ..Default::default() }];
+        let frame = ask(&ProduceRequest { acks: -1, topic_data, ..Default::default() }, 7, 1, "writer");
+        connection.hear(Arc::new(Buf::copy(&frame[4..])), true, &mut front).unwrap();
+        let advance = |front: &mut Front, c: &mut Talk| {
+            front.spent = 0;
+            c.go_on(true, front);
+        };
+        if front.events.is_empty() {
+            advance(&mut front, &mut connection);
+        }
+        assert!((1..8).contains(&front.events.len()));
+        let settings = &mut core.group_settings;
+        let key = "velocior.max.log.bytes";
+        settings.apply(&vec![], OF_SERVER, "1", &[("message.max.bytes", "128"), (key, "-1")], 2).unwrap();
+        assert!(!settings.publish(1, dir));
+        assert_eq!(dir.message_limit(), 1048588);
+        assert!(settings.publish(2, dir));
+        assert_eq!(dir.message_limit(), 128);
+        for _ in 0..8 {
+            advance(&mut front, &mut connection);
+        }
+        assert_eq!(front.events.iter().filter(|e| matches!(e, Event::Append(_))).count(), 8);
+        settings.apply(&vec![], OF_SERVER, "1", &[], 3).unwrap();
+        assert!(settings.publish(3, dir));
+        assert_eq!(dir.message_limit(), 1048588);
     }
 
     #[test]

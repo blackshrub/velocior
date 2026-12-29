@@ -105,7 +105,13 @@ impl Front {
         let Body::Metadata(r) = request.body() else { unreachable!() };
         let permit = self.permit(peer);
         let (heavy, topics) = (request.work() > HEAVY * self.piece, &mut self.topics);
-        let creates = self.settings.auto_create && (request.version < 4 || r.allow_auto_topic_creation);
+        let (creates, count) = if request.version < 4 || r.allow_auto_topic_creation {
+            let view = self.directory.group_settings.read().unwrap();
+            let enabled = view.broker("auto.create.topics.enable").map_or(self.settings.auto_create, |v| v == "true");
+            (enabled, view.partitions(self.settings.partitions))
+        } else {
+            (false, 0)
+        };
         if create && creates {
             let pass = permit.pass();
             let may = |name: &str| pass.topic(Action::Describe, name).and_then(|_| pass.create(name)).is_ok();
@@ -116,7 +122,7 @@ impl Front {
             if !missing.is_empty() {
                 // To create one is much more work than to find it.
                 for part in missing.chunks((self.piece / 40).max(1)) {
-                    self.events.push(Event::Ask(from, Ask::Make(part.to_vec())));
+                    self.events.push(Event::Ask(from, Ask::Make(part.to_vec(), count)));
                 }
                 return State::Topics(peer.clone(), request, missing.len());
             }
@@ -412,18 +418,19 @@ fn describe_configs(
     r: &DescribeConfigsRequest<'_>,
 ) -> Answer {
     use describe_configs_response::*;
-    let (node, partitions) = (settings.node.to_string(), settings.partitions.to_string());
+    let node = settings.node.to_string();
+    let mut start = settings.group_config.clone();
+    start.push(("num.partitions".into(), settings.partitions.to_string()));
+    start.push(("auto.create.topics.enable".into(), settings.auto_create.to_string()));
+    if let Some(most) = settings.most {
+        start.push(("velocior.max.log.bytes".into(), most.to_string()));
+    }
+    let broker = directory.group_settings.read().unwrap().read(OF_SERVER, &node);
+    let size = group_settings::find(OF_SERVER, "message.max.bytes").unwrap();
+    let sizes = broker.sources(&start, OF_SERVER, size);
     let one = |name, value, kind, about| Shown { name, value, source: GIVEN_AT_START, kind, about, default: None };
-    let auto_create = if settings.auto_create { "true" } else { "false" };
     let server = [
         one("node.id", &node[..], Kind::Int(0), "The number of this server."),
-        one("num.partitions", &partitions, Kind::Int(1), "How many partitions a topic gets if nobody says."),
-        one(
-            "auto.create.topics.enable",
-            auto_create,
-            Kind::Bool,
-            "Whether a topic is created when somebody asks for it.",
-        ),
         one("delete.topic.enable", "true", Kind::Bool, "Topics can be deleted."),
         one("default.replication.factor", "1", Kind::Int(1), "One server keeps one copy."),
         one("min.insync.replicas", "1", Kind::Int(1), "One server keeps one copy."),
@@ -465,13 +472,32 @@ fn describe_configs(
             match found {
                 Err((e, text)) => DescribeConfigsResult { error_code: e.code(), error_message: Some(text), ..base },
                 Ok(all) => {
-                    let mut configs: Vec<_> = all.iter().filter(wanted).map(|s| shown(s, r)).collect();
+                    let mut configs: Vec<_> = all
+                        .iter()
+                        .filter(wanted)
+                        .map(|s| {
+                            let mut result = shown(s, r);
+                            if *resource_type == OF_TOPIC && s.name == "max.message.bytes" {
+                                if s.source == DEFAULT {
+                                    result.value = Some(sizes[0].1);
+                                    result.config_source = sizes[0].2;
+                                }
+                                if r.include_synonyms {
+                                    result.synonyms.retain(|s| s.source != DEFAULT);
+                                    result.synonyms.extend(sizes.iter().map(|&(name, value, source)| {
+                                        DescribeConfigsSynonym { name, value: Some(value), source }
+                                    }));
+                                }
+                            }
+                            result
+                        })
+                        .collect();
                     if let Some(view) = view {
                         for k in group_settings::options(*resource_type) {
                             if keys.is_some_and(|keys| !keys.contains(&k.name)) {
                                 continue;
                             }
-                            let sources = view.sources(&settings.group_config, *resource_type, k);
+                            let sources = view.sources(&start, *resource_type, k);
                             let (_, value, config_source) = sources[0];
                             let synonym = |(name, v, source)| DescribeConfigsSynonym { name, value: Some(v), source };
                             configs.push(DescribeConfigsResourceResult {

@@ -344,7 +344,7 @@ pub enum Ask {
     /// To delete all records before an offset, although they are not old yet. Place, slot and offset.
     Cut(Vec<(u32, u64, i64)>),
     /// To create topics, because somebody asked for them.
-    Make(Vec<Box<str>>),
+    Make(Vec<Box<str>>, u32),
     /// To tell what there is, for the metrics.
     Look(Look),
 }
@@ -1047,9 +1047,9 @@ impl Core {
                 let starts = all.into_iter().map(|(place, slot, offset)| (place, self.cut(slot, offset))).collect();
                 self.reply_after(self.log.added, from, Answer::Cut(starts), out)
             }
-            Ask::Make(names) => {
+            Ask::Make(names, count) => {
                 self.spent += 10 * EVENT * names.len() as u64;
-                self.make(from, &names, out)
+                self.make(from, &names, count, out)
             }
             Ask::Look(look) => {
                 let seen = self.look_at(look);
@@ -1141,7 +1141,7 @@ impl Core {
     /// Looks for records that are older than their topic allows.
     fn check(&mut self, out: &mut Out) {
         let (mut checks, mut gone) = (Vec::new(), Vec::new());
-        let mut most = self.settings.most.map(|most| (most, Vec::new()));
+        let mut most = self.max_log().map(|most| (most, Vec::new()));
         for (&slot, p) in &self.parts {
             if p.end == 0 {
                 continue;
@@ -1223,7 +1223,7 @@ impl Core {
     fn end_chunks(&mut self, next: u64) {
         let chunks = std::mem::replace(&mut self.log.chunk, next)..next;
         // At full speed, a limit for all topics can be passed by far until the next check.
-        self.again |= self.settings.most.is_some_and(|most| next > self.checked + most / 32 / self.settings.chunk);
+        self.again |= self.max_log().is_some_and(|most| next > self.checked + most / 32 / self.settings.chunk);
         if self.hand.journal.ends(chunks.clone()) {
             let state = Arc::new(self.snapshot());
             self.hand.journal.end(End { cell: 0, chunks, count: self.log.added, state });
@@ -1370,7 +1370,7 @@ impl Core {
         self.topics.publish(self.log.durable, &self.directory);
         self.rules.publish(self.log.durable, &self.directory);
         self.limits.publish(self.log.durable, &self.directory);
-        self.group_settings.publish(self.log.durable, &self.directory);
+        self.again |= self.group_settings.publish(self.log.durable, &self.directory);
         self.directory.set_safe(self.log.durable);
         ready.into_iter().for_each(|id| self.end_wait(id, out));
         while let Some((_, to, stored)) = self.stored.pop_front_if(|s| s.0 <= self.log.durable) {

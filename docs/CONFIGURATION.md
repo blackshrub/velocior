@@ -1,6 +1,6 @@
 # Configuration
 
-Options set the starting values for the server. You can change [group settings](#group-settings) and [topic settings](#topic-settings) while the server runs.
+Options set the starting values for the server. You can change [broker settings](#broker-settings), [group settings](#group-settings) and [topic settings](#topic-settings) while the server runs.
 
 ## Options of the server
 
@@ -16,7 +16,7 @@ Options set the starting values for the server. You can change [group settings](
 | `--recent-memory SIZE` | `50%` | Memory for the records that were written last, as a size (`8GB`, `1.5GiB`) or as a share of the memory of the machine or container, at least 100 MB. Consumers that are behind get these records without a wait for the disk. The memory is only borrowed: the operating system takes it back as soon as another program needs it. `0`: no such memory. It has no effect with `--confirm system`, because the operating system keeps the records in memory then. | More, if consumers often fall behind by more records than fit. [How to see that](MONITORING.md#what-to-watch) |
 | `--follow ADDRESS` | None | Host and port of a running Kafka. velocior copies all its topics with their settings, records and offsets, and the positions of all consumer groups. Producers of velocior are told to wait until it starts without this option. | For a [migration](MIGRATION.md#migration-in-three-steps). |
 | `--node-id N` | `1` | Broker number reported to clients, zero or greater. | To match the broker number used by administration tools. |
-| `--group-config KEY=VALUE` | None | Starting value of a [broker setting for groups](#group-settings). Give this option once per key. | For example, `--group-config group.max.size=50` allows up to 50 members per classic group. |
+| `--group-config KEY=VALUE` | None | Starting value of a [broker setting for groups](#broker-settings). Give this option once per key. | For example, `--group-config group.max.size=50` allows up to 50 members per classic group. |
 | `--partitions NUMBER` | `1` | Partitions of a new topic when nobody names a number, from 1 to 200,000. Existing topics do not change. The server holds at most 200,000 partitions, all topics together. | If applications create their topics themselves and several consumers of a group have to share the work. |
 | `--auto-create yes\|no` | `yes` | Whether a topic is created when a client asks for one that does not exist. | `no`, if a wrong name must not create a topic. Every topic then has to be created before its first use. |
 | `--tls ADDRESS` | None | IP address and port for encrypted connections, for example `[::]:9093`. It needs `--cert` and `--key`. The port of `--listen` stays without encryption. | If clients connect over a network that others can read. See [Encryption and access](ENCRYPTION.md). |
@@ -31,7 +31,7 @@ Options set the starting values for the server. You can change [group settings](
 | `--version`, `--help` | | Prints the version or the options, and ends. | |
 
 An option and its value are two words: `--data /var/lib/velocior`. The form `--data=/var/lib/velocior` is refused. There is no configuration file, and velocior
-defines no environment variables. To change a startup option, end the server with `SIGTERM` and start it again with the new value. The options are in the line `ExecStart` of
+defines no environment variables. Live settings override the corresponding startup values. The options are in the line `ExecStart` of
 [the systemd unit](../packaging/velocior.service) and under `command` in [the compose file](../packaging/compose.yml).
 
 The exit code is 0 after `SIGTERM` or Ctrl+C, 1 if the server could not start, for example because its address is in use, and 2 if an option is wrong. With
@@ -48,6 +48,8 @@ kafka-configs.sh --bootstrap-server localhost:9092 --entity-type groups --entity
 kafka-configs.sh --bootstrap-server localhost:9092 --entity-type groups --entity-name orders --alter --delete-config consumer.session.timeout.ms
 ```
 
+## Broker settings
+
 For a broker setting, use `--entity-type brokers` with `--entity-default` for the cluster or `--entity-name 1` for broker 1.
 The first value found wins, in order from the group to the broker, the cluster, the startup option and the built-in default.
 With access rules, reading needs DescribeConfigs and writing needs AlterConfigs on the group or, for a broker setting, the cluster.
@@ -58,6 +60,10 @@ power loss guarantee as records under `--confirm`. Incompatible startup values p
 
 | Broker setting | Default | Effect |
 | --- | --- | --- |
+| `num.partitions` | `--partitions` | Number of partitions for new topics without an explicit count, from 1 to 100,000. Existing topics keep their partitions. |
+| `auto.create.topics.enable` | `--auto-create` | Set to `true` or `false` to allow or prevent creation by a metadata request. |
+| `message.max.bytes` | 1048588 | Largest batch in bytes for topics without their own `max.message.bytes`, including existing topics. A produce request keeps the limit it started with. |
+| `velocior.max.log.bytes` | `--max-log-size` | Retention budget in bytes, at least 1000000000, or `-1` for unlimited. Lowering it starts cleanup in the background. Allow extra disk space for journal and spare files. |
 | `group.min.session.timeout.ms`, `group.max.session.timeout.ms` | 6000, 1800000 | Range of session times for classic groups in milliseconds. |
 | `group.max.size`, `group.consumer.max.size` | 2147483647 each | Maximum members per classic group and per consumer group, respectively. Lowering a limit does not evict members. |
 | `group.consumer.session.timeout.ms` | 45000 | How long a consumer may stay silent, in milliseconds. |
@@ -148,11 +154,12 @@ A value with a comma needs brackets: `--add-config 'cleanup.policy=[compact,dele
 
 One server keeps one copy, so a `--replication-factor` above 1 is refused.
 
-The options of the server cannot change while it runs, and `kafka-configs.sh` is refused when it tries. It shows `--partitions` and `--auto-create` under their names in
-Kafka, `num.partitions` and `auto.create.topics.enable`:
+To give new topics four partitions by default on broker 1, inspect the result and then restore the inherited value, run
 
 ```sh
-kafka-configs.sh --bootstrap-server localhost:9092 --describe --entity-type brokers --entity-name 1 --all
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type brokers --entity-name 1 --alter --add-config num.partitions=4
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type brokers --entity-name 1 --describe --all
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type brokers --entity-name 1 --alter --delete-config num.partitions
 ```
 
 ## Limits for clients

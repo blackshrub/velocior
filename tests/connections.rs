@@ -266,13 +266,66 @@ fn old_records_come_as_they_were_sent() {
     });
 }
 
+fn broker_settings(c: &mut Client, set: &[(&str, Option<&str>)]) {
+    use incremental_alter_configs_request::*;
+    let configs = set
+        .iter()
+        .map(|&(name, value)| AlterableConfig { name, config_operation: i8::from(value.is_none()), value })
+        .collect();
+    let resources = vec![AlterConfigsResource { resource_type: 4, resource_name: "1", configs }];
+    c.say(&IncrementalAlterConfigsRequest { resources, ..Default::default() }, 0);
+    let r = c.hear::<IncrementalAlterConfigsResponse<'_>>(0);
+    assert_eq!(r.responses[0].error_code, 0, "{r:?}");
+}
+
+#[test]
+fn broker_defaults_apply_on_open_connections() {
+    let addr = server("running-settings", Settings::default());
+    let (mut admin, mut c) = (Client::new(addr), Client::new(addr));
+    let count = |c: &mut Client, name: &str| {
+        let topics = Some(vec![topic(name)]);
+        c.say(&MetadataRequest { topics, allow_auto_topic_creation: true, ..Default::default() }, 9);
+        let r = c.hear::<MetadataResponse<'_>>(9);
+        (r.topics[0].partitions.len(), r.topics[0].error_code)
+    };
+    let put = |c: &mut Client, name: &str, size| {
+        let data = batch::build(&[(now(), b"", &vec![7; size])], -1, -1, -1);
+        c.produce_all(name, -1, [(0, &data[..])]);
+        c.hear::<ProduceResponse<'_>>(7).responses[0].partition_responses[0].error_code
+    };
+    c.create("own", 1, &[("max.message.bytes", "1024")]);
+    assert_eq!(put(&mut c, TOPIC, 200), 0);
+    let (auto, partitions, limit) = ("auto.create.topics.enable", "num.partitions", "message.max.bytes");
+    broker_settings(&mut admin, &[(auto, Some("false")), (partitions, Some("4")), (limit, Some("128"))]);
+    assert_eq!(count(&mut c, "new"), (0, 3));
+    assert_eq!(count(&mut c, TOPIC), (CLIENTS as usize, 0));
+    c.create("explicit", -1, &[]);
+    assert_eq!(count(&mut c, "explicit"), (4, 0));
+    assert_eq!(put(&mut c, TOPIC, 200), 10);
+    assert_eq!(put(&mut c, "explicit", 200), 10);
+    assert_eq!(put(&mut c, TOPIC, 2), 0);
+    assert_eq!(put(&mut c, "own", 200), 0);
+    broker_settings(&mut admin, &[(auto, Some("true"))]);
+    assert_eq!(count(&mut c, "new"), (4, 0));
+    broker_settings(&mut admin, &[(auto, None), (partitions, None), (limit, None)]);
+    assert_eq!(count(&mut c, "new"), (4, 0));
+    assert_eq!(count(&mut c, "another"), (1, 0));
+    assert_eq!(put(&mut c, TOPIC, 200), 0);
+}
+
 /// The limit for all topics together holds without waiting for the next check, which comes after five minutes. The records of a topic without a
 /// limit of its own all stay.
 #[test]
 fn all_topics_together_stay_below_their_limit() {
-    use list_offsets_request::*;
+    for (name, restore) in [("most", false), ("restore-most", true)] {
+        check_budget(name, restore);
+    }
+}
+
+fn check_budget(name: &str, restore: bool) {
     const MOST: u64 = 24 << 20;
-    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("most");
+    use list_offsets_request::*;
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
     let settings = Settings { most: Some(MOST), chunk: 1 << 20, cache: 1 << 20, ..Default::default() };
     let log = data.join("log");
@@ -287,6 +340,10 @@ fn all_topics_together_stay_below_their_limit() {
         metrics: None,
     };
     let c = &mut Client::new(start(options).unwrap().0);
+    let key = "velocior.max.log.bytes";
+    if restore {
+        broker_settings(c, &[(key, Some("-1"))]);
+    }
     c.create("first", 1, &[]);
     c.create("second", 1, &[]);
     c.create("stays", 1, &[("retention.ms", "-1")]);
@@ -296,24 +353,41 @@ fn all_topics_together_stay_below_their_limit() {
         c.produce_all(name, -1, [(0, &batch(len)[..])]);
         c.stored();
     }
-    let size =
-        || -> u64 { std::fs::read_dir(&log).unwrap().flatten().filter_map(|f| Some(f.metadata().ok()?.len())).sum() };
-    let mut start = |name| {
+    // After a large cleanup the server can have eight spare chunks, the current chunk and two ahead.
+    // Count each indexed chunk with its segment, and check the whole folder separately.
+    let within_budget = || {
+        let (mut segments, mut all) = (0, 0);
+        for f in std::fs::read_dir(&log).unwrap() {
+            let f = f.unwrap();
+            let Ok(m) = f.metadata() else { return false };
+            all += m.len();
+            let p = f.path();
+            if p.extension().is_none_or(|e| e != "chunk") || p.with_extension("index").exists() {
+                segments += m.len();
+            }
+        }
+        if restore { segments <= MOST && all <= MOST + (11 << 20) } else { all <= MOST + (8 << 20) }
+    };
+    let start = |c: &mut Client, name: &str| {
         let partitions = vec![ListOffsetsPartition { partition_index: 0, current_leader_epoch: -1, timestamp: -2 }];
         let topics = vec![ListOffsetsTopic { name, partitions }];
         c.say(&ListOffsetsRequest { replica_id: -1, topics, ..Default::default() }, 7);
         c.hear::<ListOffsetsResponse<'_>>(7).topics[0].partitions[0].offset
     };
+    if restore {
+        assert_eq!((start(c, "first"), start(c, "second")), (0, 0));
+        broker_settings(c, &[(key, None)]);
+    }
     // The journal has a few files of its own, and merging goes on for a moment.
     let begin = std::time::Instant::now();
-    while size() > MOST + (8 << 20) {
-        assert!(begin.elapsed() < Duration::from_secs(20), "{} bytes are left", size());
+    while !within_budget() {
+        assert!(begin.elapsed() < Duration::from_secs(20), "log still over budget in {name}");
         thread::sleep(Duration::from_millis(20));
     }
     // More than half of the records are gone, but none of the newest quarter, and as much of the one as of the other.
-    let (first, second) = (start("first") as f64 / 320.0, start("second") as f64 / 400.0);
+    let (first, second) = (start(c, "first") as f64 / 320.0, start(c, "second") as f64 / 400.0);
     assert!(first > 0.5 && first < 0.8 && (first - second).abs() < 0.04, "{first} and {second} of them are gone");
-    assert_eq!(start("stays"), 0);
+    assert_eq!(start(c, "stays"), 0);
 }
 
 /// A helper reads the large ones, and in the meantime nothing on the same connection may overtake them.

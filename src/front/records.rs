@@ -32,7 +32,7 @@ impl Front {
     /// Begins with the batches of a request, as far as there is time and the core has not too many of them already.
     pub(super) fn produce(&mut self, to: Address, peer: &Peer, state: &mut State) {
         let State::Produce(parts) = state else { return };
-        let Parts { request, results, left, bare: refused } = parts;
+        let Parts { request, results, left, bare: refused, message_limit } = parts;
         let mut room = batch::NAMED - refused.iter().map(|b| b.1.len()).sum::<usize>();
         let mut untaken = request.untaken();
         let (Body::Produce(r), mut batches) = request.batches() else { unreachable!() };
@@ -57,7 +57,7 @@ impl Front {
                     let topic = topic.as_ref().map_err(|e| *e)?;
                     let slot = topic.slot(p.index).ok_or(Error::UnknownTopicOrPartition)?;
                     let limits = &topic.limits;
-                    if b.len as usize > largest || !placed && b.len > limits.message {
+                    if b.len as usize > largest || !placed && b.len > limits.message.unwrap_or(*message_limit) {
                         return Err(Error::MessageTooLarge);
                     }
                     if placed {
@@ -152,7 +152,7 @@ impl Front {
         let topics =
             r.topics.iter().map(|t| (t.name, t.partitions.iter().map(|p| (p.partition_index, p.timestamp)).collect()));
         let (results, left) = self.ask_each(from, peer, Action::Describe, topics, |_| Ok(()), Ask::Find);
-        let parts = Parts { request, results, left, bare: Vec::new() };
+        let parts = Parts { request, results, left, bare: Vec::new(), message_limit: 0 };
         if left == 0 { self.found(from, parts) } else { State::List(parts) }
     }
 
@@ -176,7 +176,7 @@ impl Front {
         // Of a topic that keeps the last record of each key, nothing can be cut off.
         let only_if = |limits: &crate::core::configs::Limits| limits.delete.then_some(()).ok_or(Error::PolicyViolation);
         let (results, left) = self.ask_each(from, peer, Action::Delete, topics, only_if, Ask::Cut);
-        let parts = Parts { request, results, left, bare: Vec::new() };
+        let parts = Parts { request, results, left, bare: Vec::new(), message_limit: 0 };
         if left == 0 { State::Ready(parts.cut()) } else { State::Cut(parts) }
     }
 }
