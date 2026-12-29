@@ -114,6 +114,11 @@ impl Sides {
         if self.files.is_empty() { &[] } else { &self.files[self.place(slot, offset)] }
     }
 
+    /// Whether nobody else has anything in the files of this partition.
+    fn is_alone(&self, slot: u64) -> bool {
+        self.files[self.place(slot, i64::MIN)].iter().all(Side::is_own)
+    }
+
     pub fn size(&self) -> u64 {
         self.files.iter().map(Side::size).sum()
     }
@@ -663,13 +668,16 @@ impl Archive {
         let is_alone = |p: &&Part| p.live > self.side() as i64 || work.heavy.contains(&p.slot);
         let large = sides.parts.iter().filter(is_alone).map(|p| p.slot);
         let alone: BTreeSet<u64> = due.iter().filter(|d| is_large(d)).map(|d| d.want.slot).chain(large).collect();
-        let step = self.together(&due, &alone, list, segments, (now, most), start, (at, begun))?;
+        let step = self.together(&due, &alone, list, segments, now, start, (at, begun))?;
         if step.is_some() {
             return Ok(step.map(Some));
         }
-        // The one that gains the most comes first.
+        // The one that gains the most comes first. A pass removes the files it has written again, so there must not be anything of others in them. If there
+        // was no space to move out, it comes later.
         let is_worth = |d: &&Due| {
-            is_large(d) && (d.must || d.bytes as f64 >= (d.live + d.bytes) as f64 * d.want.ratio && d.bytes > 0)
+            is_large(d)
+                && sides.is_alone(d.want.slot)
+                && (d.must || d.bytes as f64 >= (d.live + d.bytes) as f64 * d.want.ratio && d.bytes > 0)
         };
         let share = |d: &Due| d.bytes as f64 / (d.live + d.bytes) as f64;
         let Some(d) = due.iter().filter(is_worth).max_by(|a, b| share(a).total_cmp(&share(b))) else { return Ok(None) };
@@ -847,15 +855,15 @@ impl Archive {
         alone: &BTreeSet<u64>,
         list: &List,
         segments: &[u64],
-        (now, most): (i64, u64),
+        now: i64,
         start: &dyn Fn(u64) -> i64,
         (at, begun): (&mut Option<u64>, &mut u64),
     ) -> io::Result<Option<Step>> {
-        let sides = &list.sides;
+        let (sides, room) = (&list.sides, self.store.room());
         let mut groups: Vec<Group> = Vec::new();
         for d in due {
             let files = sides.place(d.want.slot, i64::MIN);
-            if alone.contains(&d.want.slot) && sides.files[files.clone()].iter().all(|f| f.is_own()) {
+            if alone.contains(&d.want.slot) && sides.is_alone(d.want.slot) {
                 continue;
             }
             match groups.last_mut() {
@@ -879,8 +887,9 @@ impl Archive {
                     g.worth += d.bytes as f64 / d.want.ratio.max(1e-9);
                 }
             }
-            // Many can want to come into one file at once. Then some come later.
-            let mut left = most.saturating_sub(g.cost);
+            // Many can want to come into one file at once. Then some come later. A server with other settings may have written files that are larger than
+            // a whole step is now.
+            let mut left = self.large.saturating_sub(g.cost).max(self.side()).min(room.saturating_sub(g.cost));
             g.due.retain(|d| {
                 let fits = d.bytes <= left;
                 left -= if fits { d.bytes } else { 0 };
@@ -919,14 +928,15 @@ impl Archive {
         }
         let window = &segments[first..end];
         let table = window.last().map(|id| self.peek(*id)).transpose()?;
-        let mut left = most;
+        let (most, mut left) = (self.large.min(room), self.large.min(room));
         groups.retain_mut(|g| {
             let is_reason = g.due.iter().any(|d| d.from >= d.upto);
             for d in &mut g.due {
                 d.upto = d.upto.min(table.as_ref().and_then(|t| t.row(d.want.slot)).map_or(0, |r| r.end)).max(d.from);
             }
-            let fits = (is_reason || g.due.is_empty() || g.due.iter().any(|d| d.from < d.upto)) && g.cost <= left;
-            left -= if fits { g.cost } else { 0 };
+            let is_worth = is_reason || g.due.is_empty() || g.due.iter().any(|d| d.from < d.upto);
+            let fits = is_worth && (g.cost <= left || left == most && g.cost <= room);
+            left = left.saturating_sub(if fits { g.cost } else { 0 });
             fits
         });
         if groups.is_empty() {
@@ -1481,9 +1491,12 @@ mod tests {
             }
         }
 
-        /// The server starts again.
+        /// The server starts again, sometimes with other settings. Then its steps are longer or shorter than those that have written the files.
         fn restart(&mut self) {
-            let sizes = (self.archive.long, self.archive.large);
+            let mut sizes = (self.archive.long, self.archive.large);
+            if self.random.below(3) == 0 {
+                sizes.1 = 1 << (13 + self.random.below(5));
+            }
             // A merged segment that does not count yet has another name, and a start does not find it.
             if let Some((new, ..)) = self.archive.tally.lock().unwrap().pending.take() {
                 self.store.give_up(new);
@@ -1693,6 +1706,8 @@ mod tests {
         after(&[any], &[10]);
         // The one from the time 60 on is too young.
         after(&[Want { young: 60, ..any }, Want { young: 61, ..any }], &[5, 6]);
+        // One new one to one old one is not enough, and those that are too young do not count.
+        after(&[Want { young: 50, ..any }, Want { young: 60, ratio: 0.6, ..any }], &[4, 4]);
         // Four new ones to one old one, and then five to one, are not enough.
         let some = Want { ratio: 0.9, ..any };
         after(&[Want { young: 50, ..any }, Want { young: 91, ..some }, Want { young: 101, ..some }], &[4, 4, 4]);
