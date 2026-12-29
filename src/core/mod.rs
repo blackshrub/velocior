@@ -1206,21 +1206,23 @@ impl Core {
             }
         }
         compact.sort_unstable_by_key(|w| w.slot);
-        let (mut end, mut orders) = (0, Vec::new());
+        let (mut end, mut orders) = (0, Orders::default());
         for want in &compact {
-            if want.slot < end {
-                continue;
+            if want.slot >= end {
+                let (next, configs) = self.topics.config_run(want.slot);
+                end = next;
+                if let Some(order) = self.group_settings.order(configs) {
+                    orders.ranges.push((want.slot..end, order));
+                }
             }
-            let (next, configs) = self.topics.config_run(want.slot);
-            end = next;
-            if let Some(order) = self.group_settings.order(configs) {
-                orders.push((want.slot..end, order));
+            if orders.ranges.last().is_some_and(|(r, _)| r.contains(&want.slot)) {
+                orders.ends.push((want.slot, self.parts[&want.slot].end));
             }
         }
-        let compact = if orders.is_empty() {
+        let compact = if orders.ranges.is_empty() {
             Compaction::Offsets(compact)
         } else {
-            Compaction::Ordered(Box::new((compact, Orders(orders))))
+            Compaction::Ordered(Box::new((compact, orders)))
         };
         let reserved = self.topics.reserved();
         let clean = Clean { checks, starts, reserved, most, compact, now, known: self.slots };

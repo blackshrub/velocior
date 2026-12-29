@@ -189,12 +189,16 @@ impl Hasher for Same {
 
 /// One entry per run of a versioned topic. Runs are sorted and never overlap.
 #[derive(Default)]
-pub(crate) struct Orders(pub Vec<(Range<u64>, Order)>);
+pub(crate) struct Orders {
+    pub ranges: Vec<(Range<u64>, Order)>,
+    /// Partition ends when the core asked for this cleanup, including records still in the journal.
+    pub ends: Vec<(u64, i64)>,
+}
 
 impl Orders {
     fn get(&self, slot: u64) -> Option<&Order> {
-        let i = self.0.partition_point(|(range, _)| range.end <= slot);
-        self.0.get(i).filter(|(range, _)| range.contains(&slot)).map(|(_, order)| order)
+        let i = self.ranges.partition_point(|(range, _)| range.end <= slot);
+        self.ranges.get(i).filter(|(range, _)| range.contains(&slot)).map(|(_, order)| order)
     }
 }
 
@@ -235,8 +239,17 @@ impl Default for Scratch {
     }
 }
 
+/// Once all the records through this point have been compared, marks due by this time can go.
+/// A restart can safely forget it. The next cleanup will wait for at least as many records.
+#[derive(Clone, Copy)]
+struct Expiry {
+    end: i64,
+    time: i64,
+}
+
 struct Versions {
     order: Order,
+    expiry: Option<Expiry>,
     winners: Vec<Winner>,
     // Positions in a huge batch, across all turns. Sparse offsets cannot enlarge this bitmap.
     lost: Vec<Cell<u64>>,
@@ -343,9 +356,9 @@ fn halves(key: u128) -> (u64, u64) {
 }
 
 impl Keys {
-    fn new(order: Option<&Order>) -> Self {
+    fn new(order: Option<&Order>, expiry: Option<Expiry>) -> Self {
         let Some(order) = order else { return Self::default() };
-        let versions = Versions { order: order.clone(), winners: Vec::new(), lost: Vec::new() };
+        let versions = Versions { order: order.clone(), expiry, winners: Vec::new(), lost: Vec::new() };
         Self { some: Scratch::Versions(Box::new(versions)), ..Self::default() }
     }
 
@@ -417,8 +430,8 @@ struct See<'a> {
     keys: &'a Keys,
     /// Whether these records come from the sides, where no key is there twice.
     clean: bool,
-    /// A mark cannot expire during the move to a separate file before a large batch is examined.
-    pending: bool,
+    /// End of the new records actually examined in this pass.
+    through: i64,
     now: i64,
     /// Until then the marks of deleted keys stay that are new in the sides.
     until: i64,
@@ -433,7 +446,11 @@ impl See<'_> {
             if !self.clean && self.keys.huge.is_some() {
                 return v.lost.get(pos / 64).is_none_or(|bits| bits.get() >> (pos % 64) & 1 == 0);
             }
-            if let Some(index) = self.keys.all.get(&halves(key)) {
+            let key = halves(key);
+            if self.keys.huge.as_ref().is_some_and(|h| h.seed.hash_one(key.1) % h.turns != h.turn) {
+                return true;
+            }
+            if let Some(index) = self.keys.all.get(&key) {
                 let best = &v.winners[*index as usize];
                 if !self.clean {
                     return best.rank.1 == k.offset && !best.lost.get();
@@ -444,9 +461,10 @@ impl See<'_> {
                 // An earlier record can beat a later one. Remember this even if the whole file stays in place.
                 best.lost.set(true);
                 Versions::discard(&v.lost, best.position);
+                // Keep a winning delete until the losing record is durably gone, even across a crash.
+                return true;
             }
-            // A winning delete must survive until every losing record is durably gone, even across a crash.
-            return k.value || self.pending || until.is_none_or(|u| self.now < u);
+            return k.value || v.expiry.is_none_or(|e| self.through < e.end || until.is_none_or(|u| e.time < u));
         }
         let is_newest = |key| match &self.keys.huge {
             Some(h) if !self.clean => !h.is_old(k.offset),
@@ -463,7 +481,8 @@ impl See<'_> {
 
 /// The compaction of a large partition, in many steps. Each of them leaves the partition in a state that is right.
 struct Pass {
-    want: Want,
+    slot: u64,
+    keep: i64,
     keys: Keys,
     /// The new records up to here are in `keys`, and more of them are to be read up to `upto`.
     read: i64,
@@ -496,6 +515,8 @@ pub(super) struct Work {
     bad: BTreeSet<u64>,
     /// Not large, but there is so much in the compressed batches of these that they need many steps, too.
     heavy: BTreeSet<u64>,
+    /// At most one fixed target per versioned partition. New writes do not move it further away.
+    expiring: BTreeMap<u64, Expiry>,
     /// Nobody knows what is on the disk. The next start finds out.
     stopped: bool,
     /// Who still has older versions in memory may want to know up to where these partitions were compacted.
@@ -823,26 +844,26 @@ impl Archive {
         let most = self.large.min(self.store.room());
         if let Some(pass) = &work.pass {
             // The topic may have changed its mind, or it is gone.
-            let slot = pass.want.slot;
+            let slot = pass.slot;
             if wants.binary_search_by_key(&slot, |w| w.slot).is_err() || start(slot) >= pass.upto {
                 work.pass = None;
             }
         }
         if let Some(pass) = &mut work.pass {
-            *at = Some(pass.want.slot);
+            *at = Some(pass.slot);
             let step = self.go_on(pass, list, segments, (now, most), start, begun)?;
             if !pass.over {
                 return Ok(step);
             }
             work.pass = None;
         }
-        let due = self.due(work, list, segments, wants, now, start)?;
+        let due = self.due(work, list, segments, (wants, orders), now, start)?;
         work.heavy.retain(|slot| sides.part(*slot).is_some() || due.iter().any(|d| d.want.slot == *slot));
         let is_large = |d: &Due| d.live + d.bytes > self.side() || work.heavy.contains(&d.want.slot);
         let is_alone = |p: &&Part| p.live > self.side() as i64 || work.heavy.contains(&p.slot);
         let large = sides.parts.iter().filter(is_alone).map(|p| p.slot);
         let alone: BTreeSet<u64> = due.iter().filter(|d| is_large(d)).map(|d| d.want.slot).chain(large).collect();
-        let step = self.together(&due, orders, &alone, list, segments, now, start, (at, begun))?;
+        let step = self.together(&due, orders, &work.expiring, &alone, list, segments, now, start, (at, begun))?;
         if step.is_some() {
             return Ok(step.map(Some));
         }
@@ -855,22 +876,35 @@ impl Archive {
         };
         let share = |d: &Due| d.bytes as f64 / (d.live + d.bytes) as f64;
         let Some(d) = due.iter().filter(is_worth).max_by(|a, b| share(a).total_cmp(&share(b))) else { return Ok(None) };
-        let (keys, at, marks) = (Keys::new(orders.get(d.want.slot)), i64::MIN, i64::MAX);
-        work.pass = Some(Pass { want: d.want, keys, read: d.from, upto: d.upto, at, marks, over: false });
+        let (keys, at, marks) =
+            (Keys::new(orders.get(d.want.slot), work.expiring.get(&d.want.slot).copied()), i64::MIN, i64::MAX);
+        work.pass = Some(Pass {
+            slot: d.want.slot,
+            keep: d.want.marks,
+            keys,
+            read: d.from,
+            upto: d.upto,
+            at,
+            marks,
+            over: false,
+        });
         Ok(Some(None))
     }
 
     /// Which partitions have records that were not compacted yet, or marks that can go.
     fn due(
         &self,
-        work: &Work,
+        work: &mut Work,
         list: &List,
         segments: &[u64],
-        wants: &[Want],
+        (wants, orders): (&[Want], &Orders),
         now: i64,
         start: &dyn Fn(u64) -> i64,
     ) -> io::Result<Vec<Due>> {
         let (sides, mut all) = (&list.sides, BTreeMap::new());
+        work.expiring.retain(|&slot, e| {
+            orders.get(slot).is_some() && sides.part(slot).is_some_and(|p| p.marks <= e.time && start(slot) < p.end)
+        });
         // Nobody needs anything of these any more.
         for p in sides.parts.iter().filter(|p| start(p.slot) >= p.end) {
             let want = Want { slot: p.slot, ratio: 1., young: i64::MIN, old: i64::MIN, marks: 0 };
@@ -887,7 +921,15 @@ impl Archive {
                 young => self.expired_there(slot, young, -1)?.min(row.end),
             };
             let live = part.map_or(0, |p| p.live as u64);
-            let marks = part.is_some_and(|p| p.marks <= now);
+            let mut marks = part.is_some_and(|p| p.marks <= now);
+            if marks && orders.get(slot).is_some() {
+                let expiry = work.expiring.entry(slot).or_insert_with(|| {
+                    let end = orders.ends.binary_search_by_key(&slot, |p| p.0).map_or(row.end, |i| orders.ends[i].1);
+                    Expiry { end, time: now }
+                });
+                // There is nothing to do until more of the journal has reached the segments.
+                marks = from < upto || clean >= expiry.end;
+            }
             if from >= upto {
                 // Without new records only the marks can go.
                 if marks && start(slot) < clean {
@@ -1027,6 +1069,7 @@ impl Archive {
         &self,
         due: &[Due],
         orders: &Orders,
+        expiring: &BTreeMap<u64, Expiry>,
         alone: &BTreeSet<u64>,
         list: &List,
         segments: &[u64],
@@ -1142,7 +1185,7 @@ impl Archive {
                     *at = Some(slot);
                     let (part, begin) = (sides.part(slot), start(slot));
                     let clean = part.map_or(0, |p| p.end);
-                    let (mut to, mut keys) = (clean, Keys::new(orders.get(slot)));
+                    let (mut to, mut keys) = (clean, Keys::new(orders.get(slot), expiring.get(&slot).copied()));
                     let begun = self.opened.load(Relaxed);
                     if let Some(d) = due.filter(|d| d.from < d.upto && !self.is_enough(opened)) {
                         let too_many;
@@ -1157,8 +1200,7 @@ impl Archive {
                         continue;
                     }
                     let until = now.saturating_add(due.map_or(0, |d| d.want.marks));
-                    let pending = due.is_some_and(|d| d.from < d.upto);
-                    let mut see = See { keys: &keys, clean: true, pending, now, until };
+                    let mut see = See { keys: &keys, clean: true, through: to, now, until };
                     writer.begin(slot, part.map_or(0, |p| p.live as u64) + due.map_or(0, |d| d.bytes))?;
                     self.each(&mut shelf, &files, (slot, begin, clean), &mut |b, bytes, moment| {
                         writer.add(b, bytes, moment, &see).map(|_| true)
@@ -1215,7 +1257,7 @@ impl Archive {
         start: &dyn Fn(u64) -> i64,
         begun: &mut u64,
     ) -> io::Result<Option<Option<Step>>> {
-        let (sides, slot, mut shelf) = (&list.sides, pass.want.slot, Shelf::default());
+        let (sides, slot, mut shelf) = (&list.sides, pass.slot, Shelf::default());
         let opened = self.opened.load(Relaxed);
         let (clean, begin) = (sides.end(slot), start(slot));
         let new = |from: i64| -> io::Result<&[u64]> {
@@ -1253,8 +1295,8 @@ impl Archive {
             (pass.read, pass.at, pass.marks) = (clean.max(begin), i64::MIN, i64::MAX);
             return Ok(Some(None));
         }
-        let (keys, until) = (&pass.keys, now.saturating_add(pass.want.marks));
-        let mut see = See { keys, clean: true, pending: clean < pass.upto, now, until };
+        let (keys, until) = (&pass.keys, now.saturating_add(pass.keep));
+        let mut see = See { keys, clean: true, through: pass.upto, now, until };
         let alone = BTreeSet::from([slot]);
         let mut writer = Writer::new(self, &alone, sides.next, most);
         writer.begin(slot, 0)?;
@@ -1830,7 +1872,7 @@ mod tests {
     }
 
     fn finish(archive: &Archive, order: &Order, now: i64) -> u64 {
-        let orders = Orders(vec![(0..1, order.clone())]);
+        let orders = Orders { ranges: vec![(0..1, order.clone())], ..Default::default() };
         let mut turns = 0;
         for _ in 0..5000 {
             let want = Want { marks: 100, ..ANY };
@@ -1943,7 +1985,7 @@ mod tests {
         let archive = Archive::new(store, List::default(), (300, 8192), OURS);
         let mut row = Row::default();
         let stamp = Order::Timestamp;
-        let orders = Orders(vec![(0..1, stamp)]);
+        let orders = Orders { ranges: vec![(0..1, stamp)], ..Default::default() };
         let changed = Order::Header("v".into());
         let data = vec![7; 3000];
         for round in 0..2 {
@@ -1960,6 +2002,104 @@ mod tests {
             }
             finish(&archive, &changed, 1000);
             assert_eq!(kept(&archive, row.end), [if round == 0 { 0 } else { 3 }]);
+        }
+    }
+
+    /// A deleted key with a high version, and later one with a lower version in a batch that makes the partition large. It moves out of the file that it
+    /// shares with another one first, and that must not make the server forget that the key was deleted.
+    #[test]
+    fn a_delete_with_a_high_version_wins_while_its_partition_gets_files_of_its_own() {
+        let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+        let archive = Archive::new(store, List::default(), (300, 16 << 10), OURS);
+        let version = |n: i64| vec![(&b"v"[..], Some(n.to_be_bytes().to_vec()))];
+        let orders = Orders { ranges: vec![(0..2, Order::Header("v".into()))], ..Default::default() };
+        let wants = [0, 1].map(|slot| Want { slot, marks: 100, ..ANY });
+        let all = |now| {
+            for _ in 0..100 {
+                if archive.compact_by(&wants, &orders, now, &|_| 0).unwrap() == Merge::Nothing {
+                    return;
+                }
+            }
+            panic!("it never ends");
+        };
+        let one = batch::versions(&[(10, Some(b"gone"), None), (10, Some(b"here"), Some(b"1"))], |_| version(9));
+        let other = batch::versions(&[(10, Some(b"b"), Some(b"1"))], |_| version(1));
+        let row = |slot, end, bytes| Row { slot, start: 0, end, bytes, max_time: 10 };
+        let rows = [row(0, 2, one.len() as i64), row(1, 1, other.len() as i64)];
+        settle(&archive, 1, &[(0, 0, 0, one), (1, 0, 0, other)], &rows, 1);
+        all(1000);
+        assert_eq!(kept(&archive, 2), [0, 1]);
+        let mut late = batch::versions(&[(20, Some(b"gone"), Some(&[7; 9000]))], |_| version(8));
+        late[..8].copy_from_slice(&2i64.to_be_bytes());
+        let rows = [row(0, 3, rows[0].bytes + late.len() as i64), rows[1]];
+        settle(&archive, 2, &[(0, 2, 0, late)], &rows, 2);
+        all(2000);
+        assert_eq!(archive.compacted(0), 3);
+        assert_eq!(kept(&archive, 3), [1], "the old version of a deleted key is there again");
+    }
+
+    #[test]
+    fn a_delete_waits_for_the_journal_and_every_turn_of_a_large_batch() {
+        for count in [1, 250] {
+            let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+            let sizes = (300, 16 << 10);
+            let mut archive = Archive::new(store.clone(), List::default(), sizes, OURS);
+            let order = Order::Timestamp;
+            let gone = batch::versions(&[(9, Some(b"key"), None)], |_| vec![]);
+            let mut row = Row { end: 1, bytes: gone.len() as i64, max_time: 9, ..Default::default() };
+            settle(&archive, 1, &[(0, 0, 0, gone)], &[row], 1);
+            finish(&archive, &order, 1000);
+
+            // Version 8 arrived before the deadline but its chunk is still open.
+            let end = 1 + count;
+            let orders = Orders { ranges: vec![(0..1, order.clone())], ends: vec![(0, end)] };
+            let want = Want { marks: 100, ..ANY };
+            for now in [1100, 2000] {
+                assert_eq!(archive.compact_by(&[want], &orders, now, &|_| 0).unwrap(), Merge::Nothing);
+                assert_eq!(kept(&archive, 1), [0]);
+            }
+            drop(archive);
+            archive = Archive::open(store, sizes, OURS).unwrap().0;
+            let keys: Vec<_> = (1..count).map(i64::to_be_bytes).collect();
+            let mut records: Vec<batch::Written> = vec![(8, Some(b"key"), Some(b"late"))];
+            records.extend(keys.iter().map(|k| (8, Some(&k[..]), Some(&b"ok"[..]))));
+            let mut later = batch::versions(&records, |_| vec![]);
+            later[..8].copy_from_slice(&1i64.to_be_bytes());
+            row = Row { end, bytes: row.bytes + later.len() as i64, ..row };
+            settle(&archive, 2, &[(0, 1, 1, later)], &[row], 2);
+            let turns = finish(&archive, &order, 3000);
+            assert_eq!(turns > 1, count > 1);
+            assert_eq!(kept(&archive, end), (2..end).collect::<Vec<_>>());
+            assert!(archive.work.lock().unwrap().expiring.is_empty());
+        }
+    }
+
+    /// Somebody writes to the topic all the time, so there are new records at every step. The marks of deleted keys have to go nevertheless.
+    #[test]
+    fn marks_go_although_new_records_never_end() {
+        for order in [None, Some(Order::Timestamp), Some(Order::Header("v".into()))] {
+            for size in [10, 3000] {
+                let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+                let archive = Archive::new(store, List::default(), (300, 16 << 10), OURS);
+                let mut orders =
+                    Orders { ranges: order.iter().map(|o| (0..1, o.clone())).collect(), ..Default::default() };
+                let (mut row, value) = (Row::default(), vec![7; size]);
+                let gone = (0..120).find(|n: &i64| {
+                    let key = (n % 5).to_be_bytes();
+                    let record =
+                        if *n == 0 { (0, Some(&b"gone"[..]), None) } else { (*n, Some(&key[..]), Some(&value[..])) };
+                    let mut one = batch::versions(&[record], |_| vec![(b"v", Some(n.to_be_bytes().to_vec()))]);
+                    one[..8].copy_from_slice(&n.to_be_bytes());
+                    row = Row { end: n + 1, bytes: row.bytes + one.len() as i64, max_time: *n, ..row };
+                    settle(&archive, 1 + *n as u64, &[(0, *n, 0, one)], &[row], 1 + *n as u64);
+                    // There is always another record in the open chunk.
+                    orders.ends = vec![(0, row.end + 1)];
+                    let want = Want { marks: 100, ..ANY };
+                    archive.compact_by(&[want], &orders, 1000 + 10 * n, &|_| 0).unwrap();
+                    archive.compacted(0) > 0 && kept(&archive, archive.compacted(0)).first() != Some(&0)
+                });
+                assert!(gone.is_some(), "the mark stays for ever: {order:?}, {size} bytes");
+            }
         }
     }
 
