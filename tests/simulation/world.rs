@@ -926,7 +926,7 @@ impl World {
                 self.full += again as u64;
                 trace!("  merged {merges} times");
                 trace!("  too old, by slot: {:?}", starts.iter().filter(|s| s.1 > 0).collect::<Vec<_>>());
-                vec![Event::Expired(starts, again)]
+                vec![Event::Expired(starts, again), Event::Compacted(s.archive.moved())]
             }
             Done::Cleaned(Err(e), _) => panic!("old segments cannot be removed: {e}"),
             Done::Helped(mut front, Ok(helped)) => {

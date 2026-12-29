@@ -551,7 +551,10 @@ impl Shared {
             // Until there is nothing to gain any more, or something new to remove.
             let next = loop {
                 match clean.merge(&self.archive) {
-                    Ok(Merge::Done) => self.look_for_space(),
+                    Ok(Merge::Done) => {
+                        self.archive.moved().chunks(1000).for_each(|c| self.tell(Some(Event::Compacted(c.to_vec()))));
+                        self.look_for_space()
+                    }
                     Ok(Merge::Waits) => thread::sleep(Duration::from_millis(10)),
                     Ok(Merge::Nothing) => break None,
                     Err(e) => {

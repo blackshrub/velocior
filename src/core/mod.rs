@@ -359,6 +359,8 @@ pub enum Event {
     End(u64),
     /// Records before these offsets are too old. True if the next check comes as soon as they are gone.
     Expired(Vec<(u64, i64)>, bool),
+    /// Records before these offsets were compacted.
+    Compacted(Vec<(u64, i64)>),
     /// The disk has more or less space than before, see `Signs`.
     Space,
 }
@@ -802,6 +804,12 @@ impl Core {
             Event::Expired(starts, again) => {
                 self.old.extend(starts);
                 self.again |= again;
+            }
+            Event::Compacted(all) => {
+                for (slot, offset) in all {
+                    self.spent += 1;
+                    self.part(slot).into_iter().for_each(|p| p.clean = p.clean.max(offset));
+                }
             }
             Event::Space => {
                 // Two threads can have looked, so this only asks for the newest answer.

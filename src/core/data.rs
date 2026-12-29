@@ -162,7 +162,7 @@ impl Fetched {
 /// The batches in memory that decide a search by time. The headers say enough about all others.
 fn decide(part: &Part, time: i64) -> Vec<Slice> {
     let start = part.start;
-    let live = || part.recent.iter().filter(|s| s.end > start && s.newest.is_some());
+    let live = || part.recent.iter().filter(|s| s.end > start && s.base >= part.clean && s.newest.is_some());
     // Some records of the first batch can be deleted, so only a look at the others tells how new they are.
     let mut all: Vec<&Span> = live().take(1).filter(|s| s.base < start).collect();
     let whole = || live().filter(|s| s.base >= start);
@@ -318,7 +318,7 @@ impl Core {
                         } else {
                             let left = most(call, r).saturating_sub(bytes);
                             let limit = left.min(p.partition_max_bytes.max(0) as usize);
-                            if p.fetch_offset < part.recent.front().map_or(part.durable, |s| s.base) {
+                            if p.fetch_offset < part.near() {
                                 if limit > 0 || bytes == 0 {
                                     found.cold.push(Cold {
                                         part: found.parts.len(),
@@ -425,7 +425,7 @@ impl Core {
         if time < 0 && time != -3 {
             return Ok(Found { at, rest: None });
         }
-        let (mut near, older) = (decide(part, time), start < part.recent.front().map_or(part.durable, |s| s.base));
+        let (mut near, older) = (decide(part, time), start < part.near());
         let here = |s: &Slice| if let Slice::Here(b) = s { Some(b.clone()) } else { None };
         let at = near.iter().map(here).collect::<Option<Vec<_>>>().map(|all| {
             near.clear();

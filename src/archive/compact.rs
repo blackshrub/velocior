@@ -276,6 +276,8 @@ pub(super) struct Work {
     heavy: BTreeSet<u64>,
     /// Nobody knows what is on the disk. The next start finds out.
     stopped: bool,
+    /// Who still has older versions in memory may want to know up to where these partitions were compacted.
+    moved: Vec<(u64, i64)>,
 }
 
 /// A partition that has something to do.
@@ -470,6 +472,11 @@ impl Archive {
         self.work.lock().unwrap().step.is_some()
     }
 
+    /// The partitions that were compacted since the last call, and up to which offset.
+    pub fn moved(&self) -> Vec<(u64, i64)> {
+        std::mem::take(&mut self.work.lock().unwrap().moved)
+    }
+
     /// Does the next step of the compaction. `start` is the one of the last cleaning.
     pub fn compact(&self, wants: &[Want], now: i64, start: &dyn Fn(u64) -> i64) -> io::Result<Merge> {
         let mut work = self.work.lock().unwrap();
@@ -521,6 +528,14 @@ impl Archive {
             pass.at = at;
         }
         work.heavy.extend(step.heavy);
+        let before = self.segments.read().unwrap().sides.clone();
+        let mut before = before.parts.iter().peekable();
+        for p in &step.sides.parts {
+            while before.next_if(|b| b.slot < p.slot).is_some() {}
+            if before.peek().is_none_or(|b| b.slot > p.slot || b.end < p.end) {
+                work.moved.push((p.slot, p.end));
+            }
+        }
         step.new.into_iter().for_each(|(id, index)| self.cache.lock().unwrap().put(id, index));
         let readers = {
             let mut all = self.segments.write().unwrap();

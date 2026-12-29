@@ -156,6 +156,8 @@ pub struct Part {
     /// Bytes ever stored, and the latest time any record had.
     pub bytes: i64,
     pub max_time: i64,
+    /// Records before this offset were compacted. Those that are still in memory may be older versions, so they are read from the segments.
+    pub clean: i64,
     pub recent: VecDeque<Span>,
     /// Fetches that wait for records in this partition.
     pub waiting: BTreeSet<u64>,
@@ -163,7 +165,13 @@ pub struct Part {
 
 impl Part {
     pub fn new() -> Part {
-        Part { start: 0, end: 0, durable: 0, bytes: 0, max_time: -1, recent: VecDeque::new(), waiting: BTreeSet::new() }
+        let (recent, waiting) = (VecDeque::new(), BTreeSet::new());
+        Part { start: 0, end: 0, durable: 0, bytes: 0, max_time: -1, clean: 0, recent, waiting }
+    }
+
+    /// From this offset on, records are read from memory.
+    pub fn near(&self) -> i64 {
+        self.recent.front().map_or(self.durable, |s| s.base).max(self.clean)
     }
 
     /// The offset from which on the newest records in memory are at least this many bytes, or 0 if they are fewer.
