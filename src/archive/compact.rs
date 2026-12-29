@@ -1690,6 +1690,15 @@ mod tests {
         assert_eq!(count(), before);
         *store.sides.lock().unwrap() = list;
         assert_eq!((open().unwrap(), count()), (5, before));
+        // One that no list names goes, but not before the rest of the folder is known to be good.
+        let change = |id: u64, bytes| store.segments.lock().unwrap().insert(id, bytes);
+        let last = *store.segments.lock().unwrap().keys().rfind(|id| **id < SIDE).unwrap();
+        change(SIDE | 99, Vec::new());
+        let good = change(last, vec![0; 4096]).unwrap();
+        assert!(open().is_err());
+        assert_eq!(count(), before + 1);
+        change(last, good);
+        assert_eq!((open().unwrap(), count()), (5, before));
     }
 
     #[test]
