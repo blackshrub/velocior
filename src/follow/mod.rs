@@ -430,13 +430,29 @@ impl Following {
         there.say(&MetadataRequest { topics: None, ..Default::default() }, version)?;
         let r: MetadataResponse<'_> = there.hear(&mut buf, version)?;
         let mut all: BTreeMap<String, Vec<Part>> = BTreeMap::new();
+        let mut seen = HashSet::new();
         for t in &r.topics {
-            let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
+            let name = t.name.ok_or_else(|| wrong("the source returned an unnamed topic"))?;
+            if INTERNAL.contains(&name) {
+                continue;
+            }
+            if t.error_code != 0 || t.partitions.is_empty() {
+                return Err(wrong(format!(
+                    "the source did not confirm the partitions of {name} (error {})",
+                    t.error_code
+                )));
+            }
             let source = origin(r.cluster_id, t.topic_id);
             if self.origins.lock().unwrap().get(name).is_some_and(|id| Some(id) != source.as_ref()) {
                 return Err(wrong(format!("the source of {name} has changed")));
             }
             for p in &t.partitions {
+                if p.error_code != 0
+                    || p.partition_index as usize >= t.partitions.len()
+                    || !seen.insert((name, p.partition_index))
+                {
+                    return Err(wrong(format!("the source did not confirm {name} partition {}", p.partition_index)));
+                }
                 let address = leader(&r, p.leader_id);
                 let address =
                     address.ok_or_else(|| wrong(format!("{name} partition {} has no leader", p.partition_index)))?;
@@ -448,12 +464,18 @@ impl Following {
                 all.entry(address).or_default().push(part);
             }
         }
+        // A topic may also disappear from a listing entirely when the right to describe it is lost.
+        if self.copied.lock().unwrap().keys().any(|(name, i)| !seen.contains(&(name.as_str(), *i))) {
+            return Err(wrong("the source no longer lists every partition being copied"));
+        }
         let mut here = Link::home(&self.here, &self.word)?;
         let (mut count, mut records, mut one) = (0, 0, String::new());
         for (address, parts) in &all {
             let (mut link, parts) = (Link::new(address)?, parts.iter().collect::<Vec<_>>());
             // With the records of transactions that are not decided yet: whoever switches now would lose them.
             let [begin, end] = [-2, -1].map(|time| copy::offsets(&mut link, &parts, time, 0));
+            // ListOffsets uses names. A replacement can have the same beginning and end.
+            copy::verify(&mut link, parts.iter().copied())?;
             // The end alone does not show a deletion between the last fetch and the switch. Old records can be gone here before they are gone there: a
             // Kafka keeps them until a whole segment is old.
             let [from, mine] = [-2, -1].map(|time| copy::offsets(&mut here, &parts, time, 0));

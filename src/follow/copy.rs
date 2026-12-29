@@ -150,7 +150,7 @@ pub fn offsets(link: &mut Link, parts: &[&Part], time: i64, isolation_level: i8)
 }
 
 /// Check a name-based answer before using it for a topic with a known identity.
-fn verify<'a>(link: &mut Link, parts: impl Iterator<Item = &'a Part>) -> io::Result<()> {
+pub(super) fn verify<'a>(link: &mut Link, parts: impl Iterator<Item = &'a Part>) -> io::Result<()> {
     use metadata_request::MetadataRequestTopic;
     let mut expected = HashMap::new();
     for p in parts {

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicI16, AtomicUsize, Ordering::Relaxed},
     },
     thread::{sleep, spawn},
@@ -432,11 +432,20 @@ fn limits_do_not_hold_up_the_copy() {
     assert!(begin.elapsed() < Duration::from_secs(20), "{:?}", begin.elapsed());
 }
 
+#[derive(Clone, Copy, Debug)]
+enum MetadataFault {
+    Denied,
+    Missing,
+    PartitionError,
+    Replaced,
+}
+
 /// Stands before a source, and can let it answer every fetch of the topic "lonely" with an error.
 #[derive(Default)]
 struct Door {
     by_id: bool,
     pause_fetch: AtomicBool,
+    metadata: OnceLock<MetadataFault>,
     waiting: AtomicBool,
     error: AtomicI16,
     refused: AtomicUsize,
@@ -457,6 +466,7 @@ impl Door {
             let (mut c, mut s, door) = (c.unwrap(), TcpStream::connect(source).unwrap(), self.clone());
             let end = self.clone();
             let mut pass = move || -> Option<()> {
+                let mut offsets = false;
                 loop {
                     let ask = frame(&mut c)?;
                     if ask[4..6] == [0, 1] && door.pause_fetch.load(Relaxed) {
@@ -472,6 +482,26 @@ impl Door {
                         let (id, mut versions) = request::hear::<ApiVersionsResponse>(&answer[4..], 0).ok()?;
                         versions.api_keys.iter_mut().find(|k| k.api_key == FetchRequest::KEY)?.max_version = 11;
                         answer = request::respond(&versions, 0, id).buf;
+                    }
+                    offsets |= ask[4..6] == ListOffsetsRequest::KEY.to_be_bytes();
+                    if ask[4..6] == MetadataRequest::KEY.to_be_bytes()
+                        && let Some(fault) = door.metadata.get()
+                    {
+                        let v = i16::from_be_bytes(ask[6..8].try_into().unwrap());
+                        let (id, mut r) = request::hear::<MetadataResponse>(&answer[4..], v).ok()?;
+                        if let Some(t) = r.topics.iter_mut().find(|t| t.name == Some("lonely")) {
+                            match fault {
+                                MetadataFault::Denied => {
+                                    t.error_code = 29;
+                                    t.partitions.clear();
+                                }
+                                MetadataFault::Missing => r.topics.retain(|t| t.name != Some("lonely")),
+                                MetadataFault::PartitionError => t.partitions[0].error_code = 5,
+                                MetadataFault::Replaced if offsets => t.topic_id.0[0] ^= 1,
+                                MetadataFault::Replaced => {}
+                            }
+                            answer = request::respond(&r, v, id).buf;
+                        }
                     }
                     // After the name come the number of partitions, which one is the first, and its error.
                     let at = answer.windows(8).position(|w| w == b"\0\x06lonely");
@@ -606,6 +636,29 @@ fn delete_first(at: SocketAddr, name: &str, offset: i64) {
     let ask = DeleteRecordsRequest { topics: vec![DeleteRecordsTopic { name, partitions }], timeout_ms: 5000 };
     let mut buf = Vec::new();
     let _: DeleteRecordsResponse<'_> = call(&mut TcpStream::connect(at).unwrap(), &mut buf, &ask, 1);
+}
+
+#[test]
+fn a_switch_needs_the_source_to_confirm_its_partitions_and_identity() {
+    use MetadataFault::*;
+    for fault in [Denied, Missing, PartitionError, Replaced] {
+        let listen = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listen.local_addr().unwrap();
+        let advertised = Some((address.ip().to_string(), address.port() as i32));
+        let source = server(&format!("confirm-source-{fault:?}"), Settings { advertised, ..Default::default() });
+        let copy =
+            server(&format!("confirm-copy-{fault:?}"), Settings { follower: Some("w".into()), ..Default::default() });
+        let door = Arc::new(Door { by_id: true, ..Default::default() });
+        let d = door.clone();
+        spawn(move || d.open(listen, source));
+        new_topic(source, "lonely", 1, &[]);
+        put_some(source, "lonely", 0, 2);
+        let f = follow::start(copy, address.to_string(), "w".into(), Duration::from_millis(200)).unwrap();
+        same(source, copy, "lonely", 0);
+        // Offsets still agree when permissions are lost or a different topic has the same length.
+        door.metadata.set(fault).unwrap();
+        assert!(!f.finish(Duration::from_millis(300)), "{fault:?}");
+    }
 }
 
 #[test]
