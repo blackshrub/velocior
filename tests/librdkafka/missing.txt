@@ -1,5 +1,25 @@
 # Tests of librdkafka 2.16.0 that need something velocior does not have yet. docs/ROADMAP.md says when it comes.
+0061_consumer_lag transactions and the offset of an abort marker
 0081_admin settings of the server and of consumer groups that change while it runs, and users that a request creates
+0098_consumer_txn three replicas and transactions
+0101_fetch_from_follower three replicas
 0103_transactions transactions
+0107_topic_recreate three replicas
+0111_delay_create_topics three replicas
 0129_fetch_aborted_msgs transactions
+0135_sasl_credentials three replicas for the share consumer
+0137_barrier_batch_consume transactions and the offsets of commit and abort markers
+0170_share_consumer_subscription share groups
+0171_share_consumer_consume share groups
+0172_share_consumer_acknowledge share groups
+0173_share_consumer_commit_async share groups
+0174_share_consumer_concurrency share groups
+0175_share_consumer_groups share groups
+0176_share_consumer_commit_sync share groups
+0177_share_consumer_transactions share groups and transactions
+0178_share_consumer_close share groups
+0179_share_consumer_destroy share groups
+0180_share_consumer_config share groups
+0181_share_consumer_topic_delete share groups
 0184_share_consumer_topic_recreate share groups
+0185_share_consumer_max_poll_interval share groups
