@@ -367,16 +367,17 @@ fn topic(name: &str) -> metadata_request::MetadataRequestTopic<'_> {
 #[test]
 fn a_producer_has_to_keep_to_the_rules_of_the_topic() {
     let mut c = Client::new(server("rules", Settings { durable: false, ..Default::default() }));
-    let second = [("message.timestamp.before.max.ms", "1000"), ("message.timestamp.after.max.ms", "1000")];
+    // Far more than a busy machine needs between the look at the clock and the answer.
+    let minute = [("message.timestamp.before.max.ms", "60000"), ("message.timestamp.after.max.ms", "60000")];
     let rules = [("max.message.bytes", "200"), ("cleanup.policy", "compact")];
-    c.create("strict", 1, &[&second[..], &rules].concat());
-    c.create("stamped", 1, &[&second[..], &[("message.timestamp.type", "LogAppendTime")]].concat());
+    c.create("strict", 1, &[&minute[..], &rules].concat());
+    c.create("stamped", 1, &[&minute[..], &[("message.timestamp.type", "LogAppendTime")]].concat());
 
     let now = now();
     let one = |time, size| batch::build(&[(time, b"key", &vec![1; size])], -1, -1, -1);
     let mut damaged = one(now, 10);
     *damaged.last_mut().unwrap() ^= 1;
-    let all = [one(now, 10), one(now, 300), one(now - 5000, 10), one(now + 5000, 10), damaged, one(now, 20)];
+    let all = [one(now, 10), one(now, 300), one(now - 300_000, 10), one(now + 300_000, 10), damaged, one(now, 20)];
     let mut result = |name, acks, partition| {
         c.produce_all(name, acks, all.iter().map(|b| (partition, &b[..])));
         let r: ProduceResponse<'_> = c.hear(7);
