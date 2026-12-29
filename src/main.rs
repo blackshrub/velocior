@@ -204,7 +204,7 @@ fn main() {
     });
     unsafe { libc::sigwait(&ends, &mut 0) };
     // What was acknowledged is where `--confirm` says already, so a server without a source has nothing to finish.
-    let finished = follower.is_none_or(|f| f.finish(Duration::from_secs(10)));
+    let finished = follower.is_none_or(|f| f.finish_on_exit(Duration::from_secs(10)));
     exit(if finished { 0 } else { 1 });
 }
 

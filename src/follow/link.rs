@@ -70,6 +70,7 @@ impl Link {
         match request::hear(buf, version) {
             Ok((number, message)) if number == self.heard => {
                 self.heard = number.wrapping_add(1);
+                super::progress();
                 Ok(message)
             }
             _ => Err(wrong("an answer that cannot be read")),

@@ -115,6 +115,34 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
     assert_eq!(server(&["--no-such-option"]).0.wait().unwrap().code(), Some(2));
 }
 
+/// The TCP handshake succeeds but the source never answers. A signal must still stop the copy, without inviting a switch.
+#[test]
+fn a_silent_source_cannot_keep_the_server_running() {
+    let source = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = source.local_addr().unwrap().to_string();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_velocior"));
+    command.args(["--listen", "127.0.0.1:0", "--follow", &address, "--threads", "2", "--data"]).arg(folder("silent"));
+    let mut p = broker::start(&mut command);
+    let mut output = BufReader::new(p.0.stdout.take().unwrap());
+    let mut said = String::new();
+    output.read_line(&mut said).unwrap();
+    assert!(said.starts_with("Ready on "), "{said}");
+    assert_eq!(unsafe { libc::kill(p.0.id() as i32, libc::SIGTERM) }, 0);
+    let start = std::time::Instant::now();
+    while p.0.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still waiting for the source");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(p.0.wait().unwrap().code(), Some(1));
+    output.read_to_string(&mut said).unwrap();
+    assert!(
+        said.contains("nobody can say whether all records are here")
+            && said.contains("Start with --follow again")
+            && !said.contains(": all records are here"),
+        "{said}"
+    );
+}
+
 /// `localhost` leads to `::1` first in many clients. What takes them must not shut out those that come over IPv4.
 #[test]
 fn the_default_address_answers_over_ipv4_and_ipv6() {

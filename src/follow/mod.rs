@@ -49,6 +49,20 @@ const ALTER: i16 = 0;
 pub const LOOK: Duration = Duration::from_secs(10);
 const PAUSE: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
 
+thread_local! {
+    /// Only the final check reports progress. A busy background copy cannot hide a stalled check.
+    static CHECK: std::cell::OnceCell<mpsc::SyncSender<Option<bool>>> = const { std::cell::OnceCell::new() };
+}
+
+/// A complete reply or a finished attempt. One pending notification is enough.
+fn progress() {
+    CHECK.with(|check| {
+        if let Some(to) = check.get() {
+            let _ = to.try_send(None);
+        }
+    });
+}
+
 pub struct Following {
     source: String,
     here: String,
@@ -411,11 +425,36 @@ impl Following {
         }
     }
 
+    /// Only for the program that exits immediately afterwards. A silent source, or one that sends a reply a byte at a time, must not keep it alive.
+    /// A large copy may take many requests to check. Give it time as long as complete replies arrive.
+    pub fn finish_on_exit(self: &Arc<Self>, patience: Duration) -> bool {
+        let (send, answers) = mpsc::sync_channel(1);
+        let copy = self.clone();
+        thread::spawn(move || {
+            CHECK.with(|check| check.set(send.clone()).unwrap());
+            let _ = send.send(Some(copy.finish(patience)));
+        });
+        loop {
+            match answers.recv_timeout(patience) {
+                Ok(Some(done)) => return done,
+                Ok(None) => continue,
+                Err(_) => {
+                    println!(
+                        "Following {}: nobody can say whether all records are here. The final check stalled. Start with --follow again before switching.",
+                        self.source
+                    );
+                    return false;
+                }
+            }
+        }
+    }
+
     /// Before this server stops: waits so long for what is still on its way, first the records and then the positions of the groups. Says what the
     /// source had at the end and this server does not. Whether everything is here.
     pub fn finish(&self, patience: Duration) -> bool {
         let until = Instant::now() + patience;
         while !matches!(self.missing(), Ok((0, ..))) && Instant::now() < until {
+            progress();
             thread::sleep(groups::SOON);
         }
         let positions = self.last_look(until.saturating_duration_since(Instant::now()).max(PAUSE.0));
