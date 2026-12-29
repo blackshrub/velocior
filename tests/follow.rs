@@ -568,8 +568,12 @@ fn put_some(at: SocketAddr, name: &str, index: i32, count: usize) {
 }
 
 fn delete_all(at: SocketAddr, name: &str) {
+    delete_first(at, name, -1);
+}
+
+fn delete_first(at: SocketAddr, name: &str, offset: i64) {
     use delete_records_request::*;
-    let partitions = vec![DeleteRecordsPartition { partition_index: 0, offset: -1 }];
+    let partitions = vec![DeleteRecordsPartition { partition_index: 0, offset }];
     let ask = DeleteRecordsRequest { topics: vec![DeleteRecordsTopic { name, partitions }], timeout_ms: 5000 };
     let mut buf = Vec::new();
     let _: DeleteRecordsResponse<'_> = call(&mut TcpStream::connect(at).unwrap(), &mut buf, &ask, 1);
@@ -594,6 +598,21 @@ fn a_copy_must_see_the_deleted_prefix_before_the_switch() {
     delete_all(source, "lonely");
     assert_ne!(read(copy, "lonely", 0), read(source, "lonely", 0));
     assert!(!following.finish(Duration::from_secs(1)));
+}
+
+/// The two servers count the age of records for themselves, and a Kafka keeps old ones until a whole segment is old.
+#[test]
+fn a_copy_that_has_deleted_old_records_already_is_complete() {
+    let source = server("later-source", Settings::default());
+    let here = server("later-here", Settings { follower: Some("w".into()), ..Default::default() });
+    new_topic(source, "trim", 1, &[]);
+    put_some(source, "trim", 0, 2);
+    put_some(source, "trim", 0, 2);
+    let following = follow::start(here, source.to_string(), "w".into(), Duration::from_millis(200)).unwrap();
+    same(source, here, "trim", 0);
+    delete_first(here, "trim", 2);
+    assert_eq!(read(here, "trim", 0).unwrap().0, 2);
+    assert!(following.finish(Duration::from_secs(5)));
 }
 
 #[test]
