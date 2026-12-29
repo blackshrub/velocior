@@ -355,20 +355,20 @@ fn check_budget(name: &str, restore: bool) {
         c.produce_all(name, -1, [(0, &batch(len)[..])]);
         c.stored();
     }
-    // After a large cleanup the server can have eight spare chunks, the current chunk and two ahead.
-    // Count each indexed chunk with its segment, and check the whole folder separately.
-    let within_budget = || {
-        let (mut segments, mut all) = (0, 0);
+    // The files with records, and all of them together.
+    let sizes = || {
+        let (mut records, mut all) = (0, 0);
         for f in std::fs::read_dir(&log).unwrap() {
             let f = f.unwrap();
-            let Ok(m) = f.metadata() else { return false };
+            // It went between the list and the question.
+            let Ok(m) = f.metadata() else { return (u64::MAX, u64::MAX) };
             all += m.len();
             let p = f.path();
             if p.extension().is_none_or(|e| e != "chunk") || p.with_extension("index").exists() {
-                segments += m.len();
+                records += m.len();
             }
         }
-        if restore { segments <= MOST && all <= MOST + (11 << 20) } else { all <= MOST + (8 << 20) }
+        (records, all)
     };
     let start = |c: &mut Client, name: &str| {
         let partitions = vec![ListOffsetsPartition { partition_index: 0, current_leader_epoch: -1, timestamp: -2 }];
@@ -380,10 +380,18 @@ fn check_budget(name: &str, restore: bool) {
         assert_eq!((start(c, "first"), start(c, "second")), (0, 0));
         broker_settings(c, &[(key, None)]);
     }
-    // The journal has a few files of its own, and merging goes on for a moment.
+    // While somebody writes, the server looks whenever a file is full, and does not count that one yet. After a change of the limit it counts them
+    // all. Beside them it has files that are ready for the next records: the one that it writes to, two ahead, and up to eight that a large cleanup
+    // left. Merging goes on for a moment.
+    const FILE: u64 = 1 << 20;
+    let most = if restore { MOST } else { MOST + FILE };
     let begin = std::time::Instant::now();
-    while !within_budget() {
-        assert!(begin.elapsed() < Duration::from_secs(20), "log still over budget in {name}");
+    loop {
+        let (records, all) = sizes();
+        if records <= most && all <= records + 11 * FILE {
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(20), "{name}: {records} bytes with records, {all} in all files");
         thread::sleep(Duration::from_millis(20));
     }
     // More than half of the records are gone, but none of the newest quarter, and as much of the one as of the other.
