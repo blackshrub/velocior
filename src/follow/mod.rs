@@ -89,6 +89,8 @@ struct Known {
     /// Topics that were brought here with their settings, and when all settings were compared.
     topics: HashSet<String>,
     compared: Option<Instant>,
+    /// Never start another copy under a name whose history changed.
+    replaced: HashSet<String>,
 }
 
 /// `word` is the one in the settings of the server at `here`, `look` how often it asks for new topics and settings.
@@ -239,9 +241,37 @@ impl Following {
 
         let mut missing = false;
         let mut topics = Vec::new();
+        let mut changed = false;
         for t in &r.topics {
             let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
-            if t.error_code == 0 && !t.partitions.is_empty() { topics.push((name, t)) } else { missing = true }
+            if known.replaced.contains(name) {
+                continue;
+            }
+            if t.error_code != 0 || t.partitions.is_empty() {
+                missing = true;
+                continue;
+            }
+            let source = origin(r.cluster_id, t.topic_id);
+            let mut origins = self.origins.lock().unwrap();
+            if let Some(previous) = origins.get(name) {
+                if Some(previous) != source.as_ref() {
+                    known.replaced.insert(name.into());
+                    changed = true;
+                    println!("Following {}: topic {name} is left out because its source changed", self.source);
+                    continue;
+                }
+            } else if let Some(id) = &source {
+                origins.insert(name.into(), id.clone());
+            }
+            topics.push((name, t, source));
+        }
+        if changed {
+            // End all in-flight fetches once. In later rounds the other topics can go on as usual.
+            let replaced = |key: &(String, i32)| known.replaced.contains(&key.0);
+            self.behind.lock().unwrap().retain(|key| !replaced(key));
+            let copied = self.copied.lock().unwrap();
+            self.left_out.lock().unwrap().extend(copied.keys().filter(|key| replaced(key)).cloned());
+            return Err(wrong("restarting the copy of the remaining topics"));
         }
         let every = known.compared.is_none_or(|t| t.elapsed() >= self.look);
         let ask: Vec<&str> = topics.iter().map(|t| t.0).filter(|n| every || !known.topics.contains(*n)).collect();
@@ -253,18 +283,7 @@ impl Following {
         }
 
         let (mut free, mut good) = (BTreeMap::<String, Vec<Part>>::new(), 0);
-        for (name, t) in topics {
-            let source = origin(r.cluster_id, t.topic_id);
-            {
-                let mut origins = self.origins.lock().unwrap();
-                if let Some(previous) = origins.get(name) {
-                    if Some(previous) != source.as_ref() {
-                        return Err(wrong(format!("the source of {name} has changed")));
-                    }
-                } else if let Some(id) = &source {
-                    origins.insert(name.into(), id.clone());
-                }
-            }
+        for (name, t, source) in topics {
             let old = known.topics.contains(name);
             let set = match should.remove(name) {
                 Some(Ok(set)) => Some(self.fit(&mut known.said, name, set)),
@@ -408,7 +427,7 @@ impl Following {
         for t in &r.topics {
             let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
             let source = origin(r.cluster_id, t.topic_id);
-            if self.origins.lock().unwrap().get(name) != source.as_ref() {
+            if self.origins.lock().unwrap().get(name).is_some_and(|id| Some(id) != source.as_ref()) {
                 return Err(wrong(format!("the source of {name} has changed")));
             }
             for p in &t.partitions {

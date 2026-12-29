@@ -865,3 +865,30 @@ fn a_copy_resumes_after_all_its_records_expire_only_at_the_same_source() {
     let stale = start(source);
     assert_eq!(read(stale.1, "resume", 0).unwrap(), changed);
 }
+
+#[test]
+fn replacing_a_topic_at_the_source_does_not_stop_the_others() {
+    let source = server("replaced-source", Settings::default());
+    let copy = server("replaced-copy", Settings { follower: Some("word".into()), ..Default::default() });
+    for name in ["old", "other"] {
+        new_topic(source, name, 1, &[]);
+        put_some(source, name, 0, 3);
+    }
+    let f = follow::start(copy, source.to_string(), "word".into(), Duration::from_millis(150)).unwrap();
+    for name in ["old", "other"] {
+        same(source, copy, name, 0);
+    }
+    let remove = DeleteTopicsRequest { topic_names: vec!["old"], timeout_ms: 1000, ..Default::default() };
+    let mut to = TcpStream::connect(source).unwrap();
+    let r = call::<DeleteTopicsResponse<'_>>(&mut to, &mut Vec::new(), &remove, 3).responses[0].error_code;
+    assert_eq!(r, 0);
+    new_topic(source, "old", 1, &[]);
+    new_topic(source, "new", 1, &[]);
+    put_some(source, "new", 0, 3);
+    same(source, copy, "new", 0);
+    put_some(source, "old", 0, 6);
+    put_some(source, "other", 0, 5);
+    same(source, copy, "other", 0);
+    assert_eq!(end_of(copy, "old"), 3);
+    assert!(!f.finish(Duration::from_millis(250)));
+}
