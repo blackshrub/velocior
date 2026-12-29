@@ -94,6 +94,8 @@ All features work with existing Kafka clients.
 | Compacted topics, which keep the newest record of each key | Since 0.8.1 | Available: `tests/simulation` |
 | Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Planned |
 | The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Available: `tests/groups/run.sh` |
+| [Group settings](CONFIGURATION.md#group-settings) change while the server runs. No connection is closed, and an invalid value changes nothing | Since 4.0 | Available: `tests/simulation/group_settings.rs` |
+| The other options of the server change while it runs | Some of them, since 1.1 | Planned |
 | Members with the old and with the new protocol in one group, so that applications change one after the other | Since 4.0 | Planned |
 | Queues (share groups) | Since 4.2 | Planned |
 | Queues that keep the order of records with the same key | [KIP-1414](https://cwiki.apache.org/confluence/x/t4bcGw) is a draft | Planned |
