@@ -1,14 +1,15 @@
 #!/bin/bash
 # Do the programs that come with Apache Kafka work with velocior as they are? Kafka Connect and Kafka Streams, side by side.
 #
-#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [streams] [exactly]
+#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [connect-once] [streams] [streams-once]
 #
-# connect  A worker in distributed mode makes its three topics. A source reads 1,000 lines of a file into a topic, a sink writes them into another file. The worker
-#          is killed (kill -9) while lines are on their way and started again. Every line has to arrive, and those from before the last commit only once.
-# streams  The word count example counts, is stopped, loses its state on the disk and is started again with more words. The counts have to go on where they were,
-#          which they can only do from the topic that keeps them.
-# exactly  The same with processing.guarantee=exactly_once_v2, on a server of its own. The program is killed (kill -9) while it counts, and what it had open is
-#          aborted. No word may count twice, and whoever reads only committed records may see no count that was taken back.
+# connect       A worker in distributed mode makes its three topics. A source reads 1,000 lines of a file into a topic, a sink writes them into another file. The
+#               worker is killed (kill -9) while lines are on their way and started again. Every line has to arrive, and those from before the last commit only once.
+# connect-once  The same source with exactly.once.source.support=enabled, on a server of its own. Whoever reads only committed records gets every line once.
+# streams       The word count example counts, is stopped, loses its state on the disk and is started again with more words. The counts have to go on where they
+#               were, which they can only do from the topic that keeps them.
+# streams-once  The same with processing.guarantee=exactly_once_v2, on a server of its own. The program is killed (kill -9) while it counts, and what it had open is
+#               aborted. No word may count twice, and whoever reads only committed records may see no count that was taken back.
 #
 # KAFKA is an unpacked release of Apache Kafka 4 (needs Java and curl). Nothing is set for the sake of velocior: the shorter times only keep the test short.
 # Everything runs in a network of its own. One line for each program, the logs in $WORK/logs. Ends with 1 if one did not pass.
@@ -16,7 +17,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092
 export KAFKA=$(realpath "${KAFKA:?the folder of Apache Kafka}") VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-tools}
 [ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net "$0" "$@"
-[ $# = 0 ] && set -- connect streams exactly
+[ $# = 0 ] && set -- connect connect-once streams streams-once
 ip link set lo up; rm -rf "$WORK"; mkdir -p "$WORK/logs"
 export LOG_DIR=$WORK/logs/java
 version=$(basename "$KAFKA"/libs/kafka-clients-*.jar .jar); version=${version##*-}
@@ -26,12 +27,17 @@ until_() { local last=$((SECONDS + $1)) what=$2; shift 2; until "$@"; do [ $SECO
 kill_() { kill "$1" "$2"; wait "$2" 2> /dev/null; }
 tool() { local name=$1; shift; "$KAFKA/bin/$name.sh" --bootstrap-server $S "$@"; }
 
-connect() {
-  local d=$WORK/connect end=127.0.0.1:8083/connectors; mkdir -p "$d"
+# What the two programs with a worker need: worker NAME PORT SETTING...
+worker() {
+  d=$WORK/$1 name=$1 end=127.0.0.1:$2/connectors; mkdir -p "$d"
   { sed 's/^offset.flush.interval.ms=.*/offset.flush.interval.ms=1000/' "$KAFKA/config/connect-distributed.properties"
-    printf '%s\n' listeners=http://127.0.0.1:8083 "plugin.path=$(echo "$KAFKA"/libs/connect-file-*.jar)" {,consumer.}session.timeout.ms=6000 {,consumer.}heartbeat.interval.ms=2000; } > "$d/worker"
-  start() { "$KAFKA/bin/connect-distributed.sh" "$d/worker" >> "$WORK/logs/connect" 2>&1 & worker=$!; until_ 40 "the worker does not answer" curl -sf -o /dev/null $end; }
-  add() { curl -sf -o /dev/null -X PUT -H 'Content-Type: application/json' "$end/$1/config" -d "{\"connector.class\":\"$2\",\"file\":\"$d/$3\",\"$4\":\"lines\"}"; }
+    printf '%s\n' bootstrap.servers=$S "listeners=http://127.0.0.1:$2" "plugin.path=$(echo "$KAFKA"/libs/connect-file-*.jar)" {,consumer.}session.timeout.ms=6000 {,consumer.}heartbeat.interval.ms=2000 "${@:3}"; } > "$d/worker"
+  start() { "$KAFKA/bin/connect-distributed.sh" "$d/worker" >> "$WORK/logs/$name" 2>&1 & worker=$!; until_ 40 "the worker does not answer" curl -sf -o /dev/null $end; }
+  add() { curl -sf -o /dev/null -X PUT -H 'Content-Type: application/json' "$end/$1/config" -d "{\"connector.class\":\"$2\",\"file\":\"$d/$3\",\"$4\":\"lines\"${5:+,$5}}"; }
+}
+
+connect() {
+  worker connect 8083
   arrived() { [ "$(sort -u "$d/out" 2> /dev/null | wc -l)" = "$1" ]; }
   committed() { [[ $(curl -s $end/source/offsets) == *"\"position\":$(stat -c %s "$d/in")"[,}]* && $(curl -s $end/sink/offsets) == *'"kafka_offset":300'[,}]* ]]; }
   trap 'kill -9 $worker 2> /dev/null' EXIT  # not local: this runs after the function has ended
@@ -46,8 +52,27 @@ connect() {
   echo "passed: 1000 of 1000 lines, killed after $before, $(sort "$d/out" | uniq -d | wc -l) came twice"
 }
 
+connect-once() {
+  S=127.0.0.1:9094; serve connect-once || return 1
+  worker connect-once 8084 exactly.once.source.support=enabled
+  trap 'kill -9 $worker $reader 2> /dev/null; kill $server; wait $server 2> /dev/null; rm -rf "$data"' EXIT
+  arrived() { [ "$(sort -u "$d/out" | wc -l)" = "$1" ]; }
+  seq -f 'line %g' 300 > "$d/in"
+  tool kafka-topics --create --topic lines --partitions 1 > /dev/null || { echo "the topic could not be made"; return 1; }
+  "$KAFKA/bin/kafka-console-consumer.sh" --bootstrap-server $S --topic lines --from-beginning --isolation-level read_committed \
+    > "$d/out" 2> "$WORK/logs/connect-once.reader" & reader=$!
+  start && add source FileStreamSource in topic '"exactly.once.support":"required"' || { echo "the worker takes no connector"; return 1; }
+  until_ 40 "the first 300 lines did not arrive" arrived 300 || return 1
+  for i in $(seq 301 2000); do echo "line $i"; sleep 0.002; done >> "$d/in" & local writer=$!
+  sleep 2.5; kill_ -9 $worker; local before=$(wc -l < "$d/out"); wait $writer
+  [ $before -gt 300 ] && [ $before -lt 2000 ] || { echo "it was not at work when it was killed, after $before lines"; return 1; }
+  start && until_ 60 "$(sort -u "$d/out" | wc -l) of 2000 lines arrived after the kill" arrived 2000 || return 1
+  sleep 2; [ "$(wc -l < "$d/out")" = 2000 ] || { echo "$(sort "$d/out" | uniq -d | wc -l) lines came twice"; return 1; }
+  echo "passed: 2000 of 2000 lines, each of them once, killed after $before"
+}
+
 streams() { count streams -15; }
-exactly() { S=127.0.0.1:9093; serve exactly && own=$server && count exactly -9 processing.guarantee=exactly_once_v2; }
+streams-once() { S=127.0.0.1:9093; serve streams-once && own=$server && count streams-once -9 processing.guarantee=exactly_once_v2; }
 
 # Counts words, ends the program with this signal, and counts more: count NAME SIGNAL SETTING...
 count() {
@@ -92,6 +117,6 @@ for program in "$@"; do ("$program" > "$WORK/logs/$program.result" 2>&1) & runni
 failed=0
 for process in "${!running[@]}"; do
   program=${running[$process]}; wait "$process" || failed=1
-  printf '%-8s %-6s %s\n' "$program" "$version" "$(tail -1 "$WORK/logs/$program.result" | sed '/^passed/!s/^/failed: /')"
+  printf '%-13s %-6s %s\n' "$program" "$version" "$(tail -1 "$WORK/logs/$program.result" | sed '/^passed/!s/^/failed: /')"
 done
 exit $failed
