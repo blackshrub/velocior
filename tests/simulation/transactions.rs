@@ -22,7 +22,7 @@ const NAMES: [&str; 3] = ["bills", "orders", "visits"];
 const OVER: [i16; 5] = [47, 48, 49, 90, 120];
 
 /// Which transaction a batch belongs to, and its own number. Those of the first one belong to none.
-type Mark = (u64, u64);
+pub type Mark = (u64, u64);
 
 /// The batches that somebody can read, by partition and offset.
 type Seen = BTreeMap<(i32, i64), Mark>;
@@ -150,16 +150,20 @@ pub fn ask<'a>(w: &mut World, message: &impl Message<'a>, version: i16) -> Optio
     panic!("no answer: {}", w.state());
 }
 
-/// A batch whose record says what it belongs to.
+/// So many records are in each batch.
+pub const RECORDS: i32 = 3;
+
+/// A batch whose first record says what it belongs to.
 pub fn build(w: &mut World, mark: Mark, id: Option<((i64, i16), i32)>) -> Vec<u8> {
     let mut value = [mark.0.to_le_bytes(), mark.1.to_le_bytes()].concat();
     value.resize(16 + w.random.below(3000) as usize, 7);
     // Each has a key of its own, so compaction leaves out only what was aborted.
-    let (time, key) = (w.now.wall, value[..16].to_vec());
-    let Some(((producer, epoch), sequence)) = id else {
-        return batch::build(&[(time, &key, &value)], -1, -1, -1);
-    };
-    let mut b = batch::build(&[(time, &key, &value)], producer, epoch, sequence);
+    let (time, mut keys) = (w.now.wall, vec![value[..16].to_vec(); RECORDS as usize]);
+    (0..).zip(&mut keys).for_each(|(n, key)| key.push(n));
+    let records: Vec<_> =
+        keys.iter().map(|key| (time, &key[..], if key[16] == 0 { &value[..] } else { b"" })).collect();
+    let Some(((producer, epoch), sequence)) = id else { return batch::build(&records, -1, -1, -1) };
+    let mut b = batch::build(&records, producer, epoch, sequence);
     // The bit for transactions, and the checksum over it.
     b[22] |= 0x10;
     let crc = crc32c::crc32c(&b[21..]);
@@ -379,7 +383,7 @@ impl Story {
         let t = &mut self.tellers[n];
         self.batches += 1;
         let (number, sequence) = (self.batches, t.next[part as usize]);
-        t.next[part as usize] += 1;
+        t.next[part as usize] += RECORDS;
         let (name, version) = (NAMES[t.name], if t.newer { 12 } else { 3 + w.random.below(9) as i16 });
         let bytes = build(w, (t.deal as u64, number), Some((id, sequence)));
         self.say(w, n, &produce(Some(name), part, &bytes), version, Asked::Send(part, number));
@@ -729,6 +733,25 @@ impl Story {
         Some((found, held))
     }
 
+    /// Whoever begins in the middle, maybe inside of a batch, gets what the others get from there on.
+    fn look_inside(&self, w: &mut World, seen: &Seen) {
+        for _ in 0..20 {
+            let part = w.random.below(PARTS as u64) as i32;
+            let end = batches(&ask(w, &fetch(part, 0, true, 1, 0), 11).unwrap(), 0).2;
+            let from = w.random.below(end as u64 + 1) as i64;
+            let mut at = from;
+            let mut found = Vec::new();
+            while at < end {
+                let bytes = 1 << w.random.below(16);
+                let (all, next, ..) = batches(&ask(w, &fetch(part, at, true, bytes, 0), 11).unwrap(), at);
+                assert!(next > at, "a reader gets no further than {at} of {part}");
+                (at, found) = (next, [found, all].concat());
+            }
+            let all = seen.range((part, 0)..(part + 1, 0)).filter(|((_, base), _)| base + RECORDS as i64 > from);
+            assert!(all.map(|((_, base), mark)| (*base, *mark)).eq(found), "from {from} of {part} on");
+        }
+    }
+
     /// All positions that count now.
     fn places(&self, w: &mut World, stable: bool) -> Option<Places> {
         let found = places_in(&ask(w, &places(stable), 7)?);
@@ -789,6 +812,7 @@ impl Story {
         assert!(all.into_iter().all(|p| p.current_txn_start_offset == -1), "a tool sees a transaction that is over");
         let seen = self.check(w).unwrap();
         assert!(seen.iter().all(|(place, mark)| every.get(place) == Some(mark)), "readers see different batches");
+        self.look_inside(w, &seen);
         // Whoever has read all the time has missed nothing.
         for i in 0..self.readers.len() {
             for part in 0..PARTS {

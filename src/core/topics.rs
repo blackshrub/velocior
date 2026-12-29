@@ -217,7 +217,10 @@ impl Part {
         let from = self.recent.partition_point(|s| s.end <= offsets.start);
         let mut all = self.recent.range(from..).take_while(|s| s.base < offsets.end);
         let gone = self.marks.aborted();
-        let count = all.by_ref().take(1000).filter(|s| gone.as_ref().is_none_or(|gone| !gone.has(s.producer, s.base)));
+        let count = all
+            .by_ref()
+            .take(1000)
+            .filter(|s| gone.as_ref().is_none_or(|gone| !gone.has(s.producer, &(s.base..s.end))));
         let bytes = count.map(|s| s.bytes.len()).sum();
         if all.next().is_some() { MANY } else { bytes }
     }

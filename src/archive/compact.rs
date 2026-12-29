@@ -1610,7 +1610,8 @@ mod tests {
         fn clean(&mut self) {
             let start = self.start();
             self.archive.clean(&start, self.rows.len() as u64).unwrap();
-            while self.random.below(2) == 0 && self.archive.merge(&start, &Gone::new()).unwrap() != Merge::Nothing {}
+            while self.random.below(2) == 0 && self.archive.merge(&start, &mut Gone::new()).unwrap() != Merge::Nothing {
+            }
         }
 
         /// So many steps at most. Returns whether there is nothing to do any more.
@@ -1816,7 +1817,7 @@ mod tests {
             let files = s.store.segments.lock().unwrap().keys().filter(|id| **id >= SIDE).count();
             assert_eq!(files, sides.files.len(), "seed {seed}");
             // The segments are not needed any more, and later the marks of deleted keys are not either.
-            while s.archive.merge(&s.start(), &Gone::new()).unwrap() != Merge::Nothing {}
+            while s.archive.merge(&s.start(), &mut Gone::new()).unwrap() != Merge::Nothing {}
             s.archive.clean(&s.start(), s.rows.len() as u64).unwrap();
             let left = s.archive.segments.read().unwrap().ids.clone();
             assert!(left.len() <= 1, "seed {seed}: the segments {left:?} are left, {:?}, {:?}", s.rows, sides.parts);

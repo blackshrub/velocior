@@ -531,15 +531,17 @@ impl Clean {
     }
 
     /// Merges a few segments, or compacts some records if no segments are worth it.
-    pub fn merge(&self, archive: &Archive) -> io::Result<Merge> {
-        let start = |slot| self.start(slot);
+    pub fn merge(&mut self, archive: &Archive) -> io::Result<Merge> {
         // Whoever waits for the disk already comes first.
         if !archive.compacts() {
-            let merged = archive.merge(&start, &self.gone)?;
-            if merged != Merge::Nothing {
-                return Ok(merged);
+            let mut gone = std::mem::take(&mut self.gone);
+            let merged = archive.merge(&|slot| self.start(slot), &mut gone);
+            self.gone = gone;
+            if !matches!(merged, Ok(Merge::Nothing)) {
+                return merged;
             }
         }
+        let start = |slot| self.start(slot);
         let done = match &self.compact {
             Compaction::Offsets(wants) => archive.compact_by(wants, &Orders::default(), self.now, &start, &self.gone),
             Compaction::Ordered(plan) => archive.compact_by(&plan.0, &plan.1, self.now, &start, &self.gone),
@@ -1289,6 +1291,7 @@ impl Core {
             if l.compact {
                 let young = if l.least_lag == 0 { i64::MAX } else { now.saturating_sub(l.least_lag) };
                 let old = if l.most_lag == i64::MAX { i64::MIN } else { now - l.most_lag + self.ahead(l.most_lag) };
+                // The start can lie in a transaction that is open. Nothing is compacted then, because this begins at the start.
                 compact.push(Want { slot, ratio: l.ratio, young, old, stable: p.stable(), marks: l.marks });
             }
         }

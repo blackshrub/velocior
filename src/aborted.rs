@@ -30,13 +30,14 @@ impl Aborted {
 
     /// Whether nobody who reads only what is committed may get this batch.
     pub fn has(&self, b: &Batch) -> bool {
-        b.in_transaction() && self.covers(b.producer, b.base)
+        b.in_transaction() && self.covers(b.producer, &(b.base..b.end()))
     }
 
-    /// The same for a batch of a transaction of this producer that begins here.
-    pub fn covers(&self, producer: i64, base: i64) -> bool {
-        let next = self.0.range((producer, base + 1)..).next();
-        next.is_some_and(|((of, _), first)| *of == producer && *first <= base)
+    /// The same for a batch of a transaction of this producer with these offsets. One of them is enough: a partition and a read can begin inside of a
+    /// batch, and then only its rest is known here. No batch belongs to two transactions.
+    pub fn covers(&self, producer: i64, offsets: &Range<i64>) -> bool {
+        let next = self.0.range((producer, offsets.start + 1)..).next();
+        next.is_some_and(|((of, _), first)| *of == producer && *first < offsets.end)
     }
 
     /// All of them: the producer, and from where to where.
@@ -98,6 +99,10 @@ impl Shared {
         let mut all = self.look().clone();
         change(&mut all);
         self.0 = Arc::new(RwLock::new(all));
+    }
+
+    pub fn remove(&mut self, gone: &Aborted) {
+        self.forget(|all| gone.all().for_each(|(producer, offsets)| all.remove(producer, offsets)));
     }
 
     /// Goes through all that there were when it began, until `see` has seen enough. There can be many, and nobody who adds one waits for that.
@@ -193,17 +198,33 @@ mod tests {
                     }
                     _ => {
                         truth[producer as usize][offsets.start as usize..offsets.end as usize].fill(false);
-                        all.remove(producer, offsets);
+                        all.remove(producer, offsets.clone());
                         splits += (all.len() > before) as u32;
                     }
                 }
                 for p in 0..3 {
                     (0..200).for_each(|i| assert_eq!(all.has(&batch(p, i)), truth[p as usize][i as usize], "{seed}"));
+                    let any = truth[p as usize][offsets.start as usize..offsets.end as usize].contains(&true);
+                    assert!(offsets.is_empty() || all.covers(p, &offsets) == any, "{seed}: {p} at {offsets:?}");
                 }
             }
             assert!(!all.has(&Batch { attributes: 0, ..batch(0, 100) }), "it is not part of a transaction");
         }
         assert!(splits > 20, "too easy: {splits}");
+    }
+
+    /// It takes many turns to go through them, and none may be missing after that.
+    #[test]
+    fn a_long_list_is_complete() {
+        let mut all = Shared::default();
+        (0..2500).for_each(|n| all.add(n % 7, 10 * n..10 * n + 5));
+        assert_eq!((all.firsts().len(), all.within(&(0..i64::MAX)).len()), (2500, 2500));
+        assert!(
+            (0..2500).all(|n| all.overlaps(&(10 * n + 4..10 * n + 6)) && !all.overlaps(&(10 * n + 5..10 * n + 10)))
+        );
+        let some = all.within(&(5000..15_000));
+        all.remove(&some);
+        assert_eq!((some.len(), all.firsts().len(), all.overlaps(&(5000..15_000))), (1000, 1500, false));
     }
 
     /// Whoever began to read before something was forgotten still knows it, and hears what is new until then.

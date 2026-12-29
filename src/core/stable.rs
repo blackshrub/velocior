@@ -78,7 +78,7 @@ impl Marks {
     /// These are in no file any more. From `near` on, batches are still read from memory.
     pub fn left(&mut self, gone: &Aborted, near: i64) {
         let Some(m) = &mut self.0 else { return };
-        m.files.forget(|files| gone.all().for_each(|(producer, offsets)| files.remove(producer, offsets)));
+        m.files.remove(gone);
         let still: Vec<_> = gone.within(&(near..i64::MAX)).all().collect();
         if let Some(end) = still.iter().map(|s| s.1.end).max() {
             still.iter().for_each(|(producer, offsets)| m.young.add(*producer, offsets.clone()));
@@ -147,8 +147,8 @@ pub struct Near<'a> {
 }
 
 impl Near<'_> {
-    /// A batch of a transaction of this producer that begins here.
-    pub fn has(&self, producer: i64, base: i64) -> bool {
-        producer >= 0 && (self.young.covers(producer, base) || self.files.covers(producer, base))
+    /// A batch of a transaction of this producer with these offsets.
+    pub fn has(&self, producer: i64, offsets: &Range<i64>) -> bool {
+        producer >= 0 && (self.young.covers(producer, offsets) || self.files.covers(producer, offsets))
     }
 }

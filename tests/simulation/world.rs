@@ -771,7 +771,7 @@ impl World {
                 };
                 (Role::Settler, Box::new(run))
             } else if !s.cleans.is_empty() && busy(Role::Cleaner) == 0 {
-                let (clean, merges) = (s.cleans.pop_front().unwrap(), self.random.below(4));
+                let (mut clean, merges) = (s.cleans.pop_front().unwrap(), self.random.below(4));
                 let run = move || {
                     let (mut found, mut done) = (clean.run(&archive), 0);
                     while found.is_ok() && done < merges {

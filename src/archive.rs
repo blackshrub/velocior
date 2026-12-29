@@ -634,8 +634,6 @@ type Pending = (u64, Vec<u64>, Index, Vec<(u64, Aborted)>);
 #[derive(Default)]
 struct Tally {
     pending: Option<Pending>,
-    /// Written again because of what was aborted there, since the last cleaning.
-    again: BTreeSet<u64>,
     /// Last start of each partition with runs in the archive. Slot numbers are never reused.
     starts: BTreeMap<u64, i64>,
     weights: BTreeMap<u64, Weight>,
@@ -1350,7 +1348,6 @@ impl Archive {
         let (segments, start) = self.begin(start);
         let start = &start;
         let mut tally = self.tally.lock().unwrap();
-        tally.again.clear();
         let mut look: BTreeSet<usize> =
             (0..segments.len()).filter(|i| !tally.weights.contains_key(&segments[*i])).collect();
         let mut changed = Vec::new();
@@ -1525,8 +1522,8 @@ impl Archive {
     /// One partition whose records stay would hold back the segments of all others. So segments that follow each other become one that has only
     /// the records somebody still needs. `start` is the one of the last cleaning.
     ///
-    /// Batches that are known to be aborted are left out, see `left`.
-    pub fn merge(&self, start: &dyn Fn(u64) -> i64, gone: &Gone) -> io::Result<Merge> {
+    /// Batches that are known to be aborted are left out, see `left`. They are not in `gone` after that: they are no reason to write a segment again.
+    pub fn merge(&self, start: &dyn Fn(u64) -> i64, gone: &mut Gone) -> io::Result<Merge> {
         let mut tally = self.tally.lock().unwrap();
         let (segments, start) = self.begin(start);
         let start = &start;
@@ -1574,9 +1571,11 @@ impl Archive {
         }
         old.iter().for_each(|id| _ = tally.weights.remove(id));
         tally.weights.insert(new, self.weigh(new, &index, start)?);
-        tally.again.insert(new);
         self.cache.lock().unwrap().put(new, Arc::new(index));
         self.swap(&old, Some(new))?;
+        for (slot, all) in &left {
+            gone.entry(*slot).and_modify(|files| files.remove(all));
+        }
         self.left.lock().unwrap().extend(left);
         Ok(Merge::Done)
     }
@@ -1607,7 +1606,7 @@ impl Archive {
             }
         }
         let fits = |id: &u64| {
-            let is_free = segments.contains(id) && !tally.bad.contains(id) && !tally.again.contains(id);
+            let is_free = segments.contains(id) && !tally.bad.contains(id);
             is_free && tally.weights.get(id).is_some_and(|w| w.live + w.index <= self.store.room())
         };
         let most = counts.into_iter().filter(|(id, n)| *n >= many && fits(id)).max_by_key(|c| c.1);
@@ -2294,7 +2293,7 @@ mod tests {
             let (mut count, mut gone) = (0, 0);
             loop {
                 self.store.late.store(self.random.below(4) == 0, Relaxed);
-                match self.archive.merge(&|slot| self.starts[slot as usize], &Gone::new()).unwrap() {
+                match self.archive.merge(&|slot| self.starts[slot as usize], &mut Gone::new()).unwrap() {
                     Merge::Nothing => return (count, gone),
                     // More can expire until then.
                     Merge::Waits if self.calm => {}
@@ -2399,7 +2398,7 @@ mod tests {
     struct Told {
         marks: Marks,
         row: Row,
-        /// In the order of their offsets: first offset, producer or -1, key, and bytes. All of them have one record, and its value is its offset.
+        /// In the order of their offsets: first offset, producer or -1, key, and bytes. All of them have three records.
         all: Vec<(i64, i64, u8, Vec<u8>)>,
         /// What was aborted.
         gone: BTreeSet<i64>,
@@ -2418,16 +2417,21 @@ mod tests {
         fn end(&mut self, producer: i64, commit: bool) {
             let Some(offsets) = self.open.remove(&producer) else { return };
             self.marks.end(producer, &offsets, commit, self.row.start);
-            let ours = self.all[offsets.start as usize..offsets.end as usize].iter().filter(|b| b.1 == producer);
-            self.gone.extend(ours.filter(|_| !commit).map(|b| b.0));
+            let ours: Vec<i64> = self.between(offsets).filter(|b| b.1 == producer).map(|b| b.0).collect();
+            self.gone.extend(ours.into_iter().filter(|_| !commit));
+        }
+
+        /// The batches with some of these offsets.
+        fn between(&self, offsets: Range<i64>) -> impl Iterator<Item = &(i64, i64, u8, Vec<u8>)> {
+            self.all.iter().filter(move |b| b.0 < offsets.end && offsets.start < b.0 + 3)
         }
 
         /// What somebody gets who reads from the files like `core::data`.
         fn check(&self, archive: &Archive, from: i64, clean: i64) {
             let near = self.marks.aborted();
             // Nobody reads the ones before that from memory.
-            for (base, producer, ..) in &self.all[self.near.max(clean).max(self.row.start) as usize..] {
-                let gone = near.as_ref().is_some_and(|n| n.has(*producer, *base));
+            for (base, producer, ..) in self.between(self.near.max(clean).max(self.row.start)..i64::MAX) {
+                let gone = near.as_ref().is_some_and(|n| n.has(*producer, &(*base..base + 3)));
                 assert_eq!(gone, self.gone.contains(base), "{base} in memory");
             }
             drop(near);
@@ -2442,7 +2446,7 @@ mod tests {
                         assert!(b.base <= at && at < b.end(), "{} comes after {at}", b.base);
                         at = b.end();
                         if !b.is_empty() && !files.look().has(&b) {
-                            assert_eq!(self.all[b.base as usize].3, bytes);
+                            assert_eq!(self.all[b.base as usize / 3].3, bytes);
                             found.push(b.base);
                         }
                     }
@@ -2450,9 +2454,8 @@ mod tests {
             }
             let counts = |b: &&(i64, i64, u8, Vec<u8>)| !self.gone.contains(&b.0);
             // Of a compacted partition a record can be missing if there is a later one with its key.
-            let last: BTreeMap<u8, i64> =
-                self.all[..self.stable() as usize].iter().filter(counts).map(|b| (b.2, b.0)).collect();
-            let all = self.all[from as usize..end.max(from) as usize].iter().filter(counts);
+            let last: BTreeMap<u8, i64> = self.between(0..self.stable()).filter(counts).map(|b| (b.2, b.0)).collect();
+            let all = self.between(from..end).filter(counts);
             let wanted = all.filter(|b| b.0 >= clean || last[&b.2] == b.0 || found.binary_search(&b.0).is_ok());
             assert!(wanted.map(|b| b.0).eq(found.iter().copied()), "from {from} to {end}, clean {clean}: {found:?}");
         }
@@ -2488,7 +2491,12 @@ mod tests {
                         continue;
                     }
                     let (key, value) = (random.below(6) as u8, base.to_be_bytes());
-                    let mut one = batch::build(&[(round, &[key], &value)], producer, 0, 0);
+                    let mut one = batch::build(
+                        &[0, 1, 2].map(|n| (round, [key, n], value)).each_ref().map(|(t, k, v)| (*t, &k[..], &v[..])),
+                        producer,
+                        0,
+                        0,
+                    );
                     if producer >= 0 {
                         one[22] |= 0x10;
                         let crc = crc32c::crc32c(&one[batch::COVERED..]);
@@ -2497,10 +2505,10 @@ mod tests {
                             p.marks.begin(base);
                             base..base
                         });
-                        offsets.end = base + 1;
+                        offsets.end = base + 3;
                     }
                     one[..8].copy_from_slice(&base.to_be_bytes());
-                    (p.row.end, p.row.max_time, p.row.bytes) = (base + 1, round, p.row.bytes + one.len() as i64);
+                    (p.row.end, p.row.max_time, p.row.bytes) = (base + 3, round, p.row.bytes + one.len() as i64);
                     young.push((p.row.slot, base, moment, one.clone()));
                     p.all.push((base, producer, key, one));
                     moment += 1;
@@ -2519,7 +2527,7 @@ mod tests {
                         p.near = match random.below(3) {
                             _ if round > 55 => *end,
                             0 => p.near,
-                            1 => p.near + random.below((end - p.near) as u64 + 1) as i64,
+                            1 => p.near + random.below((end - p.near) as u64 / 3 + 1) as i64 * 3,
                             _ => *end,
                         };
                         p.marks.let_go(p.near);
@@ -2529,18 +2537,19 @@ mod tests {
                     let clean = parts.each_ref().map(|p| archive.compacted(p.row.slot));
                     for (p, clean) in parts.iter_mut().zip(clean) {
                         if p.row.slot == 2 && random.below(8) == 0 {
-                            p.row.start += random.below((p.stable() - p.row.start) as u64 + 1) as i64;
+                            // Also into a batch, and into a transaction that is open.
+                            p.row.start += random.below((p.row.end - p.row.start) as u64 + 1) as i64;
                         }
                         p.marks.cut(p.row.start.max(clean));
                     }
-                    let gone: Gone =
+                    let mut gone: Gone =
                         parts.iter().filter_map(|p| Some((p.row.slot, p.marks.files()?.clone()))).collect();
                     let any = |p: &Told| Want {
                         slot: p.row.slot,
                         ratio: 0.,
                         young: i64::MAX,
                         old: i64::MIN,
-                        stable: p.stable(),
+                        stable: p.marks.undecided().min(p.row.end),
                         marks: 0,
                     };
                     let wants: Vec<Want> = parts.iter().filter(|p| p.compact).map(any).collect();
@@ -2548,8 +2557,14 @@ mod tests {
                     let start = |slot: u64| starts[slot as usize];
                     archive.clean(&start, 3).unwrap();
                     // In the meantime more is decided, and somebody reads.
+                    let mut told = BTreeSet::new();
                     for step in 0..if round > 55 { 1000 } else { random.below(6) } {
-                        let first = archive.merge(&start, &gone).unwrap();
+                        let size = || {
+                            (archive.segments(), store.segments.lock().unwrap().values().map(Vec::len).sum::<usize>())
+                        };
+                        let before = size();
+                        let first = archive.merge(&start, &mut gone).unwrap();
+                        let (after, mut news) = (size(), first != Merge::Done);
                         let second = archive.compact_by(&wants, &Orders::default(), 1000, &start, &gone).unwrap();
                         (merged, compacted) =
                             (merged + (first == Merge::Done) as u64, compacted + (second == Merge::Done) as u64);
@@ -2559,13 +2574,20 @@ mod tests {
                             late += p.open.get(&n).is_some_and(|o| o.start < p.near) as u64;
                             p.end(n, random.below(2) == 0);
                         }
+                        if second == Merge::Done {
+                            archive.clean(&start, 3).unwrap();
+                        }
                         for (slot, all) in archive.left() {
+                            all.all().for_each(|(producer, o)| news |= told.insert((slot, producer, o.end)));
                             let p = &mut parts[slot as usize];
                             left += all.len() as u64;
                             p.marks.left(&all, p.near);
                         }
+                        news |= after.0 < before.0 || after.1 < before.1;
+                        assert!(news, "seed {seed}: written again for what has gone already");
                         for p in &parts {
-                            let from = p.row.start + random.below((p.stable() - p.row.start) as u64 + 1) as i64;
+                            let far = (p.stable() - p.row.start).max(0) as u64;
+                            let from = p.row.start + random.below(far + 1) as i64;
                             p.check(&archive, from, archive.compacted(p.row.slot));
                         }
                         if first == Merge::Nothing && second == Merge::Nothing {
@@ -2679,7 +2701,7 @@ mod tests {
         }
         let start = |slot| [40, 0][slot as usize];
         archive.clean(&start, 2).unwrap();
-        while archive.merge(&start, &Gone::new()).unwrap() != Merge::Nothing {}
+        while archive.merge(&start, &mut Gone::new()).unwrap() != Merge::Nothing {}
         assert!(archive.segments() < 20, "{} segments are left", archive.segments());
         let found = archive.batches().unwrap();
         let left: Vec<i64> = found.iter().filter(|b| b.0 == 1).map(|b| Batch::sound(&b.1).unwrap().base).collect();

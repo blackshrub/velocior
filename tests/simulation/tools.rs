@@ -1,7 +1,7 @@
 //! What tools ask about transactions and producers, and what they can do to them.
 use crate::{
     files::End,
-    transactions::{PARTS, Story, TOPIC, ask, batches, build, fetch, produce, read},
+    transactions::{Mark, PARTS, RECORDS, Story, TOPIC, ask, batches, build, fetch, produce, read},
     world::{GUEST, World},
 };
 use std::collections::BTreeMap;
@@ -96,10 +96,14 @@ fn begin(w: &mut World, name: &str, timeout: i32, was: (i64, i16)) -> Result<(i6
 
 const NEW: (i64, i16) = (-1, -1);
 
-/// Stores a batch of a transaction, and returns its offset.
-fn send(w: &mut World, name: &str, id: (i64, i16), part: i32, sequence: i32) -> Result<i64, i16> {
-    let bytes = build(w, (1, 1), Some((id, sequence)));
-    let bytes = w.ask(&produce(Some(name), part, &bytes), 12);
+/// Stores a batch of a transaction. `number`: so many batches there were before it. Returns where it is, counted in batches as well.
+fn send(w: &mut World, name: &str, id: (i64, i16), part: i32, number: i32) -> Result<i64, i16> {
+    let bytes = build(w, (1, 1), Some((id, number * RECORDS)));
+    store(w, Some(name), part, &bytes).map(|offset| offset / RECORDS as i64)
+}
+
+fn store(w: &mut World, name: Option<&str>, part: i32, bytes: &[u8]) -> Result<i64, i16> {
+    let bytes = w.ask(&produce(name, part, bytes), 12);
     let r: ProduceResponse<'_> = read(&bytes, 12);
     let p = &r.responses[0].partition_responses[0];
     if p.error_code == 0 { Ok(p.base_offset) } else { Err(p.error_code) }
@@ -109,6 +113,29 @@ fn decide(w: &mut World, name: &str, id: (i64, i16), committed: bool) -> Result<
     let r = EndTxnRequest { transactional_id: name, producer_id: id.0, producer_epoch: id.1, committed };
     let r: EndTxnResponse = read(&w.ask(&r, 5), 5);
     if r.error_code == 0 { Ok((r.producer_id, r.producer_epoch)) } else { Err(r.error_code) }
+}
+
+/// What a reader of committed records gets from this offset on, where it is then, and how far others can read.
+fn visible(w: &mut World, part: i32, from: i64) -> (Vec<(i64, Mark)>, i64, i64, i64) {
+    let (mut all, mut at) = (Vec::new(), from);
+    // An answer can bring somebody only past what was aborted.
+    loop {
+        let (more, next, stable, high) = batches(&w.ask(&fetch(part, at, true, 1 << 20, 0), 11), at);
+        all.extend(more);
+        if next == at || next == stable {
+            return (all, next, stable, high);
+        }
+        at = next;
+    }
+}
+
+/// More segments, from records in another partition.
+fn segments(w: &mut World, more: u64) {
+    let end = w.made() + more;
+    while w.made() < end {
+        let bytes = build(w, (0, 0), None);
+        store(w, None, 1, &bytes).unwrap();
+    }
 }
 
 fn world(seed: u64) -> World {
@@ -298,29 +325,17 @@ fn a_tool_ends_a_transaction_as_a_whole() {
     assert_eq!(end(1, id, true), 42, "only a producer can commit");
     assert_eq!(end(1, (id.0, id.1 - 1), false), 47);
     assert_eq!([end(2, id, false), end(1, (77, 0), false)], [0, 0], "nothing is open there");
-    // An answer can bring a reader only past what was aborted.
-    let visible = |w: &mut World, part| {
-        let (mut all, mut at) = (Vec::new(), 0);
-        loop {
-            let (more, next, stable, high) = batches(&w.ask(&fetch(part, at, true, 1 << 20, 0), 11), at);
-            all.extend(more);
-            if next == at || next == stable {
-                return (all, next, stable, high);
-            }
-            at = next;
-        }
-    };
     let all = describe(&mut w, &["", "bills", "nobody", "bills"]).unwrap();
     assert_eq!(all.iter().map(|t| t.error).collect::<Vec<_>>(), [42, 0, 105, 42], "a name counts once");
     assert_eq!(all[1], shown("Ongoing", id, &[0, 1]));
-    assert_eq!(visible(&mut w, 0).2, 0);
+    assert_eq!(visible(&mut w, 0, 0).2, 0);
 
     let end = |w: &mut World, part, id| self::end(w, part, id, false).unwrap();
     assert_eq!(end(&mut w, 1, id), 0);
     let now = (id.0, id.1 + 1);
     for part in 0..2 {
-        let (all, next, stable, high) = visible(&mut w, part);
-        assert_eq!((all.len(), next, stable, high), (0, 1, 1, 1), "{part} is not free");
+        let (all, next, stable, high) = visible(&mut w, part, 0);
+        assert_eq!((all.len(), next, stable, high), (0, 3, 3, 3), "{part} is not free");
         assert_eq!(producers(&mut w, part).unwrap()[0].current_txn_start_offset, -1);
     }
     assert_eq!(describe(&mut w, &["bills"]).unwrap(), [shown("CompleteAbort", now, &[])]);
@@ -331,7 +346,7 @@ fn a_tool_ends_a_transaction_as_a_whole() {
     assert_eq!(send(&mut w, "bills", now, 0, 0), Ok(1));
     assert_eq!(end(&mut w, 0, id), 47, "the new one is not meant");
     let next = decide(&mut w, "bills", now, true).unwrap();
-    assert_eq!(visible(&mut w, 0).0.len(), 1);
+    assert_eq!(visible(&mut w, 0, 0).0.len(), 1);
     // Also after its end the older epoch is wrong.
     assert_eq!([end(&mut w, 0, id), end(&mut w, 0, now), end(&mut w, 0, next)], [47, 0, 0]);
 }
@@ -367,11 +382,7 @@ fn what_was_aborted_takes_no_memory_for_long() {
     for n in 0..names.len() {
         decide(&mut w, &names[n], ids[n], false).unwrap();
     }
-    let end = w.made() + 3;
-    while w.made() < end {
-        let bytes = build(&mut w, (0, 0), None);
-        w.ask(&produce(None, 1, &bytes), 12);
-    }
+    segments(&mut w, 3);
     for _ in 0..4 {
         w.pass(60_000);
         while w.turn() {}
@@ -379,15 +390,147 @@ fn what_was_aborted_takes_no_memory_for_long() {
     assert_eq!(w.aborted(), 0, "something is never forgotten");
     // That is how much fits into the memory for batches, however long it goes on.
     assert!(most < 400 && aborted > 1000, "{most} of {aborted} were known at a time");
-    let (mut found, mut at) = (0, 0);
-    loop {
-        let (more, next, stable, _) = batches(&w.ask(&fetch(0, at, true, 1 << 20, 0), 11), at);
-        (found, at) = (found + more.len(), next);
-        if next == stable {
-            break;
-        }
+    assert_eq!(visible(&mut w, 0, 0).0.len(), good);
+}
+
+/// A producer may also send something that is not a part of its transaction. That counts, however the transaction ends.
+#[test]
+fn a_batch_outside_of_a_transaction_always_counts() {
+    let mut w = world(16);
+    with_topic(&mut w);
+    let id = begin(&mut w, "bills", 600_000, NEW).unwrap();
+    assert_eq!(send(&mut w, "bills", id, 0, 0), Ok(0));
+    let mut plain = build(&mut w, (0, 5), Some((id, RECORDS)));
+    plain[22] &= !0x10;
+    let crc = crc32c::crc32c(&plain[21..]);
+    plain[17..21].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(store(&mut w, None, 0, &plain), Ok(3));
+    assert_eq!(send(&mut w, "bills", id, 0, 2), Ok(2));
+    decide(&mut w, "bills", id, false).unwrap();
+    for round in 0..3 {
+        assert_eq!(visible(&mut w, 0, 0), (vec![(3, (0, 5))], 9, 9, 9), "{round}");
+        segments(&mut w, 3);
+        w.pass(60_000);
+        while w.turn() {}
+        assert_eq!(visible(&mut w, 0, 0), (vec![(3, (0, 5))], 9, 9, 9), "{round}, from segments");
+        w.end_with(End::Kill);
+        w.start(true);
     }
-    assert_eq!(found, good);
+}
+
+/// Nobody waits long because one client reads where very much was aborted: an answer passes a part of it, and brings the client that far.
+#[test]
+fn one_answer_passes_only_so_much_that_was_aborted() {
+    let mut w = world(17);
+    // All of it stays in memory.
+    w.settings.chunk = 32 << 20;
+    with_topic(&mut w);
+    let id = begin(&mut w, "bills", 600_000, NEW).unwrap();
+    for n in 0..5000 {
+        let mut bytes = batch::build(&[(w.now.wall, b"key", b"")], id.0, id.1, n);
+        bytes[22] |= 0x10;
+        let crc = crc32c::crc32c(&bytes[21..]);
+        bytes[17..21].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(store(&mut w, Some("bills"), 0, &bytes), Ok(n as i64));
+    }
+    decide(&mut w, "bills", id, false).unwrap();
+    let ends: Vec<i64> = [0, 4097].map(|at| batches(&w.ask(&fetch(0, at, true, 1 << 20, 0), 11), at).1).into();
+    assert_eq!(ends, [4097, 5000]);
+}
+
+/// What is told about a transaction with very many partitions comes in parts, and the answer has all of them.
+#[test]
+fn a_tool_sees_all_partitions_of_a_wide_transaction() {
+    use add_partitions_to_txn_request::*;
+    let mut w = world(18);
+    w.settings.most_partitions = 10_000;
+    with_topic(&mut w);
+    let count = 9 * MOST as i32;
+    let topic = create_topics_request::CreatableTopic {
+        name: "wide",
+        num_partitions: count,
+        replication_factor: 1,
+        ..Default::default()
+    };
+    let r = CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() };
+    assert_eq!(read::<CreateTopicsResponse<'_>>(&w.ask(&r, 7), 7).topics[0].error_code, 0);
+    let id = begin(&mut w, "bills", 600_000, NEW).unwrap();
+    let r = AddPartitionsToTxnRequest {
+        v3_and_below_transactional_id: "bills",
+        v3_and_below_producer_id: id.0,
+        v3_and_below_producer_epoch: id.1,
+        v3_and_below_topics: vec![AddPartitionsToTxnTopic { name: "wide", partitions: (0..count).collect() }],
+        ..Default::default()
+    };
+    w.ask(&r, 3);
+    let bytes = w.ask(&DescribeTransactionsRequest { transactional_ids: vec!["bills"] }, 0);
+    let r: DescribeTransactionsResponse<'_> = read(&bytes, 0);
+    let topics = &r.transaction_states[0].topics;
+    assert!(topics.iter().all(|t| t.topic == "wide"));
+    let mut parts: Vec<i32> = topics.iter().flat_map(|t| t.partitions.clone()).collect();
+    parts.sort_unstable();
+    assert_eq!(parts, (0..count).collect::<Vec<_>>());
+}
+
+/// Whoever deletes records can let a partition begin inside of a transaction, and inside of a batch. If it is aborted, nobody gets the rest of it: not
+/// from the memory, not from a segment, not after a start, and not when the segment is written again.
+#[test]
+fn a_partition_can_begin_inside_of_what_was_aborted() {
+    use delete_records_request::*;
+    // Some of these topics are compacted.
+    for n in 0..16 {
+        let (in_segments, deleted_first) = (n & 1 > 0, n & 2 > 0);
+        let mut w = world(20 + n);
+        with_topic(&mut w);
+        let delete = |w: &mut World, offset| {
+            let partitions = vec![DeleteRecordsPartition { partition_index: 0, offset }];
+            let topics = vec![DeleteRecordsTopic { name: TOPIC, partitions }];
+            let bytes = w.ask(&DeleteRecordsRequest { topics, timeout_ms: 1000 }, 1);
+            let r: DeleteRecordsResponse<'_> = read(&bytes, 1);
+            assert_eq!((r.topics[0].partitions[0].error_code, r.topics[0].partitions[0].low_watermark), (0, offset));
+        };
+        let id = begin(&mut w, "bills", 600_000, NEW).unwrap();
+        (0..2).for_each(|n| assert_eq!(send(&mut w, "bills", id, 0, n), Ok(n as i64)));
+        let last = build(&mut w, (0, 5), None);
+        w.ask(&produce(None, 0, &last), 12);
+        segments(&mut w, 3 * in_segments as u64);
+        if deleted_first {
+            delete(&mut w, 4);
+            for _ in 0..3 * in_segments as u32 {
+                w.pass(60_000);
+                while w.turn() {}
+            }
+            assert_eq!(visible(&mut w, 0, 4), (Vec::new(), 4, 4, 9));
+        }
+        decide(&mut w, "bills", id, false).unwrap();
+        let right = |w: &mut World, when: &str| {
+            for from in 4 * (deleted_first || when != "at first") as i64..=6 {
+                assert_eq!(visible(w, 0, from), (vec![(6, (0, 5))], 9, 9, 9), "{when}, from {from}, {n}");
+            }
+        };
+        right(&mut w, "at first");
+        if !deleted_first {
+            delete(&mut w, 4);
+            right(&mut w, "after records were deleted");
+        }
+        for round in 0..3 {
+            segments(&mut w, 3);
+            w.pass(60_000);
+            while w.turn() {}
+            right(&mut w, "from segments");
+            if round < 2 {
+                w.end_with(End::Kill);
+                w.start(true);
+                right(&mut w, "after a start");
+            }
+        }
+        assert!(in_segments || w.aborted() == 0, "no segment has it, and it is not forgotten");
+        // One segment more is not written again for so little, but when the records go, so does what is known about them.
+        delete(&mut w, 9);
+        w.pass(60_000);
+        while w.turn() {}
+        assert_eq!(w.aborted(), 0, "nobody can read it, and it is not forgotten");
+    }
 }
 
 /// How long something lasts can be changed while the server runs.

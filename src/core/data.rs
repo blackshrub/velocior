@@ -441,11 +441,15 @@ impl Core {
         steps: &mut usize,
         found: &mut Fetched,
     ) -> (usize, bool) {
+        // A partition can begin inside of a batch that nobody has decided about yet.
+        if offsets.is_empty() {
+            return (0, false);
+        }
         let gone = part.marks.aborted().filter(|_| found.committed);
         let (mut bytes, mut full, mut past) = (0, false, None);
         let from = part.recent.partition_point(|s| s.end <= offsets.start);
         for s in part.recent.range(from..).take_while(|s| s.base < offsets.end) {
-            if gone.as_ref().is_some_and(|gone| gone.has(s.producer, s.base)) {
+            if gone.as_ref().is_some_and(|gone| gone.has(s.producer, &(s.base..s.end))) {
                 past = Some(s.end - 1);
                 if *steps == 0 {
                     break;
