@@ -12,7 +12,7 @@ use crate::{
     protocol::{
         error::Error,
         messages::*,
-        request::{Body, Request, respond},
+        request::{Body, Request, respond, respond_with},
         wire::{Message, Uuid},
     },
 };
@@ -121,7 +121,7 @@ impl Front {
                 Some(list) => sought(list, permit.pass(), creates, |name, id| directory.find(name, id)),
                 None => all(&directory, permit.pass()),
             });
-            answer(&request, &describe(&settings, &permit, &settings.cluster.to_string(), &request, &found))
+            describe(&settings, &permit, &settings.cluster.to_string(), &request, &found)
         })
     }
 }
@@ -143,53 +143,60 @@ fn sought(
     list.into_iter().map(one).collect()
 }
 
-fn describe<'a>(
-    settings: &'a Settings,
-    permit: &'a Permit,
-    cluster_id: &'a str,
-    request: &Request,
-    topics: &'a [Sought],
-) -> MetadataResponse<'a> {
+fn describe(settings: &Settings, permit: &Permit, cluster_id: &str, request: &Request, topics: &[Sought]) -> Answer {
     use metadata_response::*;
     let Body::Metadata(r) = request.body() else { unreachable!() };
     let (on_topic, on_cluster) = (r.include_topic_authorized_operations, r.include_cluster_authorized_operations);
     let (node, pass) = (settings.node, permit.pass());
-    let one = |partition_index| MetadataResponsePartition {
-        partition_index,
+    let (host, port) = address(settings, &permit.peer);
+    let response = MetadataResponse {
+        brokers: vec![MetadataResponseBroker { node_id: node, host, port, rack: None }],
+        cluster_id: Some(cluster_id),
+        controller_id: node,
+        cluster_authorized_operations: pass.actions(on_cluster, access::Kind::Cluster, CLUSTER),
+        ..Default::default()
+    };
+    // Only the index changes. Reuse the replica lists, even across topics.
+    let mut part = MetadataResponsePartition {
         leader_id: node,
         leader_epoch: 0,
         replica_nodes: vec![node],
         isr_nodes: vec![node],
         ..Default::default()
     };
-    let topics = topics.iter().map(|t| match t {
-        Ok(t) => MetadataResponseTopic {
-            name: Some(&t.name),
-            topic_id: t.id,
-            partitions: (0..t.count() as i32).map(one).collect(),
-            topic_authorized_operations: pass.actions(on_topic, access::Kind::Topic, &t.name),
-            ..Default::default()
-        },
-        Err((name, topic_id, e)) => {
-            let named = *topic_id == Uuid::ZERO;
-            let error = if named && !allowed(name) { Error::InvalidTopic } else { *e };
-            MetadataResponseTopic {
-                error_code: error.code(),
-                name: named.then_some(name),
-                topic_id: *topic_id,
-                ..Default::default()
-            }
-        }
+    let v = request.version;
+    let w = respond_with::<MetadataResponse>(v, request.correlation, |w| {
+        response.write_with_topics(w, v, |w, compact| {
+            w.list(Some(topics), compact, |w, topic| match topic {
+                Ok(t) => {
+                    let topic = MetadataResponseTopic {
+                        name: Some(&t.name),
+                        topic_id: t.id,
+                        topic_authorized_operations: pass.actions(on_topic, access::Kind::Topic, &t.name),
+                        ..Default::default()
+                    };
+                    topic.write_with_partitions(w, v, |w, compact| {
+                        w.items(0..t.count(), compact, |w, index| {
+                            part.partition_index = index as i32;
+                            part.write(w, v);
+                        });
+                    });
+                }
+                Err((name, topic_id, e)) => {
+                    let named = *topic_id == Uuid::ZERO;
+                    let error = if named && !allowed(name) { Error::InvalidTopic } else { *e };
+                    MetadataResponseTopic {
+                        error_code: error.code(),
+                        name: named.then_some(name),
+                        topic_id: *topic_id,
+                        ..Default::default()
+                    }
+                    .write(w, v);
+                }
+            });
+        });
     });
-    let (host, port) = address(settings, &permit.peer);
-    MetadataResponse {
-        brokers: vec![MetadataResponseBroker { node_id: node, host, port, rack: None }],
-        cluster_id: Some(cluster_id),
-        controller_id: node,
-        topics: topics.collect(),
-        cluster_authorized_operations: pass.actions(on_cluster, access::Kind::Cluster, CLUSTER),
-        ..Default::default()
-    }
+    Answer::Bytes(w.buf)
 }
 
 fn describe_cluster<'a>(
@@ -399,5 +406,42 @@ fn shown<'a>(
         documentation: r.include_documentation.then_some(s.about),
         synonyms: all.map(synonym).collect(),
         ..Default::default()
+    }
+}
+
+#[test]
+fn metadata_lists_every_partition_in_every_version() {
+    use crate::{
+        buf::Buf,
+        protocol::request::{ask, hear},
+    };
+    let settings = Settings { node: 17, ..Settings::default() };
+    let peer = Arc::new(Peer::new("local".into(), ("here".into(), 9092)));
+    let permit = Permit { peer, rules: None, open: true };
+    let existing = |id, name, n| Ok(Arc::new(Topic::new(Uuid([id; 16]), name, configs::Limits::new(&[]), 0, n)));
+    let topics = [
+        existing(1, "first", 130),
+        Err(("missing".into(), Uuid::ZERO, Error::UnknownTopicOrPartition)),
+        existing(2, "last", 1),
+    ];
+    let (first, last) = MetadataResponse::VERSIONS;
+    for v in first..=last {
+        let frame = ask(&MetadataRequest::default(), v, 42, "test");
+        let request = Request::read(Arc::new(Buf::copy(&frame[4..]))).unwrap();
+        let Answer::Bytes(bytes) = describe(&settings, &permit, "cluster", &request, &topics) else { panic!() };
+        let (correlation, response) = hear::<MetadataResponse>(&bytes[4..], v).unwrap();
+        assert_eq!(correlation, 42);
+        assert_eq!(response.topics.len(), 3);
+        assert_eq!(response.topics[1].error_code, Error::UnknownTopicOrPartition.code());
+        for (topic, count) in response.topics.iter().zip([130, 0, 1]) {
+            assert_eq!(topic.partitions.len(), count);
+            for (i, part) in topic.partitions.iter().enumerate() {
+                assert_eq!(part.partition_index, i as i32);
+                assert_eq!(part.leader_id, 17);
+                assert_eq!(part.replica_nodes, [17]);
+                assert_eq!(part.isr_nodes, [17]);
+            }
+        }
+        assert_eq!(respond(&response, v, correlation).buf, bytes);
     }
 }

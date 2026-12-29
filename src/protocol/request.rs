@@ -304,6 +304,14 @@ impl Iterator for Batches<'_> {
 
 /// Writes a whole response with its length and header.
 pub fn respond<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32) -> Writer {
+    respond_with::<M>(version, correlation, |w| message.encode(w, version))
+}
+
+pub(crate) fn respond_with<'a, M: Message<'a>>(
+    version: i16,
+    correlation: i32,
+    encode: impl FnOnce(&mut Writer),
+) -> Writer {
     // Enough for nearly every answer without records, so that it does not grow in many small steps.
     let mut w = Writer { buf: Vec::with_capacity(256), gaps: Vec::new() };
     w.i32(0);
@@ -312,7 +320,7 @@ pub fn respond<'a, M: Message<'a>>(message: &M, version: i16, correlation: i32) 
     if version >= M::FLEXIBLE && M::KEY != ApiVersionsRequest::KEY {
         w.uvarint(0);
     }
-    message.encode(&mut w, version);
+    encode(&mut w);
     let len = w.buf.len() - 4 + w.gaps.iter().map(|g| g.1).sum::<usize>();
     w.buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
     w

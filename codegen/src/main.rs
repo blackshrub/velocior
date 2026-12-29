@@ -304,10 +304,26 @@ impl Message {
             }
             writeln!(o, "Ok(s) }}").unwrap();
             // Writing.
-            writeln!(o, "pub fn write(&self, w: &mut Writer, v: i16) {{ let compact = {compact}; let _ = v;").unwrap();
+            // A metadata reply can describe every partition on the server. Let the caller stream its two lists.
+            let stream = match name.as_str() {
+                "MetadataResponse" => Some("topics"),
+                "MetadataResponseTopic" => Some("partitions"),
+                _ => None,
+            };
+            writeln!(o, "pub fn write(&self, w: &mut Writer, v: i16) {{").unwrap();
+            if let Some(field) = stream {
+                let f = list.iter().find(|f| f.name == field).unwrap();
+                writeln!(o, "self.write_with_{field}(w, v, |w, compact| {}); }}", self.write_field(f)).unwrap();
+                writeln!(o, "pub(crate) fn write_with_{field}(&self, w: &mut Writer, v: i16, {field}: impl FnOnce(&mut Writer, bool)) {{").unwrap();
+            }
+            writeln!(o, "let compact = {compact}; let _ = v;").unwrap();
             for f in list.iter().filter(|f| f.tag.is_none_or(|t| t.1.0 > self.valid.0.max(f.versions.0))) {
                 let until = f.tag.map_or(f.versions, |t| (f.versions.0, t.1.0 - 1));
-                let put = format!("{};", self.write_field(f));
+                let put = if stream == Some(f.name.as_str()) {
+                    format!("{}(w, compact);", f.name)
+                } else {
+                    format!("{};", self.write_field(f))
+                };
                 match self.within(until) {
                     None => writeln!(o, "{put}").unwrap(),
                     Some(when) => writeln!(o, "if {when} {{ {put} }}").unwrap(),

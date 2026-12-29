@@ -290,6 +290,18 @@ impl Writer {
         }
     }
 
+    pub(crate) fn items<T>(
+        &mut self,
+        items: impl ExactSizeIterator<Item = T>,
+        compact: bool,
+        mut write: impl FnMut(&mut Self, T),
+    ) {
+        self.length(Some(items.len()), compact, false);
+        for item in items {
+            write(self, item);
+        }
+    }
+
     pub fn list<T>(&mut self, x: Option<&[T]>, compact: bool, mut item: impl FnMut(&mut Self, &T)) {
         self.length(x.map(<[T]>::len), compact, false);
         x.unwrap_or(&[]).iter().for_each(|x| item(self, x));

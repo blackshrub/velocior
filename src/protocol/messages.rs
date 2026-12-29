@@ -7886,6 +7886,9 @@ pub mod metadata_response {
             Ok(s)
         }
         pub fn write(&self, w: &mut Writer, v: i16) {
+            self.write_with_topics(w, v, |w, compact| w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v)));
+        }
+        pub(crate) fn write_with_topics(&self, w: &mut Writer, v: i16, topics: impl FnOnce(&mut Writer, bool)) {
             let compact = v >= 9;
             let _ = v;
             if v >= 3 {
@@ -7898,7 +7901,7 @@ pub mod metadata_response {
             if v >= 1 {
                 w.i32(self.controller_id);
             }
-            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            topics(w, compact);
             if (8..=10).contains(&v) {
                 w.i32(self.cluster_authorized_operations);
             }
@@ -8079,6 +8082,11 @@ pub mod metadata_response {
             Ok(s)
         }
         pub fn write(&self, w: &mut Writer, v: i16) {
+            self.write_with_partitions(w, v, |w, compact| {
+                w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v))
+            });
+        }
+        pub(crate) fn write_with_partitions(&self, w: &mut Writer, v: i16, partitions: impl FnOnce(&mut Writer, bool)) {
             let compact = v >= 9;
             let _ = v;
             w.i16(self.error_code);
@@ -8089,7 +8097,7 @@ pub mod metadata_response {
             if v >= 1 {
                 w.bool(self.is_internal);
             }
-            w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v));
+            partitions(w, compact);
             if v >= 8 {
                 w.i32(self.topic_authorized_operations);
             }
