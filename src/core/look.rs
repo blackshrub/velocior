@@ -202,6 +202,7 @@ mod tests {
                 to: Address::default(),
                 slot,
                 stamp: false,
+                lag: i64::MAX,
                 placed: false,
                 batch,
                 bytes: Bytes::from(&bytes[..]),

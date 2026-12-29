@@ -733,6 +733,8 @@ struct State {
     /// So many bytes are in the chunks since the last one that ends a segment, without the present one.
     since: u64,
     last: u64,
+    /// The present chunk ends a segment as soon as there is something in it.
+    closes: bool,
     /// Those that are not in a segment yet. The first one comes right after the last segment.
     chunks: VecDeque<Chunk>,
     segment: u64,
@@ -801,6 +803,7 @@ impl Journal {
             whole: shape.segment,
             since: 0,
             last: segment,
+            closes: false,
             chunks: VecDeque::new(),
             segment,
             old: VecDeque::new(),
@@ -915,6 +918,11 @@ impl Journal {
         }
     }
 
+    /// Whatever is there becomes a segment as soon as one more group comes, however little it is.
+    pub fn close(&self) {
+        self.state().closes = true;
+    }
+
     fn turn(&self, s: &mut State) {
         s.since += s.used;
         let (long, whole) = (s.is_long(self.shape.long / 2), s.whole(self.shape.long / 2));
@@ -923,11 +931,11 @@ impl Journal {
         let alone = long && (self.stays(s.chunk) || self.stays(s.chunk + 1));
         // Without an end, nothing that waits could become a segment.
         let many = s.chunk - s.last >= self.shape.chunks / 2;
-        if (s.since >= whole || alone || many)
+        if (s.since >= whole || alone || many || s.closes)
             && let Some(c) = s.chunks.back_mut().filter(|c| !c.settling)
         {
             c.ends = vec![None; self.shape.cells as usize];
-            (s.since, s.last) = (0, s.chunk);
+            (s.since, s.last, s.closes) = (0, s.chunk, false);
         }
         (s.chunk, s.used, s.changes) = (s.chunk + 1, 0, 0);
         s.chunks.push_back(Chunk::default());
@@ -942,7 +950,8 @@ impl Journal {
     /// The present chunk has as many bytes as it should. A file that stays is worth it only if it is large: every segment is another file.
     fn is_over(&self, s: &State) -> bool {
         let large = self.shape.chunk / 8 * 7;
-        s.is_whole(self.shape.long / 2)
+        s.closes
+            || s.is_whole(self.shape.long / 2)
             || s.used >= s.turn && (s.used >= large || !s.is_long(self.shape.long / 2) || !self.stays(s.chunk))
     }
 

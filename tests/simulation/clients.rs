@@ -298,7 +298,7 @@ impl Clients {
                 texts.push(("min.compaction.lag.ms", w.random.below(5000).to_string()));
             }
             if w.random.below(4) == 0 {
-                texts.push(("max.compaction.lag.ms", (5000 + w.random.below(100_000)).to_string()));
+                texts.push(("max.compaction.lag.ms", [100, 30_000, 100_000][w.random.below(3) as usize].to_string()));
             }
         }
         let configs = texts.iter().map(|(name, v)| CreatableTopicConfig { name, value: Some(v) }).collect();

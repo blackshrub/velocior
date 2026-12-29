@@ -541,7 +541,8 @@ impl Archive {
         start: &dyn Fn(u64) -> i64,
         (at, begun): (&mut Option<u64>, &mut u64),
     ) -> io::Result<Option<Option<Step>>> {
-        let (sides, segments) = (&*list.sides, self.settled(list));
+        // A start needs the last segment for what else is in it, but its records can be in a side as well.
+        let (sides, segments) = (&*list.sides, self.flushed(list));
         // Whoever has files of its own can lose them without any work.
         let is_gone = |f: &&Side| f.is_own() && start(f.slot) >= f.end;
         let gone: Vec<&Side> = sides.files.iter().filter(is_gone).collect();
@@ -1357,6 +1358,10 @@ mod tests {
         /// The server starts again.
         fn restart(&mut self) {
             let sizes = (self.archive.long, self.archive.large);
+            // A merged segment that does not count yet has another name, and a start does not find it.
+            if let Some((new, ..)) = self.archive.tally.lock().unwrap().pending.take() {
+                self.store.give_up(new);
+            }
             let (archive, last) = Archive::open(self.store.clone(), sizes, OURS).unwrap();
             assert_eq!(last.is_some(), self.chunk > 0);
             self.archive = archive;
@@ -1442,12 +1447,12 @@ mod tests {
         assert!(gone > 100, "{gone}");
     }
 
-    /// One partition with a long batch at the times 10, 20 and so on, each with the same key, and one more in the last segment, which stays as it is.
+    /// One partition with a long batch at the times 10, 20 and so on, each with the same key.
     fn plain(batches: i64) -> (Arc<Memory>, Archive) {
         let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
         let archive = Archive::new(store.clone(), List::default(), (300, 1 << 20), OURS);
         let mut row = Row::default();
-        for n in 0..=batches {
+        for n in 0..batches {
             let mut one = batch::build(&[(10 + 10 * n, b"k", &[n as u8; 5000])], -1, -1, -1);
             one[..8].copy_from_slice(&n.to_be_bytes());
             row = Row { end: n + 1, bytes: row.bytes + one.len() as i64, max_time: 10 + 10 * n, ..row };

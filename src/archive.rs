@@ -1376,9 +1376,14 @@ impl Archive {
 
     /// The segments that may go: a start never needs them.
     fn settled<'a>(&self, segments: &'a [u64]) -> &'a [u64] {
+        let flushed = self.flushed(segments);
+        &flushed[..flushed.len().min(segments.len().saturating_sub(1))]
+    }
+
+    /// The segments that are on the disk for good.
+    fn flushed<'a>(&self, segments: &'a [u64]) -> &'a [u64] {
         let flushed = self.store.flushed();
-        let end = segments.partition_point(|id| last_chunk(*id) < flushed);
-        &segments[..end.min(segments.len().saturating_sub(1))]
+        &segments[..segments.partition_point(|id| last_chunk(*id) < flushed)]
     }
 
     /// Like `index`, but whoever goes through all segments does not push out what others need.

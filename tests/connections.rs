@@ -444,6 +444,58 @@ fn a_compacted_topic_takes_no_record_without_a_key() {
     }
 }
 
+/// Nobody writes any more, and the records are far too few to fill a chunk of the journal. Still only the newest record of each key is there soon,
+/// because the topic says that older ones may not stay for long.
+#[test]
+fn a_quiet_server_compacts_in_time() {
+    let mut c = Client::new(server("quiet-compact", Settings { durable: false, ..Default::default() }));
+    let settings =
+        [("cleanup.policy", "compact"), ("max.compaction.lag.ms", "100"), ("min.cleanable.dirty.ratio", "1")];
+    c.create("newest", 1, &settings);
+    let mut wanted = std::collections::BTreeMap::new();
+    for n in 0..400i64 {
+        // Every fourth record has a key that no other one has. The first key is deleted at the end.
+        let key = if n % 4 == 3 { n } else { n % 4 };
+        let (name, value) = (key.to_string(), if n == 396 { None } else { Some(vec![n as u8; 200]) });
+        let b = batch::build_any(&[(now(), Some(name.as_bytes()), value.as_deref())], -1, -1, -1);
+        c.produce_all("newest", -1, [(0, &b[..])]);
+        assert_eq!(c.stored(), n);
+        wanted.insert(key, (n, value));
+    }
+    let mut wanted: Vec<_> = wanted.into_iter().map(|(key, (n, value))| (n, key.to_string(), value)).collect();
+    wanted.sort();
+    let begin = std::time::Instant::now();
+    loop {
+        let (mut found, mut next) = (Vec::new(), 0);
+        while next < 400 {
+            let p = fetch_request::FetchPartition {
+                fetch_offset: next,
+                partition_max_bytes: 1 << 20,
+                ..Default::default()
+            };
+            let topics = vec![fetch_request::FetchTopic { topic: "newest", partitions: vec![p], ..Default::default() }];
+            c.say(
+                &FetchRequest { max_wait_ms: 1000, min_bytes: 1, max_bytes: 1 << 20, topics, ..Default::default() },
+                11,
+            );
+            let r: FetchResponse<'_> = c.hear(11);
+            let Records::Here(records) = r.responses[0].partitions[0].records else { panic!("nothing from {next} on") };
+            for (b, bytes) in batch::split(records) {
+                let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+                let records = batch::records(bytes).take(b.records as usize);
+                found.extend(records.map(|r| (r.offset, text(r.key.unwrap()), r.value.map(<[u8]>::to_vec))));
+                next = b.end();
+            }
+        }
+        if found == wanted {
+            return;
+        }
+        assert!(found.len() == 400, "{} records are there", found.len());
+        assert!(begin.elapsed() < Duration::from_secs(40), "all of them are still there");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// What copies another server says a secret word, and only with it a batch goes to the offsets it brings along. Nobody else can store anything
 /// until the copy ends.
 #[test]

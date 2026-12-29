@@ -60,7 +60,7 @@ impl Front {
                         return Err(Error::MessageTooLarge);
                     }
                     if placed {
-                        return Ok((slot, false));
+                        return Ok((slot, false, limits.lag()));
                     }
                     if b.records != b.count {
                         return Err(Error::InvalidRecord);
@@ -72,7 +72,7 @@ impl Front {
                     if limits.compact && !keyed {
                         batch::keyed(bytes)?;
                     }
-                    Ok((slot, limits.stamp))
+                    Ok((slot, limits.stamp, limits.lag()))
                 };
                 // Looking for the keys takes longer than the checksum.
                 let bytes_per_step = if topic.as_ref().is_ok_and(|t| t.limits.compact) { 64 } else { 2048 };
@@ -84,9 +84,9 @@ impl Front {
                     // Clients take it as "not yet" and go on asking.
                     _ if follower.is_some() && !placed => Err(Error::NotLeaderOrFollower),
                     Err(e) => Err(e),
-                    Ok((batch, bytes, keyed)) => place(&batch, &bytes, keyed).map(|(slot, stamp)| {
+                    Ok((batch, bytes, keyed)) => place(&batch, &bytes, keyed).map(|(slot, stamp, lag)| {
                         let to = Address { piece: results.len() as u32, ..to };
-                        Append { to, slot, stamp, placed, batch, bytes }
+                        Append { to, slot, stamp, lag, placed, batch, bytes }
                     }),
                 };
                 *left -= result.is_err() as usize;

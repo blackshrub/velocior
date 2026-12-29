@@ -201,6 +201,7 @@ impl Core {
 
     fn append(&mut self, a: Append) -> Result<Stored, Error> {
         let (slot, mut b, now) = (a.slot, a.batch, self.now.wall);
+        self.hurry(a.lag);
         let start = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?.start;
         if a.placed {
             return self.put(slot, b, a.bytes);

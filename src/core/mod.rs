@@ -61,6 +61,9 @@ const FORGET: i64 = 86_400_000;
 /// The work that comes with every call and every timer, in the steps of `Settings::slice`.
 const EVENT: u64 = 4;
 
+/// Records that may not wait for long are looked at this often at most, in milliseconds.
+const LATE: i64 = 10_000;
+
 /// While the disk has little space, everything that can go is looked for again after so many milliseconds.
 const LOOK: i64 = 5000;
 
@@ -320,6 +323,8 @@ pub struct Append {
     pub slot: u64,
     /// The server sets the time of its records.
     pub stamp: bool,
+    /// How long older records with the same keys may stay at most, `i64::MAX` if nobody says.
+    pub lag: i64,
     /// The batch goes to the offsets it carries. Only for the copy of another server.
     pub placed: bool,
     pub batch: Batch,
@@ -523,6 +528,8 @@ enum Timer {
     Space,
     /// Something can go now that was needed before.
     Clean,
+    /// Some records have waited nearly as long as they may until their topic is compacted.
+    Late,
     /// A group that everybody has to join, or where a member decides.
     Joining(Arc<str>),
     Assigning(Arc<str>),
@@ -591,6 +598,10 @@ pub struct Core {
     old: VecDeque<(u64, i64)>,
     /// Whether segments may have become useless since the last look at them.
     loose: bool,
+    /// When records are looked at that may not wait any longer, and how soon again after that. Whether some of them can still be in the last chunk.
+    late: Option<At>,
+    later: i64,
+    open: bool,
     /// How much space there is on the disk, whether `Timer::Space` runs, and whether batches are refused.
     space: Space,
     watched: bool,
@@ -635,6 +646,9 @@ impl Core {
             busy: false,
             old: VecDeque::new(),
             loose: false,
+            late: None,
+            later: i64::MAX,
+            open: false,
             space: Space::Enough,
             watched: false,
             refuses: false,
@@ -732,6 +746,11 @@ impl Core {
         self.limits.publish(u64::MAX, &self.directory);
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
+        // What is there already becomes a segment by itself.
+        if let Some(lag) = self.topics.sorted().iter().map(|t| t.0.limits.lag()).min() {
+            self.hurry(lag);
+            self.open = false;
+        }
     }
 
     // ---- Running.
@@ -800,9 +819,51 @@ impl Core {
 
     /// Segments can go now, and somebody may wait for their space. Whatever else comes soon goes with them.
     fn loosen(&mut self) {
+        self.clean_within(if self.space == Space::Enough { 10_000 } else { 1000 });
+    }
+
+    fn clean_within(&mut self, time: i64) {
         if !std::mem::replace(&mut self.loose, true) {
-            self.timer(if self.space == Space::Enough { 10_000 } else { 1000 }, Timer::Clean);
+            self.timer(time, Timer::Clean);
         }
+    }
+
+    /// So much earlier than a topic asks for it its records are looked at. Until then they have to be in a segment, and then the next look comes in
+    /// time for those that were a little younger.
+    fn ahead(&self, lag: i64) -> i64 {
+        (lag / 2).min(2 * self.settings.check)
+    }
+
+    /// Records came whose topic says how long older ones with the same keys may stay. The last chunk would keep them until others have filled it, and
+    /// maybe nobody writes any more.
+    fn hurry(&mut self, lag: i64) {
+        if lag == i64::MAX {
+            return;
+        }
+        let after = (lag - self.ahead(lag)).max(LATE);
+        (self.open, self.later) = (true, self.later.min(after));
+        match self.late {
+            Some(at) if at.0 <= self.now.steady + after => return,
+            Some(at) => drop(self.timers.remove(&at)),
+            None => {}
+        }
+        self.late = Some(self.timer(after, Timer::Late));
+    }
+
+    /// Everything that is there becomes a segment now, and soon somebody compacts it.
+    fn too_late(&mut self) {
+        let later = std::mem::replace(&mut self.later, i64::MAX);
+        self.late = None;
+        if std::mem::take(&mut self.open) {
+            self.hand.journal.close();
+            // A chunk ends with a group, and there may be no other one.
+            self.change(&Change::Slots { next: self.slots });
+            // Some of them were not old enough yet, or the disk is slow.
+            if later < self.settings.check {
+                self.late = Some(self.timer(later, Timer::Late));
+            }
+        }
+        self.clean_within(1000);
     }
 
     /// Ends a round of events: whatever waited for its time or its turn happens, and the next writes start.
@@ -833,6 +894,7 @@ impl Core {
                     self.loose = false;
                     self.clean(Vec::new(), None, out);
                 }
+                Timer::Late => self.too_late(),
                 Timer::Joining(group) => self.joining_ends(&group, out),
                 Timer::Assigning(group) => self.assigning_ends(&group, out),
                 Timer::Session(group, member) => self.session_ends(&group, &member, out),
@@ -915,7 +977,7 @@ impl Core {
         assert_eq!(self.fetching.len(), self.waits.len(), "a connection waits for a fetch that is not there");
         let waiting = self.parts.values().flat_map(|p| &p.waiting);
         assert!(waiting.into_iter().all(|id| self.waits.contains_key(id)), "a partition is waited for by nobody");
-        let own = 1 + usize::from(self.watched) + usize::from(self.loose);
+        let own = 1 + usize::from(self.watched) + usize::from(self.loose) + usize::from(self.late.is_some());
         let timers = own + self.waits.len() + self.audit_groups();
         assert_eq!(self.timers.len(), timers, "timers that belong to nobody: {:?}", self.timers);
         let spans = self.parts.values().map(|p| p.recent.len()).sum::<usize>();
@@ -1092,7 +1154,7 @@ impl Core {
         for (t, _) in self.topics.sorted().into_iter().filter(|t| t.0.limits.compact) {
             let l = t.limits;
             let young = if l.least_lag == 0 { i64::MAX } else { now.saturating_sub(l.least_lag) };
-            let old = if l.most_lag == i64::MAX { i64::MIN } else { now.saturating_sub(l.most_lag) };
+            let old = if l.most_lag == i64::MAX { i64::MIN } else { now - l.most_lag + self.ahead(l.most_lag) };
             compact.extend(t.slots().map(|slot| Want { slot, ratio: l.ratio, young, old, marks: l.marks }));
         }
         compact.sort_unstable_by_key(|w| w.slot);

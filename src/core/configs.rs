@@ -227,6 +227,8 @@ impl Core {
         if !check_only {
             let configs = new.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
             self.change(&Change::Configs { id, configs });
+            let lag = self.topics.find(name, Uuid::ZERO).map_or(i64::MAX, |t| t.limits.lag());
+            self.hurry(lag);
         }
         Ok(())
     }
@@ -315,6 +317,11 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// How long a record may stay at most after a newer one with its key came.
+    pub fn lag(&self) -> i64 {
+        if self.compact { self.most_lag } else { i64::MAX }
+    }
+
     pub fn new(set: &[(String, String)]) -> Limits {
         let value = |name: &str| {
             let own = set.iter().find(|s| s.0 == name).map(|s| s.1.as_str());
