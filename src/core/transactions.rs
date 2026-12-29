@@ -132,7 +132,9 @@ impl Owner {
     }
 
     fn shown(&self, name: &Arc<str>) -> Shown {
-        Shown { name: name.clone(), id: self.id, state: self.state(), began: self.began }
+        // A kept transaction is found by who began it, as its batches are.
+        let id = self.open.as_ref().map_or(self.id, |open| open.id);
+        Shown { name: name.clone(), id, state: self.state(), began: self.began }
     }
 
     /// Whether this is still the one who has the name, and may add something to its transaction.
@@ -302,7 +304,12 @@ impl Transactions {
         let (mut timeout, mut fresh) = (b.timeout, Some(fresh));
         if let Some(o) = self.named(b.name) {
             match b.was {
-                Some(was) if was == o.before && !o.doubtful => return Ok(Next::Same(o.id)),
+                Some(was) if was == o.before && !o.doubtful => {
+                    // It asks again if it asks the same and has not begun anything since. Everybody else would get what they did not ask for: a
+                    // transaction without a time limit, or one that goes on although it was to be kept as it is.
+                    let again = b.two_phase == o.two_phase && o.open.as_ref().is_none_or(|open| open.kept && b.keep);
+                    return if again { Ok(Next::Same(o.id)) } else { Err(Error::ProducerFenced) };
+                }
                 Some(was) if was != o.id && was != o.before => return Err(Error::ProducerFenced),
                 Some(was) => before = was,
                 None => {}
@@ -324,6 +331,11 @@ impl Transactions {
             id,
             Change::Owner { name, producer, epoch, before, timeout, two_phase, keep, time: now, began: NEVER },
         ))
+    }
+
+    /// Whether what this producer writes next begins a transaction that is open for as long as it takes.
+    pub fn begins_without_limit(&self, producer: i64) -> bool {
+        self.owners.get(&producer).is_some_and(|o| o.two_phase && o.open.is_none())
     }
 
     /// A producer names what it is going to write to. Only older clients do that, newer ones do it with each batch.
@@ -1164,6 +1176,8 @@ mod tests {
                 all.audit();
             }
             assert_eq!((all.in_slot(5, 1).1, all.in_slot(5, 2).1), (Some(30), None));
+            // The tools name it too, or nobody would find the name by what is in the partition.
+            assert_eq!((all.show("a").unwrap().0.id, all.after("", 9)[0].id), (id, id));
             if end_by_tool {
                 assert_eq!(all.abort((5, 0), 1, 0, || 79), Err(Error::InvalidProducerEpoch));
                 let change = all.abort(id, 1, 0, || 79).unwrap().unwrap();

@@ -1261,6 +1261,7 @@ impl Core {
         let place = Place::Group(r.group_id);
         let allowed = (group.and_then(|_| {
             self.transactions.check(r.transactional_id, (producer, epoch), place, version >= ADDS)?;
+            self.may_begin(producer)?;
             self.may_commit_in_transaction(version, r)
         }))
         .map_err(|e| match e {

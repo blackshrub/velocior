@@ -65,6 +65,12 @@ impl Core {
         self.reply_after(self.log.added, call.from, answer(call, &message), out);
     }
 
+    /// Once two phases are turned off, whatever is open can still be decided, but nobody begins another one.
+    pub(super) fn may_begin(&self, producer: i64) -> Result<(), Error> {
+        let not = !self.group_settings.policy.two_phase && self.transactions.begins_without_limit(producer);
+        if not { Err(Error::TransactionNotAllowed) } else { Ok(()) }
+    }
+
     /// Does what an answer of `transactions` says.
     fn follow(&mut self, result: Result<Next<'_>, Error>, version: i16, since: i16) -> (Error, Id) {
         match result {
@@ -95,7 +101,8 @@ impl Core {
             Err(Error::NotAttempted)
         } else {
             let places = slots.iter().flatten().map(|slot| Place::Slot(*slot));
-            self.transactions.add(name, id, places, self.now).map_err(|e| known(e, call.request.version, 2))
+            let added = self.may_begin(id.0).and_then(|_| self.transactions.add(name, id, places, self.now));
+            added.map_err(|e| known(e, call.request.version, 2))
         };
         let mut each = slots.iter().map(|slot| match (slot, all) {
             (Err(e), _) if allowed => *e,
@@ -124,6 +131,7 @@ impl Core {
             false => Err(Error::TransactionNotAllowed),
         };
         let result = result
+            .and_then(|_| self.may_begin(id.0))
             .and_then(|_| self.transactions.add(name, id, [Place::Group(r.group_id)], self.now))
             .map_err(|e| known(e, call.request.version, 2));
         let error_code = result.err().map_or(0, |e| e.code());

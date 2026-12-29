@@ -130,6 +130,9 @@ kafka-acls.sh --bootstrap-server localhost:9092 --add --allow-principal User:tra
   shows how a program does it today with the classes of Kafka. Kafka can still change this version until it releases it.
 - **Open transactions.** Such a transaction has no time limit, and consumers with `read_committed` wait at its first record. If the program does not return,
   `kafka-transactions.sh --bootstrap-server localhost:9092 forceTerminateTransaction --transactionalId transfers` aborts it.
+- **Limits by size.** `retention.bytes` can remove records of a transaction that is still open, and a commit then shows only the others. Leave it at its default,
+  `-1`, for these topics, or set it to more than they receive while a transaction is open.
+- **Turning it off.** Programs can still commit or abort what is open, but nobody can begin another transaction of this kind.
 - **Power failure.** Keep the default `--confirm disk`. With `--confirm system`, a power failure can take the newest records, and with them a transaction that the database
   has already committed.
 

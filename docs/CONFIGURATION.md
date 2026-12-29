@@ -106,6 +106,7 @@ Names, defaults and allowed values are those of Kafka 4.4.
 
 The server checks retention every five minutes and removes records in groups. Some records therefore stay longer than `retention.ms`, and a partition can be larger
 than `retention.bytes`. If a transaction is open for longer than `retention.ms`, no record of its partitions is removed for its age until the transaction ends.
+`retention.bytes` still applies to it, so that one open transaction cannot fill the disk.
 
 All partitions share the files on the disk. Once half of a file is no longer needed, the server writes the rest into a new file and deletes the old one. A topic that
 keeps its records for years therefore does not hold the disk space of the others.

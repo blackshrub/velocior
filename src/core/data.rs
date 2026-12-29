@@ -284,6 +284,7 @@ impl Core {
         if b.in_transaction() {
             let name = a.name.as_deref().ok_or(Error::TransactionNotAllowed)?;
             self.transactions.check(name, (b.producer, b.epoch), Target::Slot(slot), a.adds)?;
+            self.may_begin(b.producer)?;
         }
         let time = if a.stamp { now } else { -1 };
         if let Some(base) = self.producers.check(slot, &b)? {

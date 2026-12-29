@@ -235,6 +235,105 @@ fn it_has_to_be_allowed() {
     assert_eq!((versions(&mut w), guest(&mut w, true)), (5, Err(53)));
 }
 
+/// Writes a batch as this producer. Returns the error.
+fn write(w: &mut World, id: Id, number: u64, sequence: i32) -> i16 {
+    let bytes = build(w, (1, number), Some((id, sequence)));
+    let answer = w.ask(&produce(Some(NAME), 0, &bytes), 12);
+    read::<ProduceResponse<'_>>(&answer, 12).responses[0].partition_responses[0].error_code
+}
+
+/// Whoever asks once more gets the same answer. But one that asks for something else with an id of before does not get it that way: neither a
+/// transaction without a time limit, nor one that is kept while its producer still writes.
+#[test]
+fn only_the_same_question_is_a_repetition() {
+    let mut w = tools::world(23);
+    tools::with_topic(&mut w);
+    assert_eq!(tools::set(&mut w, SETTING, Some("true")), 0);
+    let was = |id: Id, r| InitProducerIdRequest { producer_id: id.0, producer_epoch: id.1, ..r };
+    let (first, _) = began(&w.ask(&init(true, false), 6)).unwrap();
+    let r: EndTxnResponse = read(&w.ask(&end(first, true), 5), 5);
+    let writer = (r.producer_id, r.producer_epoch);
+    assert_eq!((r.error_code, writer), (0, (first.0, first.1 + 1)));
+    assert_eq!(began(&w.ask(&was(first, init(true, false)), 6)), Ok((writer, NOBODY)));
+    assert_eq!(began(&w.ask(&was(first, init(false, false)), 6)), Err(90), "it has no time limit");
+    assert_eq!(write(&mut w, writer, 1, 0), 0);
+    for keep in [false, true] {
+        assert_eq!(began(&w.ask(&was(first, init(true, keep)), 6)), Err(90), "its producer still writes");
+    }
+    assert_eq!(write(&mut w, writer, 2, RECORDS), 0);
+    // The one who writes comes back itself, and did not hear the answer.
+    let keeps = was(writer, init(true, true));
+    let (new, open) = began(&w.ask(&keeps, 6)).unwrap();
+    assert_eq!((new, open), ((writer.0, writer.1 + 1), writer));
+    assert_eq!(began(&w.ask(&keeps, 6)), Ok((new, writer)));
+    assert_eq!(began(&w.ask(&was(writer, init(true, false)), 6)), Err(90), "it was kept");
+    assert_ne!(write(&mut w, writer, 3, 2 * RECORDS), 0);
+    assert_ne!(write(&mut w, new, 3, 0), 0);
+    assert_eq!(read::<EndTxnResponse>(&w.ask(&end(new, true), 5), 5).error_code, 0);
+}
+
+/// Turned off, nobody begins another one, whichever way it begins. What is open goes on until it is decided.
+#[test]
+fn nothing_new_begins_once_it_is_turned_off() {
+    let mut w = tools::world(24);
+    tools::with_topic(&mut w);
+    let partitions = |id: Id| {
+        use add_partitions_to_txn_request::AddPartitionsToTxnTopic;
+        let topics = vec![AddPartitionsToTxnTopic { name: TOPIC, partitions: vec![0] }];
+        AddPartitionsToTxnRequest {
+            v3_and_below_transactional_id: NAME,
+            v3_and_below_producer_id: id.0,
+            v3_and_below_producer_epoch: id.1,
+            v3_and_below_topics: topics,
+            ..Default::default()
+        }
+    };
+    let group = |id: Id| AddOffsetsToTxnRequest {
+        transactional_id: NAME,
+        producer_id: id.0,
+        producer_epoch: id.1,
+        group_id: "billing",
+    };
+    let positions = |id: Id| {
+        use txn_offset_commit_request::*;
+        let partitions = vec![TxnOffsetCommitRequestPartition { committed_offset: 1, ..Default::default() }];
+        TxnOffsetCommitRequest {
+            transactional_id: NAME,
+            group_id: "billing",
+            producer_id: id.0,
+            producer_epoch: id.1,
+            generation_id_or_member_epoch: -1,
+            topics: vec![TxnOffsetCommitRequestTopic { name: TOPIC, partitions, ..Default::default() }],
+            ..Default::default()
+        }
+    };
+    let all = |w: &mut World, id: Id, number, sequence| {
+        let a = w.ask(&partitions(id), 3);
+        let a: AddPartitionsToTxnResponse<'_> = read(&a, 3);
+        let b = w.ask(&group(id), 3);
+        let c = w.ask(&positions(id), 5);
+        let c: TxnOffsetCommitResponse<'_> = read(&c, 5);
+        let (a, c) = (&a.results_by_topic_v3_and_below[0].results_by_partition[0], &c.topics[0].partitions[0]);
+        let b = read::<AddOffsetsToTxnResponse>(&b, 3).error_code;
+        [write(w, id, number, sequence), a.partition_error_code, b, c.error_code]
+    };
+    assert_eq!(tools::set(&mut w, SETTING, Some("true")), 0);
+    let (id, _) = began(&w.ask(&init(true, false), 6)).unwrap();
+    assert_eq!(tools::set(&mut w, SETTING, None), 0);
+    assert_eq!(all(&mut w, id, 1, 0), [53; 4]);
+    assert_eq!(tools::describe(&mut w, &[NAME]).unwrap().remove(0).state, "Empty");
+    assert_eq!(tools::set(&mut w, SETTING, Some("true")), 0);
+    assert_eq!(write(&mut w, id, 1, 0), 0);
+    assert_eq!(tools::set(&mut w, SETTING, None), 0);
+    assert_eq!(all(&mut w, id, 2, RECORDS), [0; 4]);
+    let r: EndTxnResponse = read(&w.ask(&end(id, true), 5), 5);
+    assert_eq!(r.error_code, 0);
+    assert_eq!(all(&mut w, (r.producer_id, r.producer_epoch), 3, 0), [53; 4]);
+    // Without two phases the program goes on.
+    let (id, _) = began(&w.ask(&init(false, false), 6)).unwrap();
+    assert_eq!(all(&mut w, id, 3, 0), [0; 4]);
+}
+
 /// It stays open for months and over starts of the server, whoever asks sees that, and the one way to end it from outside is the name.
 #[test]
 fn it_stays_open_until_somebody_decides() {
