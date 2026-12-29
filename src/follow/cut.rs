@@ -76,7 +76,7 @@ pub fn cut<'a>(
         .rev()
         .map(|p| match p {
             Piece::Whole(b, one) => {
-                let first = if b.stamped() { b.max_time } else { b.first_time };
+                let first = if b.stamped() || batch::marks(b).is_some() { b.max_time } else { b.first_time };
                 time = if first < 0 { time } else { first };
                 Cow::Borrowed(*one)
             }
@@ -131,6 +131,10 @@ mod tests {
             [(8, 10, 0), (10, 12, 0), (12, 14, 2), (14, 15, 0), (15, 16, 0), (16, 20, 0), (20, 22, 2), (22, 23, 0)]
         );
         assert_eq!((next, read[0].first_time, read[7].first_time), (23, 70, -1));
+        // The first time of this one says when its marks of deleted keys can go.
+        let marked = at(10, 0x40, -1, &two);
+        let one = cut(&marked, &mut 8, false, &[]).unwrap();
+        assert_eq!(Batch::sound(&one[0]).unwrap().first_time, 90);
         // The same from the middle on, and a batch that is cut off is left for the next time.
         let mut next = 16;
         assert_eq!(cut(&all[..all.len() - 1], &mut next, false, &[(5, 10)]).unwrap(), out[5..7]);

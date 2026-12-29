@@ -565,6 +565,8 @@ pub struct Archive {
     pub sent_bytes: AtomicU64,
     /// So many of these bytes came from the memory for recent records.
     pub sent_recent: AtomicU64,
+    /// The bytes of the records that the compaction has read, without compression.
+    pub opened: AtomicU64,
 }
 
 /// What `Archive::merge` has done.
@@ -729,7 +731,7 @@ impl Old {
 impl Archive {
     fn new(store: Arc<dyn Store>, list: List, (long, large): (usize, u64), cluster: Uuid) -> Archive {
         let segments = RwLock::new(list);
-        let (made, cache, tally, work, sent_records, sent_bytes, sent_recent) = Default::default();
+        let (made, cache, tally, work, sent_records, sent_bytes, sent_recent, opened) = Default::default();
         Archive {
             store,
             segments,
@@ -743,6 +745,7 @@ impl Archive {
             sent_records,
             sent_bytes,
             sent_recent,
+            opened,
         }
     }
 
@@ -1059,10 +1062,9 @@ impl Archive {
 
     /// The same for the first segment behind the sides that has records from this offset on.
     fn first_from(&self, slot: u64, offset: i64, far: impl Fn(&Row) -> bool) -> io::Result<(usize, List)> {
-        // If a compaction comes in between, its list has the same records in another place.
-        let clean = self.segments.read().unwrap().sides.end(slot);
-        let (i, list) = self.first(slot, |r| r.end > offset.max(clean) && far(r))?;
-        if list.sides.end(slot) == clean { Ok((i, list)) } else { self.first_from(slot, offset, far) }
+        // If more is compacted in the meantime, a few segments too many are looked at.
+        let clean = self.compacted(slot);
+        self.first(slot, |r| r.end > offset.max(clean) && far(r))
     }
 
     /// Whole batches from the one that holds the first of these offsets on: up to `limit` bytes, and at least one batch if there is any.
@@ -2272,6 +2274,30 @@ mod tests {
         assert!(left.contains(&20) && left.len() < 30, "{left:?}");
         assert!(left.iter().any(|id| last_chunk(*id) > 20 && id >> TURN > 0), "{left:?}");
         assert!(left.iter().any(|id| last_chunk(*id) < 20 && id >> TURN > 0), "{left:?}");
+    }
+
+    #[test]
+    fn what_another_server_has_compacted_is_merged_as_well() {
+        let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+        let archive = Archive::new(store.clone(), List::default(), (300, 24_000), OURS);
+        let mut rows: Vec<Row> = (0..2).map(|slot| Row { slot, max_time: 1, ..Default::default() }).collect();
+        for chunk in 1..=40 {
+            let mut old = batch::build(&[(1, b"k", &[0; 2000])], -1, -1, -1);
+            old[..8].copy_from_slice(&rows[0].end.to_be_bytes());
+            let hole = batch::hole(rows[1].end..rows[1].end + 3, 1);
+            let all = [(0, rows[0].end, 4 * chunk, old), (1, rows[1].end, 4 * chunk + 1, hole)];
+            for (row, b) in rows.iter_mut().zip(&all) {
+                (row.end, row.bytes) = (row.end + [1, 3][row.slot as usize], row.bytes + b.3.len() as i64);
+            }
+            settle(&archive, chunk, &all, &rows, 4 * chunk + 4);
+        }
+        let start = |slot| [40, 0][slot as usize];
+        archive.clean(&start, 2).unwrap();
+        while archive.merge(&start).unwrap() != Merge::Nothing {}
+        assert!(archive.segments() < 20, "{} segments are left", archive.segments());
+        let found = archive.batches().unwrap();
+        let left: Vec<i64> = found.iter().filter(|b| b.0 == 1).map(|b| Batch::sound(&b.1).unwrap().base).collect();
+        assert!(left.into_iter().eq((0..120).step_by(3)));
     }
 
     #[test]

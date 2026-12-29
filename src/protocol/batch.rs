@@ -11,6 +11,8 @@ use std::{
 pub const HEAD: usize = 61;
 /// The checksum covers everything from here on. What comes before it is the server's to change.
 pub const COVERED: usize = 21;
+/// What a compressed batch opens to at most. Whoever sends more wants to do harm: no consumer could keep that.
+const MOST: u64 = i32::MAX as u64;
 /// The attribute of a batch whose first time says until when its marks of deleted keys stay.
 const MARKS: i16 = 1 << 6;
 
@@ -96,7 +98,10 @@ impl Batch {
 
     /// Everything a producer has to get right. One request holds one batch for each partition.
     pub fn check(b: &[u8]) -> Result<Batch, Error> {
-        Batch::sound(b).and_then(|b| if b.records == b.count { Ok(b) } else { Err(Error::InvalidRecord) })
+        let batch = Batch::sound(b)?;
+        // Only the server says when the marks of deleted keys can go.
+        let right = batch.records == batch.count && batch.attributes & MARKS == 0;
+        codec::Codec::of(batch.attributes).and(if right { Ok(batch) } else { Err(Error::InvalidRecord) })
     }
 
     /// The same for a batch that was stored before, here or elsewhere: compaction may have taken records out of it, even all of them.
@@ -208,14 +213,24 @@ pub struct Keyed {
 /// Goes through all records of a batch, also if they are compressed, and tells `each` about them until it says no. A batch whose records do not fit what its
 /// header says is an error, and those before the mistake were told by then. It needs the same small memory for every batch: a key goes into
 /// its number piece by piece, and a value is passed over. Without `count` every key has the number 0, which is much less work.
-pub fn keys(b: &[u8], count: bool, mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
+pub fn keys(b: &[u8], count: bool, each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
+    read_keys(b, count, &mut 0, each)
+}
+
+/// The same, and adds the bytes of the records to `opened`, also if there is a mistake later.
+pub fn read_keys(b: &[u8], count: bool, opened: &mut u64, mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
+    let most = *opened + MOST;
     let batch = Batch::read(b).ok_or(InvalidData)?;
     let codec = codec::Codec::of(batch.attributes).map_err(|_| InvalidData)?;
     let mut all = codec::open(codec, &b[HEAD..batch.len as usize])?;
     let mut next = 0;
     for _ in 0..batch.records {
-        let len = number(&mut all)?;
-        let mut one = all.by_ref().take(u64::try_from(len).map_err(|_| InvalidData)?);
+        let len = u64::try_from(number(&mut all)?).map_err(|_| InvalidData)?;
+        *opened += len.min(MOST);
+        if *opened > most {
+            return Err(InvalidData.into());
+        }
+        let mut one = all.by_ref().take(len);
         one.read_exact(&mut [0])?;
         let time = batch.first_time.checked_add(number(&mut one)?).ok_or(InvalidData)?;
         let place = number(&mut one)?;
@@ -278,11 +293,11 @@ pub fn marks(b: &Batch) -> Option<i64> {
 /// batch says until when, in the field of its first time, as KIP-534 wants it: `until`.
 ///
 /// A batch is an error if its records do not fit what its header says. Nobody can know what is in it, so it has to stay.
-pub fn compact(b: &[u8], until: i64, mut keep: impl FnMut(Keyed) -> bool) -> io::Result<Rest> {
+pub fn compact(b: &[u8], until: i64, opened: &mut u64, mut keep: impl FnMut(Keyed) -> bool) -> io::Result<Rest> {
     let batch = Batch::read(b).ok_or(InvalidData)?;
     // One bit for each record.
     let (mut stays, mut n, mut some, mut marked, mut times) = (Vec::new(), 0, 0, false, None);
-    keys(b, true, |k| {
+    read_keys(b, true, opened, |k| {
         let yes = keep(k);
         if n % 64 == 0 {
             stays.push(0u64);
@@ -582,6 +597,14 @@ mod tests {
         assert_eq!(Batch::check(&b), Err(Error::CorruptMessage));
         assert_eq!(Batch::check(&b[..b.len() - 1]), Err(Error::InvalidRecord));
         assert_eq!(Batch::check(&[]), Err(Error::InvalidRecord));
+        // Kinds of compression that there are not, and what only the server says.
+        for (attributes, right) in [(4, true), (5, false), (7, false), (MARKS, false)] {
+            let mut b = build(&[(100, b"k", b"one")], -1, -1, -1);
+            b[21..23].copy_from_slice(&i16::to_be_bytes(attributes));
+            let crc = crc32c::crc32c(&b[COVERED..]);
+            b[17..21].copy_from_slice(&crc.to_be_bytes());
+            assert_eq!((Batch::check(&b).is_ok(), Batch::sound(&b).is_ok()), (right, true), "{attributes}");
+        }
     }
 
     #[test]
