@@ -1,12 +1,14 @@
 #!/bin/bash
-# Do the programs that come with Apache Kafka work with velocior as they are? Kafka Connect and Kafka Streams, side by side on one server.
+# Do the programs that come with Apache Kafka work with velocior as they are? Kafka Connect and Kafka Streams, side by side.
 #
-#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [streams]
+#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [streams] [exactly]
 #
 # connect  A worker in distributed mode makes its three topics. A source reads 1,000 lines of a file into a topic, a sink writes them into another file. The worker
 #          is killed (kill -9) while lines are on their way and started again. Every line has to arrive, and those from before the last commit only once.
 # streams  The word count example counts, is stopped, loses its state on the disk and is started again with more words. The counts have to go on where they were,
 #          which they can only do from the topic that keeps them.
+# exactly  The same with processing.guarantee=exactly_once_v2, on a server of its own. The program is killed (kill -9) while it counts, and what it had open is
+#          aborted. No word may count twice, and whoever reads only committed records may see no count that was taken back.
 #
 # KAFKA is an unpacked release of Apache Kafka 4 (needs Java and curl). Nothing is set for the sake of velocior: the shorter times only keep the test short.
 # Everything runs in a network of its own. One line for each program, the logs in $WORK/logs. Ends with 1 if one did not pass.
@@ -14,7 +16,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092
 export KAFKA=$(realpath "${KAFKA:?the folder of Apache Kafka}") VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-tools}
 [ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net "$0" "$@"
-[ $# = 0 ] && set -- connect streams
+[ $# = 0 ] && set -- connect streams exactly
 ip link set lo up; rm -rf "$WORK"; mkdir -p "$WORK/logs"
 export LOG_DIR=$WORK/logs/java
 version=$(basename "$KAFKA"/libs/kafka-clients-*.jar .jar); version=${version##*-}
@@ -44,27 +46,48 @@ connect() {
   echo "passed: 1000 of 1000 lines, killed after $before, $(sort "$d/out" | uniq -d | wc -l) came twice"
 }
 
-streams() {
-  local d=$WORK/streams; mkdir -p "$d"
-  printf '%s\n' "state.dir=$d/state" session.timeout.ms=6000 heartbeat.interval.ms=2000 > "$d/settings"
-  start() { "$KAFKA/bin/kafka-run-class.sh" org.apache.kafka.streams.examples.wordcount.WordCountDemo "$d/settings" >> "$WORK/logs/streams" 2>&1 & demo=$!; }
+streams() { count streams -15; }
+exactly() { S=127.0.0.1:9093; serve exactly && own=$server && count exactly -9 processing.guarantee=exactly_once_v2; }
+
+# Counts words, ends the program with this signal, and counts more: count NAME SIGNAL SETTING...
+count() {
+  local d=$WORK/$1 name=$1 signal=$2; shift 2; mkdir -p "$d"
+  printf '%s\n' "state.dir=$d/state" bootstrap.servers=$S session.timeout.ms=6000 heartbeat.interval.ms=2000 "$@" > "$d/settings"
+  start() { "$KAFKA/bin/kafka-run-class.sh" org.apache.kafka.streams.examples.wordcount.WordCountDemo "$d/settings" >> "$WORK/logs/$name" 2>&1 & demo=$!; }
   words() { seq "$1" "$2" | awk '{print "all w" $1 % 7, "n" $1 % 11}' | tee -a "$d/in" | tool kafka-console-producer --topic streams-plaintext-input > /dev/null 2>&1; }
   right() { [ "$(awk '{n[$1] = $2} END {for (w in n) print w, n[w]}' "$d/out" | sort)" = "$(tr ' ' '\n' < "$d/in" | sort | uniq -c | awk '{print $2, $1}' | sort)" ]; }
-  trap 'kill -9 $demo $reader 2> /dev/null' EXIT
+  # A count that goes back was no commit.
+  rises() { awk '$2 <= n[$1] {print "the count of " $1 " went from " n[$1] " to " $2; exit 1} {n[$1] = $2}' "$d/out"; }
+  trap 'kill -9 $demo $reader 2> /dev/null; [ -z "${own:-}" ] || { kill $own; wait $own 2> /dev/null; rm -rf "$data"; }' EXIT
   tool kafka-topics --create --topic streams-plaintext-input --partitions 2 > /dev/null && tool kafka-topics --create --topic streams-wordcount-output --partitions 2 --config cleanup.policy=compact > /dev/null || { echo "the topics could not be made"; return 1; }
-  "$KAFKA/bin/kafka-console-consumer.sh" --bootstrap-server $S --topic streams-wordcount-output --from-beginning --formatter-property print.key=true \
-    --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer > "$d/out" 2> "$WORK/logs/streams.reader" & reader=$!
+  "$KAFKA/bin/kafka-console-consumer.sh" --bootstrap-server $S --topic streams-wordcount-output --from-beginning --formatter-property print.key=true --isolation-level read_committed \
+    --formatter-property value.deserializer=org.apache.kafka.common.serialization.LongDeserializer > "$d/out" 2> "$WORK/logs/$name.reader" & reader=$!
   start; words 1 2000; until_ 60 "wrong counts at the first start" right || return 1
-  kill_ -15 $demo; rm -rf "$d/state"
-  start; words 2001 3000; until_ 60 "wrong counts after the second start" right || return 1
+  if [ $signal = -9 ]; then
+    # It has to be at work when it is killed: some of these words are counted by then, and some are not.
+    words 2001 12000 & local writer=$!; seen() { [ "$(wc -l < "$d/out")" -gt 8000 ]; }
+    until_ 40 "it counts nothing more" seen || return 1
+    kill_ -9 $demo; local before=$(wc -l < "$d/out"); wait $writer
+    ! right || { echo "it was killed after its work, not during it"; return 1; }
+  else
+    kill_ $signal $demo
+  fi
+  rm -rf "$d/state"
+  start; words 12001 13000; until_ 90 "wrong counts after the second start" right || return 1
   sleep 2; right || { echo "the counts went on after the last word"; return 1; }
-  echo "passed: $(tr ' ' '\n' < "$d/in" | wc -l) words counted, the last 3000 after a start without its own state"
+  [ $signal != -9 ] || rises || return 1
+  echo "passed: $(tr ' ' '\n' < "$d/in" | wc -l) words counted, killed with $signal${before:+ after $before} and started without its own state"
 }
 
-data=$(mktemp -d -p /dev/shm velocior-tools.XXXXXX)
-"$VELOCIOR" --listen $S --data "$data" > "$WORK/logs/velocior" 2>&1 & server=$!
+# Starts a server on $S that keeps its data until the end: serve NAME
+serve() {
+  data=$(mktemp -d -p /dev/shm velocior-tools.XXXXXX)
+  "$VELOCIOR" --listen $S --data "$data" > "$WORK/logs/velocior-$1" 2>&1 & server=$!
+  until (: < "/dev/tcp/${S/:/\/}") 2> /dev/null; do kill -0 $server || return 1; sleep 0.05; done
+}
+
+serve all || exit 1
 trap 'kill $server; wait $server 2> /dev/null; rm -rf "$data"' EXIT
-until (: < /dev/tcp/127.0.0.1/9092) 2> /dev/null; do kill -0 $server || exit 1; sleep 0.05; done
 for program in "$@"; do ("$program" > "$WORK/logs/$program.result" 2>&1) & running[$!]=$program; done
 failed=0
 for process in "${!running[@]}"; do
