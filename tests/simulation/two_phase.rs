@@ -135,7 +135,11 @@ impl Story {
         }
         for (transfer, batches) in &seen {
             let row = self.rows.get(transfer).unwrap_or_else(|| panic!("the database has no transfer {transfer}"));
-            assert_eq!(row, batches, "transfer {transfer}");
+            // The partitions are read one after the other, and the end of a transaction can arrive in between. In the last look all of it is there.
+            assert!(
+                if all { row == batches } else { row.is_superset(batches) },
+                "transfer {transfer}: {row:?}, {batches:?}"
+            );
         }
         assert!(!all || seen.keys().eq(self.rows.keys()), "{} of {} transfers", seen.len(), self.rows.len());
         Some(())
