@@ -110,6 +110,9 @@ keeps its records for years therefore does not hold the disk space of the others
 records, several versions of a key can therefore stay for a long time. `max.compaction.lag.ms` sets a limit for that: the server then ends the chunk early, at most
 every ten seconds. Offsets do not change, and a compressed batch is compressed again in the same way.
 
+For compatibility with Kafka clients, `CreateTopics` returns the two compaction strategy settings only when set on the topic or broker.
+`DescribeConfigs` also shows their built-in defaults.
+
 On a compacted topic a change of order applies on the next pass. It cannot restore discarded records. For example, with the header strategy a delayed
 version 8 cannot replace version 9, even if version 9 deletes the key. Consumers rebuilding state before compaction need to compare versions too.
 After a delete marker expires, an older version arriving later can create the key again.

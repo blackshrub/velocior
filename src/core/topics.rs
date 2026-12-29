@@ -417,6 +417,12 @@ impl Core {
                                         ..Default::default()
                                     }
                                 })
+                                // Kafka clients can check the creation result against their known topic keys.
+                                // Report extensions here only when configured. DescribeConfigs shows all defaults.
+                                .filter(|c| {
+                                    c.config_source != configs::DEFAULT
+                                        || !matches!(c.name, "compaction.strategy" | "compaction.strategy.header")
+                                })
                                 .collect(),
                         ),
                         ..base

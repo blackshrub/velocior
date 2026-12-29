@@ -361,7 +361,12 @@ fn broker_defaults_are_durable_and_a_topic_can_override_them() {
     let topic = &r.topics[0];
     assert_eq!((topic.error_code, topic.num_partitions), (0, 3));
     let size = "max.message.bytes";
-    let c = topic.configs.as_ref().unwrap().iter().find(|c| c.name == size).unwrap();
+    let config = topic.configs.as_ref().unwrap();
+    for (key, value) in [("compaction.strategy", "offset"), ("compaction.strategy.header", "version")] {
+        assert!(!config.iter().any(|c| c.name == key), "{key}");
+        expect(&mut w, OF_TOPIC, "a", key, value, 5);
+    }
+    let c = config.iter().find(|c| c.name == size).unwrap();
     assert_eq!((c.value, c.config_source), (Some("128"), 2));
     w.end_with(End::Power);
     w.start(true);
