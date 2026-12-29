@@ -3,15 +3,16 @@ use crate::{
     files::{self, End},
     world::World,
 };
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 use velocior::{
+    archive::Store,
     protocol::{
         batch,
         messages::{create_topics_request::*, produce_request::*, *},
         request::hear,
         wire::Records,
     },
-    server::files::Files,
+    server::{disk::Disk, files::Files},
 };
 
 /// The keys "0" to "4" again and again, with other values.
@@ -27,9 +28,9 @@ fn store(w: &mut World, n: u8) {
 }
 
 /// A server that is killed right after it has named a new list may leave a name that only the system has. The next one goes on from that list and removes
-/// what it does not name, and then a power cut must not bring back the list before it.
+/// what it does not name. So the name has to be on the disk as soon as the list was read: here the power goes right after that.
 #[test]
-fn the_name_of_the_list_is_certain_after_a_start() {
+fn the_name_of_the_list_is_certain_once_a_start_has_read_it() {
     let (list, mut count) = (Path::new("/data/log/compact.list"), 0);
     for mut w in (1..60).map(|seed| World::new(seed).without_most()) {
         w.change(true);
@@ -56,21 +57,23 @@ fn the_name_of_the_list_is_certain_after_a_start() {
         if !w.model.names().iter().any(|p| p == list) {
             continue;
         }
-        let (disk, before) = (files::Disk(w.model.clone()), list.with_extension("new"));
-        disk.rename(list, &before).unwrap();
-        disk.sync_folder(Path::new("/data/log")).unwrap();
-        disk.rename(&before, list).unwrap();
+        let (files, before) = (Arc::new(files::Disk(w.model.clone())), list.with_extension("new"));
+        files.rename(list, &before).unwrap();
+        files.sync_folder(Path::new("/data/log")).unwrap();
+        files.rename(&before, list).unwrap();
 
-        w.change(false);
-        w.start(true);
-        if w.durable() {
-            continue;
-        }
-        w.end_with(End::Power);
+        let disk = Disk::open(files, Path::new("/data"), &w.settings.shape()).unwrap();
+        assert!(disk.sides().unwrap().is_some());
+        drop(disk);
+        w.model.end_after(0, End::Power);
+        w.model.end_now();
         w.model.restart();
         assert!(w.model.names().iter().any(|p| p == list), "the name of the list is gone");
         w.start(true);
         count += 1;
+        if count == 12 {
+            return;
+        }
     }
-    assert!(count >= 10, "only {count} times there was a list, and the next server promised less");
+    panic!("only {count} times there was a list");
 }
