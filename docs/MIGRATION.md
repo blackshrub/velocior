@@ -96,8 +96,8 @@ offset and reads from a point in time. The Java client is tested with the tools 
 | --- | --- | --- | --- | --- | --- |
 | kafka-clients 4.4 | confluent-kafka 2.16<br>kafka-python 3.0<br>aiokafka 0.15 | franz-go 1.22<br>Sarama 1.62<br>kafka-go 0.4 | kafkajs 2.2 | rdkafka 0.40 | Confluent.Kafka 2.16 |
 
-confluent-kafka, rdkafka and Confluent.Kafka are built on librdkafka. 103 of the tests of librdkafka run against a server, and velocior passes 97 of them. The other
-six need compaction, transactions, share groups, or settings that change while the server runs, [listed by name](../tests/librdkafka/missing.txt).
+confluent-kafka, rdkafka and Confluent.Kafka are built on librdkafka. 103 of the tests of librdkafka run against a server, and velocior passes 99 of them. The other
+four need transactions, share groups, or settings that change while the server runs, [listed by name](../tests/librdkafka/missing.txt).
 
 ## Migration by current system
 
