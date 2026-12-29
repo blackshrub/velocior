@@ -141,8 +141,8 @@ impl Default for Settings {
             heavy: 60_000_000,
             queue: 2 << 20,
             // A connection has a few batches on their way at a time, five with most clients. The first five of a turn have waited for it, and the
-            // others are done at once. So more than half of all batches do not wait.
-            turns: Share { cost: 16_000, pieces: 300, keep: 8 },
+            // others are done at once. So more than half of all batches do not wait, also when groups get their room in steps, see `server::STEPS`.
+            turns: Share { cost: 16_000, pieces: 400, keep: 4 },
             few: 256 << 10,
             auto_create: true,
             partitions: 1,
@@ -851,6 +851,7 @@ impl Core {
 
     /// Works on what waits, at least on one thing. Both kinds get the same share of the time.
     fn take_turns(&mut self, out: &mut Out) {
+        self.records.hold(Some(self.hand.journal.signs.turn.load(Relaxed)).filter(|t| *t > 0));
         let mut done = [0; 2];
         loop {
             let ready = [!self.records.is_empty() && !self.stuck(), !self.others.is_empty()];
@@ -1108,7 +1109,7 @@ impl Core {
         let (number, moment, base) = (self.log.added, self.log.moment, batch.map_or(0, |b| b.base));
         let entry = Entry { kind, slot, number, moment, base, len: payload.len() as u32, crc };
         self.log.moment += moments(batch);
-        self.hand.group(payload.len(), self.log.chunk).add(entry, payload);
+        self.hand.add(self.log.chunk, entry, payload);
     }
 
     /// Writes a change to the journal and applies it.

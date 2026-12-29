@@ -15,13 +15,16 @@ struct Law {
     free: f64,
 }
 
-/// Files in memory go round, and a segment has to be made of them before they are free again.
+/// Files in memory go round, and a segment has to be made of them before they are free again. Many drives are slow for half a second now and then,
+/// and nobody should notice it.
 const ROUND: Law = Law { time: 0.5, free: 0.7 };
 /// What lies in a plain file only waits for the disk. So nearly all of the room is for that.
 const PLAIN: Law = Law { time: 0.4, free: 0.17 };
 const CUSHION: f64 = 512e6;
 /// The speed of the disk is an average over so many seconds of its work. It does not show in less, because no disk works evenly.
 const AVERAGE: f64 = 1.0;
+/// After a pause it is an average over so many seconds at first.
+const AGAIN: f64 = 0.1;
 /// The disk works if so many bytes are on their way to it. If nobody has looked for so long, it is not known whether it did.
 const WORK: u64 = 1 << 20;
 const LONG: Duration = Duration::from_secs(1);
@@ -46,6 +49,12 @@ pub struct Pace {
 }
 
 impl Pace {
+    /// Groups come again after a pause. At the end of the last ones the disk had little to do, or it wrote something else at the same time. So what it
+    /// does now says more about it.
+    pub fn again(&mut self) {
+        self.known = self.known.min(AGAIN);
+    }
+
     /// How many bytes can go every second from now on. So many went to files until then.
     pub fn after(&mut self, now: Duration, there: u64, load: &Load) -> f64 {
         let (done, busy) = if load.plain { self.left(now, there, load) } else { (load.done, load.busy) };
@@ -157,6 +166,26 @@ mod tests {
             let (speed, left) = *run(false, all, 3000, |_| disk).last().unwrap();
             assert!((speed / disk - 1.0).abs() < 0.05 && left > all.min(disk) / 5.0, "{speed} MB/s, {left} MB left");
         }
+    }
+
+    #[test]
+    fn after_a_pause_it_soon_knows_the_disk_again() {
+        let (mut pace, mut done, mut busy) = (Pace::default(), 0, Duration::ZERO);
+        let mut write = |pace: &mut Pace, mb: u64, looks: u32| {
+            for _ in 0..looks {
+                (done, busy) = (done + mb * 1_000_000, busy + Duration::from_millis(20));
+                pace.after(busy, 0, &Load { most: 1 << 30, done, busy, ..Default::default() });
+            }
+            (pace.disk().unwrap() / 1e6).round()
+        };
+        assert_eq!(write(&mut pace, 10, 100), 500.0);
+        let low = write(&mut pace, 2, 25);
+        assert!(low < 400.0, "the disk had less to do: {low} MB/s");
+        pace.again();
+        let soon = write(&mut pace, 10, 10);
+        assert!(500.0 - soon < (500.0 - low) / 2.0, "{low} and {soon} MB/s, a fifth of a second later");
+        let later = write(&mut pace, 2, 5);
+        assert!(later > 350.0, "it does not follow every moment: {later} MB/s");
     }
 
     #[test]

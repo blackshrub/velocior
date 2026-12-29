@@ -250,6 +250,16 @@ impl World {
         self.settings.batch()
     }
 
+    /// If the server confirms before the disk has something: how connections take turns, and while how much waits for its write no new turn begins.
+    pub fn turns(&self) -> (Share, usize) {
+        (self.settings.turns, self.settings.few)
+    }
+
+    /// Bytes that were taken in and are not in a file yet.
+    pub fn unwritten(&self) -> usize {
+        self.server.as_ref().map_or(0, |s| s.journal.unwritten())
+    }
+
     /// Records only go because of the limits of their own topic.
     pub fn without_most(mut self) -> World {
         self.settings.most = None;
@@ -659,7 +669,7 @@ impl World {
         }
         if self.random.below(50) == 0 {
             server.core.audit();
-            server.journal.audit();
+            server.journal.audit(server.hands.iter().map(Hand::held).sum());
         }
         server.cleans.extend(out.clean);
         server.outside.extend(out.slow.into_iter().map(Slow::Read));
@@ -706,6 +716,10 @@ impl World {
                 let (there, Load { used, most, .. }) = (s.journal.there(), s.disk.load());
                 s.put.1 = there + most.saturating_sub(used);
                 s.journal.allow(there, most.saturating_sub(used), most);
+                // Whether the disk is what everybody waits for.
+                let short = self.random.below(3) == 0;
+                s.journal.signs.short.store(short, Relaxed);
+                s.journal.signs.turn.store(if short { 160 + self.random.below(81) as usize } else { 0 }, Relaxed);
                 let share = (self.random.below(3) > 0).then(|| 1 << self.random.below(24));
                 if s.journal.pace(share, 1 << self.random.below(24)) {
                     continue;

@@ -87,6 +87,39 @@ fn what_was_just_written_is_still_in_memory() {
     assert!(there > 15, "only {there} of 20 times");
 }
 
+/// Many batches come at the same moment. What a round has taken in counts as waiting, although nobody else can see it yet, so the others wait for
+/// their turns.
+#[test]
+fn a_round_does_not_take_in_all_that_waits() {
+    const BATCH: usize = 6000;
+    // One turn after the other, and each only begins when the one before is on the disk.
+    let is_fit = |w: &World| !w.durable() && w.turns().0.keep == 1 && w.turns().1 < BATCH && w.batch() > BATCH;
+    let mut worlds = (1..1000).map(world).filter(is_fit);
+    for mut w in worlds.by_ref().take(20) {
+        w.first_start();
+        let name = "many";
+        let topic = CreatableTopic { name, num_partitions: 1, replication_factor: 1, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        while w.turn() {}
+        assert_eq!(w.unwritten(), 0);
+        let one = batch::build(&[(w.now.wall, b"", &[1; BATCH])], -1, -1, -1);
+        let numbers = [(); 16].map(|_| {
+            let partition_data = vec![PartitionProduceData { index: 0, records: Records::Here(&one) }];
+            let topic_data = vec![TopicProduceData { name, partition_data, ..Default::default() }];
+            w.send(&ProduceRequest { acks: -1, timeout_ms: 1000, topic_data, ..Default::default() }, 7)
+        });
+        while w.turn() {
+            assert!(w.unwritten() < 2 * BATCH, "{} bytes wait", w.unwritten());
+        }
+        for n in numbers {
+            let bytes = w.hear(n);
+            let r: ProduceResponse<'_> = hear(&bytes, 7).unwrap().1;
+            assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+        }
+    }
+    assert!(worlds.next().is_some(), "too few of them are fit for this");
+}
+
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.
 #[test]
 fn a_new_partition_is_not_taken_for_a_deleted_one() {

@@ -129,13 +129,16 @@ const QUIET: Duration = Duration::from_secs(1);
 /// If groups go faster than the system can take them for long, they get their share in steps, and each one is so many times as long as it takes to
 /// write what waits. Clients have a limit for what they send without an answer. So in each step all that wait go first, and then the same clients go
 /// on for a while without any waiting. In shorter steps everybody would always wait equally long, and be woken up for every single request.
-const STEPS: f64 = 2.3;
+const STEPS: f64 = 2.4;
 const SHORT_STEP: Duration = Duration::from_micros(250);
 const LONG_STEP: Duration = Duration::from_millis(100);
 /// At first a step is not longer than this, and later than this part of the time that has passed. A short burst is over before some have to wait
 /// longer than others.
 const STEP: Duration = Duration::from_millis(4);
-const SLOWLY: u32 = 32;
+const SLOWLY: u32 = 48;
+/// Then a turn is as long as a step has room for, so that everybody has one in each step: so many times what a client has in line goes in it. But it
+/// is never shorter than this, so that half of the batches go on without any waiting also while steps are short.
+const SHORT_TURN: f64 = 2.0;
 
 /// Rounds in a row that a thread works for others before it looks after its own sockets again, and how long that may take.
 const ROUNDS: usize = 8;
@@ -364,6 +367,7 @@ impl Shared {
         let (mut pace, mut started) = (Pace::default(), 0);
         loop {
             self.journal.wait_until_busy();
+            pace.again();
             let (mut quiet, mut share) = (Duration::ZERO, Share::default());
             while quiet < QUIET {
                 // Whatever comes between the two looks counts twice, so it is never too much.
@@ -376,6 +380,7 @@ impl Shared {
                 self.take_turns(pace.writers(speed, &load), &mut started);
                 self.share_out(&mut share, speed, self.clock.elapsed() + rest);
                 self.journal.signs.short.store(share.short, Relaxed);
+                self.journal.signs.turn.store(if share.short { share.turn } else { 0 }, Relaxed);
                 // Whoever waits for room only hears from here when there is some.
                 let busy = self.journal.was_busy() || self.journal.queued() > 0;
                 quiet = if busy { Duration::ZERO } else { quiet + rest };
@@ -420,6 +425,8 @@ impl Shared {
                 share.time += time;
                 bytes(time)
             };
+            // Right now everybody waits who has to, and most of them still outside the journal. A few may be on their way.
+            share.waits = self.journal.queued().max(self.load.load(Relaxed)).max(share.waits / 10 * 9);
             // Whether somebody had to wait since the last time.
             share.short = self.journal.is_short_within(Duration::ZERO);
             if self.journal.pace(Some(more), more) {
@@ -427,9 +434,9 @@ impl Shared {
             }
             share.short = share.short || self.journal.is_short_within(end - now);
             if share.short {
-                // Most of what waits is still outside the journal.
-                let waits = self.journal.queued().max(self.load.load(Relaxed)) as f64 / speed.max(1.0);
-                share.next = self.clock.elapsed() + step(Duration::from_secs_f64(waits.min(1.0)), share.time);
+                let waits = Duration::from_secs_f64((share.waits as f64 / speed.max(1.0)).min(1.0));
+                let step = step(waits, share.time);
+                (share.next, share.turn) = (now + step, turn(waits, step));
             }
         }
     }
@@ -441,6 +448,10 @@ struct Share {
     /// They would go faster if they could, and so long that has been so since the last time when nobody sent anything.
     short: bool,
     time: Duration,
+    /// So many bytes wait at the end of a step.
+    waits: usize,
+    /// How long a turn is, in percent of what is in line when it begins.
+    turn: usize,
     /// When they got something the last time, and when they get more.
     last: Duration,
     next: Duration,
@@ -449,6 +460,11 @@ struct Share {
 /// How long a step is if it takes so long to write what waits, and if groups have been in steps for this long.
 fn step(waits: Duration, time: Duration) -> Duration {
     waits.mul_f64(STEPS).min(STEP.max(time / SLOWLY)).clamp(SHORT_STEP, LONG_STEP)
+}
+
+/// How long a turn is in such a step, in percent of what is in line.
+fn turn(waits: Duration, step: Duration) -> usize {
+    ((step.as_secs_f64() / waits.as_secs_f64()).clamp(SHORT_TURN, STEPS) * 100.0) as usize
 }
 
 impl Shared {
@@ -882,11 +898,19 @@ mod tests {
     fn steps_grow_slowly_and_nobody_waits_long_for_them() {
         let ms = Duration::from_millis;
         assert_eq!(step(ms(25), ms(100)), STEP, "a short burst is over soon");
-        assert_eq!(step(ms(25), ms(640)), ms(20));
+        assert_eq!(step(ms(25), ms(960)), ms(20));
         let evenly = "those who wait are less than half of all";
-        assert_eq!(step(ms(20), ms(60_000)), ms(46), "{evenly}");
-        assert_eq!(step(ms(1) / 2, ms(100)), ms(1) * 23 / 20, "{evenly}, and with little to write nobody waits long");
+        assert_eq!(step(ms(20), ms(60_000)), ms(48), "{evenly}");
+        assert_eq!(step(ms(1) / 2, ms(100)), ms(1) * 6 / 5, "{evenly}, and with little to write nobody waits long");
         assert_eq!(step(ms(1000), ms(60_000)), LONG_STEP, "the disk is slow");
         assert_eq!(step(ms(0), ms(60_000)), SHORT_STEP);
+    }
+
+    #[test]
+    fn a_turn_is_as_long_as_a_step() {
+        let ms = Duration::from_millis;
+        let turns = [4, 40, 45, 48, 100].map(|step| turn(ms(20), ms(step)));
+        assert_eq!(turns, [200, 200, 225, 240, 240]);
+        assert_eq!(turn(ms(0), SHORT_STEP), 240, "nothing waits any more");
     }
 }

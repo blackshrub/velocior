@@ -637,6 +637,8 @@ pub struct Signs {
     pub hurry: AtomicBool,
     /// Producers wait, because the disk takes no more.
     pub short: AtomicBool,
+    /// How long the turn of a producer is then, see `Turns::hold`. Otherwise 0.
+    pub turn: AtomicUsize,
     /// The changes of the last chunk were long. See `Shape::long`.
     pub long: AtomicBool,
     /// So many bytes the disk writes in a second, or 0 if nobody knows it yet.
@@ -985,7 +987,6 @@ impl Journal {
                 s.of(chunk).waiting += 1;
             }
         }
-        self.queued.fetch_add(payload, Relaxed);
         if chunk == s.chunk {
             (s.used, s.changes) = (s.used + size as u64, s.changes + changes as u64);
             if self.is_over(&s) {
@@ -1062,7 +1063,7 @@ impl Journal {
             self.signs.at.fetch_max(chunk, Relaxed);
             way
         };
-        let within = s.put + size <= s.pace;
+        let within = s.put < s.pace;
         let can = within && s.put + size <= s.most || s.needs(chunk);
         let c = s.of(chunk);
         let behind = c.end + if c.row > 0 && c.row + size > ROW { BLOCK as u64 } else { 0 };
@@ -1101,12 +1102,12 @@ impl Journal {
     }
 
     /// As long as there is room, groups with so many more bytes can go, but never more than `burst` at once: whoever was slower has saved up
-    /// nothing. Without a number they are free to go. True if one can go now.
+    /// nothing. The last one may be longer than what is left, and the next ones have as much less then. If it had to wait instead, what is left would
+    /// be lost. Without a number they are free to go. True if one can go now.
     pub fn pace(&self, more: Option<u64>, burst: u64) -> bool {
         let mut s = self.state();
-        let next = s.queue.front().map_or(0, |g| g.size() as u64);
-        let before = if s.pace == u64::MAX { s.put } else { s.pace.max(s.put) };
-        s.pace = more.map_or(u64::MAX, |m| before.saturating_add(m).min(s.put.saturating_add(burst.max(next))));
+        let before = if s.pace == u64::MAX { s.put } else { s.pace };
+        s.pace = more.map_or(u64::MAX, |m| before.saturating_add(m).min(s.put.saturating_add(burst)));
         s.short = false;
         self.place(&mut s).is_some()
     }
@@ -1247,12 +1248,12 @@ impl Journal {
         self.state().is_ready()
     }
 
-    /// Fails if parts of the state do not fit together. For tests.
+    /// Fails if parts of the state do not fit together. `held` are the bytes that threads have in their hands. For tests.
     #[doc(hidden)]
-    pub fn audit(&self) {
+    pub fn audit(&self, held: usize) {
         let s = self.state();
         assert_eq!(s.cached, s.memory.iter().map(|m| m.1).sum::<u64>(), "the bytes in memory");
-        assert_eq!(self.queued(), s.queue.iter().map(|g| g.payload).sum::<usize>(), "the bytes that wait");
+        assert_eq!(self.queued(), held + s.queue.iter().map(|g| g.payload).sum::<usize>(), "the bytes that wait");
         assert_eq!(s.chunks.iter().map(|c| c.waiting as usize).sum::<usize>(), s.queue.len(), "the groups that wait");
         let writes = |ways: &'static [Way]| {
             let all = s.chunks.iter().flat_map(|c| &c.writes).filter(|w| ways.contains(&w.way));
@@ -1321,6 +1322,14 @@ impl Hand {
         Hand { journal, group: None }
     }
 
+    /// Takes a change into a group for this chunk or a later one. It waits for its write from now on, although only this thread has it so far:
+    /// whoever takes in batches at the same moment has to know how many wait already.
+    pub fn add(&mut self, chunk: u64, entry: Entry, payload: Bytes) {
+        let len = entry.len as usize;
+        self.group(len, chunk).add(entry, payload);
+        self.journal.queued.fetch_add(len, Relaxed);
+    }
+
     /// A group with a place for a payload of this length, in this chunk or a later one.
     pub fn group(&mut self, len: usize, chunk: u64) -> &mut Group {
         let fits =
@@ -1341,6 +1350,12 @@ impl Hand {
 
     pub fn is_empty(&self) -> bool {
         self.group.is_none()
+    }
+
+    /// Bytes that only this thread has. For tests.
+    #[doc(hidden)]
+    pub fn held(&self) -> usize {
+        self.group.as_ref().map_or(0, |g| g.payload)
     }
 
     /// Submits the group if a change at this moment would be too far from its first one. Moments only grow, and numbers grow no faster.
@@ -1452,7 +1467,7 @@ mod tests {
             hand.close_before(moment);
             let (mut e, b) = change(0, number, vec![number as u8; 9]);
             e.moment = moment;
-            hand.group(9, 0).add(e, b);
+            hand.add(0, e, b);
         }
         // A batch can say that it covers two thousand million offsets, so this happens after three of them.
         assert_eq!(hand.group.as_ref().unwrap().changes.iter().map(|c| c.0.number).collect::<Vec<_>>(), [3, 4]);
@@ -1505,7 +1520,7 @@ mod tests {
     fn next(journal: &Arc<Journal>, blocks: usize) -> Option<(Way, u64, u64)> {
         let (mut hand, len) = (Hand::new(journal.clone()), blocks * BLOCK - HEAD - ENTRY);
         let (e, b) = change(0, 1, vec![1; len]);
-        hand.group(len, 1).add(e, b);
+        hand.add(1, e, b);
         hand.submit();
         take(journal)
     }
@@ -1546,7 +1561,7 @@ mod tests {
         // A batch that is larger than the rest of the file begins a new chunk.
         assert_eq!(next(&journal, 2030), Some((Way::Put, 3, 0)));
         assert_eq!(next(&journal, 5), Some((Way::Put, 4, 0)));
-        journal.audit();
+        journal.audit(0);
     }
 
     #[test]
@@ -1555,20 +1570,23 @@ mod tests {
         let way = |j: Option<(Way, u64, u64)>| j.map(|j| j.0);
         assert!(!allow(&journal, 1 << 20, 1 << 20));
         assert_eq!(way(next(&journal, 10)), Some(Way::Put), "there is no limit yet");
-        assert!(!journal.pace(Some(size - 1), size) && !journal.is_short_within(Duration::ZERO));
+        assert!(!journal.pace(Some(0), size) && !journal.is_short_within(Duration::ZERO));
         assert_eq!(way(next(&journal, 10)), None);
         assert!(journal.is_short_within(Duration::MAX), "it would go faster if it could");
-        assert!(journal.pace(Some(1), size) && !journal.is_short_within(Duration::ZERO));
+        assert!(journal.pace(Some(1), size) && !journal.is_short_within(Duration::ZERO), "any rest is enough");
+        assert_eq!([way(take(&journal)), way(next(&journal, 10))], [Some(Way::Put), None]);
+        assert!(!journal.pace(Some(size - 1), size), "what was too much has to come back first");
+        assert!(journal.pace(Some(1), size));
         assert_eq!(way(take(&journal)), Some(Way::Put));
         // What nobody has used does not add up.
         (0..9).for_each(|_| assert!(!journal.pace(Some(size), size)));
         assert_eq!([way(next(&journal, 10)), way(next(&journal, 10))], [Some(Way::Put), None]);
         // A group can be larger than what may go at once.
-        assert!(!journal.pace(Some(size - 1), 1) && journal.pace(Some(1), 1));
+        assert!(journal.pace(Some(1), 1));
         assert_eq!([way(take(&journal)), way(next(&journal, 10))], [Some(Way::Put), None]);
         journal.leave_alone();
         assert_eq!([way(take(&journal)), way(next(&journal, 10))], [Some(Way::Put); 2]);
-        journal.audit();
+        journal.audit(0);
     }
 
     /// The chunks of the segments that can be made now. The cell answers at once if somebody asks.
@@ -1606,7 +1624,7 @@ mod tests {
         assert!(!allow(&journal, 400, 400));
         assert_eq!((journal.chunk(), settled(&journal)), (10, vec![8..=9]));
         journal.settled(9);
-        journal.audit();
+        journal.audit(0);
     }
 
     #[test]
@@ -1619,7 +1637,7 @@ mod tests {
         });
         // Half as many blocks as for long ones, and the first one is from the start.
         assert_eq!(first, Some((667, 1..=2)));
-        journal.audit();
+        journal.audit(0);
     }
 
     #[test]
@@ -1636,7 +1654,7 @@ mod tests {
         assert!((0..334).all(|_| chunk(3) == 4) && !signs.long.load(Relaxed));
         assert_eq!((chunk(1), settled(&journal)), (5, vec![]));
         assert_eq!((chunk(1791), settled(&journal)), (5, vec![4..=5]));
-        journal.audit();
+        journal.audit(0);
     }
 
     #[test]
@@ -1648,12 +1666,12 @@ mod tests {
         assert_eq!(next(&journal, 6), None, "there is no room");
         allow(&journal, 1 << 20, 1 << 20);
         let job = journal.take(0).unwrap();
-        journal.audit();
+        journal.audit(0);
         assert_eq!([next(&journal, 7), next(&journal, 8)], [None; 2]);
         journal.done(job.write(None).1);
         assert_eq!(take(&journal), Some((Way::Copy, 1, 17)), "what came meanwhile goes together");
         assert_eq!((take(&journal), next(&journal, 1)), (None, Some((Way::Copy, 1, 32))));
-        journal.audit();
+        journal.audit(0);
     }
 
     /// Batches that came with one request of so many bytes.
@@ -1734,7 +1752,7 @@ mod tests {
         let fill = |hand: &mut Hand, blocks: usize| {
             let len = blocks * BLOCK - HEAD - ENTRY;
             let (e, b) = change(0, 1, vec![1; len]);
-            hand.group(len, 1).add(e, b);
+            hand.add(1, e, b);
         };
         allow(&journal, 1 << 20, 1 << 20);
         // Both have a group for the first chunk. After the second one there is enough for a segment.
@@ -1752,7 +1770,7 @@ mod tests {
         journal.settled(1);
         assert!(allow(&journal, 7, 400));
         assert_eq!(take(&journal), Some((Way::Put, 2, 0)));
-        journal.audit();
+        journal.audit(0);
     }
 
     /// A chunk with groups of these changes, each a cell and a number. The first group of a run says what came before it.

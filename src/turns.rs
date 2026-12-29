@@ -68,7 +68,7 @@ struct House<T> {
 pub struct Share {
     /// It is over when its work has cost this much.
     pub cost: u64,
-    /// It is also over after so many percent of the pieces of work that were in line when it began.
+    /// It is also over after so many percent of the pieces of work that were in line when it began. See `Turns::hold` for shorter ones.
     pub pieces: usize,
     /// So many connections keep their turn, also while they have nothing to do. As long as one of them has something, no other turn begins.
     pub keep: usize,
@@ -98,7 +98,7 @@ impl Owner {
 
 /// While some keep their turn, somebody may come who sends little. Whoever has nothing in line, and has had at most so much more than those who
 /// wait for their turn, does not wait with the first piece of work.
-const LITTLE: u64 = 1024;
+const LITTLE: u64 = 2048;
 
 /// Work that waits for its turn.
 pub struct Turns<T> {
@@ -112,6 +112,7 @@ pub struct Turns<T> {
     between: VecDeque<(u64, u64)>,
     /// Whose piece of work was the last one.
     last: Option<(u64, u64)>,
+    held: Option<usize>,
 }
 
 impl<T> Turns<T> {
@@ -122,7 +123,13 @@ impl<T> Turns<T> {
 
     pub fn with(seed: Seed, share: Share) -> Turns<T> {
         let houses = Order::new(seed);
-        Turns { seed, share, houses, waiting: 0, owners: Vec::new(), between: VecDeque::new(), last: None }
+        Turns { seed, share, houses, waiting: 0, owners: Vec::new(), between: VecDeque::new(), last: None, held: None }
+    }
+
+    /// The work now has to wait for something else after its turn. A round of turns then takes so much longer that the last ones in it would wait
+    /// too long. So a turn is over after so many percent of the pieces that were in line, until this is called with `None`.
+    pub fn hold(&mut self, pieces: Option<usize>) {
+        self.held = pieces;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -170,7 +177,7 @@ impl<T> Turns<T> {
         }
         let (host, house) = self.houses.first(|h| h.waiting == 0)?;
         let (connection, line) = house.lines.first(VecDeque::is_empty).unwrap();
-        let pieces = line.len().saturating_mul(self.share.pieces).div_ceil(100);
+        let pieces = line.len().saturating_mul(self.held.unwrap_or(self.share.pieces)).div_ceil(100);
         let owner = Owner { host, connection, cost: self.share.cost, pieces, waiting: line.len() - 1 };
         if self.owners.len() == self.share.keep {
             self.owners.remove(0);
@@ -289,13 +296,24 @@ mod tests {
         assert!((0..2).all(|c| order.iter().filter(|n| **n % 2 == c).is_sorted()));
     }
 
-    const KEEP: Share = Share { cost: 16_000, pieces: 300, keep: 8 };
+    const KEEP: Share = Share { cost: 16_000, pieces: 400, keep: 4 };
 
     /// Connections that always have this many pieces of work on their way, each of which costs 500. A new one comes as soon as one is done.
     /// Another one sends a piece that costs this much whenever so many others are done, or as soon as its last one is. Returns for each piece
     /// how many others were done while it waited, without those of the beginning: first for the many, then for that one.
     fn waits(share: Share, connections: u64, each: usize, little: Option<(u64, usize)>) -> [Vec<usize>; 2] {
+        waits_held(share, None, connections, each, little)
+    }
+
+    fn waits_held(
+        share: Share,
+        held: Option<usize>,
+        connections: u64,
+        each: usize,
+        little: Option<(u64, usize)>,
+    ) -> [Vec<usize>; 2] {
         let mut turns = Turns::with(Seed(1), share);
+        turns.hold(held);
         (0..connections).for_each(|c| (0..each).for_each(|_| turns.push(1, c, 0)));
         let mut waits = [Vec::new(), Vec::new()];
         let mut away = true;
@@ -330,9 +348,26 @@ mod tests {
         let [old, new] = [Share::short(4000), KEEP].map(|share| waits(share, 16, 5, None)[0].clone());
         let mean = |w: &[usize]| w.iter().sum::<usize>() as f64 / w.len() as f64;
         assert!((mean(&old) - mean(&new)).abs() < 1.0, "{} {}: on average all wait as long", mean(&old), mean(&new));
-        let (old, new) = (old[old.len() / 2], [new[new.len() * 6 / 10], *new.last().unwrap()]);
-        assert!(old > 70 && new[0] <= 5, "{old} {new:?}: only for those of the same connection");
-        assert!(new[1] <= 16 * 15, "{new:?}: nobody waits for longer than until all the others had a turn");
+        let held = waits_held(KEEP, Some(240), 16, 5, None)[0].clone();
+        let (old, new) = (old[old.len() / 2], [new, held].map(|w| [w[w.len() * 55 / 100], *w.last().unwrap()]));
+        assert!(old > 70 && new[0][0] <= 5 && new[1][0] <= 5, "{old} {new:?}: only for those of the same connection");
+        assert!(new[0][1] <= 16 * 20, "{new:?}: nobody waits for longer than until all the others had a turn");
+        assert!(new[1][1] <= 16 * 12, "{new:?}: and that is sooner if everybody is held up anyway");
+    }
+
+    #[test]
+    fn a_new_turn_ends_the_oldest_one() {
+        let mut turns = Turns::with(Seed(1), Share { keep: 2, ..KEEP });
+        (1..=4).for_each(|c| (0..2).for_each(|_| turns.push(1, c, c)));
+        let mut next = |more: Option<u64>| {
+            more.iter().for_each(|c| turns.push(1, *c, *c));
+            let c = turns.next().unwrap();
+            turns.charge(5000);
+            c
+        };
+        assert_eq!([0; 4].map(|_| next(None)), [1, 2, 3, 4], "the first piece of each one is little work");
+        assert_eq!([0; 3].map(|_| next(None)), [1, 2, 3], "their turns begin");
+        assert_eq!(next(Some(2)), 2, "the turn of the first one is over, and this one still has its own");
     }
 
     #[test]
