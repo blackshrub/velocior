@@ -1419,7 +1419,7 @@ impl Core {
             let read = if g.phase == Phase::Stable || g.consumers().is_some() { g.topics() } else { None };
             let useless = |&(topic, partition): &(Uuid, i32), o: &Offset| {
                 let Some(t) = self.topics.with_id(topic) else { return true };
-                let part = t.slot(partition).and_then(|s| self.parts.get(&s));
+                let part = t.slot(partition).and_then(|s| self.partition(s));
                 let away = if empty { g.since < old } else { read.as_ref().is_some_and(|r| !r.contains(&*t.name)) };
                 away && part.is_none_or(|p| o.offset < p.start)
             };

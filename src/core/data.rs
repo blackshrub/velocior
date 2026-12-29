@@ -180,7 +180,7 @@ impl Core {
     /// A partition of a topic, and its slot.
     fn place(&self, topic: &Topic, number: i32) -> Result<(u64, &Part), Error> {
         let slot = topic.slot(number).ok_or(Error::UnknownTopicOrPartition)?;
-        Ok((slot, self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?))
+        Ok((slot, self.partition(slot).ok_or(Error::UnknownTopicOrPartition)?))
     }
 
     // ---- Produce.
@@ -202,7 +202,7 @@ impl Core {
     fn append(&mut self, a: Append) -> Result<Stored, Error> {
         let (slot, mut b, now) = (a.slot, a.batch, self.now.wall);
         self.hurry(a.lag);
-        let start = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?.start;
+        let start = self.partition(slot).ok_or(Error::UnknownTopicOrPartition)?.start;
         if a.placed {
             return self.put(slot, b, a.bytes);
         }
@@ -215,7 +215,7 @@ impl Core {
             b = unsafe { batch::stamp(&a.bytes, &b, now) };
         }
         self.make_room(b.len as usize);
-        let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let part = self.part_mut(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
         part.took(&b, now);
         self.traffic.stored.add(b.end() - b.base, b.len as usize);
@@ -227,7 +227,7 @@ impl Core {
     /// Stores a batch at the offsets it carries. They have to be the next ones, because the log never has a hole: where the source has none, the
     /// copy brings a batch without records. Only the first batch of a partition may begin anywhere.
     fn put(&mut self, slot: u64, b: batch::Batch, bytes: Bytes) -> Result<Stored, Error> {
-        let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let part = self.partition(slot).ok_or(Error::UnknownTopicOrPartition)?;
         let (stored, end) = (Stored { base: b.base, time: -1, start: part.start }, part.end);
         if !(0..i64::MAX - i32::MAX as i64).contains(&b.base) {
             return Err(Error::InvalidRecord);
@@ -241,7 +241,7 @@ impl Core {
         }
         self.make_room(b.len as usize);
         let now = self.now.wall;
-        let part = self.part(slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let part = self.part_mut(slot).ok_or(Error::UnknownTopicOrPartition)?;
         part.took(&b, now);
         let start = part.start;
         self.producers.took(slot, &b, now, &mut self.random);
@@ -375,7 +375,7 @@ impl Core {
         let timer = self.timer(wait as i64, Timer::Fetch(self.counter + 1));
         let id = timer.1;
         for slot in &slots {
-            if let Some(p) = self.part(*slot) {
+            if let Some(p) = self.part_mut(*slot) {
                 p.waiting.insert(id);
             }
         }
@@ -388,8 +388,11 @@ impl Core {
         self.fetching.remove(&w.call.from.connection);
         self.timers.remove(&w.timer);
         for slot in &w.slots {
-            if let Some(p) = self.part(*slot) {
+            if let Some(p) = self.parts.get_mut(slot) {
                 p.waiting.remove(&id);
+                if p.end == 0 && p.waiting.is_empty() {
+                    self.parts.remove(slot);
+                }
             }
         }
         Some(w)
@@ -415,7 +418,7 @@ impl Core {
     // ---- List offsets.
 
     pub(super) fn find(&self, slot: u64, time: i64) -> Result<Found, Error> {
-        let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let part = self.partition(slot).ok_or(Error::UnknownTopicOrPartition)?;
         let start = part.start;
         let at = match time {
             -1 => Some((part.durable, -1)),
@@ -437,7 +440,7 @@ impl Core {
 
     /// Records before an offset go, although they are not old yet. Returns where the partition begins now. -1 stands for everything there is.
     pub(super) fn cut(&mut self, slot: u64, offset: i64) -> Result<i64, Error> {
-        let part = self.parts.get(&slot).ok_or(Error::UnknownTopicOrPartition)?;
+        let part = self.partition(slot).ok_or(Error::UnknownTopicOrPartition)?;
         let offset = if offset == -1 { part.durable } else { offset };
         if offset < 0 || offset > part.durable {
             return Err(Error::OffsetOutOfRange);

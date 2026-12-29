@@ -462,6 +462,7 @@ pub struct Clean {
     /// Slot, and the time and the number of bytes before which records may go.
     checks: Vec<(u64, i64, i64)>,
     starts: Map<u64, i64>,
+    reserved: Vec<Range<u64>>,
     /// See `Settings::most`, and the slots whose records stay nevertheless, in order.
     most: Option<(u64, Vec<u64>)>,
     /// The partitions of compacted topics, in order, and what time it is.
@@ -474,7 +475,13 @@ pub struct Clean {
 impl Clean {
     /// Where the records of a partition begin. For one that was deleted, nothing is left to begin.
     fn start(&self, slot: u64) -> i64 {
-        if slot < self.known { self.starts.get(&slot).copied().unwrap_or(i64::MAX) } else { 0 }
+        if slot >= self.known {
+            return 0;
+        }
+        self.starts.get(&slot).copied().unwrap_or_else(|| {
+            let i = self.reserved.partition_point(|r| r.end <= slot);
+            if self.reserved.get(i).is_some_and(|r| r.start <= slot) { 0 } else { i64::MAX }
+        })
     }
 
     /// Removes the segments nobody needs, and finds out which records are too old: for each slot, up to which offset. True if there are too many
@@ -679,7 +686,12 @@ impl Core {
             self.apply(&Change::read(&mut r)?);
         }
         for row in &snapshot.table {
-            let p = self.part(row.slot).ok_or(Malformed)?;
+            // Older snapshots have a row even for partitions that never received a batch.
+            if row.end == 0 && row.start == 0 && row.bytes == 0 && row.max_time == -1 {
+                self.topics.at(row.slot).ok_or(Malformed)?;
+                continue;
+            }
+            let p = self.part_mut(row.slot).ok_or(Malformed)?;
             (p.start, p.end, p.durable, p.bytes, p.max_time) = (row.start, row.end, row.end, row.bytes, row.max_time);
         }
         self.log.moment = snapshot.moment;
@@ -698,13 +710,14 @@ impl Core {
             Change::NewTopic { id: t.id, name: &t.name, first, count, configs }.write(&mut w);
             runs.for_each(|(first, count)| Change::MorePartitions { id: t.id, first, count }.write(&mut w));
         }
-        let mut table = Vec::new();
-        let mut parts: Vec<_> = self.parts.iter_mut().map(|(slot, p)| (*slot, p)).collect();
-        parts.sort_unstable_by_key(|p| p.0);
-        for (slot, p) in parts {
-            table.push(Row { slot, start: p.start, end: p.end, bytes: p.bytes, max_time: p.max_time });
-        }
-        self.producers.keep(|p| p.time > old && self.parts.contains_key(&p.slot));
+        let mut table: Vec<_> = self
+            .parts
+            .iter()
+            .filter(|(_, p)| p.end > 0)
+            .map(|(&slot, p)| Row { slot, start: p.start, end: p.end, bytes: p.bytes, max_time: p.max_time })
+            .collect();
+        table.sort_unstable_by_key(|r| r.slot);
+        self.producers.keep(|p| p.time > old && (self.parts.contains_key(&p.slot) || self.topics.at(p.slot).is_some()));
         for p in self.producers.all() {
             Change::Producer { slot: p.slot, id: p.id, epoch: p.epoch, time: p.time, batches: p.batches().to_vec() }
                 .write(&mut w);
@@ -725,7 +738,7 @@ impl Core {
             self.apply(&Change::read(&mut Reader::new(payload))?);
             return Ok(());
         };
-        if let Some(p) = self.part(e.slot) {
+        if let Some(p) = self.part_mut(e.slot) {
             p.took(&batch, group.time);
             self.producers.took(e.slot, &batch, group.time, &mut self.random);
             self.show(group, part, &mut Vec::new());
@@ -808,7 +821,7 @@ impl Core {
             Event::Compacted(all) => {
                 for (slot, offset) in all {
                     self.spent += 1;
-                    self.part(slot).into_iter().for_each(|p| p.clean = p.clean.max(offset));
+                    self.parts.get_mut(&slot).into_iter().for_each(|p| p.clean = p.clean.max(offset));
                 }
             }
             Event::Space => {
@@ -915,7 +928,7 @@ impl Core {
             && let Some((slot, offset)) = self.old.pop_front()
         {
             self.spent += 1;
-            if self.part(slot).is_some_and(|p| p.start < offset && offset <= p.durable) {
+            if self.parts.get(&slot).is_some_and(|p| p.start < offset && offset <= p.durable) {
                 self.spent += EVENT;
                 self.change(&Change::Start { slot, offset });
                 self.loosen();
@@ -976,6 +989,10 @@ impl Core {
     /// Fails if parts of the state do not fit together. For tests.
     #[doc(hidden)]
     pub fn audit(&self) {
+        for (slot, p) in &self.parts {
+            assert!(self.topics.at(*slot).is_some(), "state for a deleted partition");
+            assert!(p.end > 0 || !p.waiting.is_empty(), "state for an empty partition with no waiting fetch");
+        }
         for (id, w) in &self.waits {
             assert_eq!(self.timers.get(&w.timer), Some(&Timer::Fetch(*id)), "a fetch without its timer");
             assert_eq!(self.fetching.get(&w.call.from.connection), Some(id), "a fetch that its connection lost");
@@ -1113,36 +1130,37 @@ impl Core {
     /// Looks for records that are older than their topic allows.
     fn check(&mut self, out: &mut Out) {
         let (mut checks, mut gone) = (Vec::new(), Vec::new());
-        for (t, _) in self.topics.sorted().into_iter().filter(|t| t.0.limits.delete) {
-            let time = if t.limits.retention_ms < 0 { i64::MIN } else { self.now.wall - t.limits.retention_ms };
-            for slot in t.slots() {
-                let Some(p) = self.parts.get(&slot) else { continue };
-                let bytes = if t.limits.retention_bytes < 0 { -1 } else { p.bytes - t.limits.retention_bytes };
-                if p.recent.front().map_or(p.durable, |s| s.base) > p.start {
-                    checks.push((slot, time, bytes));
-                } else {
-                    // Everything it has is still in memory.
-                    let old = p.recent.iter().take_while(|s| s.since < time).last().map_or(0, |s| s.end);
-                    let many = if bytes > 0 { p.newest(t.limits.retention_bytes) } else { 0 };
-                    if old.max(many) > p.start {
-                        gone.push((slot, old.max(many)));
-                    }
+        let mut most = self.settings.most.map(|most| (most, Vec::new()));
+        for (&slot, p) in &self.parts {
+            if p.end == 0 {
+                continue;
+            }
+            let l = self.topics.at(slot).unwrap().limits;
+            if !l.delete || l.retention_ms < 0 && l.retention_bytes < 0 {
+                if let Some((_, stays)) = &mut most {
+                    stays.push(slot);
+                }
+                continue;
+            }
+            let time = if l.retention_ms < 0 { i64::MIN } else { self.now.wall.saturating_sub(l.retention_ms) };
+            let bytes = if l.retention_bytes < 0 { -1 } else { p.bytes - l.retention_bytes };
+            if p.near() > p.start {
+                checks.push((slot, time, bytes));
+            } else {
+                // Everything it has is still in memory.
+                let old = p.recent.iter().take_while(|s| s.since < time).last().map_or(0, |s| s.end);
+                let many = if bytes > 0 { p.newest(l.retention_bytes) } else { 0 };
+                if old.max(many) > p.start {
+                    gone.push((slot, old.max(many)));
                 }
             }
         }
         for (slot, offset) in gone {
             self.change(&Change::Start { slot, offset });
         }
-        let most = self.settings.most.map(|most| {
-            let mut stays = Vec::new();
-            for (t, _) in self.topics.sorted() {
-                if !t.limits.delete || t.limits.retention_ms < 0 && t.limits.retention_bytes < 0 {
-                    stays.extend(t.slots());
-                }
-            }
+        if let Some((_, stays)) = &mut most {
             stays.sort_unstable();
-            (most, stays)
-        });
+        }
         self.checked = self.log.chunk;
         self.clean(checks, most, out);
         // That can wait. An answer about a group may tell nothing that is not on the disk yet, so its consumers would wait for the space too.
@@ -1154,19 +1172,23 @@ impl Core {
     /// Has somebody look at these partitions in the segments, and delete the segments that nobody needs.
     fn clean(&mut self, checks: Vec<(u64, i64, i64)>, most: Option<(u64, Vec<u64>)>, out: &mut Out) {
         let mut starts = Map::with_hasher(self.settings.hashes());
-        starts.extend(self.parts.iter().map(|(slot, p)| (*slot, p.start)));
-        // A partition can appear in a free slot before the segments are looked at.
-        starts.extend(self.topics.free().map(|slot| (slot, 0)));
-        // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
         let (mut compact, now) = (Vec::new(), self.now.wall);
-        for (t, _) in self.topics.sorted().into_iter().filter(|t| t.0.limits.compact) {
-            let l = t.limits;
-            let young = if l.least_lag == 0 { i64::MAX } else { now.saturating_sub(l.least_lag) };
-            let old = if l.most_lag == i64::MAX { i64::MIN } else { now - l.most_lag + self.ahead(l.most_lag) };
-            compact.extend(t.slots().map(|slot| Want { slot, ratio: l.ratio, young, old, marks: l.marks }));
+        for (&slot, p) in &self.parts {
+            if p.end == 0 {
+                continue;
+            }
+            starts.insert(slot, p.start);
+            let l = self.topics.at(slot).unwrap().limits;
+            if l.compact {
+                let young = if l.least_lag == 0 { i64::MAX } else { now.saturating_sub(l.least_lag) };
+                let old = if l.most_lag == i64::MAX { i64::MIN } else { now - l.most_lag + self.ahead(l.most_lag) };
+                compact.push(Want { slot, ratio: l.ratio, young, old, marks: l.marks });
+            }
         }
         compact.sort_unstable_by_key(|w| w.slot);
-        let clean = Clean { checks, starts, most, compact, now, known: self.slots };
+        let reserved = self.topics.reserved();
+        let clean = Clean { checks, starts, reserved, most, compact, now, known: self.slots };
+        // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
         if self.log.durable == self.log.added {
             out.clean = Some(clean)
         } else {
@@ -1241,17 +1263,21 @@ impl Core {
                 let own = configs.iter().map(|c| (c.0.to_string(), c.1.to_string())).collect();
                 self.topics.add(*id, name, own, (*first, *count), entry);
                 self.patterns.made(name);
-                self.add_parts(*first, *count);
+                self.slots = self.slots.max(*first + *count as u64);
             }
             Change::MorePartitions { id, first, count } => {
                 if self.topics.grow(*id, (*first, *count), entry) {
-                    self.add_parts(*first, *count);
+                    self.slots = self.slots.max(*first + *count as u64);
                 }
             }
             Change::NoTopic { id } => {
                 if let Some(topic) = self.topics.remove(*id, entry) {
                     self.patterns.gone(&topic.name);
-                    topic.slots().for_each(|slot| drop(self.parts.remove(&slot)));
+                    if topic.count() as usize > self.parts.len() {
+                        self.parts.retain(|&slot, _| self.topics.at(slot).is_some());
+                    } else {
+                        topic.slots().for_each(|slot| drop(self.parts.remove(&slot)));
+                    }
                 }
                 self.forget_topic(*id);
             }
@@ -1260,7 +1286,7 @@ impl Core {
                 self.topics.configure(*id, own, entry);
             }
             Change::Start { slot, offset } => {
-                if let Some(p) = self.part(*slot) {
+                if let Some(p) = self.parts.get_mut(slot) {
                     p.start = p.start.max(*offset);
                 }
             }
@@ -1281,14 +1307,21 @@ impl Core {
         }
     }
 
-    fn part(&mut self, slot: u64) -> Option<&mut Part> {
-        self.parts.get_mut(&slot).map(|p| &mut **p)
+    fn partition(&self, slot: u64) -> Option<&Part> {
+        static EMPTY: Part = Part::new();
+        self.parts.get(&slot).map(Box::as_ref).or_else(|| self.topics.at(slot).map(|_| &EMPTY))
     }
 
-    fn add_parts(&mut self, first: u64, count: u32) {
-        let end = first + count as u64;
-        self.slots = self.slots.max(end);
-        self.parts.extend((first..end).map(|slot| (slot, Box::new(Part::new()))));
+    /// A partition needs state only when its first batch arrives or a fetch waits on it.
+    fn part_mut(&mut self, slot: u64) -> Option<&mut Part> {
+        use std::collections::hash_map::Entry;
+        match self.parts.entry(slot) {
+            Entry::Occupied(e) => Some(e.into_mut()),
+            Entry::Vacant(e) => {
+                self.topics.at(slot)?;
+                Some(e.insert(Box::new(Part::new())))
+            }
+        }
     }
 
     // ---- What is on disk.
@@ -1356,7 +1389,7 @@ impl Core {
         for _ in 0..4 * self.settings.slice {
             let Some((_, slot)) = self.log.recent.pop_front_if(|r| r.0 <= last) else { return };
             // They leave in the order in which they came, so this one is the first of its partition.
-            out.freed.extend(self.part(slot).and_then(|p| p.recent.pop_front()).map(|s| s.bytes));
+            out.freed.extend(self.parts.get_mut(&slot).and_then(|p| p.recent.pop_front()).map(|s| s.bytes));
         }
     }
 }

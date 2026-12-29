@@ -12,7 +12,7 @@
 //! partition. In both cases it does not need the files of its chunks any more.
 //!
 //! A *run* says where records of one partition lie next to each other, *marks* point into long runs. The *table* has a row for every partition
-//! that existed, with its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds
+//! that has received a batch, with its state after this segment. Rows only ever grow from one segment to the next, so a binary search over the segments finds
 //! any offset, any time and any amount of bytes. Nothing about old segments has to be read at the start or kept in memory. The *changes* rebuild
 //! the rest of the state: topics, groups, producers. The *counts* say how far each cell has come in the journal. The last segment together with
 //! the journal after it is all that a start needs. The *moments* say of each batch how many records and other changes came before it, see `journal`.

@@ -388,6 +388,30 @@ impl Times {
     }
 }
 
+#[test]
+fn the_first_batch_of_a_sparse_topic_survives_cleaning_and_restarts() {
+    let mut t = Times::new(42);
+    let topics = vec![CreatePartitionsTopic { name: "old", count: 1000, assignments: None }];
+    t.0.ask(&CreatePartitionsRequest { topics, timeout_ms: 1000, validate_only: false }, 1);
+    t.0.hold(Role::Cleaner, true);
+    t.0.pass(5000);
+    t.store(999, &[t.0.now.wall]);
+    t.settle();
+    t.0.hold(Role::Cleaner, false);
+    while t.0.turn() {}
+    t.restart();
+    assert_eq!(t.ends(), (0, 0));
+    let one = |partition| FetchPartition { partition, partition_max_bytes: 1 << 20, ..Default::default() };
+    let topics = vec![FetchTopic { topic: "old", partitions: vec![one(998), one(999)], ..Default::default() }];
+    let bytes = t.0.ask(&FetchRequest { max_bytes: 1 << 20, topics, ..Default::default() }, 11);
+    let r: FetchResponse<'_> = hear(&bytes, 11).unwrap().1;
+    let parts = &r.responses[0].partitions;
+    assert_eq!((parts[0].error_code, parts[0].high_watermark), (0, 0));
+    assert_eq!((parts[1].error_code, parts[1].high_watermark), (0, 1));
+    let Records::Here(bytes) = parts[1].records else { panic!("the first batch is gone") };
+    assert_eq!(batch::split(bytes).next().unwrap().0.base, 0);
+}
+
 /// Records without a time are kept for as long as all others, counted from when they were stored.
 #[test]
 fn a_record_without_a_time_is_not_old() {

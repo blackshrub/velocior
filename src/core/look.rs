@@ -89,7 +89,7 @@ impl Core {
                 debug_assert!(slots.len() <= MOST, "too much for one turn");
                 self.spent += slots.len() as u64;
                 let extent = |p: &Part| Extent { start: p.start, durable: p.durable, bytes: p.bytes };
-                Seen::Parts(slots.iter().map(|slot| self.parts.get(slot).map(|p| extent(p))).collect())
+                Seen::Parts(slots.iter().map(|slot| self.partition(*slot).map(extent)).collect())
             }
             Look::Groups(after) => self.look_at_groups(after),
             Look::Traffic => Seen::Traffic(self.traffic),
@@ -122,7 +122,7 @@ impl Core {
                 left -= 1;
                 told = Some((topic, partition));
                 let slot = self.topics.with_id(topic).and_then(|t| t.slot(partition));
-                if let Some(p) = slot.and_then(|slot| self.parts.get(&slot)) {
+                if let Some(p) = slot.and_then(|slot| self.partition(slot)) {
                     offsets.push(Committed { topic, partition, offset, lag: p.durable - offset });
                 }
             }
@@ -249,6 +249,40 @@ mod tests {
             let Seen::Traffic(t) = self.look(Look::Traffic) else { panic!("another answer") };
             t
         }
+    }
+
+    #[test]
+    fn unused_partitions_need_no_state_and_still_exist_after_a_restart() {
+        let mut w = World::new();
+        let first = C + 10;
+        let last = first + 99_999;
+        w.run(|c, _| c.change(&Change::MorePartitions { id: id(1), first, count: 100_000 }));
+        w.append(last, 3, -1);
+        w.write();
+        let mut snapshot = w.core.snapshot();
+        assert_eq!(snapshot.table.len(), 1);
+        assert_eq!(w.core.parts.len(), 1);
+        w.run(|c, out| c.check(out));
+        let clean = w.out.clean.take().unwrap();
+        assert_eq!(clean.starts.len(), 1);
+        assert_eq!(clean.start(first), 0);
+        assert_eq!(clean.start(first - 1), i64::MAX);
+        assert_eq!(clean.start(last + 1), 0);
+        // The previous format also stored the untouched partitions.
+        snapshot.table.insert(0, Row { slot: first, max_time: -1, ..Row::default() });
+        let mut restored = Core::new(Settings::default(), w.journal.clone());
+        restored.restore(&snapshot).unwrap();
+        assert_eq!(restored.parts.len(), 1);
+        assert_eq!(restored.find(first, -1).unwrap().at, Some((0, -1)));
+        assert_eq!(restored.find(last, -1).unwrap().at, Some((3, -1)));
+        assert_eq!(restored.cut(first, -1), Ok(0));
+        assert_eq!(restored.cut(first, 1), Err(Error::OffsetOutOfRange));
+        assert!(restored.find(first - 1, -1).is_err());
+        assert!(restored.find(last + 1, -1).is_err());
+        restored.apply(&Change::NoTopic { id: id(1) });
+        assert!(restored.find(first, -1).is_err());
+        assert!(restored.find(last, -1).is_err());
+        assert!(restored.parts.is_empty());
     }
 
     #[test]

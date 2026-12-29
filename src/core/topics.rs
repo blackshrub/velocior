@@ -14,7 +14,7 @@ use crate::{
     slice::Slice,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Range,
     sync::Arc,
 };
@@ -35,6 +35,9 @@ struct Known {
 pub struct Topics {
     names: Map<Arc<str>, Uuid>,
     all: Map<Uuid, Known>,
+    /// First slot of a run to its exclusive end and its topic, including partitions with no records.
+    runs: BTreeMap<u64, (u64, Uuid)>,
+    partitions: u64,
     /// The changes that last had to do with any topic, and that last deleted one.
     pub last: u64,
     pub(super) deleted: u64,
@@ -45,7 +48,7 @@ pub struct Topics {
 impl Topics {
     pub fn new(seed: Seed) -> Topics {
         let (names, all) = (Map::with_hasher(seed), Map::with_hasher(seed));
-        Topics { names, all, last: 0, deleted: 0, news: VecDeque::new() }
+        Topics { names, all, runs: BTreeMap::new(), partitions: 0, last: 0, deleted: 0, news: VecDeque::new() }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -81,9 +84,17 @@ impl Topics {
         self.names.get(name).and_then(|id| self.all.get(id)).map_or(self.deleted, |k| k.changed)
     }
 
-    /// Slots that no partition has yet, although later ones may be in use.
-    pub fn free(&self) -> impl Iterator<Item = u64> {
-        self.all.values().flat_map(|k| k.room.clone())
+    pub fn at(&self, slot: u64) -> Option<&Topic> {
+        let (_, &(end, id)) = self.runs.range(..=slot).next_back()?;
+        if slot < end { self.with_id(id) } else { None }
+    }
+
+    /// Include the slots kept for growth. A partition can appear there while a cleaner is still on its way.
+    pub fn reserved(&self) -> Vec<Range<u64>> {
+        let mut ranges: Vec<_> = self.runs.iter().map(|(&first, &(end, _))| first..end).collect();
+        ranges.extend(self.all.values().filter(|k| !k.room.is_empty()).map(|k| k.room.clone()));
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges
     }
 
     pub fn sorted(&self) -> Vec<&Entry> {
@@ -102,13 +113,19 @@ impl Topics {
     }
 
     pub fn add(&mut self, id: Uuid, name: &str, configs: Configs, slots: (u64, u32), change: u64) {
+        self.runs.insert(slots.0, (slots.0 + slots.1 as u64, id));
+        self.partitions += slots.1 as u64;
         self.put(Topic::new(id, name, Limits::new(&configs), slots.0, slots.1), Arc::new(configs), change);
     }
 
     /// Changes one thing about a topic. False if there is no such topic.
     pub fn grow(&mut self, id: Uuid, slots: (u64, u32), change: u64) -> bool {
         let Some((topic, configs)) = self.all.get(&id).map(|k| k.entry.clone()) else { return false };
-        self.put(topic.grown(slots.0, slots.1), configs, change);
+        let grown = topic.grown(slots.0, slots.1);
+        let (first, count) = grown.runs().last().unwrap();
+        self.runs.insert(first, (first + count as u64, id));
+        self.partitions += slots.1 as u64;
+        self.put(grown, configs, change);
         true
     }
 
@@ -121,6 +138,10 @@ impl Topics {
     pub fn remove(&mut self, id: Uuid, change: u64) -> Option<Arc<Topic>> {
         (self.last, self.deleted) = (change, change);
         let topic = self.all.remove(&id)?.entry.0;
+        for (first, _) in topic.runs() {
+            self.runs.remove(&first);
+        }
+        self.partitions -= topic.count() as u64;
         self.names.remove(&topic.name);
         self.news.push_back((change, Err(id)));
         Some(topic)
@@ -164,8 +185,9 @@ pub struct Part {
 }
 
 impl Part {
-    pub fn new() -> Part {
-        let (recent, waiting) = (VecDeque::new(), BTreeSet::new());
+    pub const fn new() -> Part {
+        let recent = VecDeque::new();
+        let waiting = BTreeSet::new();
         Part { start: 0, end: 0, durable: 0, bytes: 0, max_time: -1, clean: 0, recent, waiting }
     }
 
@@ -244,10 +266,10 @@ impl Core {
         t.room.start - more as u64
     }
 
-    /// Whether the server may hold so many more partitions. Every one takes memory, and a client that makes them without end must not stop
+    /// Whether the server may hold so many more partitions. Even an empty partition has to appear in metadata and assignments. A client must not stop
     /// the server for the others.
     fn room_for(&self, more: i64) -> Result<(), Refusal> {
-        let (count, most) = (self.parts.len(), self.settings.most_partitions);
+        let (count, most) = (self.topics.partitions, self.settings.most_partitions);
         if count as i64 + more <= most as i64 {
             return Ok(());
         }
@@ -450,7 +472,9 @@ impl Core {
             let found = self.topics.find(name.unwrap_or(""), id);
             let found = self.pass(call).delete(name.unwrap_or(""), found).and_then(|t| {
                 changes.take(t.count() as usize).map_err(|e| e.0)?;
-                t.slots().filter_map(|s| self.parts.get(&s)).for_each(|p| waiting.extend(&p.waiting));
+                if !self.waits.is_empty() {
+                    t.slots().filter_map(|s| self.parts.get(&s)).for_each(|p| waiting.extend(&p.waiting));
+                }
                 Ok((t.id, t.name.clone()))
             });
             responses.push(match found {
