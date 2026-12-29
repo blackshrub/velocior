@@ -9,8 +9,8 @@
 #                   the metadata of all partitions can be read, each with a leader
 #          memory   resident memory after that, and what is in the data folder. The size is what the files take on the disk
 #          idle     processor time in 10 seconds in which nobody asks for anything
-#          spread   one producer sends one record of 1 KB to every partition (acks=all): until the last one is acknowledged, the processor time of
-#                   the server for it, and its highest memory since it was started
+#          spread   one producer at a time, a new one per topic, sends one record of 1 KB to every partition (acks=all). Time includes starting
+#                   each producer and ends at the last acknowledgement. Also processor time and peak memory of the server
 #          load     10,000 records of 1 KB a second for 10 seconds from 4 producers to 100 partitions chosen at random, the same ones for each
 #                   server. Latency counts from when a record was due, so a server cannot hide a stop
 #          restart  killed (kill -9) and started again: from the start until the metadata of all partitions can be read, and until one record in

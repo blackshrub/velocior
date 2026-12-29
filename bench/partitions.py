@@ -67,18 +67,18 @@ def create(count):
 
 
 def spread(count):
-    producer, errors = Producer(PRODUCER), []
+    # Keep only one topic's partitions in the producer. With a large number of
+    # topics the client can spend most of this step revisiting idle partitions.
+    errors = []
     begin = time.perf_counter()
-    for number in range(count):
-        topic, partition = place(number)
-        while True:
-            try:
-                producer.produce(topic, record(number, 0), partition=partition, on_delivery=lambda e, _: e and errors.append(e))
-                break
-            except BufferError:  # the queue of the client is full
-                producer.poll(0.1)
-        producer.poll(0)
-    producer.flush()
+    for first in range(0, count, EACH):
+        producer = Producer(PRODUCER)
+        for number in range(first, min(first + EACH, count)):
+            topic, partition = place(number)
+            producer.produce(topic, record(number, 0), partition=partition, on_delivery=lambda e, _: e and errors.append(e))
+            producer.poll(0)
+        producer.flush()
+        del producer
     took = time.perf_counter() - begin
     refuse(errors, count)
     print(f"{took:.3f} s until one record in every partition was acknowledged")
