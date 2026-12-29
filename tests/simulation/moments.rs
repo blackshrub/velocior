@@ -38,8 +38,8 @@ fn a_second_try_at_a_segment_leaves_nothing_of_the_first() {
         w.first_start();
         let (disk, id) = (w.disk(), 1 << 20);
         let ring = disk.recent.as_ref().unwrap();
-        // The first call only asks for memory.
-        ring.ring.take(1);
+        // More than the first part holds: this call only asks for memory.
+        assert!(ring.ring.take(w.settings.recent as usize / 8).is_none());
         ring.tend();
         let begin = |records: &[u8]| {
             let mut segment = disk.create(id..=id, false, 1 << 20).unwrap();

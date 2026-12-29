@@ -99,14 +99,15 @@ impl Ring {
             looks: Mutex::default(),
             // The first turn is 1, so that nothing seems to be there before.
             next: Mutex::new(size as u64),
-            ready: AtomicU64::new(count as u64),
+            // The first part gets its pages one by one, as records come. So a server without load takes no memory for them.
+            ready: AtomicU64::new(count as u64 + 1),
             ahead: AHEAD.min(count as u64 / 4),
             asked: Mutex::default(),
             bell: Condvar::new(),
         };
         if part == PART {
             // It works without large pages, too.
-            ring.advise(0..count, libc::MADV_HUGEPAGE);
+            ring.advise(1..count, libc::MADV_HUGEPAGE);
         }
         ring.advise(0..1, libc::MADV_FREE).then(|| Arc::new(ring))
     }
@@ -164,11 +165,12 @@ impl Ring {
                 *next = next.next_multiple_of(self.size());
             }
             let parts = self.parts(*next, whole);
-            if *parts.end() + self.ahead / 2 >= self.ready.load(Acquire) {
+            let (ready, is_quiet) = (self.ready.load(Acquire), *next < self.size() + self.part / 8);
+            if *parts.end() + if is_quiet { 0 } else { self.ahead / 2 } >= ready {
                 *self.asked.lock().unwrap() = true;
                 self.bell.notify_one();
             }
-            if *parts.end() >= self.ready.load(Acquire) {
+            if *parts.end() >= ready {
                 return None;
             }
             match parts.clone().find(|n| !self.open(*n)) {
@@ -280,7 +282,7 @@ impl Ring {
         let (count, last) = (self.parts.len() as u64, next + self.ahead);
         let asked = std::mem::take(&mut *self.asked.lock().unwrap());
         // As long as nobody has asked for memory, there is none to look after.
-        if !asked && self.ready.load(Relaxed) == count {
+        if !asked && self.ready.load(Relaxed) == count + 1 {
             return false;
         }
         for n in self.ready.load(Relaxed).max(next)..=last {
@@ -472,9 +474,22 @@ mod tests {
     fn small() -> Arc<Ring> {
         let ring = Ring::new(256 * BLOCK as u64).unwrap();
         assert_eq!((ring.parts.len(), ring.part), (16, 16 * BLOCK as u64));
-        assert!(ring.take(1).is_none(), "nothing is ready before somebody asks for it");
+        *ring.asked.lock().unwrap() = true;
         assert!(ring.tend());
         ring
+    }
+
+    #[test]
+    fn a_server_without_load_makes_nothing_ready() {
+        let ring = Ring::new(256 * BLOCK as u64).unwrap();
+        assert!(!ring.tend());
+        let places: Vec<u64> = (0..3).map(|_| (assert!(!ring.tend()), write(&ring, BLOCK).unwrap()).1).collect();
+        assert!(ring.tend(), "the next parts are not ready in time");
+        assert!(ring.ready.load(Relaxed) > ring.parts.len() as u64 + ring.ahead);
+        assert!(places.iter().all(|p| is_right(&ring.get(*p, BLOCK).unwrap(), *p)));
+        // More than the first part holds.
+        let ring = Ring::new(256 * BLOCK as u64).unwrap();
+        assert!(ring.take(17 * BLOCK).is_none() && ring.tend() && ring.take(17 * BLOCK).is_some());
     }
 
     #[test]
@@ -684,7 +699,7 @@ mod tests {
     #[test]
     fn a_file_is_found_as_long_as_its_bytes_lie_beside_each_other() {
         let recent = Recent::new(64 << 20).unwrap();
-        recent.ring.take(1);
+        *recent.ring.asked.lock().unwrap() = true;
         recent.tend();
         let put = |file, at, len| {
             let place = write(&recent.ring, len).unwrap();
