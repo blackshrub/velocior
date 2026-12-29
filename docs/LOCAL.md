@@ -46,4 +46,4 @@ docker compose -f packaging/compose.yml down --volumes
 
 ## What cannot be tested yet
 
-Transactions and compacted topics. [Compatibility today](MIGRATION.md#compatibility-today)
+Transactions. [Compatibility today](MIGRATION.md#compatibility-today)

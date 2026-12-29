@@ -24,8 +24,9 @@ production data.
 | Retention by age, size or offset | **Backup while the server runs.** Stop the server before you copy its data folder |
 | Metrics for Prometheus with alert rules, and health checks | **Object storage.** All records stay on the disk of the server |
 | Container image and systemd unit, verified by one test | **Signed binaries.** velocior is built from source |
-| Copying a running Kafka with one command, and back with MirrorMaker 2 | **Compaction.** Compacted topics are accepted and keep every version |
-| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Queues (share groups), Windows, macOS** |
+| Copying a running Kafka with one command, and back with MirrorMaker 2 | **Queues (share groups)** |
+| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Windows and macOS** |
+| Compacted topics, which keep the newest record of each key | |
 
 An independent audit has not been carried out.
 
@@ -90,6 +91,7 @@ All features work with existing Kafka clients.
 | Feature | Apache Kafka | Status |
 | --- | --- | --- |
 | Transactions, also together with a database (two-phase commit) | Transactions since 0.11. [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw) for databases is accepted and in no release | Planned |
+| Compacted topics, which keep the newest record of each key | Since 0.8.1 | Available: `tests/simulation` |
 | Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Planned |
 | The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Available: `tests/groups/run.sh` |
 | Members with the old and with the new protocol in one group, so that applications change one after the other | Since 4.0 | Planned |

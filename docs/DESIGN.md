@@ -177,7 +177,7 @@ An older server skips the others. If it does not know one that it has to underst
 segment as it is.
 
 *Planned:* with a hundred thousand partitions even a sorted segment has only short pieces. Such segments are merged into longer ones, several at a
-time, until the pieces are long enough. This is also the moment to keep only the newest record of each key, for topics that ask for it.
+time, until the pieces are long enough.
 
 - A segment never changes. It can be copied to object storage as it is.
 - A segment is deleted once all its records are expired, and its files are used again for the log. That waits until no consumer reads it any more, and
@@ -187,6 +187,10 @@ time, until the pieces are long enough. This is also the moment to keep only the
   more small segments beside each other are merged too. With `--max-log-size` the oldest segments give up their records in the same way, except those of topics
   that have no limit of their own. The state after a merged segment is the one after the last of those it stands for, and its
   file gets its name only after everything is on disk that was decided before.
+- Compacted records lie in files of their own beside the segments, sorted by partition and offset, and a list names the files that count. For each partition the
+  list says up to which offset it is compacted: older records come from these files, newer ones from the segments. A step of the compaction writes new files, waits until everything is on
+  disk that was decided before, and then replaces the list. So a crash leaves the state before the step or the one after it. A step has limits for the bytes it reads and opens and for the
+  keys it holds in memory. A batch with more keys than that is read several times, each time for another part of its keys.
 - With each segment goes the state after it: topics, groups, offsets, producers. The state is a table of keys and values. *Planned:* the thread that
   makes the segment writes only what the chunk has changed in that table, and merges old changes from time to time. No cell stops for it.
 - Starting means reading that table and the log after it. Nothing about older segments is read or kept in memory.

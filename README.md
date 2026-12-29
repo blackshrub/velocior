@@ -7,8 +7,8 @@
 
 Kafka-compatible server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.
 
-**Version 1.0 is in development.** Ready for evaluation, not for production data. Today velocior runs on one server, without replication, transactions
-or compaction of topics. [Project status](docs/ROADMAP.md#project-status)
+**Version 1.0 is in development.** Ready for evaluation, not for production data. Today velocior runs on one server, without replication or
+transactions. [Project status](docs/ROADMAP.md#project-status)
 
 [Website](https://velocior.io) · [Features](docs/FEATURES.md) · [Benchmarks](docs/BENCHMARKS.md) · [Migration](docs/MIGRATION.md) · [Installation](docs/INSTALL.md) · [Roadmap](docs/ROADMAP.md)
 

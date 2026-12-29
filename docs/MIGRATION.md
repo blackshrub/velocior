@@ -79,7 +79,7 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | kafka_exporter 1.12, kcat 1.7, Kafbat UI 1.5 | Show brokers, topics, consumer groups and records. kafka_exporter reports the lag of each group | Available |
 | Consumer groups that change to the new protocol (`group.protocol=consumer`) | Both protocols work: `tests/groups/run.sh`. All members of a group have to use the same one, so the old members stop before the first new one starts. The positions of the group stay | Available |
 | Consumers with the old and the new protocol in one group at the same time | Kafka allows it since 4.0. velocior refuses the second kind until the members of the first kind have left | Planned |
-| Compacted topics | Accepted, and every version of a key is kept. Applications work, and the topic only grows. Removing old versions is planned | Planned |
+| Compacted topics | The newest record of each key stays, with the settings of Kafka: [Topic settings](CONFIGURATION.md#topic-settings) | Available |
 | Transactions, exactly-once processing | Not supported. Applications that use them cannot move yet | Planned |
 | TLS | TLS 1.3, with the settings of the clients: `tests/tls.rs` | Available |
 | SASL, client certificates | SCRAM-SHA-256, SCRAM-SHA-512 and PLAIN: `tests/sign_in.rs` | Available |

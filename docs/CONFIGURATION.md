@@ -43,9 +43,13 @@ Names, defaults and allowed values are those of Kafka 4.4.
 
 | Setting | Default | Allowed values | Effect |
 | --- | --- | --- | --- |
-| `cleanup.policy` | `delete` | `delete`, `compact`, or both with a comma | `delete`: records are removed when they exceed `retention.ms` or `retention.bytes`. `compact`: no record is removed, and `kafka-delete-records.sh` is refused. Compaction is not available yet, so every version of a key stays and the topic only grows. Both: the same as `delete`. A topic with `compact` refuses a batch that has a record without a key: error 87, `INVALID_RECORD`. |
+| `cleanup.policy` | `delete` | `delete`, `compact`, or both with a comma | `delete`: records are removed when they exceed `retention.ms` or `retention.bytes`. `compact`: the newest record of each key stays, and older ones are removed. A record with a key and without a value deletes the key. A batch that has a record without a key is refused with error 87, `INVALID_RECORD`, and so is `kafka-delete-records.sh`. Both: records are compacted, and those that exceed the retention are removed too. |
 | `retention.ms` | `604800000` (7 days) | `-1` or more | How long records are kept, in milliseconds. The age counts from the time in the records. `-1`: no limit. |
 | `retention.bytes` | `-1` | `-1` or more | How many bytes each partition keeps. `-1`: no limit. |
+| `min.cleanable.dirty.ratio` | `0.5` | `0` to `1` | With `compact`: a partition is compacted when this share of its bytes is new since the last time. |
+| `min.compaction.lag.ms` | `0` | `0` or more | With `compact`: records stay for at least this long, in milliseconds. |
+| `max.compaction.lag.ms` | `9223372036854775807` (no limit) | `1` or more | With `compact`: after this time a record is compacted, however small the share of new records is. |
+| `delete.retention.ms` | `86400000` (1 day) | `0` or more | With `compact`: how long the marker of a deleted key stays, so that consumers can learn that the key is gone. |
 | `max.message.bytes` | `1048588` | `0` to `2147483647` | The largest batch of records in bytes, as the producer sends it. Larger ones are refused. A batch above 64 MiB is always refused. |
 | `message.timestamp.type` | `CreateTime` | `CreateTime`, `LogAppendTime` | `CreateTime`: records keep the time of the producer. `LogAppendTime`: the server replaces it with the time of arrival. |
 | `message.timestamp.before.max.ms` | `9223372036854775807` (no limit) | `0` or more | With `CreateTime`: a batch is refused if its first record is older than this, in milliseconds. |
@@ -57,6 +61,10 @@ than `retention.bytes`.
 All partitions share the files on the disk. Once half of a file is no longer needed, the server writes the rest into a new file and deletes the old one. A topic that
 keeps its records for years therefore does not hold the disk space of the others.
 
+**Compaction.** The newest records of all topics lie in the chunk that is being written, and compaction takes them once the chunk is full. On a server with few new
+records, several versions of a key can therefore stay for a long time. `max.compaction.lag.ms` sets a limit for that: the server then ends the chunk early, at most
+every ten seconds. Offsets do not change, and a compressed batch is compressed again in the same way.
+
 **Labels.** A setting whose name begins with `label.`, such as `label.owner=billing`, is a note about the topic. The server only keeps it. The name can have up to
 100 bytes after `label.`, and the value up to 1,024. Kafka does not allow such settings.
 
@@ -67,7 +75,6 @@ for example, is refused.
 
 | Settings | Reason |
 | --- | --- |
-| `delete.retention.ms`, `min.cleanable.dirty.ratio`, `min.compaction.lag.ms`, `max.compaction.lag.ms` | Compaction is not available yet. |
 | `compression.type`, `compression.gzip.level`, `compression.lz4.level`, `compression.zstd.level` | Batches are stored the way the producer compressed them. |
 | `segment.bytes`, `segment.ms`, `segment.jitter.ms`, `segment.index.bytes`, `index.interval.bytes`, `preallocate`, `file.delete.delay.ms`, `flush.messages`, `flush.ms` | They describe the files of Kafka. When records have to be on disk is decided by `--confirm`. |
 | `min.insync.replicas`, `unclean.leader.election.enable`, `leader.replication.throttled.replicas`, `follower.replication.throttled.replicas` | One server keeps one copy. |
