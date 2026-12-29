@@ -61,6 +61,8 @@ Usage: velocior [options]
 
 fn main() {
     let begin = Instant::now();
+    #[cfg(unix)]
+    server::make_room_for_files();
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let mut options = server::Options {
         listen: SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9092)),

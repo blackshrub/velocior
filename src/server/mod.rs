@@ -553,10 +553,12 @@ impl Shared {
 }
 
 /// Every connection and every open file has a place in a table that the system keeps for this process. This allows as many as the system gives,
-/// and makes the table large enough for thousands now: once there are threads, whoever needs a larger one waits for many milliseconds.
+/// and makes the table large enough for thousands now: once there are threads, whoever needs a larger one waits for many milliseconds. So a program
+/// that starts a server does this first of all.
 #[cfg(unix)]
-fn make_room_for_files(any: &fs::File) {
+pub fn make_room_for_files() {
     use std::os::fd::AsRawFd;
+    let Ok(any) = fs::File::open("/") else { return };
     // SAFETY: the calls get a valid file and a structure of the right type. If one fails, everything stays as it was.
     unsafe {
         let mut limit: libc::rlimit = std::mem::zeroed();
@@ -749,7 +751,7 @@ pub fn start(options: Options) -> io::Result<(SocketAddr, Option<SocketAddr>)> {
     })?;
     #[cfg(unix)]
     {
-        make_room_for_files(&lock);
+        make_room_for_files();
         explain_a_broken_disk();
     }
     let settings = Settings { cluster: identity::identity(&data)?, ..settings };
