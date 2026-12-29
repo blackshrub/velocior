@@ -48,7 +48,17 @@ SERVER_CORES=${SERVER_CORES:-0-7}; LOAD_CORES=${LOAD_CORES:-8-15}; SECONDS_EACH=
 full="--producers 16 --batch ${BATCH:-128}"
 disk=$(basename "$(findmnt -no SOURCE -T "$DATA")")
 ip link set lo up
-trap '[ "$P" ] && kill -9 $P $(store) 2>/dev/null' EXIT
+trap '[ "$P" ] && kill -9 $P $(store) 2>/dev/null; for s in "${kept[@]}"; do echo 0 > "$s"; done' EXIT
+
+# A processor without work sleeps, and from its deepest sleep it needs up to 0.2 ms to wake up and runs slowly after that. With the load this time would
+# count as latency of the server, and the more the less a server has to do: one that keeps the machine busy also keeps the load awake. So the
+# processors of the load stay awake with every server. Those of the server sleep as they always do.
+kept=()
+for c in $(taskset -c "$LOAD_CORES" python3 -I -c 'import os; print(*os.sched_getaffinity(0))'); do
+  for s in /sys/devices/system/cpu/cpu"$c"/cpuidle/state*; do
+    [ -w "$s/disable" ] && [ "$(cat "$s/latency")" -gt 1 ] && [ "$(cat "$s/disable")" = 0 ] && echo 1 > "$s/disable" && kept+=("$s/disable")
+  done
+done
 
 # Waits until the disk has nothing left to do from what ran before: written, freed, nothing on the way.
 settle() {
@@ -146,35 +156,39 @@ pulsar() {
     "$home/bin/pulsar" standalone -c "$D/standalone.conf" --metadata-dir "$D/data/metadata" --bookkeeper-dir "$D/data/bookkeeper" -nfw
 }
 
-# Starts a program on the cores of the server and remembers its number.
+# Starts a program on the cores of the server and remembers its number. What comes before the program itself does not count for the test `start`.
 own=(); [ "${MEMORY:-}${WRITES:-}" ] && own=(systemd-run --quiet --scope --collect --slice-inherit ${MEMORY:+-p MemoryMax="$MEMORY"} ${WRITES:+-p IOWriteBandwidthMax="$WRITES"})
 run() {
+  local note=(bash -c 'echo "${EPOCHREALTIME/./}" > "$0"; exec "$@"' "$D/begin")
   if [ "$1" = as ]; then
     shift
-    "${own[@]}" taskset -c "$SERVER_CORES" setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp LOG_DIR="$D/logs" "$@" >> "$D/log" 2>&1 &
+    "${own[@]}" "${note[@]}" taskset -c "$SERVER_CORES" setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp LOG_DIR="$D/logs" "$@" >> "$D/log" 2>&1 &
   else
-    "${own[@]}" taskset -c "$SERVER_CORES" "$@" >> "$D/log" 2>&1 &
+    "${own[@]}" "${note[@]}" taskset -c "$SERVER_CORES" "$@" >> "$D/log" 2>&1 &
   fi
   P=$!
 }
 
 # start SERVER : until it answers. What a server needs beyond its own settings is here.
 start() {
-  mkdir -p "$D/data" "$D/logs"; port=9092; speaks=kafka
+  mkdir -p "$D/data" "$D/logs"; rm -f "$D/begin" "$D/asks"
+  case $1 in nats*) port=4222; speaks=$1 ;; iggy) port=8090; speaks=iggy ;; pulsar) port=6650; speaks=pulsar ;; *) port=9092; speaks=kafka ;; esac
+  # It asks before there is a server, so that no time is lost.
+  first_answer > "$D/first" & local asker=$!
+  until [ -e "$D/asks" ]; do sleep 0.01; done
   case $1 in
   velocior) run "$VELOCIOR" --data "$D/data" --listen 127.0.0.1:9092 --confirm $([ "$promise" = disk ] && echo disk || echo system) ;;
   kafka) kafka "$KAFKA" ;;
   confluent) kafka "$CONFLUENT" ;;
   redpanda) redpanda ;;
-  pulsar) port=6650; speaks=pulsar; pulsar ;;
+  pulsar) pulsar ;;
   automq) automq ;;
   nats | nats-fast)
-    port=4222; speaks=$1
     { echo "listen: 127.0.0.1:4222"; echo "jetstream { store_dir: \"$D/data\", max_file_store: 1TB"
       [ "$promise" = disk ] && echo "sync_interval: always"; echo "}"; } > "$D/nats.conf"
     run "$NATS" -c "$D/nats.conf" ;;
   iggy)
-    port=8090; speaks=iggy; [ "$promise" = disk ] && speaks=iggy-disk
+    [ "$promise" = disk ] && speaks=iggy-disk
     # One shard for each core. Its memory pool is 4 GB as it comes, and half of MEMORY, which is the same with 8G.
     local cores pool=(); cores=$(taskset -c "$SERVER_CORES" nproc)
     case ${MEMORY:-} in *G) pool=("IGGY_MEMORY_POOL_SIZE=$((${MEMORY%G} * 512)) MiB") ;; esac
@@ -183,27 +197,49 @@ start() {
       IGGY_WEBSOCKET_ENABLED=false IGGY_SHARDING_CPU_ALLOCATION="$cores" "${pool[@]}" "$IGGY" ;;
   *) echo "unknown server: $1" >&2; exit 2 ;;
   esac
-  local begin; begin=$(date +%s%N)
-  until answers; do
-    sleep 0.002; kill -0 $P 2>/dev/null || { tail -5 "$D/log" >&2; exit 1; }
-    [ $(($(date +%s%N) - begin)) -gt 60000000000 ] && { tail -5 "$D/log" >&2; exit 1; }
+  while kill -0 $asker 2>/dev/null; do
+    sleep 0.002; kill -0 $P 2>/dev/null || { kill $asker; tail -5 "$D/log" >&2; exit 1; }
   done
-  waited=$((($(date +%s%N) - begin) / 1000000))
+  [ -s "$D/first" ] || { tail -5 "$D/log" >&2; exit 1; }
+  waited=$(echo "scale=1; ($(cat "$D/first") - $(cat "$D/begin")) / 1000" | bc | sed 's/^\./0./')
 }
-# Asks which requests the server knows, as every client does first. NATS says hello by itself, and Iggy gets a
-# ping: 256 bytes, nearly all of them 0. Its answer is as long, of kind 8 and without an error. Pulsar is greeted and asked who has a topic:
-# its port is open seconds before the namespace of the topics is there, and until then it names no server.
-answers() {
-  if [ $port = 4222 ]; then (exec 3<>/dev/tcp/127.0.0.1/$port && timeout 5 head -c 4 <&3 | grep -q INFO) 2>/dev/null
-  elif [ $port = 8090 ]; then
-    (exec 3<>/dev/tcp/127.0.0.1/$port && printf '%049d\1%010d\5%067d\1%039d\1%07d\2%019d\1%059d' 0 0 0 0 0 0 0 | tr 0 '\0' >&3 &&
-      timeout 5 head -c 256 <&3 | od -An -v -tu1 -w1 | awk 'NR == 61 {kind = $1} NR > 216 && NR < 221 {error += $1} END {exit !(NR == 256 && kind == 8 && !error)}') 2>/dev/null
-  elif [ $port = 6650 ]; then
-    (exec 3<>/dev/tcp/127.0.0.1/$port && printf '\0\0\0\x0d\0\0\0\x09\x08\x02\x12\x05\x0a\x01x\x20\x15\0\0\0\x2a\0\0\0\x26\x08\x17\xba\x01\x21\x0a\x1d%s\x10\x01' \
-      persistent://public/default/x >&3 && for _ in 1 2; do
-        timeout 5 head -c $((16#$(timeout 5 head -c 4 <&3 | od -An -tx1 | tr -d ' '))) <&3
-      done | grep -aq pulsar:) 2>/dev/null
-  else (exec 3<>/dev/tcp/127.0.0.1/$port && printf '\0\0\0\x0a\0\x12\0\0\0\0\0\1\xff\xff' >&3 && [ "$(timeout 5 head -c 4 <&3 | wc -c)" = 4 ]) 2>/dev/null; fi
+# Says when the first answer came, in microseconds, or nothing after a minute. The question is which requests the server knows, as every client asks it
+# first. NATS says hello by itself, and Iggy gets a ping: 256 bytes, nearly all of them 0. Its answer is as long, of kind 8 and without an error. Pulsar
+# is greeted and asked who has a topic: its port is open seconds before the namespace of the topics is there, and until then it names no server.
+first_answer() {
+  taskset -c "$LOAD_CORES" python3 -I - $port "$D/asks" <<'E'
+import socket, struct, sys, time
+port = int(sys.argv[1])
+def answers(s):
+    def read(n):
+        b = b''
+        while len(b) < n:
+            more = s.recv(n - len(b))
+            if not more: raise OSError('it hung up')
+            b += more
+        return b
+    if port == 4222: return b'INFO' in read(4)
+    if port == 8090:
+        s.sendall(b''.join(bytes(n) + bytes([b]) for n, b in ((49, 1), (10, 5), (67, 1), (39, 1), (7, 2), (19, 1))) + bytes(59))
+        b = read(256)
+        return b[60] == 8 and not any(b[216:220])
+    if port == 6650:
+        topic = b'persistent://public/default/x'
+        s.sendall(b'\0\0\0\x0d\0\0\0\x09\x08\x02\x12\x05\x0a\x01x\x20\x15\0\0\0\x2a\0\0\0\x26\x08\x17\xba\x01\x21\x0a\x1d' + topic + b'\x10\x01')
+        return b'pulsar:' in b''.join(read(struct.unpack('>I', read(4))[0]) for _ in range(2))
+    s.sendall(b'\0\0\0\x0a\0\x12\0\0\0\0\0\1\xff\xff')
+    return read(4) != b''
+end = time.time() + 60
+open(sys.argv[2], 'w').close()
+while time.time() < end:
+    try:
+        with socket.create_connection(('127.0.0.1', port), 5) as s:
+            if answers(s):
+                print(time.time_ns() // 1000)
+                break
+    except OSError: pass
+    time.sleep(0.0002)
+E
 }
 # The store ends after its server, which still writes into it at the end.
 stop() {
@@ -224,8 +260,13 @@ load() {
   plain_load "${topic[@]}" "$@"
 }
 processor() { awk '{used += $14 + $15} END {print used / 100}' $(each stat); }
-# Without what the system can take back at any moment (`LazyFree`). It does not count either what it keeps of the files that the others read and write.
-memory() { awk -v what="$1" '$1 == what ":" {all += $2} $1 == "LazyFree:" {all -= $2} END {printf "%d", all / 1024}' $(each status) $(each smaps_rollup); }
+# Without what the system can take back at any moment (`LazyFree`), and without what it keeps of the data files. For those who read and write them with
+# calls it does not count that as their memory anyway, only for those who map them.
+memory() {
+  awk -v what="$1" -v data="$D/" 'FILENAME !~ /smaps$/ {if ($1 == what ":") all += $2; if ($1 == "LazyFree:") all -= $2; next}
+    /^[0-9a-f]+-[0-9a-f]+ / {mapped = index($0, data)} $1 == "Rss:" && mapped {all -= $2}
+    END {printf "%d", all / 1024}' $(each status) $(each smaps_rollup) $(each smaps)
+}
 lent() { awk '$1 == "LazyFree:" {all += $2} END {if (all > 1024) printf " and %d MB on loan", all / 1024}' $(each smaps_rollup); }
 each() { printf "/proc/%s/$1 " $P $(store); }
 
@@ -256,6 +297,8 @@ one() {
   esac
   local used; used=$(echo "$(processor) - $before" | bc)
   echo "$said" | sed "s/^produce: //; s/^/$test $1 | /; \$s/\$/ | processor $used s, most memory $(memory VmHWM) MB$(lent), load of the machine $(cut -d' ' -f1 /proc/loadavg)/"
+  # What the server said last, if it has ended by itself.
+  kill -0 $P 2>/dev/null || tail -n 5 "$D/log" >&2
   stop; rm -rf "$D"
 }
 

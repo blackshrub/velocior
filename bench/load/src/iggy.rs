@@ -5,7 +5,8 @@
 //!
 //! A batch that the server does not take in now (error 58) is sent again after 1 ms. Its latency counts from the first time.
 //!
-//! One client can have one batch on its way to each partition, whatever `--window` says. More at once takes more partitions or more producers.
+//! One client can have one batch on its way to each partition. So a producer sends each batch to the next partition: then as many are on their way
+//! as `--window` says, as long as there are more partitions than that.
 //!
 //! A consumer reads with the plain poll, which is answered at once. After a round without a single record it asks again 1 ms later. The polls that
 //! wait in the server until there is something (106 and 109) are not used.

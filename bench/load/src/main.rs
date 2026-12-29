@@ -222,6 +222,17 @@ fn consume(server: &str, topic: &str, r: &mut Reads, stop: &AtomicBool, now: imp
     Ok(())
 }
 
+/// Linux wakes up a thread up to 50 microseconds later than asked, so that it can do several things at once. That would count as latency of the
+/// server. All threads that this one starts get the same.
+fn be_on_time() {
+    unsafe extern "C" {
+        fn prctl(what: i32, ...) -> i32;
+    }
+    const PR_SET_TIMERSLACK: i32 = 29;
+    // SAFETY: a plain system call that changes nothing but this thread.
+    unsafe { prctl(PR_SET_TIMERSLACK, 1u64) };
+}
+
 fn main() -> io::Result<()> {
     let (mut server, mut topic) = ("127.0.0.1:9092".to_string(), format!("load-{}", wall()));
     let mut speaks = "kafka".to_string();
@@ -269,6 +280,7 @@ fn main() -> io::Result<()> {
         "pulsar" => pulsar::create(&server, &topic, partitions)?,
         _ => nats::create(&server, &topic, partitions)?,
     }
+    be_on_time();
     thread::sleep(Duration::from_millis(500));
 
     let begin = Instant::now();
@@ -373,9 +385,13 @@ fn main() -> io::Result<()> {
                         marked[..8].copy_from_slice(&due.to_be_bytes());
                         marked[8..16].copy_from_slice(&SIGN);
                         all[one].2 = &marked;
-                        // With a fast batch of NATS a producer stays with one stream.
-                        let round = if speaks == "nats-fast" { 0 } else { i };
-                        let index = (n as u64 + round * producers as u64) % partitions as u64;
+                        // With a fast batch of NATS a producer stays with one stream. Iggy takes only one batch at a time from a client for each
+                        // partition, so there the next one goes to the next partition. That way as many are on their way as with the others.
+                        let index = match speaks {
+                            "nats-fast" => n as u64,
+                            "iggy" | "iggy-disk" => n as u64 + i,
+                            _ => n as u64 + i * producers as u64,
+                        } % partitions as u64;
                         let ask = how.batch(topic, index as usize, i, &all);
                         // At full speed the time a batch waits for its turn is the load's own doing, so it counts from when it is sent.
                         if gap == 0 {
