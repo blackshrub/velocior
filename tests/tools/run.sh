@@ -1,7 +1,7 @@
 #!/bin/bash
-# Do the programs that come with Apache Kafka work with velocior as they are? Kafka Connect and Kafka Streams, side by side.
+# Do Kafka Connect, Kafka Streams and Apache Flink work with velocior as they are?
 #
-#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [connect-once] [streams] [streams-once]
+#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/tools/run.sh [connect] [connect-once] [streams] [streams-once] [flink-once]
 #
 # connect       A worker in distributed mode makes its three topics. A source reads 1,000 lines of a file into a topic, a sink writes them into another file. The
 #               worker is killed (kill -9) while lines are on their way and started again. Every line has to arrive, and those from before the last commit only once.
@@ -10,6 +10,9 @@
 #               were, which they can only do from the topic that keeps them.
 # streams-once  The same with processing.guarantee=exactly_once_v2, on a server of its own. The program is killed (kill -9) while it counts, and what it had open is
 #               aborted. No word may count twice, and whoever reads only committed records may see no count that was taken back.
+# flink-once    Flink copies one topic into another. Kill it with 700 lines in an open transaction and restore from a checkpoint after line 300.
+#               With a JDK, set FLINK to an unpacked Flink 2.3.1 and FLINK_KAFKA to flink-sql-connector-kafka-5.1.0-2.3.jar.
+#               The broker must accept Flink's default one-hour transaction timeout. Set it with the Kafka tool while the server runs.
 #
 # KAFKA is an unpacked release of Apache Kafka 4 (needs Java and curl). Nothing is set for the sake of velocior: the shorter times only keep the test short.
 # Everything runs in a network of its own. One line for each program, the logs in $WORK/logs. Ends with 1 if one did not pass.
@@ -17,7 +20,10 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd); S=127.0.0.1:9092
 export KAFKA=$(realpath "${KAFKA:?the folder of Apache Kafka}") VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-tools}
 [ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net "$0" "$@"
-[ $# = 0 ] && set -- connect connect-once streams streams-once
+if [ $# = 0 ]; then
+  set -- connect connect-once streams streams-once
+  [ -z "${FLINK:-}${FLINK_KAFKA:-}" ] || set -- "$@" flink-once
+fi
 ip link set lo up; rm -rf "$WORK"; mkdir -p "$WORK/logs"
 export LOG_DIR=$WORK/logs/java
 version=$(basename "$KAFKA"/libs/kafka-clients-*.jar .jar); version=${version##*-}
@@ -104,6 +110,24 @@ count() {
   echo "passed: $(tr ' ' '\n' < "$d/in" | wc -l) words counted, killed with $signal${before:+ after $before} and started without its own state"
 }
 
+flink-once() {
+  S=127.0.0.1:9095; serve flink-once || return 1
+  trap 'if [ -n "${demo:-}" ]; then kill_ -9 "$demo"; fi; kill $server; wait $server; rm -rf "$data"' EXIT
+  local d=$WORK/flink log=$WORK/logs/flink-once topic
+  local cp="$d:${FLINK:?set FLINK}/lib/*:${FLINK_KAFKA:?set FLINK_KAFKA}:$KAFKA/libs/kafka-clients-$version.jar"
+  mkdir -p "$d"
+  javac -cp "$cp" -d "$d" "$here/FlinkOnce.java" || return 1
+  tool kafka-configs --alter --entity-type brokers --entity-default --add-config transaction.max.timeout.ms=3600000 || return 1
+  for topic in input output; do tool kafka-topics --create --topic "$topic" --partitions 1 || return 1; done
+  java -cp "$cp" FlinkOnce "$S" "$d" > "$log" 2>&1 & demo=$!
+  ready() { [ -f "$d/ready" ] || ! kill -0 "$demo" 2> /dev/null; }
+  until_ 100 "no checkpoint with an open transaction" ready && [ -f "$d/ready" ] || { tail "$log"; return 1; }
+  kill_ -9 "$demo"; local code=$?; demo=
+  [ "$code" = 137 ] || { echo "Flink exited before the kill"; return 1; }
+  timeout 100 java -cp "$cp" FlinkOnce "$S" "$d" >> "$log" 2>&1 || { tail "$log"; return 1; }
+  echo "passed: 1000 lines in order, each once, killed with 700 uncommitted and restored from a checkpoint"
+}
+
 # Starts a server on $S that keeps its data until the end: serve NAME
 serve() {
   data=$(mktemp -d -p /dev/shm velocior-tools.XXXXXX)
@@ -117,6 +141,8 @@ for program in "$@"; do ("$program" > "$WORK/logs/$program.result" 2>&1) & runni
 failed=0
 for process in "${!running[@]}"; do
   program=${running[$process]}; wait "$process" || failed=1
-  printf '%-13s %-6s %s\n' "$program" "$version" "$(tail -1 "$WORK/logs/$program.result" | sed '/^passed/!s/^/failed: /')"
+  release=$version
+  if [ "$program" = flink-once ]; then release=$(basename "${FLINK:-}"/lib/flink-dist-*.jar .jar); release=${release#flink-dist-}; fi
+  printf '%-13s %-6s %s\n' "$program" "$release" "$(tail -1 "$WORK/logs/$program.result" | sed '/^passed/!s/^/failed: /')"
 done
 exit $failed
