@@ -47,6 +47,7 @@ fn weight(name: &str) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Place<'a> {
     Slot(u64),
+    #[allow(dead_code)] // Positions in a transaction come next.
     Group(&'a str),
 }
 
@@ -175,6 +176,7 @@ impl Transactions {
     }
 
     /// The transaction that is open under a name.
+    #[allow(dead_code)] // For the tools that list transactions.
     pub fn of(&self, name: &str) -> Option<&Open> {
         self.named(name)?.open.as_ref()
     }
@@ -287,6 +289,7 @@ impl Transactions {
     }
 
     /// The same for positions of a group.
+    #[allow(dead_code)]
     pub fn took_positions(&mut self, id: Id, group: &str, now: i64) {
         if self.owners.get(&id.0).is_some_and(|o| o.may_add(id).is_ok()) {
             let new = self.open(id.0, now).groups.insert(group.into(), true).is_none();
