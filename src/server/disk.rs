@@ -1819,7 +1819,11 @@ impl Store for Disk {
         Ok(Some(b))
     }
 
-    fn only_sides(&self, ids: &[u64]) -> io::Result<()> {
+    fn has_sides(&self) -> io::Result<bool> {
+        Ok(self.files.list(&self.log)?.iter().any(|p| kind(p).is_some_and(|k| k.1 == Kind::Side)))
+    }
+
+    fn only_sides(&self, ids: &BTreeSet<u64>) -> io::Result<()> {
         let files = self.files.list(&self.log)?;
         let sides: BTreeMap<u64, &PathBuf> =
             files.iter().filter_map(|p| kind(p).filter(|k| k.1 == Kind::Side).map(|k| (k.0, p))).collect();

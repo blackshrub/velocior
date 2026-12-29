@@ -120,8 +120,10 @@ pub trait Store: Send + Sync {
     fn give_up(&self, id: u64);
     /// The list of the sides, see `compact`. Nothing if there never was one.
     fn sides(&self) -> io::Result<Option<Vec<u8>>>;
+    /// Whether there are sides, whatever a list says.
+    fn has_sides(&self) -> io::Result<bool>;
     /// Removes all other sides.
-    fn only_sides(&self, ids: &[u64]) -> io::Result<()>;
+    fn only_sides(&self, ids: &BTreeSet<u64>) -> io::Result<()>;
     /// A new side of at most about this size.
     fn create_side(&self, id: u64, size: u64) -> io::Result<Box<dyn Sink + '_>>;
     /// Lets these sides and this list count, also after a power cut. As with a merged segment, everything has to be on disk that was decided before the
@@ -782,10 +784,13 @@ impl Archive {
         }
         let last = segments.last().copied();
         let sides = Arc::new(Archive::open_sides(&*store, cluster)?);
+        let ids = sides.files.iter().map(|f| f.id).collect();
         let list = List { ids: Arc::new(segments), sides, ..Default::default() };
         let archive = Archive::new(store, list, sizes, cluster);
-        let Some(id) = last else { return Ok((archive, None)) };
-        let foot = archive.foot(id)?;
+        // Nothing is removed before it is certain that all of this belongs together.
+        let foot = last.map(|id| archive.foot(id)).transpose()?;
+        archive.store.only_sides(&ids)?;
+        let Some((id, foot)) = last.zip(foot) else { return Ok((archive, None)) };
         let changes = archive.part(id, &foot.parts[CHANGES as usize - 1])?;
         let (index, counts) = archive.load(id, &foot)?;
         let mark = Position { run: foot.about.run, span: foot.about.span, counts };
@@ -1627,7 +1632,11 @@ mod tests {
             Ok(self.sides.lock().unwrap().clone())
         }
 
-        fn only_sides(&self, ids: &[u64]) -> io::Result<()> {
+        fn has_sides(&self) -> io::Result<bool> {
+            Ok(self.segments.lock().unwrap().keys().any(|id| *id >= SIDE))
+        }
+
+        fn only_sides(&self, ids: &BTreeSet<u64>) -> io::Result<()> {
             self.segments.lock().unwrap().retain(|id, _| *id < SIDE || ids.contains(id));
             Ok(())
         }

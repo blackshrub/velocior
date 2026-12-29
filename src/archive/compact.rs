@@ -12,9 +12,10 @@
 //! records that are older. A small partition lies in one file together with others, and one step takes many of those. A large one has files of its own.
 //! It needs many steps, and each of them leaves something behind that is right. So nobody else waits for long, and nothing is lost in between.
 use super::*;
+use crate::hash::Seed;
 use std::{
     collections::{HashMap, btree_map::Entry},
-    hash::{BuildHasherDefault, Hasher},
+    hash::{BuildHasher, BuildHasherDefault, Hasher},
     sync::atomic::Ordering::Relaxed,
 };
 
@@ -152,6 +153,7 @@ impl Sides {
 
     /// The same with other files in the place of some, and with the new state of some partitions. One without a state is gone.
     fn with(&self, old: &[u64], new: Vec<Side>, parts: &BTreeMap<u64, Option<Part>>, next: u64) -> Sides {
+        let old: BTreeSet<u64> = old.iter().copied().collect();
         let mut files: Vec<Side> = self.files.iter().filter(|f| !old.contains(&f.id)).copied().chain(new).collect();
         files.sort_unstable_by_key(|f| (f.slot, f.base));
         let mut all: Vec<Part> = self.parts.iter().filter(|p| !parts.contains_key(&p.slot)).copied().collect();
@@ -179,9 +181,42 @@ impl Hasher for Same {
     }
 }
 
-/// The offset of the newest record of each key, and the keys of the batch that is read just now.
+/// What a pass knows about the new records.
 #[derive(Default)]
-struct Keys(HashMap<(u64, u64), i64, BuildHasherDefault<Same>>, Vec<((u64, u64), i64)>);
+struct Keys {
+    /// The offset of the newest record of each key.
+    all: HashMap<(u64, u64), i64, BuildHasherDefault<Same>>,
+    /// The keys of the batch that is read just now.
+    some: Vec<((u64, u64), i64)>,
+    huge: Option<Huge>,
+}
+
+/// One batch can have more keys than fit into memory. Then it is the only one of its pass, and its keys have their turns: in each of them, one part of the
+/// keys is in memory, and the older records with these keys go. What remains of the batch itself is known after the last turn.
+struct Huge {
+    turn: u64,
+    turns: u64,
+    /// Nobody can choose keys that all have the same turn.
+    seed: Seed,
+    base: i64,
+    /// One bit for each of its records: there is a newer one with the same key.
+    old: Vec<u64>,
+}
+
+impl Huge {
+    fn is_old(&self, offset: i64) -> bool {
+        let place = (offset - self.base) as usize;
+        self.old.get(place / 64).is_some_and(|bits| bits >> (place % 64) & 1 == 1)
+    }
+
+    fn set_old(&mut self, offset: i64) {
+        let place = (offset - self.base) as usize;
+        if self.old.len() <= place / 64 {
+            self.old.resize(place / 64 + 1, 0);
+        }
+        self.old[place / 64] |= 1 << (place % 64);
+    }
+}
 
 /// A batch with more records than this is read twice, so that its keys do not take memory twice.
 const MANY: usize = 1 << 16;
@@ -192,15 +227,35 @@ fn halves(key: u128) -> (u64, u64) {
 
 impl Keys {
     /// Remembers all keys of a batch. If something in it cannot be read, a consumer may get none of its records, so older ones with these keys stay.
-    fn learn(&mut self, bytes: &[u8], opened: &mut u64) {
-        let Keys(all, some) = self;
+    /// With more than `most` keys it remembers none of them, and returns how many there may be in this batch.
+    fn learn(&mut self, bytes: &[u8], most: usize, opened: &mut u64) -> Option<usize> {
+        let Keys { all, some, huge } = self;
+        if let Some(h) = huge {
+            let _ = batch::read_keys(bytes, true, opened, |k| {
+                let Some(key) = k.key.map(halves).filter(|key| h.seed.hash_one(key.1) % h.turns == h.turn) else {
+                    return true;
+                };
+                let newest = all.entry(key).or_insert(k.offset);
+                if *newest != k.offset {
+                    h.set_old(k.offset.min(*newest));
+                    *newest = k.offset.max(*newest);
+                }
+                true
+            });
+            return None;
+        }
         some.clear();
+        let mut count = 0;
         let is_whole = batch::read_keys(bytes, true, opened, |k| {
+            count += k.key.is_some() as usize;
             some.extend(k.key.filter(|_| some.len() < MANY).map(|key| (halves(key), k.offset)));
             true
         });
         if is_whole.is_err() {
-            return;
+            return None;
+        }
+        if all.len() + count > most {
+            return Some(count);
         }
         let mut newest =
             |(key, offset): (_, i64)| _ = all.entry(key).and_modify(|o| *o = offset.max(*o)).or_insert(offset);
@@ -212,6 +267,7 @@ impl Keys {
                 true
             });
         }
+        None
     }
 }
 
@@ -229,13 +285,16 @@ impl See<'_> {
     /// Whether anybody still needs this record of a batch whose marks can go from `until` on. A record without a key comes from a time when the topic
     /// was not compacted. Kafka removes it as well.
     fn needs(&self, k: &batch::Keyed, until: Option<i64>) -> bool {
-        let is_newest = |key| self.keys.0.get(&halves(key)).is_none_or(|newest| *newest <= k.offset);
+        let is_newest = |key| match &self.keys.huge {
+            Some(h) if !self.clean => !h.is_old(k.offset),
+            _ => self.keys.all.get(&halves(key)).is_none_or(|newest| *newest <= k.offset),
+        };
         k.key.is_some_and(is_newest) && (k.value || until.is_none_or(|until| self.now < until))
     }
 
     /// Nothing can go from this batch, and nobody has to look into it.
     fn needs_all(&self, b: &Batch) -> bool {
-        self.clean && self.keys.0.is_empty() && batch::marks(b).is_none_or(|until| self.now < until)
+        self.clean && self.keys.all.is_empty() && batch::marks(b).is_none_or(|until| self.now < until)
     }
 }
 
@@ -460,11 +519,17 @@ impl Archive {
         self.opened.load(Relaxed) - from >= 4 * self.large
     }
 
-    /// Reads the list at a start, and removes the files that it does not name.
+    /// Reads the list at a start.
     pub(super) fn open_sides(store: &dyn Store, cluster: Uuid) -> io::Result<Sides> {
-        let sides = store.sides()?.map_or_else(|| Ok(Sides::default()), |b| Sides::read(&b, cluster))?;
-        store.only_sides(&sides.files.iter().map(|f| f.id).collect::<Vec<_>>())?;
-        Ok(sides)
+        match store.sides()? {
+            Some(b) => Sides::read(&b, cluster),
+            // There is a list before there is a first file, so somebody has removed it. Without it nobody knows which of them count.
+            None if store.has_sides()? => {
+                let why = "the list of compacted records is missing. Bring compact.list back from where the data came from: without it these records are lost";
+                Err(io::Error::new(io::ErrorKind::InvalidData, why))
+            }
+            None => Ok(Sides::default()),
+        }
     }
 
     /// Whether something is written that does not count yet.
@@ -509,7 +574,13 @@ impl Archive {
         }
         let step = work.step.take().unwrap();
         let new: Vec<u64> = step.new.iter().map(|n| n.0).collect();
-        match self.store.commit_sides(&new, SIDE | step.sides.next, &step.sides.write(self.cluster)) {
+        let turn = SIDE | step.sides.next;
+        // Before the first file has its name there is a list without files, so a list that is missing later was not simply never written.
+        let is_first = self.segments.read().unwrap().sides.next == 0;
+        let ready =
+            if is_first { self.store.commit_sides(&[], turn, &Sides::default().write(self.cluster)) } else { Ok(true) };
+        let list = step.sides.write(self.cluster);
+        match ready.and_then(|ready| if ready { self.store.commit_sides(&new, turn, &list) } else { Ok(false) }) {
             Ok(true) => {}
             Ok(false) => {
                 work.step = Some(step);
@@ -588,7 +659,7 @@ impl Archive {
             work.pass = None;
         }
         let due = self.due(work, list, segments, wants, now, start)?;
-        work.heavy.retain(|slot| sides.part(*slot).is_some());
+        work.heavy.retain(|slot| sides.part(*slot).is_some() || due.iter().any(|d| d.want.slot == *slot));
         let is_large = |d: &Due| d.live + d.bytes > self.side() || work.heavy.contains(&d.want.slot);
         let is_alone = |p: &&Part| p.live > self.side() as i64 || work.heavy.contains(&p.slot);
         let large = sides.parts.iter().filter(is_alone).map(|p| p.slot);
@@ -728,7 +799,8 @@ impl Archive {
         Ok(last)
     }
 
-    /// Learns the keys of new records, and returns up to which offset. There can be more keys than fit. `opened`: what it was when the step began.
+    /// Learns the keys of new records, and returns up to which offset. There can be more keys than fit: then also how many the next batch has.
+    /// `opened`: what it was when the step began.
     fn learn(
         &self,
         shelf: &mut Shelf,
@@ -736,16 +808,23 @@ impl Archive {
         (slot, from, to): (u64, i64, i64),
         (most, opened): (u64, u64),
         keys: &mut Keys,
-    ) -> io::Result<i64> {
-        let (mut end, mut bytes) = (from, 0);
+    ) -> io::Result<(i64, Option<usize>)> {
+        let (mut end, mut bytes, mut too_many) = (from, 0, None);
         self.each(shelf, ids, (slot, from, to), &mut |b, all, _| {
             let mut more = 0;
-            keys.learn(all, &mut more);
+            if let Some(h) = &mut keys.huge {
+                h.base = b.base;
+            }
+            too_many = keys.learn(all, self.most_keys(), &mut more);
             self.opened.fetch_add(more, Relaxed);
+            if too_many.is_some() {
+                return Ok(false);
+            }
             (end, bytes) = (b.end(), bytes + all.len() as u64);
-            Ok(keys.0.len() < self.most_keys() && bytes < most && !self.is_enough(opened))
+            // A huge one is alone.
+            Ok(keys.huge.is_none() && bytes < most && !self.is_enough(opened))
         })?;
-        Ok(end)
+        Ok((end, too_many))
     }
 
     /// The state of a partition after its records up to `end` have come to the sides. `last` is where the last of them ends in the segments.
@@ -882,7 +961,12 @@ impl Archive {
                     let (mut to, mut keys) = (clean, Keys::default());
                     let begun = self.opened.load(Relaxed);
                     if let Some(d) = due.filter(|d| d.from < d.upto && !self.is_enough(opened)) {
-                        to = self.learn(&mut shelf, window, (slot, d.from, d.upto), (u64::MAX, begun), &mut keys)?;
+                        let too_many;
+                        (to, too_many) =
+                            self.learn(&mut shelf, window, (slot, d.from, d.upto), (u64::MAX, begun), &mut keys)?;
+                        if too_many.is_some() {
+                            heavy.push(slot);
+                        }
                     }
                     if begin >= to {
                         parts.insert(slot, None);
@@ -954,16 +1038,31 @@ impl Archive {
         };
         if pass.read < pass.upto {
             let from = pass.read.max(begin);
-            let read =
+            let is_first = pass.keys.all.is_empty() && from == clean.max(begin);
+            let (read, too_many) =
                 self.learn(&mut shelf, new(from)?, (slot, from, pass.upto), (self.large, opened), &mut pass.keys)?;
-            if read == from {
+            if let Some(count) = too_many {
+                if is_first && read == from {
+                    let turns = count.div_ceil(self.most_keys()) as u64;
+                    pass.keys.huge = Some(Huge { turn: 0, turns, seed: Seed(now as u64), base: 0, old: Vec::new() });
+                    return Ok(Some(None));
+                }
+                pass.upto = read;
+            }
+            if pass.keys.huge.is_some() {
+                // Only this batch.
+                pass.upto = read;
+            } else if read == from {
                 // There is nothing where something should be. Those records were deleted in between.
                 pass.upto = read;
             }
             pass.read = read;
-            if pass.keys.0.len() >= self.most_keys() {
-                pass.upto = pass.read;
-            }
+            return Ok(Some(None));
+        }
+        if let Some(h) = pass.keys.huge.as_mut().filter(|h| pass.at >= clean && h.turn + 1 < h.turns) {
+            h.turn += 1;
+            pass.keys.all.clear();
+            (pass.read, pass.at, pass.marks) = (clean.max(begin), i64::MIN, i64::MAX);
             return Ok(Some(None));
         }
         let (keys, until) = (&pass.keys, now.saturating_add(pass.want.marks));
@@ -1001,7 +1100,9 @@ impl Archive {
                     at = f.end;
                     continue;
                 }
-                if stays || cost + f.size() > most {
+                // One batch alone can be more than what a step is meant to write. Without this it would stop everybody.
+                let fits = cost + f.size() <= most || files.is_empty() && f.size() <= self.store.room();
+                if stays || !fits {
                     break;
                 }
                 (cost, at) = (cost + f.size(), f.end);
@@ -1200,7 +1301,9 @@ mod tests {
                     continue;
                 }
                 self.now += self.random.below(5) as i64;
-                let records: Vec<Sent> = (0..1 + self.random.below(8))
+                // Sometimes one batch has more keys than there is memory for.
+                let most = if self.random.below(100) == 0 { 700 } else { 8 };
+                let records: Vec<Sent> = (0..1 + self.random.below(most))
                     .map(|_| {
                         let key = self.random.below(self.keys[slot as usize]).to_string().repeat(1 + slot as usize % 3);
                         let long = if bombs && self.random.below(30) == 0 { 40_000 } else { 120 };
@@ -1386,6 +1489,10 @@ mod tests {
             if let Some((new, ..)) = self.archive.tally.lock().unwrap().pending.take() {
                 self.store.give_up(new);
             }
+            // The same is true of what the compaction has written.
+            if let Some(step) = self.archive.work.lock().unwrap().step.take() {
+                step.new.iter().for_each(|new| self.store.give_up(new.0));
+            }
             let (archive, last) = Archive::open(self.store.clone(), sizes, OURS).unwrap();
             assert_eq!(last.is_some(), self.chunk > 0);
             self.archive = archive;
@@ -1471,6 +1578,9 @@ mod tests {
     }
 
     /// One partition with a long batch at the times 10, 20 and so on, each with the same key.
+    /// All that is there gets compacted at once.
+    const ANY: Want = Want { slot: 0, ratio: 0., young: i64::MAX, old: i64::MIN, marks: 0 };
+
     fn plain(batches: i64) -> (Arc<Memory>, Archive) {
         let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
         let archive = Archive::new(store.clone(), List::default(), (300, 1 << 20), OURS);
@@ -1499,9 +1609,8 @@ mod tests {
             row = Row { end: n + 1, bytes: row.bytes + one.len() as i64, max_time: n, ..row };
             settle(&archive, 1 + n as u64, &[(0, n, n as u64, one)], &[row], 1 + n as u64);
         }
-        let want = Want { slot: 0, ratio: 0., young: i64::MAX, old: i64::MIN, marks: 0 };
         let mut steps = 0;
-        while archive.compact(&[want], 1000, &|_| 0).unwrap() != Merge::Nothing {
+        while archive.compact(&[ANY], 1000, &|_| 0).unwrap() != Merge::Nothing {
             let opened = archive.opened.swap(0, Relaxed);
             assert!(opened <= 2 * most + 4 * 61_000, "{opened} bytes in one step");
             steps += 1;
@@ -1511,9 +1620,69 @@ mod tests {
         assert!(archive.moved().is_empty());
     }
 
+    /// The keys of one batch may need more memory than there is for all of them, however it was packed.
+    #[test]
+    fn a_batch_with_very_many_keys_does_not_take_more_memory() {
+        let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+        let archive = Archive::new(store, List::default(), (300, 64 << 10), OURS);
+        let (most, mut row, mut all) = (archive.most_keys(), Row::default(), BTreeMap::new());
+        let key = |n: i64| (n * n % 7919).to_string();
+        for (chunk, count) in [300, 300, 9000, 5, 6000].into_iter().enumerate() {
+            let keys: Vec<String> = (row.end..row.end + count).map(key).collect();
+            let value = |n: i64| (n % 5 > 0).then_some(&b"value"[..]);
+            let texts: Vec<batch::Written> =
+                (row.end..).zip(&keys).map(|(n, key)| (n, Some(key.as_bytes()), value(n))).collect();
+            let mut one = batch::pack(&batch::build_any(&texts, -1, -1, -1), Codec::Zstd).unwrap();
+            one[..8].copy_from_slice(&row.end.to_be_bytes());
+            all.extend(keys.into_iter().zip(row.end..));
+            let end = row.end + count;
+            row = Row { end, bytes: row.bytes + one.len() as i64, max_time: end - 1, ..row };
+            settle(&archive, 1 + chunk as u64, &[(0, end - count, 0, one)], &[row], 1 + chunk as u64);
+        }
+        let mut turns = 0;
+        // The marks of deleted keys go with the second look.
+        for now in [1000, 1001] {
+            while archive.compact(&[ANY], now, &|_| 0).unwrap() != Merge::Nothing {
+                if let Some(pass) = &archive.work.lock().unwrap().pass {
+                    turns = turns.max(pass.keys.huge.as_ref().map_or(0, |h| h.turn + 1));
+                    assert!(pass.keys.all.len() < most * 3 / 2, "{} keys in memory", pass.keys.all.len());
+                }
+            }
+        }
+        assert!(archive.compacted(0) == row.end && turns >= 5, "{turns} turns up to {}", archive.compacted(0));
+        let mut found = Vec::new();
+        let list = archive.segments.read().unwrap().clone();
+        let ids: Vec<u64> = list.sides.files.iter().map(|f| f.id).collect();
+        let mut look = |_: &Batch, bytes: &[u8], _| {
+            batch::read_keys(bytes, true, &mut 0, |k| {
+                found.push(k.offset);
+                true
+            })?;
+            Ok(true)
+        };
+        archive.each(&mut Shelf::default(), &ids, (0, 0, row.end), &mut look).unwrap();
+        let mut wanted: Vec<i64> = all.into_values().filter(|n| n % 5 > 0).collect();
+        wanted.sort();
+        assert_eq!(found, wanted);
+    }
+
+    /// Somebody has removed the list, or did not copy it. The files that it named hold the only copy of these records.
+    #[test]
+    fn files_without_their_list_stay() {
+        let (store, archive) = plain(5);
+        while archive.compact(&[ANY], 1000, &|_| 0).unwrap() != Merge::Nothing {}
+        let count = || store.segments.lock().unwrap().keys().filter(|id| **id >= SIDE).count();
+        let (before, list) = (count(), store.sides.lock().unwrap().take());
+        let open = || Archive::open(store.clone(), (300, 1 << 20), OURS).map(|a| a.0.compacted(0));
+        assert!(before > 0 && open().unwrap_err().to_string().contains("compact.list"));
+        assert_eq!(count(), before);
+        *store.sides.lock().unwrap() = list;
+        assert_eq!((open().unwrap(), count()), (5, before));
+    }
+
     #[test]
     fn a_topic_says_when_its_records_are_compacted() {
-        let any = Want { slot: 0, ratio: 0., young: i64::MAX, old: i64::MIN, marks: 0 };
+        let any = ANY;
         // `ends`: how far each of the wants gets, one after the other.
         let after = |wants: &[Want], ends: &[i64]| {
             let archive = plain(10).1;
@@ -1536,8 +1705,7 @@ mod tests {
     #[test]
     fn a_start_reads_the_list_of_the_sides() {
         let (store, archive) = plain(5);
-        let want = Want { slot: 0, ratio: 0., young: i64::MAX, old: i64::MIN, marks: 0 };
-        while archive.compact(&[want], 1000, &|_| 0).unwrap() != Merge::Nothing {}
+        while archive.compact(&[ANY], 1000, &|_| 0).unwrap() != Merge::Nothing {}
         let sizes = (300, 1 << 20);
         let open = |cluster| Archive::open(store.clone(), sizes, cluster).map(|a| a.0.compacted(0));
         assert_eq!(open(OURS).unwrap(), 5);
