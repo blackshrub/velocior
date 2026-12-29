@@ -124,11 +124,13 @@ def confirm():
 
 
 def memory():
-    """Resident memory of the server in kB, nothing while it is away."""
+    """Memory of the server in kB, nothing while it is away. What the system can take back at any time (LazyFree) does not count: the server keeps the
+    records that were written last there, up to half of the memory of the machine."""
     try:
-        with open(f"{work}/server.pid") as pid, open(f"/proc/{pid.read().strip()}/status") as status:
-            return next(int(line.split()[1]) for line in status if line.startswith("VmRSS"))
-    except (OSError, StopIteration):
+        with open(f"{work}/server.pid") as pid, open(f"/proc/{pid.read().strip()}/smaps_rollup") as rollup:
+            sizes = {line.split()[0]: int(line.split()[1]) for line in rollup if line.endswith("kB\n")}
+        return sizes["Rss:"] - sizes.get("LazyFree:", 0)
+    except (OSError, KeyError):
         return None
 
 
