@@ -7,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicI16, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI16, AtomicUsize, Ordering::Relaxed},
     },
     thread::{sleep, spawn},
     time::{Duration, Instant},
@@ -421,6 +421,9 @@ fn limits_do_not_hold_up_the_copy() {
 /// Stands before a source, and can let it answer every fetch of the topic "lonely" with an error.
 #[derive(Default)]
 struct Door {
+    by_id: bool,
+    pause_fetch: AtomicBool,
+    waiting: AtomicBool,
     error: AtomicI16,
     refused: AtomicUsize,
     /// Connections that have ended.
@@ -442,8 +445,20 @@ impl Door {
             let mut pass = move || -> Option<()> {
                 loop {
                     let ask = frame(&mut c)?;
+                    if ask[4..6] == [0, 1] && door.pause_fetch.load(Relaxed) {
+                        door.waiting.store(true, Relaxed);
+                        while door.pause_fetch.load(Relaxed) {
+                            sleep(Duration::from_millis(5));
+                        }
+                    }
                     s.write_all(&ask).ok()?;
                     let (mut answer, error) = (frame(&mut s)?, door.error.load(Relaxed));
+                    // The fault tests below also cover a source with name-based fetches.
+                    if ask[4..6] == [0, 18] && !door.by_id {
+                        let (id, mut versions) = request::hear::<ApiVersionsResponse>(&answer[4..], 0).ok()?;
+                        versions.api_keys.iter_mut().find(|k| k.api_key == FetchRequest::KEY)?.max_version = 11;
+                        answer = request::respond(&versions, 0, id).buf;
+                    }
                     // After the name come the number of partitions, which one is the first, and its error.
                     let at = answer.windows(8).position(|w| w == b"\0\x06lonely");
                     if let Some(at) = at.filter(|_| ask[4..6] == [0, 1] && error != 0) {
@@ -868,21 +883,40 @@ fn a_copy_resumes_after_all_its_records_expire_only_at_the_same_source() {
 
 #[test]
 fn replacing_a_topic_at_the_source_does_not_stop_the_others() {
-    let source = server("replaced-source", Settings::default());
-    let copy = server("replaced-copy", Settings { follower: Some("word".into()), ..Default::default() });
+    for by_id in [true, false] {
+        replace_while_fetching(by_id);
+    }
+}
+
+fn replace_while_fetching(by_id: bool) {
+    let listen = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listen.local_addr().unwrap();
+    let advertised = Some((address.ip().to_string(), address.port() as i32));
+    let source = server(&format!("replaced-source-{by_id}"), Settings { advertised, ..Default::default() });
+    let door = Arc::new(Door { by_id, ..Default::default() });
+    let d = door.clone();
+    spawn(move || d.open(listen, source));
+    let copy =
+        server(&format!("replaced-copy-{by_id}"), Settings { follower: Some("word".into()), ..Default::default() });
     for name in ["old", "other"] {
         new_topic(source, name, 1, &[]);
         put_some(source, name, 0, 3);
     }
-    let f = follow::start(copy, source.to_string(), "word".into(), Duration::from_millis(150)).unwrap();
+    let f = follow::start(copy, address.to_string(), "word".into(), Duration::from_millis(150)).unwrap();
     for name in ["old", "other"] {
         same(source, copy, name, 0);
     }
+    // Hold a fetch already addressed to the old topic until its replacement has records at the same offsets.
+    door.pause_fetch.store(true, Relaxed);
+    until("a fetch is on the way", || door.waiting.load(Relaxed));
     let remove = DeleteTopicsRequest { topic_names: vec!["old"], timeout_ms: 1000, ..Default::default() };
     let mut to = TcpStream::connect(source).unwrap();
     let r = call::<DeleteTopicsResponse<'_>>(&mut to, &mut Vec::new(), &remove, 3).responses[0].error_code;
     assert_eq!(r, 0);
     new_topic(source, "old", 1, &[]);
+    put_some(source, "old", 0, 3);
+    put_some(source, "old", 0, 3);
+    door.pause_fetch.store(false, Relaxed);
     new_topic(source, "new", 1, &[]);
     put_some(source, "new", 0, 3);
     same(source, copy, "new", 0);

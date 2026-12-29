@@ -38,6 +38,7 @@ fn origin(cluster: Option<&str>, topic: Uuid) -> Option<Arc<str>> {
 }
 const OFFSETS: i16 = 5;
 const FETCH: i16 = 11;
+const FETCH_BY_ID: i16 = 13;
 const PRODUCE: i16 = 7;
 const CREATE: i16 = 5;
 const GROW: i16 = 1;
@@ -84,6 +85,7 @@ enum News {
 #[derive(Default)]
 struct Known {
     metadata: i16,
+    by_id: bool,
     /// What was said once and is not said again.
     said: HashSet<String>,
     /// Topics that were brought here with their settings, and when all settings were compared.
@@ -160,6 +162,7 @@ impl Following {
         let speaks =
             |key, v| r.api_keys.iter().any(|k| k.api_key == key && (k.min_version..=k.max_version).contains(&v));
         known.metadata = if speaks(MetadataRequest::KEY, WITH_IDS) { WITH_IDS } else { METADATA };
+        known.by_id = speaks(FetchRequest::KEY, FETCH_BY_ID);
         let needs = [
             (MetadataRequest::KEY, METADATA),
             (ListOffsetsRequest::KEY, OFFSETS),
@@ -326,6 +329,9 @@ impl Following {
                             .clone();
                         let mut part = Part::new(name.into(), p.partition_index, copied);
                         part.source = source.clone();
+                        if known.by_id {
+                            part.id = t.topic_id;
+                        }
                         free.entry(address).or_default().push(part);
                     }
                     None => missing = true,

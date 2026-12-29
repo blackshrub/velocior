@@ -32,6 +32,7 @@ const BACK: usize = 1000;
 pub struct Part {
     pub topic: String,
     pub index: i32,
+    pub id: Uuid,
     pub source: Option<Arc<str>>,
     saved: i64,
     /// Where the next batch has to begin here, and from where on the source is asked.
@@ -58,6 +59,7 @@ impl Part {
         Part {
             topic,
             index,
+            id: Uuid::ZERO,
             source: None,
             saved: 0,
             next: 0,
@@ -96,12 +98,25 @@ struct Copy<'a> {
     /// In which order the source is asked. Who got something goes to the end: only the first one is sure to get a batch of any size.
     order: Vec<usize>,
     find: HashMap<String, HashMap<i32, usize>>,
+    ids: HashMap<Uuid, usize>,
+    fetch: i16,
 }
 
 /// Copies the partitions that come in, until the round is over or none of them is left.
 pub fn run(all: &Following, address: &str, inbox: Receiver<Vec<Part>>, news: &Sender<News>) -> io::Result<()> {
     let (here, there) = (Link::home(&all.here, &all.word)?, Link::new(address)?);
-    let mut c = Copy { all, here, there, inbox, news, order: vec![], parts: vec![], find: HashMap::new() };
+    let mut c = Copy {
+        all,
+        here,
+        there,
+        inbox,
+        news,
+        order: vec![],
+        parts: vec![],
+        find: HashMap::new(),
+        ids: HashMap::new(),
+        fetch: FETCH,
+    };
     let mut buf = Vec::new();
     c.begin()?;
     c.ask()?;
@@ -134,11 +149,48 @@ pub fn offsets(link: &mut Link, parts: &[&Part], time: i64, isolation_level: i8)
     Ok(parts.iter().map(of).collect())
 }
 
+/// Check a name-based answer before using it for a topic with a known identity.
+fn verify<'a>(link: &mut Link, parts: impl Iterator<Item = &'a Part>) -> io::Result<()> {
+    use metadata_request::MetadataRequestTopic;
+    let mut expected = HashMap::new();
+    for p in parts {
+        if let Some(source) = &p.source {
+            expected.insert(p.topic.as_str(), source);
+        }
+    }
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let topics = expected.keys().map(|&name| MetadataRequestTopic { name: Some(name), ..Default::default() }).collect();
+    let ask = MetadataRequest { topics: Some(topics), allow_auto_topic_creation: false, ..Default::default() };
+    link.say(&ask, WITH_IDS)?;
+    let mut buf = Vec::new();
+    let r: MetadataResponse<'_> = link.hear(&mut buf, WITH_IDS)?;
+    for t in &r.topics {
+        if let Some(id) = t.name.and_then(|name| expected.remove(name))
+            && (t.error_code != 0 || origin(r.cluster_id, t.topic_id).as_ref() != Some(id))
+        {
+            return Err(wrong("a source topic changed while it was being copied"));
+        }
+    }
+    if !expected.is_empty() {
+        return Err(wrong("the source did not confirm the identity of every topic"));
+    }
+    Ok(())
+}
+
 /// The batch that holds an offset, or the first one after it. None if there is none any more.
 pub fn batch_at(link: &mut Link, p: &Part, offset: i64) -> io::Result<Option<Batch>> {
-    link.say(&question([(p, offset, 1)].into_iter(), 1, 0), FETCH)?;
+    read_at(link, p, offset, FETCH)
+}
+
+fn read_at(link: &mut Link, p: &Part, offset: i64, version: i16) -> io::Result<Option<Batch>> {
+    link.say(&question([(p, offset, 1)].into_iter(), 1, 0), version)?;
     let mut buf = Vec::new();
-    let r: FetchResponse<'_> = link.hear(&mut buf, FETCH)?;
+    let r: FetchResponse<'_> = link.hear(&mut buf, version)?;
+    if version == FETCH_BY_ID && r.responses.first().is_none_or(|t| t.topic_id != p.id) {
+        return Err(wrong("the source answered for a different topic"));
+    }
     match r.responses.first().and_then(|t| t.partitions.first()).map(|p| (p.error_code, &p.records)) {
         Some((0, Records::Here(b))) => {
             Ok(batch::split(b).map(|b| b.0).find(|b| b.count > 0 && b.base.saturating_add(b.count as i64) > offset))
@@ -158,7 +210,7 @@ fn question<'a>(parts: impl Iterator<Item = (&'a Part, i64, i32)>, most: i32, is
     let mut topics: Vec<FetchTopic<'_>> = Vec::new();
     for (p, fetch_offset, partition_max_bytes) in parts {
         if topics.last().is_none_or(|t| t.topic != p.topic) {
-            topics.push(FetchTopic { topic: &p.topic, ..Default::default() });
+            topics.push(FetchTopic { topic: &p.topic, topic_id: p.id, ..Default::default() });
         }
         let one = FetchPartition {
             partition: p.index,
@@ -186,6 +238,9 @@ impl Copy<'_> {
     /// Takes in what has come, and looks where new partitions go on: from what is here, if that is a copy of what the source has.
     fn begin(&mut self) -> io::Result<()> {
         for p in self.inbox.try_iter().flatten() {
+            if p.id != Uuid::ZERO {
+                self.ids.insert(p.id, self.parts.len());
+            }
             self.find.entry(p.topic.clone()).or_default().insert(p.index, self.parts.len());
             self.order.push(self.parts.len());
             self.parts.push(p);
@@ -200,6 +255,15 @@ impl Copy<'_> {
         let [start, end] = [-2, -1].map(|time| offsets(&mut self.there, &parts, time, 1));
         let [mine, from] = [-1, -2].map(|time| offsets(&mut self.here, &parts, time, 1));
         let (start, end, mine, from) = (start?, end?, mine?, from?);
+
+        // ListOffsets uses names even on a new broker. Before a deletion here, verify that the
+        // reported start still belongs to this topic, not a replacement under the same name.
+        let trimming = parts
+            .iter()
+            .zip(&start)
+            .zip(&from)
+            .filter_map(|((&p, start), from)| matches!((start, from), (Ok(s), Ok(f)) if f < s).then_some(p));
+        verify(&mut self.there, trimming)?;
 
         // A restart after retention can affect every partition at once. Read the confirmations in batches.
         let expired: Vec<_> = new
@@ -296,7 +360,9 @@ impl Copy<'_> {
                 if b.end() <= p.start {
                     return Ok(false);
                 }
-                let Some(s) = batch_at(&mut self.there, p, b.base.max(p.start))?.filter(|s| s.base <= b.base) else {
+                let version = if p.id == Uuid::ZERO { FETCH } else { FETCH_BY_ID };
+                let Some(s) = read_at(&mut self.there, p, b.base.max(p.start), version)?.filter(|s| s.base <= b.base)
+                else {
                     return Ok(false);
                 };
                 if (s.base, s.count, s.crc) == (b.base, b.count, b.crc) {
@@ -356,19 +422,28 @@ impl Copy<'_> {
         self.order.iter().for_each(|i| self.parts[*i].asked = self.parts[*i].from);
         let each = (MOST / self.order.len().max(1) as i32).max(1 << 20);
         let parts = self.order.iter().map(|i| (&self.parts[*i], self.parts[*i].from, each));
-        self.there.say(&question(parts, MOST, 1), FETCH)
+        self.fetch = if self.ids.len() == self.find.len() { FETCH_BY_ID } else { FETCH };
+        self.there.say(&question(parts, MOST, 1), self.fetch)
     }
 
     /// Hears one fetch, asks for the next one, and stores what the first has brought.
     fn turn(&mut self, buf: &mut Vec<u8>) -> io::Result<()> {
-        let r: FetchResponse<'_> = self.there.hear(buf, FETCH)?;
+        let r: FetchResponse<'_> = self.there.hear(buf, self.fetch)?;
         if r.error_code != 0 {
             return Err(wrong(format!("a fetch fails with error {}", r.error_code)));
         }
-        let answers = r.responses.iter().flat_map(|t| t.partitions.iter().map(move |p| (t.topic, p)));
+        let answers = r.responses.iter().flat_map(|t| t.partitions.iter().map(move |p| (t, p)));
         let quiet = answers.clone().all(|(_, p)| matches!(p.records, Records::Null | Records::Here([])));
         let (mut ready, mut there) = (Vec::new(), Vec::new());
-        for (topic, a) in answers {
+        for (t, a) in answers {
+            let topic = if self.fetch == FETCH_BY_ID {
+                let Some(&i) = self.ids.get(&t.topic_id) else {
+                    return Err(wrong("the source answered for a different topic"));
+                };
+                self.parts[i].topic.as_str()
+            } else {
+                t.topic
+            };
             let Some(&i) = self.find.get(topic).and_then(|t| t.get(&a.partition_index)) else { continue };
             let p = &mut self.parts[i];
             if p.over || p.new || p.asked != p.from {
@@ -412,6 +487,9 @@ impl Copy<'_> {
             if self.parts[i].behind && (quiet || self.parts[i].from >= a.last_stable_offset) {
                 there.push(i);
             }
+        }
+        if self.fetch == FETCH {
+            verify(&mut self.there, ready.iter().map(|(i, _)| &self.parts[*i]))?;
         }
         self.begin()?;
         self.ask()?;
