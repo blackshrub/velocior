@@ -304,6 +304,11 @@ impl World {
         self.settled
     }
 
+    /// See `Core::aborted`.
+    pub fn aborted(&self) -> usize {
+        self.server.as_ref().unwrap().core.aborted()
+    }
+
     pub fn segments(&self) -> usize {
         self.server.as_ref().map_or(0, |s| s.archive.segments())
     }

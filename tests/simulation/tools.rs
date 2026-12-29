@@ -217,7 +217,7 @@ fn a_tool_finds_every_producer_of_a_partition() {
     }
     use describe_producers_request::*;
     let topics = vec![
-        TopicRequest { name: TOPIC, partition_indexes: vec![2, 0, 7, 2] },
+        TopicRequest { name: TOPIC, partition_indexes: vec![2, 0, 1, 7, 2] },
         TopicRequest { name: "nothing", partition_indexes: vec![0] },
     ];
     let question = DescribeProducersRequest { topics };
@@ -238,14 +238,14 @@ fn a_tool_finds_every_producer_of_a_partition() {
         assert_eq!(r.topics.iter().map(|t| t.name).collect::<Vec<_>>(), [TOPIC, "nothing"]);
         let errors: Vec<_> =
             r.topics.iter().flat_map(|t| &t.partitions).map(|p| (p.partition_index, p.error_code)).collect();
-        assert_eq!(errors, [(2, 0), (0, 0), (7, 3), (2, 42), (0, 3)]);
-        for (p, later) in r.topics[0].partitions.iter().zip(&later.topics[0].partitions).take(2) {
+        assert_eq!(errors, [(2, 0), (0, 0), (1, 0), (7, 3), (2, 42), (0, 3)]);
+        for (p, later) in r.topics[0].partitions.iter().zip(&later.topics[0].partitions).take(3) {
             let ids: Vec<i64> = p.active_producers.iter().map(|p| p.producer_id).collect();
             assert!(ids.is_sorted_by(|a, b| a < b), "one comes twice");
             // Those that are still there after the answer were there all the time.
             let mut stayed = later.active_producers.iter().map(|p| p.producer_id).filter(|id| *id < 5000);
             assert!(stayed.all(|id| ids.binary_search(&id).is_ok()), "one is missing");
-            assert!(busy || ids.len() as i64 == 5000 / PARTS as i64 + (p.partition_index == 0) as i64);
+            assert!(busy || ids.len() as i64 == (5000 - p.partition_index as i64 + PARTS as i64 - 1) / PARTS as i64);
             for p1 in &p.active_producers {
                 let (part, last, time) = sent[&p1.producer_id];
                 let expected = Producer {
@@ -332,6 +332,60 @@ fn a_tool_ends_a_transaction_as_a_whole() {
     assert_eq!(visible(&mut w, 0).0.len(), 1);
     // Also after its end the older epoch is wrong.
     assert_eq!([end(&mut w, 0, id), end(&mut w, 0, now), end(&mut w, 0, next)], [47, 0, 0]);
+}
+
+/// Somebody aborts without end, and some of it only after its records are in segments. The server forgets that again, and the records of others stay.
+#[test]
+fn what_was_aborted_takes_no_memory_for_long() {
+    let mut w = world(15);
+    with_topic(&mut w);
+    let names: Vec<String> = (0..12).map(|n| format!("name {n}")).collect();
+    let mut ids: Vec<_> = names.iter().map(|n| begin(&mut w, n, 600_000, NEW).unwrap()).collect();
+    let (mut most, mut aborted, mut good) = (0, 0, 0);
+    let (mut since, mut sent) = (vec![0; names.len()], vec![0; names.len()]);
+    for round in 0..2500 {
+        let n = round % names.len();
+        // The first ones decide at once, the others when there are some more segments.
+        let is_done = n < 4 || w.made() > since[n] + 1;
+        send(&mut w, &names[n], ids[n], 0, sent[n]).unwrap();
+        sent[n] += 1;
+        if is_done {
+            ids[n] = decide(&mut w, &names[n], ids[n], false).unwrap();
+            (since[n], sent[n]) = (w.made(), 0);
+            aborted += 1;
+        }
+        if round % 10 == 0 {
+            let bytes = build(&mut w, (0, round as u64), None);
+            w.ask(&produce(None, 0, &bytes), 12);
+            good += 1;
+            w.pass(20);
+        }
+        most = most.max(w.aborted());
+    }
+    for n in 0..names.len() {
+        decide(&mut w, &names[n], ids[n], false).unwrap();
+    }
+    let end = w.made() + 3;
+    while w.made() < end {
+        let bytes = build(&mut w, (0, 0), None);
+        w.ask(&produce(None, 1, &bytes), 12);
+    }
+    for _ in 0..4 {
+        w.pass(60_000);
+        while w.turn() {}
+    }
+    assert_eq!(w.aborted(), 0, "something is never forgotten");
+    // That is how much fits into the memory for batches, however long it goes on.
+    assert!(most < 400 && aborted > 1000, "{most} of {aborted} were known at a time");
+    let (mut found, mut at) = (0, 0);
+    loop {
+        let (more, next, stable, _) = batches(&w.ask(&fetch(0, at, true, 1 << 20, 0), 11), at);
+        (found, at) = (found + more.len(), next);
+        if next == stable {
+            break;
+        }
+    }
+    assert_eq!(found, good);
 }
 
 /// How long something lasts can be changed while the server runs.

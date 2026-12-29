@@ -768,6 +768,7 @@ mod tests {
             let found = self.all.begin(&b, self.now, || id);
             let open = self.all.of(name).cloned();
             let other = open.is_some() && self.all.named(name).unwrap().two_phase != c.two_phase;
+            let began = self.all.named(name).map(|o| o.began);
             match found {
                 Err(Error::ProducerFenced) => {
                     assert!(was.is_some() && !mine, "the owner of a name cannot go on");
@@ -803,6 +804,7 @@ mod tests {
                         c.number = kept.unwrap_or(0);
                         (c.kept, c.failed) = (true, false);
                         assert!(self.all.of(NAMES[name]).is_some_and(|o| o.id == open.id), "it is told who began it");
+                        assert_eq!(self.all.named(NAMES[name]).map(|o| o.began), began, "it is told when it began");
                         self.seen.insert("kept");
                     }
                 }

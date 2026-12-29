@@ -600,7 +600,7 @@ mod tests {
         for seed in 0..2_000 {
             let mut random = Random(seed);
             let first = random.below(1_000) as i64;
-            let (mut slices, mut aborted, mut truth) = (Vec::new(), Shared::default(), Vec::new());
+            let (mut slices, aborted, mut truth) = (Vec::new(), Shared::default(), Vec::new());
             let mut next = first;
             for _ in 0..1 + random.below(4) {
                 let (mut bytes, start) = (Vec::new(), next);

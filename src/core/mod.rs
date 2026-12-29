@@ -1089,6 +1089,11 @@ impl Core {
         assert!(self.log.early.keys().all(|n| *n > self.log.durable + 1), "a change waits for nothing");
     }
 
+    /// How many notes there are about transactions that were aborted. For tests.
+    pub fn aborted(&self) -> usize {
+        self.parts.values().map(|p| p.marks.len()).sum()
+    }
+
     /// When `finish` has to run again even if nothing happens.
     pub fn deadline(&self) -> Option<i64> {
         self.timers.first_key_value().map(|t| t.0.0)

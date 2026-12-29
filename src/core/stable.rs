@@ -126,6 +126,11 @@ impl Marks {
         self.0.as_ref().map_or(0, |m| m.young.len() + m.next.len() + m.left.iter().map(|l| l.1.len()).sum::<usize>())
     }
 
+    /// Everything that it keeps because of something that was aborted.
+    pub fn len(&self) -> usize {
+        self.young() + self.0.as_ref().map_or(0, |m| m.files.look().len())
+    }
+
     /// What was aborted and is in files.
     pub fn files(&self) -> Option<&Shared> {
         self.0.as_ref().map(|m| &m.files).filter(|files| !files.look().is_empty())
