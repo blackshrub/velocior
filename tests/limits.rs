@@ -362,9 +362,10 @@ fn who_makes_too_many_partitions_hears_it() {
     assert!((1..=600).contains(&wait), "{wait} ms");
     // Now it has waited.
     assert_eq!(app.create(&["c"], 4, 7), (vec![0], 0));
-    let (errors, wait) = app.create(&["d"], 4, 5);
+    // Version 5 accepts the change and reports the debt. Even a completely refilled meter holds only 110.
+    let (errors, wait) = app.create(&["d"], 111, 5);
     assert_eq!(errors, [0]);
-    assert!(wait > 0);
+    assert!(wait >= 100, "{wait} ms");
     assert_eq!(operator.create(&["e"], 500, 7), (vec![0], 0));
 }
 
