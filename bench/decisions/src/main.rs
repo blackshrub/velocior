@@ -42,7 +42,7 @@ impl Bench {
         signs.files.lock().unwrap().extend((0..100_000).map(|n| (n, Default::default())));
         let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Arc::new(signs)));
         let run = Mark { run: 1, counts: vec![0], ..Default::default() };
-        journal.start(journal::begin(1, 0, &run, &Mark::default()).write(None).1);
+        journal.start(journal::begin(1, 0, &run, &Mark::default(), false).write(None).1);
         let core = Core::new(settings, journal.clone());
         let mut b = Bench {
             front: core.front(1000),

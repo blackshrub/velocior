@@ -14,6 +14,9 @@ const OVER: [i16; 5] = [47, 48, 49, 90, 120];
 /// Which transaction a batch belongs to, and its own number. Those of the first one belong to none.
 type Mark = (u64, u64);
 
+/// The batches that somebody can read, by partition and offset.
+type Seen = BTreeMap<(i32, i64), Mark>;
+
 /// What is known about a transaction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Commit {
@@ -61,7 +64,7 @@ struct Teller {
 struct Reader {
     asked: Option<(u64, i32)>,
     next: [i64; PARTS as usize],
-    seen: BTreeMap<(i32, i64), Mark>,
+    seen: Seen,
 }
 
 pub struct Story {
@@ -157,7 +160,7 @@ impl Story {
     fn new(w: &mut World) -> Story {
         let teller = |n: usize| Teller {
             name: n % NAMES.len(),
-            newer: n % 2 == 0,
+            newer: n.is_multiple_of(2),
             id: None,
             renew: false,
             line: None,
@@ -444,7 +447,7 @@ impl Story {
     }
 
     /// Everything that somebody can read now, and the partitions where more waits for a transaction that is open. None if the server ends.
-    fn all(&self, w: &mut World, committed: bool) -> Option<(BTreeMap<(i32, i64), Mark>, BTreeSet<i32>)> {
+    fn all(&self, w: &mut World, committed: bool) -> Option<(Seen, BTreeSet<i32>)> {
         let (mut found, mut held) = (BTreeMap::new(), BTreeSet::new());
         for part in 0..PARTS {
             let mut at = 0;
@@ -468,7 +471,7 @@ impl Story {
 
     /// Looks at everything twice: a transaction of which something was there at first is there as a whole after that, except where an older one
     /// that is open holds it back.
-    fn check(&self, w: &mut World) -> Option<BTreeMap<(i32, i64), Mark>> {
+    fn check(&self, w: &mut World) -> Option<Seen> {
         let first = self.all(w, true)?.0;
         let (second, held) = self.all(w, true)?;
         let numbers: BTreeSet<Mark> = second.values().copied().collect();
