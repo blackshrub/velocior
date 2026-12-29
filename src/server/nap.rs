@@ -7,23 +7,36 @@
 use std::{os::fd::AsRawFd, time::Duration};
 
 /// How long it sleeps at once.
-const NAP: Duration = Duration::from_micros(100);
+const NAP: Duration = Duration::from_micros(250);
 /// The next work is expected soon if there is this much time from one to the next on average.
 const SOON: Duration = Duration::from_millis(4);
 /// It does not nap for longer than this.
 const LONG: Duration = Duration::from_millis(8);
+/// A thread that always has something to do lets others have its processor this often.
+const TURN: Duration = Duration::from_micros(100);
 
 #[derive(Default)]
 pub struct Naps {
     /// When it had work for the last time, and how much time there is from one to the next.
     last: Duration,
     distance: Duration,
+    /// When it let others have its processor for the last time.
+    shared: Duration,
 }
 
 impl Naps {
     pub fn work(&mut self, now: Duration) {
         let time = now.saturating_sub(std::mem::replace(&mut self.last, now)).min(2 * LONG);
         self.distance = (self.distance * 7 + time) / 8;
+    }
+
+    /// It has more to do and does not wait. The system ends a write to the disk on the processor where it began, with a thread of its own. That one
+    /// would have to wait for up to 3 ms until this one has had its turn, and everybody who waits for the write with it.
+    pub fn go_on(&mut self, now: Duration) {
+        if now.saturating_sub(self.shared) >= TURN {
+            self.shared = now;
+            std::thread::yield_now();
+        }
     }
 
     /// Until when it naps.
@@ -58,6 +71,16 @@ mod tests {
     use std::{cell::Cell, io::Write, os::unix::net::UnixStream};
 
     #[test]
+    fn whoever_never_waits_gives_way_now_and_then() {
+        let (mut naps, us) = (Naps::default(), Duration::from_micros);
+        let times = [100, 150, 199, 200, 450].map(|time| {
+            naps.go_on(us(time));
+            naps.shared
+        });
+        assert_eq!(times, [100, 100, 100, 200, 450].map(us));
+    }
+
+    #[test]
     fn it_naps_while_work_is_expected_soon() {
         let ms = Duration::from_millis;
         let mut naps = Naps::default();
@@ -78,7 +101,7 @@ mod tests {
     #[test]
     fn it_ends_when_there_is_something_or_when_the_time_is_over() {
         let (mut here, there) = UnixStream::pair().unwrap();
-        let (naps, looks) = (Naps { last: Duration::ZERO, distance: Duration::ZERO }, Cell::new(0));
+        let (naps, looks) = (Naps::default(), Cell::new(0));
         // Each look at the clock is a millisecond later than the one before.
         let now = || Duration::from_millis(looks.replace(looks.get() + 1));
         naps.nap(now, None, |time| is_quiet(&there, time));

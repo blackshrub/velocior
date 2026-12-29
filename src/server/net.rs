@@ -39,8 +39,10 @@ const SECURE: Token = Token(usize::MAX - 2);
 const SCRATCH: usize = 256 << 10;
 /// Requests from this size on go straight from the socket to where they stay.
 const LARGE: usize = 16 << 10;
-/// A connection may read or write this much before it is another one's turn.
+/// A connection may read this much before it is another one's turn.
 const TURN: usize = 4 << 20;
+/// And it may write this much. That takes about 0.1 ms, and what the others have sent meanwhile waits for it.
+const WRITES: usize = 512 << 10;
 /// All connections together may read for this long before what they said is looked at, and write as long. Like the front, this counts in steps
 /// of about a quarter of a microsecond: some for each call, and one for so many bytes.
 const ROUND: usize = 4000;
@@ -167,11 +169,11 @@ impl Piece {
     }
 }
 
-/// Sends as much of these pieces as the socket takes with one call.
-fn send(to: &mut TcpStream, out: &mut VecDeque<Piece>) -> io::Result<usize> {
+/// Sends as much of these pieces as the socket takes with one call, but no more than `most`.
+fn send(to: &mut TcpStream, out: &mut VecDeque<Piece>, most: usize) -> io::Result<usize> {
     if let Piece::File(p) = &out[0] {
         let (file, at, len) = p.place();
-        let result = file.map_or(Err(io::ErrorKind::Unsupported.into()), |f| pass(f, at, len.min(LOAD), to));
+        let result = file.map_or(Err(io::ErrorKind::Unsupported.into()), |f| pass(f, at, len.min(LOAD).min(most), to));
         let Err(e) = result else { return result };
         // Not every file system can do that.
         if !matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) {
@@ -181,9 +183,18 @@ fn send(to: &mut TcpStream, out: &mut VecDeque<Piece>) -> io::Result<usize> {
     }
     // Nearly always it is one short answer.
     if out.len() == 1 {
-        return to.write(out[0].bytes().unwrap());
+        let bytes = out[0].bytes().unwrap();
+        return to.write(&bytes[..bytes.len().min(most)]);
     }
-    let slices: Vec<_> = out.iter().take(PIECES).map_while(|p| p.bytes()).map(IoSlice::new).collect();
+    let (mut slices, mut left) = (Vec::with_capacity(out.len().min(PIECES)), most);
+    for b in out.iter().take(PIECES).map_while(|p| p.bytes()) {
+        let part = &b[..b.len().min(left)];
+        slices.push(IoSlice::new(part));
+        left -= part.len();
+        if left == 0 {
+            break;
+        }
+    }
     #[cfg(target_os = "linux")]
     if slices.len() < out.len() {
         use std::os::fd::AsRawFd;
@@ -197,6 +208,19 @@ fn send(to: &mut TcpStream, out: &mut VecDeque<Piece>) -> io::Result<usize> {
         return if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) };
     }
     to.write_vectored(&slices)
+}
+
+/// So many bytes have gone.
+fn skip(out: &mut VecDeque<Piece>, mut n: usize) {
+    while n > 0 || out.front().is_some_and(|p| p.len() == 0) {
+        let len = out[0].len();
+        if n < len {
+            out[0].skip(n);
+            break;
+        }
+        n -= len;
+        out.pop_front();
+    }
 }
 
 struct Connection {
@@ -328,7 +352,9 @@ pub fn run(shared: Arc<Shared>, front: Front, me: u32, poll: Poll, mut listeners
         } else {
             None
         };
-        if wait != Some(Duration::ZERO) {
+        if wait == Some(Duration::ZERO) {
+            naps.go_on(shared.clock.elapsed());
+        } else {
             naps.nap(|| shared.clock.elapsed(), wait, |time| is_quiet(&net.poll, time));
         }
         if let Err(e) = net.poll.poll(&mut events, wait) {
@@ -742,7 +768,7 @@ impl Net {
     fn write(&mut self, i: usize) -> usize {
         let Some(c) = &mut self.connections[i] else { return 0 };
         let (mut turn, mut calls) = (0, 0);
-        while c.writable && !c.out.is_empty() && !c.is_loading() && turn < TURN {
+        while c.writable && !c.out.is_empty() && !c.is_loading() && turn < WRITES {
             calls += 1;
             if let Piece::File(p) = &mut c.out[0]
                 && !p.is_near(LOAD)
@@ -757,22 +783,14 @@ impl Net {
                 break;
             }
             let result = match c.tls {
-                None => send(&mut c.stream, &mut c.out),
+                None => send(&mut c.stream, &mut c.out, WRITES - turn),
                 Some(_) => c.send_sealed(&mut self.scratch, &mut turn),
             };
             match result {
-                Ok(mut n) => {
+                Ok(n) => {
                     turn += n;
                     c.unsent -= n;
-                    while n > 0 || c.out.front().is_some_and(|p| p.len() == 0) {
-                        let len = c.out[0].len();
-                        if n < len {
-                            c.out[0].skip(n);
-                            break;
-                        }
-                        n -= len;
-                        c.out.pop_front();
-                    }
+                    skip(&mut c.out, n);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => c.writable = false,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -1066,5 +1084,34 @@ impl Connection {
     fn stop(&mut self, front: &mut Front) {
         self.ending = true;
         self.talk.hang_up(front);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn what_is_too_much_for_one_turn_goes_with_the_next_ones() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        near.set_nonblocking(true).unwrap();
+        let (mut near, mut far) = (TcpStream::from_std(near), listener.accept().unwrap().0);
+        let all = Rc::new((0..260_000).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        // Short pieces and long ones, and at last a single one.
+        let ends = [0, 7, 30_000, 30_000, 30_009, 150_000, 260_000];
+        let mut out: VecDeque<_> = ends.windows(2).map(|w| Piece::Own(all.clone(), w[0], w[1])).collect();
+        let (mut sent, mut calls) = (0, 0);
+        while !out.is_empty() {
+            let n = send(&mut near, &mut out, 40_000).unwrap();
+            assert!(n <= 40_000, "{n} bytes in one turn");
+            let mut came = vec![0; n];
+            far.read_exact(&mut came).unwrap();
+            assert!(came == all[sent..sent + n], "other bytes after {sent}");
+            skip(&mut out, n);
+            (sent, calls) = (sent + n, calls + 1);
+        }
+        assert!(sent == all.len() && calls >= 5, "{sent} bytes in {calls} turns");
     }
 }
