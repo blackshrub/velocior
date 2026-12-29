@@ -215,6 +215,6 @@ Clients keep their configuration. These settings work differently than with Kafk
 | Setting | With velocior |
 | --- | --- |
 | `acks` | `1` and `all` mean the same: the server answers once the record counts as stored, which `--confirm` decides. |
-| `transactional.id` | The producer fails when it starts, because transactions are not available yet. |
-| `isolation.level` | `read_committed` and `read_uncommitted` return the same records, because transactions are not available yet. |
+| `transactional.id` | As in Kafka, but the end of a transaction takes no offset: [Transactions](MIGRATION.md#transactions). |
+| `isolation.level` | As in Kafka. With `read_uncommitted`, a consumer can receive fewer records of aborted transactions, because velocior removes them early. |
 | `auto.offset.reset` | `latest` does not apply to partitions that are added to a topic while a group reads it: the group begins with their first record. Kafka forgets the offsets of a group that was away for 7 days and then applies this setting. velocior keeps a committed offset for as long as the records after it. |

@@ -45,7 +45,7 @@ export interface Rival {
   from?: string; proof?: string;
   better: string[];
 }
-const missing = 'Replication or transactions are required today.';
+const missing = 'Replication on several servers is required today.';
 const FOUR = ['CPU time', 'Peak memory', 'Latency, 99%', 'Latency, median'], CORES = 'Each server had 8 cores and 8 GB of memory.';
 const most = (system: string) => pair('Batches of 128 KB', system, (s) => disk('Batches of 128 KB', s));
 const first = (system: string, note = '') => ({ heading: 'Every record on disk first', note: `${CORES}${note}`, pairs: FOUR.map((what) => pair(what, system, (s) => disk(what, s))), most: most(system) });
@@ -75,7 +75,7 @@ const redpanda = (): Rival => {
       ['TLS', ['Available', '/encryption'], 'Available'],
       ['Sign-in and access control', ['Available', '/encryption'], 'Available'],
       ['Replication on several servers', 'Planned', 'Available'],
-      ['Transactions', 'Planned', 'Available'],
+      ['Transactions', ['Available', '/migration#transactions'], 'Available'],
       ['Compaction of topics', 'Available', 'Available'],
     ],
     from: 'redpanda-1:9092', proof: moved('Redpanda 26.2.2'),
@@ -100,7 +100,7 @@ const confluent = (): Rival => {
       ['TLS', ['Available', '/encryption'], 'Available'],
       ['Sign-in and access control', ['Available', '/encryption'], 'Available'],
       ['Replication on several servers', 'Planned', 'Available'],
-      ['Transactions', 'Planned', 'Available'],
+      ['Transactions', ['Available', '/migration#transactions'], 'Available'],
       ['Compaction of topics', 'Available', 'Available'],
     ],
     from: 'broker-1:9092', proof: moved('Confluent Community 8.4.1'),

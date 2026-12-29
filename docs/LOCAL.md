@@ -46,4 +46,4 @@ docker compose -f packaging/compose.yml down --volumes
 
 ## What cannot be tested yet
 
-Transactions. [Compatibility today](MIGRATION.md#compatibility-today)
+Several servers, and queues (share groups). [Compatibility today](MIGRATION.md#compatibility-today)

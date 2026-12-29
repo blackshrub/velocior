@@ -9,8 +9,8 @@ of the server changes, and the data is copied while the existing system remains 
 | --- | --- | --- |
 | Servers | One server | Several brokers |
 | Network | Any network, with TLS, SASL and access control lists | Sign-in with OAUTHBEARER |
-| Processing | At least once, idempotent producers | Transactions, including exactly-once processing in Kafka Streams |
-| Topics | Retention by age or size | Compaction that removes old versions of a key |
+| Processing | At least once and exactly once, with idempotent producers and transactions | Transactions together with a database |
+| Topics | Retention by age, size or offset, and compacted topics | No need to wait |
 
 ## Migration in three steps
 
@@ -79,20 +79,29 @@ Programs and features of a Kafka installation, tested on 27 December 2026. Rows 
 | --- | --- | --- |
 | Java client and nine further client libraries | Work without a change: `tests/clients/run.sh` | Available |
 | MirrorMaker 2 | Copies topics, configurations, records and consumer offsets in both directions: `bench/lab.sh move` | Available |
-| Kafka Connect 4.4 | All 1,000 lines arrived although the worker was stopped with `kill -9`. About 100 lines arrived twice, because Connect delivers at least once: `tests/tools/run.sh connect` | Available |
-| Kafka Streams 4.4 | Counts were correct after the local state had been deleted. Exactly-once processing needs transactions: `tests/tools/run.sh streams` | Available |
+| Kafka Connect 4.4 | All 1,000 lines arrived although the worker was stopped with `kill -9`. About 100 lines arrived twice, because Connect delivers at least once. With `exactly.once.source.support=enabled`, each of 2,000 lines from a source arrived once: `tests/tools/run.sh connect connect-once` | Available |
+| Kafka Streams 4.4 | Counts were correct after the local state had been deleted. With `processing.guarantee=exactly_once_v2`, 39,000 words were each counted once although the program was stopped with `kill -9` at work: `tests/tools/run.sh streams streams-once` | Available |
 | Confluent Schema Registry 8.4, Karapace 6.2 | Schemas were present after a restart with `kill -9`, and an incompatible version was refused | Available |
 | Command-line tools of Kafka 4.4 | Manage topics, configurations and consumer groups. `kafka-features.sh` and `kafka-metadata-quorum.sh` show the version 4.4 and the state of the controller | Available |
 | kafka_exporter 1.12, kcat 1.7, Kafbat UI 1.5 | Show brokers, topics, consumer groups and records. kafka_exporter reports the lag of each group | Available |
 | Consumer groups that change to the new protocol (`group.protocol=consumer`) | Both protocols work: `tests/groups/run.sh`. All members of a group have to use the same one, so the old members stop before the first new one starts. The positions of the group stay | Available |
 | Consumers with the old and the new protocol in one group at the same time | Kafka allows it since 4.0. velocior refuses the second kind until the members of the first kind have left | Planned |
 | Compacted topics | The newest record of each key stays, with the settings of Kafka: [Topic settings](CONFIGURATION.md#topic-settings) | Available |
-| Transactions, exactly-once processing | Not supported. Applications that use them cannot move yet | Planned |
+| Transactions, exactly-once processing | Producers, consumer groups and the tools of Kafka use them without a change: [Transactions](#transactions) | Available |
 | TLS | TLS 1.3, with the settings of the clients: `tests/tls.rs` | Available |
 | SASL, client certificates | SCRAM-SHA-256, SCRAM-SHA-512 and PLAIN: `tests/sign_in.rs` | Available |
 | Access control lists | As in Kafka, changed with `kafka-acls.sh`: `tests/access` | Available |
 | Quotas | As in Kafka, for client IDs and users, changed with `kafka-configs.sh`: `tests/limits/run.sh`. Limits for the connections of an address (`connection_creation_rate`) are not supported | Available |
 | Clusters of several brokers | One velocior server takes the place of the cluster | Planned |
+
+### Transactions
+
+One entry in the log decides a whole transaction, with all its partitions and consumer group offsets. An application can notice two differences to Kafka:
+
+- **No markers.** Kafka ends a transaction with a marker in every partition, and each marker takes an offset. velocior writes none, so the records of a transaction
+  are followed directly by the next record. Programs that expect the additional offset count one less for each transaction.
+- **Aborted records go early.** velocior removes them when it sorts the log into segments, and Kafka keeps them until the retention or compaction of the topic. A
+  consumer with `isolation.level=read_uncommitted` can therefore receive fewer aborted records. With `read_committed`, it receives none from either.
 
 ## Tested client libraries
 
@@ -103,8 +112,9 @@ offset and reads from a point in time. The Java client is tested with the tools 
 | --- | --- | --- | --- | --- | --- |
 | kafka-clients 4.4 | confluent-kafka 2.16<br>kafka-python 3.0<br>aiokafka 0.15 | franz-go 1.22<br>Sarama 1.62<br>kafka-go 0.4 | kafkajs 2.2 | rdkafka 0.40 | Confluent.Kafka 2.16 |
 
-confluent-kafka, rdkafka and Confluent.Kafka are built on librdkafka. 103 of the tests of librdkafka run against a server, and velocior passes 99 of them. The other
-four need transactions, share groups, or settings that change while the server runs, [listed by name](../tests/librdkafka/missing.txt).
+confluent-kafka, rdkafka and Confluent.Kafka are built on librdkafka. 112 of the tests of librdkafka run against a server, and velocior passes 92 of them. Of the other
+20, fifteen need share groups, three expect the offset of a transaction marker, one needs several servers and one needs settings that change while the server runs,
+[listed by name](../tests/librdkafka/missing.txt).
 
 ## Migration by current system
 

@@ -210,8 +210,21 @@ Older records come from segments, and only threads for old records touch those. 
 The network thread cuts such a request into parts, one for each cell, and puts the answers together. A part is small, so a request with ten thousand
 partitions never keeps a cell from others for long.
 
-*Planned:* a transaction is decided in one cell, the one that its name belongs to. Once that decision is safe the client has its answer, and the
-partitions hear about it. A partition repeats nothing that it has heard before, so the message may come twice.
+### Transactions
+
+A transaction is a list of partitions, each with the first and the last offset that it has there, and the offsets that it commits for groups. One entry in the log
+decides all of it. Once this entry is safe the client has its answer, and so a transaction counts everywhere or nowhere, also after a crash. No partition gets a marker.
+
+- **Reading.** A consumer that wants only what is committed reads up to the first offset that is still undecided. The server leaves out what was aborted before that,
+  so the client gets no list of aborted transactions to compare with.
+- **Segments.** A segment leaves out every batch that is known to be aborted when it is written. What is decided later goes when segments are merged or compacted. One small
+  control batch then stands for all offsets that are gone, so readers find no gap.
+- **Memory.** For each aborted transaction the server keeps one entry per partition: the producer, the first and the last offset. As soon as no segment and no batch in
+  memory needs the entry, it goes. So the memory does not grow with the number of transactions that were ever aborted.
+- **Turns.** A transaction can have very many partitions. After the decision they are told in small steps, and others are served in between.
+
+*Planned:* with several cells, the one that the name of a transaction belongs to decides it, and the partitions in the others hear about it. A partition repeats nothing
+that it has heard before, so the message may come twice.
 
 ## Protection against individual clients
 

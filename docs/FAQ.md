@@ -3,7 +3,7 @@
 ## Is velocior a replacement for Apache Kafka?
 
 Yes, for applications that use the Kafka protocol. They connect without a change of code, and so do Kafka Connect and Kafka Streams. Today velocior runs on one
-server, without transactions. [Project status](ROADMAP.md#project-status)
+server. [Project status](ROADMAP.md#project-status)
 
 ## Is velocior ready for production?
 

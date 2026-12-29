@@ -18,14 +18,14 @@ production data.
 
 | Available | Not yet available |
 | --- | --- |
-| Producing and consuming, consumer groups, idempotent producers | **Clusters and replication.** If the server fails, the service stops until it is restarted. If its drive fails, the data is lost |
-| Creating, changing and deleting topics and their configuration, and adding partitions without missed records | **Transactions.** Applications that use them cannot move yet |
-| TLS with post-quantum key exchange, sign-in, access rules and roles | **Sign-in with OpenID Connect** and an audit log |
-| Retention by age, size or offset | **Backup while the server runs.** Stop the server before you copy its data folder |
-| Metrics for Prometheus with alert rules, and health checks | **Object storage.** All records stay on the disk of the server |
-| Container image and systemd unit, verified by one test | **Signed binaries.** velocior is built from source |
-| Copying a running Kafka with one command, and back with MirrorMaker 2 | **Queues (share groups)** |
-| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | **Windows and macOS** |
+| Producing and consuming, consumer groups, idempotent producers, transactions | **Clusters and replication.** If the server fails, the service stops until it is restarted. If its drive fails, the data is lost |
+| Creating, changing and deleting topics and their configuration, and adding partitions without missed records | **Sign-in with OpenID Connect** and an audit log |
+| TLS with post-quantum key exchange, sign-in, access rules and roles | **Backup while the server runs.** Stop the server before you copy its data folder |
+| Retention by age, size or offset | **Object storage.** All records stay on the disk of the server |
+| Metrics for Prometheus with alert rules, and health checks | **Signed binaries.** velocior is built from source |
+| Container image and systemd unit, verified by one test | **Queues (share groups)** |
+| Copying a running Kafka with one command, and back with MirrorMaker 2 | **Windows and macOS** |
+| Kafka Connect, Kafka Streams, Confluent Schema Registry and Karapace | |
 | Compacted topics, which keep the newest record of each key | |
 
 An independent audit has not been carried out.
@@ -39,7 +39,7 @@ Version 1.0 is released when all its features are available and every criterion 
 | Fault simulation: crashes, power failures and, with several servers, network faults | 10,000 runs without the loss of an acknowledged record | 10,000 runs with one server, no loss: 71,808 crashes with the default setting. 20,000 further runs with a full disk and with a copy of another server |
 | Power failures on a physical drive | 100 interruptions of the power supply without the loss of an acknowledged record | Not carried out |
 | Continuous operation under load, with terminated processes, full disks and lost connections | 72 hours with constant memory and latency | `tests/endurance/run.sh` carries it out. A run of one hour on a disk of 1 GB, with 57 disturbances and the disk full 15 times, lost none of 7,199,690 records and needed at most 161 MB of memory |
-| Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 99 of 103 tests pass (`tests/librdkafka`). The other four need transactions, share groups, or settings that change while the server runs. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
+| Compatibility | The client tests of Apache Kafka and librdkafka pass | librdkafka: 92 of 112 tests pass (`tests/librdkafka`). Of the other 20, fifteen need share groups, three expect the offset of a transaction marker, one needs several servers, and one needs settings that change while the server runs. Ten client libraries, Kafka Connect, Kafka Streams and two schema registries work |
 | Update | An update to the next version and the return to the previous one, with the same data | `tests/update/run.sh` carries it out. Between two states of the development version it found all 73,100 records and every position of a group, also after the process was terminated. It has to be repeated with the first two released versions |
 | Malformed input | 24 hours of fuzzing without a fault | 125.7 million random batches in 10 minutes and 11.6 million random requests in 50 seconds without a fault, after repairs, and 4,045,150 malformed requests in the simulation. `fuzz/run.sh` runs it for any number of hours |
 | Performance | On dedicated hardware, velocior is clearly ahead of every other system in throughput, CPU time, memory and latency, with the default setting and with `--confirm system`. No other system is ahead in any measurement | Four systems [measured](BENCHMARKS.md). With the default setting, velocior is ahead in throughput, CPU time and memory under every load. Kafka is ahead with consumers that start late and, at maximum throughput, with the slowest answers. Pulsar, Iggy and AutoMQ are not measured yet |
@@ -90,7 +90,8 @@ All features work with existing Kafka clients.
 
 | Feature | Apache Kafka | Status |
 | --- | --- | --- |
-| Transactions, also together with a database (two-phase commit) | Transactions since 0.11. [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw) for databases is accepted and in no release | Planned |
+| Transactions, for exactly-once processing | Since 0.11 | Available: `tests/simulation/transactions.rs`, [differences](MIGRATION.md#transactions) |
+| Transactions together with a database (two-phase commit) | [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw), accepted and in no release | Planned |
 | Compacted topics, which keep the newest record of each key | Since 0.8.1 | Available: `tests/simulation` |
 | Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Available: `tests/simulation`, [settings](CONFIGURATION.md) |
 | The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Available: `tests/groups/run.sh` |

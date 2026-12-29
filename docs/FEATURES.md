@@ -32,6 +32,12 @@ of a write survive and in which order threads continue. In the 10,000 runs of 28
 **Added partitions, no missed records.** While a topic grew from 1 to 4 partitions, a Kafka consumer group with `auto.offset.reset=latest` received 16 of 41 records.
 With velocior it received all 41. `bench/lab.sh grow` repeats the test.
 
+### Exactly-Once
+
+**A transaction counts everywhere or nowhere.** One entry in the log decides it, with all partitions and consumer group offsets. Kafka Streams with
+`exactly_once_v2` counted 39,000 words without an error although it was stopped with `kill -9` at work. `tests/tools/run.sh streams-once` repeats the test.
+[Differences to Kafka](MIGRATION.md#transactions)
+
 ## Security
 
 ### Role-Based Access
@@ -97,7 +103,6 @@ None of these features is available yet. The [roadmap](ROADMAP.md) contains the 
 | --- | --- | --- | --- |
 | **Global Order** | One position for every change | 1.0 | In development |
 | **Quorum Replication** | Replication to several servers | 1.0 | Planned |
-| **Exactly-Once** | Transactions as in Kafka | 1.0 | Planned |
 | **Live Backup** | Copy during operation | 1.0 | Planned |
 | **Point-in-Time Recovery** | Back to before an error | 1.0 | Planned |
 | **Audit Trail** | Every change with its author | 1.0 | Planned |
