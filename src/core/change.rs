@@ -130,6 +130,19 @@ changes! {
     13 NoRules { list: Vec<Rule<'a>> }
     /// How much clients may send and read, as in `quota`.
     14 Limits { list: Vec<Limit<'a>> }
+    /// Who has a name for transactions from now on, and with which epoch. What was open under it is aborted, unless it is kept.
+    15 Owner {
+        name: &'a str,
+        producer: i64,
+        epoch: i16,
+        before: (i64, i16),
+        timeout: i32,
+        two_phase: bool,
+        keep: bool,
+        time: i64,
+    }
+    /// The end of what a producer has open: all of it counts, or nothing. After that the producer has this number and epoch.
+    17 End { producer: i64, next: (i64, i16), commit: bool, time: i64 }
     30 GroupSettings { kind: i8, name: &'a str, configs: Vec<(&'a str, &'a str)> }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
     22 Slots { next: u64 }

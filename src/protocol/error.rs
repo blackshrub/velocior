@@ -47,6 +47,9 @@ errors! {
     PolicyViolation = 44, "The topic keeps the last record of each key, so nothing can be cut off.";
     OutOfOrderSequence = 45, "The producer skipped a sequence number.";
     InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
+    InvalidTxnState = 48, "The transaction was decided in the other way, or it does not hold this partition.";
+    InvalidProducerIdMapping = 49, "The producer id does not belong to this transactional id.";
+    ConcurrentTransactions = 51, "Too many transactions are open. Try again in a moment.";
     TransactionNotAllowed = 53, "This user may not use this transactional id.";
     NoRules = 54, "The server runs without --admin, so it has no access rules.";
     KafkaStorageError = 56, "The disk has no space for more records at the moment.";
@@ -60,6 +63,7 @@ errors! {
     GroupSubscribedToTopic = 86, "Consumers in this group still read from the topic.";
     InvalidRecord = 87, "The record batch is not valid. In a compacted topic every record needs a key.";
     ThrottlingQuotaExceeded = 89, "This client changes more partitions than it may. It has to wait a while.";
+    ProducerFenced = 90, "A newer producer took over this transactional id, or the transaction ran out of time.";
     ResourceNotFound = 91, "There is no user with this name.";
     DuplicateResource = 92, "The request asks for this user twice.";
     UnknownTopicId = 100, "This topic id does not exist.";

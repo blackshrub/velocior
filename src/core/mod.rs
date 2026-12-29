@@ -18,6 +18,8 @@ mod producers;
 pub mod quota;
 mod rules;
 mod topics;
+#[allow(dead_code, reason = "no request leads here yet")]
+mod transactions;
 
 pub use crate::turns::Share;
 use crate::{
@@ -1341,6 +1343,7 @@ impl Core {
                     p.start = p.start.max(*offset);
                 }
             }
+            Change::Owner { .. } | Change::End { .. } => return Err(Malformed),
             Change::Slots { next } => self.slots = self.slots.max(*next),
             Change::Rules { .. } | Change::NoRules { .. } => self.rules.apply(change, entry),
             Change::Limits { list } => self.limits.apply(list, entry),
