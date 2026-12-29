@@ -23,6 +23,10 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (20, "DeleteTopics", 1, 6, 4),
     (21, "DeleteRecords", 0, 2, 2),
     (22, "InitProducerId", 0, 5, 2),
+    (24, "AddPartitionsToTxn", 0, 3, 3),
+    (25, "AddOffsetsToTxn", 0, 4, 3),
+    (26, "EndTxn", 0, 5, 3),
+    (28, "TxnOffsetCommit", 0, 6, 3),
     (29, "DescribeAcls", 1, 3, 2),
     (30, "CreateAcls", 1, 3, 2),
     (31, "DeleteAcls", 1, 3, 2),
@@ -48,6 +52,10 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
 macro_rules! every_message {
     ($call:ident) => {
         $call!(
+            AddOffsetsToTxnRequest,
+            AddOffsetsToTxnResponse,
+            AddPartitionsToTxnRequest,
+            AddPartitionsToTxnResponse,
             AlterClientQuotasRequest,
             AlterClientQuotasResponse,
             AlterConfigsRequest,
@@ -86,6 +94,8 @@ macro_rules! every_message {
             DescribeQuorumResponse,
             DescribeUserScramCredentialsRequest,
             DescribeUserScramCredentialsResponse,
+            EndTxnRequest,
+            EndTxnResponse,
             FetchRequest,
             FetchResponse,
             FindCoordinatorRequest,
@@ -121,9 +131,485 @@ macro_rules! every_message {
             SaslHandshakeRequest,
             SaslHandshakeResponse,
             SyncGroupRequest,
-            SyncGroupResponse
+            SyncGroupResponse,
+            TxnOffsetCommitRequest,
+            TxnOffsetCommitResponse
         );
     };
+}
+
+pub use add_offsets_to_txn_request::AddOffsetsToTxnRequest;
+pub mod add_offsets_to_txn_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddOffsetsToTxnRequest<'a> {
+        /// The transactional id corresponding to the transaction.
+        pub transactional_id: &'a str,
+        /// Current producer id in use by the transactional id.
+        pub producer_id: i64,
+        /// Current epoch associated with the producer id.
+        pub producer_epoch: i16,
+        /// The unique group identifier.
+        pub group_id: &'a str,
+    }
+    impl Default for AddOffsetsToTxnRequest<'_> {
+        fn default() -> Self {
+            Self { transactional_id: "", producer_id: 0, producer_epoch: 0, group_id: "" }
+        }
+    }
+    impl<'a> AddOffsetsToTxnRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.transactional_id = r.str(compact)?;
+            s.producer_id = r.i64()?;
+            s.producer_epoch = r.i16()?;
+            s.group_id = r.str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.str(self.transactional_id, compact);
+            w.i64(self.producer_id);
+            w.i16(self.producer_epoch);
+            w.str(self.group_id, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for AddOffsetsToTxnRequest<'a> {
+        const KEY: i16 = 25;
+        const VERSIONS: (i16, i16) = (0, 4);
+        const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use add_offsets_to_txn_response::AddOffsetsToTxnResponse;
+pub mod add_offsets_to_txn_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddOffsetsToTxnResponse {
+        /// Duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The response error code, or 0 if there was no error.
+        pub error_code: i16,
+    }
+    impl Default for AddOffsetsToTxnResponse {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, error_code: 0 }
+        }
+    }
+    impl AddOffsetsToTxnResponse {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for AddOffsetsToTxnResponse {
+        const KEY: i16 = 25;
+        const VERSIONS: (i16, i16) = (0, 4);
+        const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use add_partitions_to_txn_request::AddPartitionsToTxnRequest;
+pub mod add_partitions_to_txn_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddPartitionsToTxnRequest<'a> {
+        /// List of transactions to add partitions to.
+        pub transactions: Vec<AddPartitionsToTxnTransaction<'a>>,
+        /// The transactional id corresponding to the transaction.
+        pub v3_and_below_transactional_id: &'a str,
+        /// Current producer id in use by the transactional id.
+        pub v3_and_below_producer_id: i64,
+        /// Current epoch associated with the producer id.
+        pub v3_and_below_producer_epoch: i16,
+        /// The partitions to add to the transaction.
+        pub v3_and_below_topics: Vec<AddPartitionsToTxnTopic<'a>>,
+    }
+    impl Default for AddPartitionsToTxnRequest<'_> {
+        fn default() -> Self {
+            Self {
+                transactions: Vec::new(),
+                v3_and_below_transactional_id: "",
+                v3_and_below_producer_id: 0,
+                v3_and_below_producer_epoch: 0,
+                v3_and_below_topics: Vec::new(),
+            }
+        }
+    }
+    impl<'a> AddPartitionsToTxnRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            if v >= 4 {
+                s.transactions = r.list(compact, |r| Ok(AddPartitionsToTxnTransaction::read(r, v)?))?;
+            }
+            s.v3_and_below_transactional_id = r.str(compact)?;
+            s.v3_and_below_producer_id = r.i64()?;
+            s.v3_and_below_producer_epoch = r.i16()?;
+            s.v3_and_below_topics = r.list(compact, |r| Ok(AddPartitionsToTxnTopic::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            if v >= 4 {
+                w.list(Some(&self.transactions[..]), compact, |w, x| x.write(w, v));
+            }
+            w.str(self.v3_and_below_transactional_id, compact);
+            w.i64(self.v3_and_below_producer_id);
+            w.i16(self.v3_and_below_producer_epoch);
+            w.list(Some(&self.v3_and_below_topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddPartitionsToTxnTopic<'a> {
+        /// The name of the topic.
+        pub name: &'a str,
+        /// The partition indexes to add to the transaction.
+        pub partitions: Vec<i32>,
+    }
+    impl Default for AddPartitionsToTxnTopic<'_> {
+        fn default() -> Self {
+            Self { name: "", partitions: Vec::new() }
+        }
+    }
+    impl<'a> AddPartitionsToTxnTopic<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.name = r.str(compact)?;
+            s.partitions = r.list(compact, |r| Ok(r.i32()?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.str(self.name, compact);
+            w.list(Some(&self.partitions[..]), compact, |w, x| w.i32(*x));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddPartitionsToTxnTransaction<'a> {
+        /// The transactional id corresponding to the transaction.
+        pub transactional_id: &'a str,
+        /// Current producer id in use by the transactional id.
+        pub producer_id: i64,
+        /// Current epoch associated with the producer id.
+        pub producer_epoch: i16,
+        /// Boolean to signify if we want to check if the partition is in the transaction rather than add it.
+        pub verify_only: bool,
+        /// The partitions to add to the transaction.
+        pub topics: Vec<AddPartitionsToTxnTopic<'a>>,
+    }
+    impl Default for AddPartitionsToTxnTransaction<'_> {
+        fn default() -> Self {
+            Self { transactional_id: "", producer_id: 0, producer_epoch: 0, verify_only: false, topics: Vec::new() }
+        }
+    }
+    impl<'a> AddPartitionsToTxnTransaction<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            if v >= 4 {
+                s.transactional_id = r.str(compact)?;
+            }
+            if v >= 4 {
+                s.producer_id = r.i64()?;
+            }
+            if v >= 4 {
+                s.producer_epoch = r.i16()?;
+            }
+            if v >= 4 {
+                s.verify_only = r.bool()?;
+            }
+            if v >= 4 {
+                s.topics = r.list(compact, |r| Ok(AddPartitionsToTxnTopic::read(r, v)?))?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            if v >= 4 {
+                w.str(self.transactional_id, compact);
+            }
+            if v >= 4 {
+                w.i64(self.producer_id);
+            }
+            if v >= 4 {
+                w.i16(self.producer_epoch);
+            }
+            if v >= 4 {
+                w.bool(self.verify_only);
+            }
+            if v >= 4 {
+                w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for AddPartitionsToTxnRequest<'a> {
+        const KEY: i16 = 24;
+        const VERSIONS: (i16, i16) = (0, 3);
+        const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use add_partitions_to_txn_response::AddPartitionsToTxnResponse;
+pub mod add_partitions_to_txn_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddPartitionsToTxnPartitionResult {
+        /// The partition indexes.
+        pub partition_index: i32,
+        /// The response error code.
+        pub partition_error_code: i16,
+    }
+    impl Default for AddPartitionsToTxnPartitionResult {
+        fn default() -> Self {
+            Self { partition_index: 0, partition_error_code: 0 }
+        }
+    }
+    impl AddPartitionsToTxnPartitionResult {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.partition_index = r.i32()?;
+            s.partition_error_code = r.i16()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.i32(self.partition_index);
+            w.i16(self.partition_error_code);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddPartitionsToTxnResponse<'a> {
+        /// Duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The response top level error code.
+        pub error_code: i16,
+        /// Results categorized by transactional ID.
+        pub results_by_transaction: Vec<AddPartitionsToTxnResult<'a>>,
+        /// The results for each topic.
+        pub results_by_topic_v3_and_below: Vec<AddPartitionsToTxnTopicResult<'a>>,
+    }
+    impl Default for AddPartitionsToTxnResponse<'_> {
+        fn default() -> Self {
+            Self {
+                throttle_time_ms: 0,
+                error_code: 0,
+                results_by_transaction: Vec::new(),
+                results_by_topic_v3_and_below: Vec::new(),
+            }
+        }
+    }
+    impl<'a> AddPartitionsToTxnResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            if v >= 4 {
+                s.error_code = r.i16()?;
+            }
+            if v >= 4 {
+                s.results_by_transaction = r.list(compact, |r| Ok(AddPartitionsToTxnResult::read(r, v)?))?;
+            }
+            s.results_by_topic_v3_and_below = r.list(compact, |r| Ok(AddPartitionsToTxnTopicResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            if v >= 4 {
+                w.i16(self.error_code);
+            }
+            if v >= 4 {
+                w.list(Some(&self.results_by_transaction[..]), compact, |w, x| x.write(w, v));
+            }
+            w.list(Some(&self.results_by_topic_v3_and_below[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddPartitionsToTxnResult<'a> {
+        /// The transactional id corresponding to the transaction.
+        pub transactional_id: &'a str,
+        /// The results for each topic.
+        pub topic_results: Vec<AddPartitionsToTxnTopicResult<'a>>,
+    }
+    impl Default for AddPartitionsToTxnResult<'_> {
+        fn default() -> Self {
+            Self { transactional_id: "", topic_results: Vec::new() }
+        }
+    }
+    impl<'a> AddPartitionsToTxnResult<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            if v >= 4 {
+                s.transactional_id = r.str(compact)?;
+            }
+            if v >= 4 {
+                s.topic_results = r.list(compact, |r| Ok(AddPartitionsToTxnTopicResult::read(r, v)?))?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            if v >= 4 {
+                w.str(self.transactional_id, compact);
+            }
+            if v >= 4 {
+                w.list(Some(&self.topic_results[..]), compact, |w, x| x.write(w, v));
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct AddPartitionsToTxnTopicResult<'a> {
+        /// The topic name.
+        pub name: &'a str,
+        /// The results for each partition.
+        pub results_by_partition: Vec<AddPartitionsToTxnPartitionResult>,
+    }
+    impl Default for AddPartitionsToTxnTopicResult<'_> {
+        fn default() -> Self {
+            Self { name: "", results_by_partition: Vec::new() }
+        }
+    }
+    impl<'a> AddPartitionsToTxnTopicResult<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.name = r.str(compact)?;
+            s.results_by_partition = r.list(compact, |r| Ok(AddPartitionsToTxnPartitionResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.str(self.name, compact);
+            w.list(Some(&self.results_by_partition[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for AddPartitionsToTxnResponse<'a> {
+        const KEY: i16 = 24;
+        const VERSIONS: (i16, i16) = (0, 3);
+        const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
 }
 
 pub use alter_client_quotas_request::AlterClientQuotasRequest;
@@ -5148,6 +5634,134 @@ pub mod describe_user_scram_credentials_response {
         const KEY: i16 = 50;
         const VERSIONS: (i16, i16) = (0, 0);
         const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use end_txn_request::EndTxnRequest;
+pub mod end_txn_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EndTxnRequest<'a> {
+        /// The ID of the transaction to end.
+        pub transactional_id: &'a str,
+        /// The producer ID.
+        pub producer_id: i64,
+        /// The current epoch associated with the producer.
+        pub producer_epoch: i16,
+        /// True if the transaction was committed, false if it was aborted.
+        pub committed: bool,
+    }
+    impl Default for EndTxnRequest<'_> {
+        fn default() -> Self {
+            Self { transactional_id: "", producer_id: 0, producer_epoch: 0, committed: false }
+        }
+    }
+    impl<'a> EndTxnRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.transactional_id = r.str(compact)?;
+            s.producer_id = r.i64()?;
+            s.producer_epoch = r.i16()?;
+            s.committed = r.bool()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.str(self.transactional_id, compact);
+            w.i64(self.producer_id);
+            w.i16(self.producer_epoch);
+            w.bool(self.committed);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for EndTxnRequest<'a> {
+        const KEY: i16 = 26;
+        const VERSIONS: (i16, i16) = (0, 5);
+        const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use end_txn_response::EndTxnResponse;
+pub mod end_txn_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EndTxnResponse {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// The producer ID.
+        pub producer_id: i64,
+        /// The current epoch associated with the producer.
+        pub producer_epoch: i16,
+    }
+    impl Default for EndTxnResponse {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, error_code: 0, producer_id: -1, producer_epoch: -1 }
+        }
+    }
+    impl EndTxnResponse {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            if v >= 5 {
+                s.producer_id = r.i64()?;
+            }
+            if v >= 5 {
+                s.producer_epoch = r.i16()?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            if v >= 5 {
+                w.i64(self.producer_id);
+            }
+            if v >= 5 {
+                w.i16(self.producer_epoch);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for EndTxnResponse {
+        const KEY: i16 = 26;
+        const VERSIONS: (i16, i16) = (0, 5);
+        const FLEXIBLE: i16 = 3;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)
@@ -10326,6 +10940,331 @@ pub mod sync_group_response {
         const KEY: i16 = 14;
         const VERSIONS: (i16, i16) = (0, 5);
         const FLEXIBLE: i16 = 4;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use txn_offset_commit_request::TxnOffsetCommitRequest;
+pub mod txn_offset_commit_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TxnOffsetCommitRequest<'a> {
+        /// The ID of the transaction.
+        pub transactional_id: &'a str,
+        /// The ID of the group.
+        pub group_id: &'a str,
+        /// The current producer ID in use by the transactional ID.
+        pub producer_id: i64,
+        /// The current epoch associated with the producer ID.
+        pub producer_epoch: i16,
+        /// The generation of the group if using the classic group protocol or the member epoch if using the consumer protocol.
+        pub generation_id_or_member_epoch: i32,
+        /// The member ID assigned by the group coordinator.
+        pub member_id: &'a str,
+        /// The unique identifier of the consumer instance provided by end user.
+        pub group_instance_id: Option<&'a str>,
+        /// Each topic that we want to commit offsets for.
+        pub topics: Vec<TxnOffsetCommitRequestTopic<'a>>,
+    }
+    impl Default for TxnOffsetCommitRequest<'_> {
+        fn default() -> Self {
+            Self {
+                transactional_id: "",
+                group_id: "",
+                producer_id: 0,
+                producer_epoch: 0,
+                generation_id_or_member_epoch: -1,
+                member_id: "",
+                group_instance_id: None,
+                topics: Vec::new(),
+            }
+        }
+    }
+    impl<'a> TxnOffsetCommitRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.transactional_id = r.str(compact)?;
+            s.group_id = r.str(compact)?;
+            s.producer_id = r.i64()?;
+            s.producer_epoch = r.i16()?;
+            if v >= 3 {
+                s.generation_id_or_member_epoch = r.i32()?;
+            }
+            if v >= 3 {
+                s.member_id = r.str(compact)?;
+            }
+            if v >= 3 {
+                s.group_instance_id = r.maybe_str(compact)?;
+            }
+            s.topics = r.list(compact, |r| Ok(TxnOffsetCommitRequestTopic::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.str(self.transactional_id, compact);
+            w.str(self.group_id, compact);
+            w.i64(self.producer_id);
+            w.i16(self.producer_epoch);
+            if v >= 3 {
+                w.i32(self.generation_id_or_member_epoch);
+            }
+            if v >= 3 {
+                w.str(self.member_id, compact);
+            }
+            if v >= 3 {
+                w.maybe_str(self.group_instance_id, compact);
+            }
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TxnOffsetCommitRequestPartition<'a> {
+        /// The index of the partition within the topic.
+        pub partition_index: i32,
+        /// The message offset to be committed.
+        pub committed_offset: i64,
+        /// The leader epoch of the last consumed record.
+        pub committed_leader_epoch: i32,
+        /// Any associated metadata the client wants to keep.
+        pub committed_metadata: Option<&'a str>,
+    }
+    impl Default for TxnOffsetCommitRequestPartition<'_> {
+        fn default() -> Self {
+            Self { partition_index: 0, committed_offset: 0, committed_leader_epoch: -1, committed_metadata: Some("") }
+        }
+    }
+    impl<'a> TxnOffsetCommitRequestPartition<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.partition_index = r.i32()?;
+            s.committed_offset = r.i64()?;
+            if v >= 2 {
+                s.committed_leader_epoch = r.i32()?;
+            }
+            s.committed_metadata = r.maybe_str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.i32(self.partition_index);
+            w.i64(self.committed_offset);
+            if v >= 2 {
+                w.i32(self.committed_leader_epoch);
+            }
+            w.maybe_str(self.committed_metadata, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TxnOffsetCommitRequestTopic<'a> {
+        /// The topic name.
+        pub name: &'a str,
+        /// The topic ID.
+        pub topic_id: Uuid,
+        /// The partitions inside the topic that we want to commit offsets for.
+        pub partitions: Vec<TxnOffsetCommitRequestPartition<'a>>,
+    }
+    impl Default for TxnOffsetCommitRequestTopic<'_> {
+        fn default() -> Self {
+            Self { name: "", topic_id: Uuid::ZERO, partitions: Vec::new() }
+        }
+    }
+    impl<'a> TxnOffsetCommitRequestTopic<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            if v <= 5 {
+                s.name = r.str(compact)?;
+            }
+            if v >= 6 {
+                s.topic_id = r.uuid()?;
+            }
+            s.partitions = r.list(compact, |r| Ok(TxnOffsetCommitRequestPartition::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            if v <= 5 {
+                w.str(self.name, compact);
+            }
+            if v >= 6 {
+                w.uuid(self.topic_id);
+            }
+            w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for TxnOffsetCommitRequest<'a> {
+        const KEY: i16 = 28;
+        const VERSIONS: (i16, i16) = (0, 6);
+        const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use txn_offset_commit_response::TxnOffsetCommitResponse;
+pub mod txn_offset_commit_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TxnOffsetCommitResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The responses for each topic.
+        pub topics: Vec<TxnOffsetCommitResponseTopic<'a>>,
+    }
+    impl Default for TxnOffsetCommitResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, topics: Vec::new() }
+        }
+    }
+    impl<'a> TxnOffsetCommitResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.topics = r.list(compact, |r| Ok(TxnOffsetCommitResponseTopic::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TxnOffsetCommitResponsePartition {
+        /// The partition index.
+        pub partition_index: i32,
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+    }
+    impl Default for TxnOffsetCommitResponsePartition {
+        fn default() -> Self {
+            Self { partition_index: 0, error_code: 0 }
+        }
+    }
+    impl TxnOffsetCommitResponsePartition {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            s.partition_index = r.i32()?;
+            s.error_code = r.i16()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            w.i32(self.partition_index);
+            w.i16(self.error_code);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TxnOffsetCommitResponseTopic<'a> {
+        /// The topic name.
+        pub name: &'a str,
+        /// The topic ID.
+        pub topic_id: Uuid,
+        /// The responses for each partition in the topic.
+        pub partitions: Vec<TxnOffsetCommitResponsePartition>,
+    }
+    impl Default for TxnOffsetCommitResponseTopic<'_> {
+        fn default() -> Self {
+            Self { name: "", topic_id: Uuid::ZERO, partitions: Vec::new() }
+        }
+    }
+    impl<'a> TxnOffsetCommitResponseTopic<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = v >= 3;
+            let _ = v;
+            let mut s = Self::default();
+            if v <= 5 {
+                s.name = r.str(compact)?;
+            }
+            if v >= 6 {
+                s.topic_id = r.uuid()?;
+            }
+            s.partitions = r.list(compact, |r| Ok(TxnOffsetCommitResponsePartition::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = v >= 3;
+            let _ = v;
+            if v <= 5 {
+                w.str(self.name, compact);
+            }
+            if v >= 6 {
+                w.uuid(self.topic_id);
+            }
+            w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for TxnOffsetCommitResponse<'a> {
+        const KEY: i16 = 28;
+        const VERSIONS: (i16, i16) = (0, 6);
+        const FLEXIBLE: i16 = 3;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)

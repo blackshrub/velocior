@@ -109,6 +109,9 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Piece<Body<'static>>> {
         Body::OffsetDelete(mut r) => {
             parts!(OffsetDelete OffsetDeleteRequest r.topics: nested(topics, most, |t| t.name, |t| &mut t.partitions, |_| 1))
         }
+        Body::AddPartitionsToTxn(mut r) => {
+            parts!(AddPartitionsToTxn AddPartitionsToTxnRequest r.v3_and_below_topics: nested(v3_and_below_topics, most, |t| t.name, |t| &mut t.partitions, |_| 1))
+        }
         Body::OffsetFetch(mut r) if r.groups.is_empty() => match r.topics.take() {
             None => vec![(0, 0, Body::OffsetFetch(r))],
             Some(topics) => nested(topics, most, |t| t.name, |t| &mut t.partition_indexes, |_| 1)
@@ -212,6 +215,10 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
         OffsetDeleteRequest::KEY => joined!(OffsetDeleteResponse, |a, b, n| {
             worst(&mut a.error_code, b.error_code);
             close_up(&mut a.topics, b.topics, n > 0, |t| &mut t.partitions)
+        }),
+        AddPartitionsToTxnRequest::KEY => joined!(AddPartitionsToTxnResponse, |a, b, n| {
+            let (all, next) = (&mut a.results_by_topic_v3_and_below, b.results_by_topic_v3_and_below);
+            close_up(all, next, n > 0, |t| &mut t.results_by_partition)
         }),
         OffsetFetchRequest::KEY => joined!(OffsetFetchResponse, |a, b, n| {
             worst(&mut a.error_code, b.error_code);

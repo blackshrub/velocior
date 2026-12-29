@@ -82,7 +82,12 @@ public class Vectors {
                 Class<?> c = Class.forName("org.apache.kafka.common.message." + name + "Data");
                 Schema[] schemas = (Schema[]) c.getField("SCHEMAS").get(null);
                 Constructor<?> read = c.getConstructor(org.apache.kafka.common.protocol.Readable.class, short.class);
-                for (short v = 0; v < schemas.length; v++) {
+                // Our file can end earlier than Kafka's, where newer versions are only for its brokers.
+                var valid = java.util.regex.Pattern.compile("\"validVersions\": \"(?:\\d+-)?(\\d+)\"")
+                    .matcher(Files.readString(Path.of(args[0], name + ".json")));
+                if (!valid.find()) throw new IllegalStateException(name);
+                int last = Integer.parseInt(valid.group(1));
+                for (short v = 0; v < schemas.length && v <= last; v++) {
                     if (schemas[v] == null) continue;
                     for (int round = 0; round < 6; round++) {
                         Struct x = struct(schemas[v]);

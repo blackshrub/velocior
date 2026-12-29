@@ -204,6 +204,8 @@ mod tests {
                 stamp: false,
                 lag: i64::MAX,
                 placed: false,
+                name: None,
+                adds: false,
                 batch,
                 bytes: Bytes::from(&bytes[..]),
             };

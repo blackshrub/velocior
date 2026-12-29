@@ -25,6 +25,10 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         20 => p.ask::<DeleteTopicsRequest>(),
         21 => p.ask::<DeleteRecordsRequest>(),
         22 => p.ask::<InitProducerIdRequest>(),
+        24 => p.ask::<AddPartitionsToTxnRequest>(),
+        25 => p.ask::<AddOffsetsToTxnRequest>(),
+        26 => p.ask::<EndTxnRequest>(),
+        28 => p.ask::<TxnOffsetCommitRequest>(),
         29 => p.ask::<DescribeAclsRequest>(),
         30 => p.ask::<CreateAclsRequest>(),
         31 => p.ask::<DeleteAclsRequest>(),
@@ -69,6 +73,10 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         20 => check::<DeleteTopicsResponse>(bytes, version),
         21 => check::<DeleteRecordsResponse>(bytes, version),
         22 => check::<InitProducerIdResponse>(bytes, version),
+        24 => check::<AddPartitionsToTxnResponse>(bytes, version),
+        25 => check::<AddOffsetsToTxnResponse>(bytes, version),
+        26 => check::<EndTxnResponse>(bytes, version),
+        28 => check::<TxnOffsetCommitResponse>(bytes, version),
         29 => check::<DescribeAclsResponse>(bytes, version),
         30 => check::<CreateAclsResponse>(bytes, version),
         31 => check::<DeleteAclsResponse>(bytes, version),
@@ -479,6 +487,94 @@ impl<'a> Any<'a> for init_producer_id_request::InitProducerIdRequest<'a> {
             producer_epoch: p.number("producer_epoch") as i16,
             enable2_pc: p.bool(),
             keep_prepared_txn: p.bool(),
+        }
+    }
+}
+
+impl<'a> Any<'a> for add_partitions_to_txn_request::AddPartitionsToTxnRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            transactions: p.list(|p| Any::any(p)),
+            v3_and_below_transactional_id: p.str("AddPartitionsToTxnRequest", "v3_and_below_transactional_id"),
+            v3_and_below_producer_id: p.number("v3_and_below_producer_id") as i64,
+            v3_and_below_producer_epoch: p.number("v3_and_below_producer_epoch") as i16,
+            v3_and_below_topics: p.list(|p| Any::any(p)),
+        }
+    }
+}
+
+impl<'a> Any<'a> for add_partitions_to_txn_request::AddPartitionsToTxnTopic<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { name: p.str("AddPartitionsToTxnTopic", "name"), partitions: p.list(|p| p.number("partitions") as i32) }
+    }
+}
+
+impl<'a> Any<'a> for add_partitions_to_txn_request::AddPartitionsToTxnTransaction<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            transactional_id: p.str("AddPartitionsToTxnTransaction", "transactional_id"),
+            producer_id: p.number("producer_id") as i64,
+            producer_epoch: p.number("producer_epoch") as i16,
+            verify_only: p.bool(),
+            topics: p.list(|p| Any::any(p)),
+        }
+    }
+}
+
+impl<'a> Any<'a> for add_offsets_to_txn_request::AddOffsetsToTxnRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            transactional_id: p.str("AddOffsetsToTxnRequest", "transactional_id"),
+            producer_id: p.number("producer_id") as i64,
+            producer_epoch: p.number("producer_epoch") as i16,
+            group_id: p.str("AddOffsetsToTxnRequest", "group_id"),
+        }
+    }
+}
+
+impl<'a> Any<'a> for end_txn_request::EndTxnRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            transactional_id: p.str("EndTxnRequest", "transactional_id"),
+            producer_id: p.number("producer_id") as i64,
+            producer_epoch: p.number("producer_epoch") as i16,
+            committed: p.bool(),
+        }
+    }
+}
+
+impl<'a> Any<'a> for txn_offset_commit_request::TxnOffsetCommitRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            transactional_id: p.str("TxnOffsetCommitRequest", "transactional_id"),
+            group_id: p.str("TxnOffsetCommitRequest", "group_id"),
+            producer_id: p.number("producer_id") as i64,
+            producer_epoch: p.number("producer_epoch") as i16,
+            generation_id_or_member_epoch: p.number("generation_id_or_member_epoch") as i32,
+            member_id: p.str("TxnOffsetCommitRequest", "member_id"),
+            group_instance_id: p.maybe(|p| p.str("TxnOffsetCommitRequest", "group_instance_id")),
+            topics: p.list(|p| Any::any(p)),
+        }
+    }
+}
+
+impl<'a> Any<'a> for txn_offset_commit_request::TxnOffsetCommitRequestPartition<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            partition_index: p.number("partition_index") as i32,
+            committed_offset: p.number("committed_offset") as i64,
+            committed_leader_epoch: p.number("committed_leader_epoch") as i32,
+            committed_metadata: p.maybe(|p| p.str("TxnOffsetCommitRequestPartition", "committed_metadata")),
+        }
+    }
+}
+
+impl<'a> Any<'a> for txn_offset_commit_request::TxnOffsetCommitRequestTopic<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            name: p.str("TxnOffsetCommitRequestTopic", "name"),
+            topic_id: p.uuid(),
+            partitions: p.list(|p| Any::any(p)),
         }
     }
 }

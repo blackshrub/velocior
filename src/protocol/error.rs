@@ -24,6 +24,7 @@ errors! {
     MessageTooLarge = 10, "The record batch is larger than max.message.bytes allows.";
     OffsetMetadataTooLarge = 12, "The text that came with the offset is too long.";
     InvalidTopic = 17, "The topic name is not allowed: use up to 249 letters, digits, dots, underscores and hyphens.";
+    NotEnoughReplicas = 19, "Transactions have too many partitions open. Try again in a moment.";
     InvalidRequiredAcks = 21, "acks has to be -1, 0 or 1.";
     IllegalGeneration = 22, "The group has moved on to another generation.";
     InconsistentGroupProtocol = 23, "The member shares no assignment strategy with the group.";
@@ -49,9 +50,11 @@ errors! {
     InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
     InvalidTxnState = 48, "The transaction was decided in the other way, or it does not hold this partition.";
     InvalidProducerIdMapping = 49, "The producer id does not belong to this transactional id.";
+    InvalidTransactionTimeout = 50, "A transaction may take from 1 millisecond to 15 minutes.";
     ConcurrentTransactions = 51, "Too many transactions are open. Try again in a moment.";
     TransactionNotAllowed = 53, "This user may not use this transactional id.";
     NoRules = 54, "The server runs without --admin, so it has no access rules.";
+    NotAttempted = 55, "Nothing was done, because something else in the request is wrong.";
     KafkaStorageError = 56, "The disk has no space for more records at the moment.";
     SaslAuthenticationFailed = 58, "The sign-in failed. Check the user name, the password and the mechanism.";
     NonEmptyGroup = 68, "The group still has members.";
@@ -71,6 +74,7 @@ errors! {
     UnreleasedInstanceId = 111, "Another member still uses this group instance id.";
     UnsupportedAssignor = 112, "The server shares out partitions in one way, called uniform.";
     StaleMemberEpoch = 113, "The member has a new epoch, which it learns with its next heartbeat.";
+    TransactionAbortable = 120, "The transaction does not hold this partition, so it can only be aborted.";
     InvalidRegularExpression = 128, "The pattern for names of topics is not a valid regular expression.";
 }
 

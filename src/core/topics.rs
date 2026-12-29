@@ -206,6 +206,19 @@ impl Part {
         self.marks.undecided().min(self.durable).max(self.start)
     }
 
+    /// How many bytes between these two offsets count for readers of committed records. It is a very high number if nobody has to know exactly.
+    pub fn counting(&self, offsets: Range<i64>) -> usize {
+        const MANY: usize = usize::MAX / 2;
+        if offsets.start < self.near() {
+            return MANY;
+        }
+        let from = self.recent.partition_point(|s| s.end <= offsets.start);
+        let mut all = self.recent.range(from..).take_while(|s| s.base < offsets.end);
+        let count = all.by_ref().take(1000).filter(|s| self.marks.after(s.base) == s.base);
+        let bytes = count.map(|s| s.bytes.len()).sum();
+        if all.next().is_some() { MANY } else { bytes }
+    }
+
     /// From this offset on, records are read from memory.
     pub fn near(&self) -> i64 {
         self.recent.front().map_or(self.durable, |s| s.base).max(self.clean)

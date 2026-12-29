@@ -1,11 +1,12 @@
 //! Records go in and come out.
 use super::{
     Address, Answer, Append, At, Call, Change, Core, EVENT, Found, Out, Reply, Rest, Stored, Timer,
-    access::{Action, Kind},
+    access::Action,
     answer,
     directory::Topic,
     look::Amount,
     topics::{Part, Span},
+    transactions::Place as Target,
 };
 use crate::{
     archive::{Archive, unless_gone},
@@ -36,6 +37,15 @@ pub(super) struct Wait {
     pub need: usize,
     pub have: usize,
     pub timer: At,
+}
+
+impl Wait {
+    /// So many bytes came. Returns whether that is enough now.
+    pub fn more(&mut self, bytes: usize) -> bool {
+        let before = self.have;
+        self.have = before.saturating_add(bytes);
+        before < self.need && self.have >= self.need
+    }
 }
 
 /// The answer to a fetch. It is written out by the thread that sends it, not by the core.
@@ -258,6 +268,10 @@ impl Core {
         if a.placed {
             return self.put(slot, b, a.bytes);
         }
+        if b.in_transaction() {
+            let name = a.name.as_deref().ok_or(Error::TransactionNotAllowed)?;
+            self.transactions.check(name, (b.producer, b.epoch), Target::Slot(slot), a.adds)?;
+        }
         let time = if a.stamp { now } else { -1 };
         if let Some(base) = self.producers.check(slot, &b)? {
             return Ok(Stored { base, time, start });
@@ -270,6 +284,7 @@ impl Core {
         let part = self.part_mut(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
         part.took(&b, now);
+        self.note(slot, &b);
         self.traffic.stored.add(b.end() - b.base, b.len as usize);
         self.producers.took(slot, &b, now, &mut self.random);
         self.push(BATCH, slot, Some(&b), b.crc, a.bytes);
@@ -302,13 +317,11 @@ impl Core {
     }
 
     pub(super) fn init_producer(&mut self, call: &Call, r: &InitProducerIdRequest<'_>, out: &mut Out) {
+        if let Some(name) = r.transactional_id {
+            return self.begin_named(call, r, name, out);
+        }
         let pass = self.pass(call);
-        let refused = match r.transactional_id {
-            Some(id) if !pass.may(Action::Write, Kind::Transaction, id) => Some(Error::TransactionNotAllowed),
-            Some(_) => Some(Error::InvalidRequest),
-            None if pass.some_topic(Action::Write) => None,
-            None => pass.cluster(Action::IdempotentWrite).err(),
-        };
+        let refused = if pass.some_topic(Action::Write) { None } else { pass.cluster(Action::IdempotentWrite).err() };
         let (error_code, producer_id, producer_epoch) = match refused {
             Some(e) => (e.code(), -1, -1),
             None => (0, self.producer_id(), 0),
@@ -324,7 +337,7 @@ impl Core {
     /// confirmed without being stored. Numbers that go on from the last one need a note in the journal, and that can be lost in a power cut.
     /// The highest bit is always set, so none is ever one that Kafka gave out, which counts from 0: its batches may have been copied here.
     /// They stay below 2^53, because some clients keep them in a floating point number.
-    fn producer_id(&mut self) -> i64 {
+    pub(super) fn producer_id(&mut self) -> i64 {
         const RUN: u32 = 20;
         if self.ids.0 == self.ids.1 {
             let first = ((self.random.draw() >> (64 - 52 + RUN)) << RUN | 1 << 52) as i64;

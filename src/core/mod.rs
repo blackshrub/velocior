@@ -6,6 +6,7 @@ pub mod access;
 mod change;
 pub mod configs;
 mod data;
+mod decisions;
 pub mod directory;
 pub mod group_settings;
 mod groups;
@@ -17,10 +18,8 @@ pub mod pass;
 mod producers;
 pub mod quota;
 mod rules;
-#[allow(dead_code, reason = "no request leads here yet")]
 mod stable;
 mod topics;
-#[allow(dead_code, reason = "no request leads here yet")]
 mod transactions;
 
 pub use crate::turns::Share;
@@ -61,6 +60,7 @@ use std::{
 };
 pub use topics::allowed;
 use topics::{Part, Span, Topics};
+use transactions::{Open, Transactions};
 
 /// A producer that was silent for this many milliseconds is forgotten.
 const FORGET: i64 = 86_400_000;
@@ -335,6 +335,9 @@ pub struct Append {
     pub lag: i64,
     /// The batch goes to the offsets it carries. Only for the copy of another server.
     pub placed: bool,
+    /// For a batch of a transaction: the name of its producer, and whether this adds the partition to it.
+    pub name: Option<Arc<str>>,
+    pub adds: bool,
     pub batch: Batch,
     /// Nobody else has these bytes, so what the server decides about the batch is written right there.
     pub bytes: Bytes,
@@ -559,6 +562,8 @@ enum Timer {
     Space,
     /// Something can go now that was needed before.
     Clean,
+    /// A transaction is out of time.
+    Overdue,
     /// Some records have waited nearly as long as they may until their topic is compacted.
     Late,
     /// A group that everybody has to join, or where a member decides.
@@ -605,6 +610,11 @@ pub struct Core {
     parts: Map<u64, Box<Part>>,
     slots: u64,
     producers: Producers,
+    transactions: Transactions,
+    /// Transactions that ended, by the entry in the journal that says so. Nobody may see that before it is on the disk.
+    decided: VecDeque<(u64, Open, bool)>,
+    /// When the next one is out of time. This timer can be too early, but never too late.
+    overdue: Option<At>,
     groups: Map<Arc<str>, groups::Group>,
     /// Positions of the migration itself, outside the namespace of client groups.
     followed: groups::Group,
@@ -665,6 +675,9 @@ impl Core {
             parts: Map::with_hasher(seed),
             slots: 0,
             producers: Producers::new(seed, settings.most_producers),
+            transactions: Transactions::new(seed, settings.most_producers),
+            decided: VecDeque::new(),
+            overdue: None,
             groups: Map::with_hasher(seed),
             followed: Default::default(),
             names: BTreeSet::new(),
@@ -720,6 +733,7 @@ impl Core {
             }
             let p = self.part_mut(row.slot).ok_or(Malformed)?;
             (p.start, p.end, p.durable, p.bytes, p.max_time) = (row.start, row.end, row.end, row.bytes, row.max_time);
+            p.marks.cut(p.start);
         }
         self.log.moment = snapshot.moment;
         Ok(())
@@ -749,6 +763,7 @@ impl Core {
             Change::Producer { slot: p.slot, id: p.id, epoch: p.epoch, time: p.time, batches: p.batches().to_vec() }
                 .write(&mut w);
         }
+        self.write_transactions(&mut w);
         self.group_settings.write(&mut w, self.settings.node);
         self.write_groups(&mut w);
         self.rules.write(&mut w);
@@ -769,6 +784,7 @@ impl Core {
         if let Some(p) = self.part_mut(e.slot) {
             p.took(&batch, group.time);
             self.producers.took(e.slot, &batch, group.time, &mut self.random);
+            self.note(e.slot, &batch);
             self.show(group, part, &mut Vec::new());
         }
         Ok(())
@@ -790,6 +806,8 @@ impl Core {
         self.group_settings.publish(u64::MAX, &self.directory);
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
+        self.transactions.wake(now.steady, !self.settings.durable);
+        self.watch_transactions();
         // What is there already becomes a segment by itself.
         if let Some(lag) = self.topics.sorted().iter().map(|t| t.0.limits.lag()).min() {
             self.hurry(lag);
@@ -945,6 +963,7 @@ impl Core {
                     self.clean(Vec::new(), None, out);
                 }
                 Timer::Late => self.too_late(),
+                Timer::Overdue => self.abort_overdue(),
                 Timer::Joining(group) => self.joining_ends(&group, out),
                 Timer::Assigning(group) => self.assigning_ends(&group, out),
                 Timer::Session(group, member) => self.session_ends(&group, &member, out),
@@ -968,6 +987,7 @@ impl Core {
         }
         self.take_turns(out);
         self.evict(out);
+        self.watch_transactions();
         self.busy = due(&self.timers)
             || !self.old.is_empty()
             || self.again
@@ -1032,6 +1052,7 @@ impl Core {
         let waiting = self.parts.values().flat_map(|p| &p.waiting);
         assert!(waiting.into_iter().all(|id| self.waits.contains_key(id)), "a partition is waited for by nobody");
         let own = 1 + usize::from(self.watched) + usize::from(self.loose) + usize::from(self.late.is_some());
+        let own = own + usize::from(self.overdue.is_some());
         let timers = own + self.waits.len() + self.audit_groups();
         assert_eq!(self.timers.len(), timers, "timers that belong to nobody: {:?}", self.timers);
         let spans = self.parts.values().map(|p| p.recent.len()).sum::<usize>();
@@ -1101,6 +1122,8 @@ impl Core {
             Body::AlterConfigs(r) => self.alter_configs(&call, r, out),
             Body::IncrementalAlterConfigs(r) => self.change_configs(&call, r, out),
             Body::InitProducerId(r) => self.init_producer(&call, r, out),
+            Body::AddPartitionsToTxn(r) => self.add_partitions(&call, r, out),
+            Body::EndTxn(r) => self.end_transaction(&call, r, out),
             Body::JoinGroup(r) => self.join_group(&call, r, out),
             Body::SyncGroup(r) => self.sync_group(&call, r, out),
             Body::Heartbeat(r) => self.heartbeat(&call, r, out),
@@ -1198,6 +1221,7 @@ impl Core {
         // That can wait. An answer about a group may tell nothing that is not on the disk yet, so its consumers would wait for the space too.
         if self.space != Space::Nothing {
             self.check_groups();
+            self.forget_names();
         }
     }
 
@@ -1346,9 +1370,14 @@ impl Core {
             Change::Start { slot, offset } => {
                 if let Some(p) = self.parts.get_mut(slot) {
                     p.start = p.start.max(*offset);
+                    p.marks.cut(p.start);
                 }
             }
-            Change::Owner { .. } | Change::End { .. } => return Err(Malformed),
+            Change::Owner { .. }
+            | Change::End { .. }
+            | Change::NoOwners { .. }
+            | Change::Opened { .. }
+            | Change::Aborted { .. } => self.apply_transaction(change, entry),
             Change::Slots { next } => self.slots = self.slots.max(*next),
             Change::Rules { .. } | Change::NoRules { .. } => self.rules.apply(change, entry),
             Change::Limits { list } => self.limits.apply(list, entry),
@@ -1406,6 +1435,9 @@ impl Core {
                 }
             }
         }
+        while let Some((_, open, commit)) = self.decided.pop_front_if(|d| d.0 <= self.log.durable) {
+            self.settle(&open, commit, &mut ready);
+        }
         // Before anybody hears that a topic exists, everybody can know it.
         self.topics.publish(self.log.durable, &self.directory);
         self.rules.publish(self.log.durable, &self.directory);
@@ -1436,12 +1468,10 @@ impl Core {
         // Who reads only what is committed hears of this batch when nothing before it is open any more.
         let stable = p.stable() == end;
         for id in &p.waiting {
-            if let Some(w) = self.waits.get_mut(id).filter(|w| stable || !w.committed) {
-                let before = w.have;
-                w.have += part.0.len as usize;
-                if before < w.need && w.have >= w.need {
-                    ready.push(*id);
-                }
+            if let Some(w) = self.waits.get_mut(id).filter(|w| stable || !w.committed)
+                && w.more(part.0.len as usize)
+            {
+                ready.push(*id);
             }
         }
     }

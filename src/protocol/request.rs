@@ -58,7 +58,8 @@ bodies! {
     JoinGroup JoinGroupRequest, Heartbeat HeartbeatRequest, LeaveGroup LeaveGroupRequest, SyncGroup SyncGroupRequest,
     DescribeGroups DescribeGroupsRequest, ListGroups ListGroupsRequest, ApiVersions ApiVersionsRequest,
     CreateTopics CreateTopicsRequest, DeleteTopics DeleteTopicsRequest, DeleteRecords DeleteRecordsRequest,
-    InitProducerId InitProducerIdRequest, DescribeConfigs DescribeConfigsRequest, AlterConfigs AlterConfigsRequest,
+    InitProducerId InitProducerIdRequest, AddPartitionsToTxn AddPartitionsToTxnRequest, EndTxn EndTxnRequest,
+    DescribeConfigs DescribeConfigsRequest, AlterConfigs AlterConfigsRequest,
     CreatePartitions CreatePartitionsRequest, DeleteGroups DeleteGroupsRequest,
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
     ListConfigResources ListConfigResourcesRequest,
@@ -185,7 +186,12 @@ impl Request {
                 | DescribeQuorum(_)
                 | DescribeUserScramCredentials(_)
         );
-        reads || describes || matches!(self.body, JoinGroup(_) | Heartbeat(_) | InitProducerId(_) | ApiVersions(_))
+        reads
+            || describes
+            || matches!(
+                self.body,
+                JoinGroup(_) | Heartbeat(_) | InitProducerId(_) | AddPartitionsToTxn(_) | ApiVersions(_)
+            )
     }
 
     /// What it says, and those of its batches that nobody has taken yet.
@@ -418,7 +424,8 @@ mod tests {
             ProduceResponse responses, ListOffsetsResponse, MetadataResponse, OffsetCommitResponse, OffsetFetchResponse,
             FindCoordinatorResponse, JoinGroupResponse, HeartbeatResponse, LeaveGroupResponse, SyncGroupResponse,
             DescribeGroupsResponse, ListGroupsResponse, CreateTopicsResponse, DeleteTopicsResponse, DeleteRecordsResponse,
-            InitProducerIdResponse, DescribeAclsResponse, CreateAclsResponse, DeleteAclsResponse, DescribeConfigsResponse,
+            InitProducerIdResponse, AddPartitionsToTxnResponse, AddOffsetsToTxnResponse, EndTxnResponse, TxnOffsetCommitResponse,
+            DescribeAclsResponse, CreateAclsResponse, DeleteAclsResponse, DescribeConfigsResponse,
             ListConfigResourcesResponse, AlterConfigsResponse, CreatePartitionsResponse, DeleteGroupsResponse, IncrementalAlterConfigsResponse,
             OffsetDeleteResponse, DescribeClientQuotasResponse, AlterClientQuotasResponse, DescribeClusterResponse,
             ConsumerGroupHeartbeatResponse, ConsumerGroupDescribeResponse, DescribeUserScramCredentialsResponse,

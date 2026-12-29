@@ -2,7 +2,11 @@
 use super::{Front, HEAVY, Parts, State};
 use crate::{
     archive::{Archive, unless_gone},
-    core::{Address, Answer, Append, Ask, Event, Found, Peer, Reply, Rest, Stored, access::Action, pass::Pass},
+    core::{
+        Address, Answer, Append, Ask, Event, Found, Peer, Reply, Rest, Stored,
+        access::{Action, Kind},
+        pass::Pass,
+    },
     front::Slow,
     protocol::{
         batch::{self, Batch},
@@ -13,7 +17,7 @@ use crate::{
     },
     slice::Slice,
 };
-use std::io;
+use std::{io, sync::Arc};
 
 impl Front {
     // ---- Produce.
@@ -35,11 +39,15 @@ impl Front {
         let Parts { request, results, left, bare: refused, message_limit } = parts;
         let mut room = batch::NAMED - refused.iter().map(|b| b.1.len()).sum::<usize>();
         let mut untaken = request.untaken();
+        let request_version = request.version;
         let (Body::Produce(r), mut batches) = request.batches() else { unreachable!() };
         let (now, largest) = (self.now.wall, self.settings.batch());
         let follower = self.settings.follower.as_deref();
         let placed = follower.is_some() && r.transactional_id == follower;
         let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules), self.settings.open);
+        // The first batch of a transaction asks for it.
+        let (mut name, adds) = (None, request_version >= 12);
+        let may_commit = || r.transactional_id.filter(|id| pass.may(Action::Write, Kind::Transaction, id));
         let mut begun = results.len();
         'all: for t in &r.topic_data {
             if begun >= t.partition_data.len() {
@@ -65,6 +73,9 @@ impl Front {
                     }
                     if b.records != b.count {
                         return Err(Error::InvalidRecord);
+                    }
+                    if b.in_transaction() && name.is_none() {
+                        name = Some(Arc::from(may_commit().ok_or(Error::TransactionNotAllowed)?));
                     }
                     let early = b.first_time < now.saturating_sub(limits.early);
                     if !limits.stamp && (early || b.max_time > now.saturating_add(limits.late)) {
@@ -93,7 +104,8 @@ impl Front {
                     Err(e) => Err(e),
                     Ok((batch, bytes, bare)) => place(&batch, &bytes, bare).map(|(slot, stamp, lag)| {
                         let to = Address { piece: results.len() as u32, ..to };
-                        Append { to, slot, stamp, lag, placed, batch, bytes }
+                        let name = name.clone().filter(|_| batch.in_transaction());
+                        Append { to, slot, stamp, lag, placed, name, adds, batch, bytes }
                     }),
                 };
                 *left -= result.is_err() as usize;
@@ -210,6 +222,13 @@ impl Parts<Stored> {
             // Closing is the only way to tell a producer that listens to nothing.
             return if self.results.iter().any(Result::is_err) { Answer::Close } else { Answer::Nothing };
         }
+        // A producer that is out of time can go on with this one, and hears then whether somebody else has its name.
+        let known = |e: Error| match (e, self.request.version) {
+            (Error::ProducerFenced, _) => Error::InvalidProducerEpoch,
+            (Error::InvalidTxnState, 11..) => Error::TransactionAbortable,
+            (Error::ConcurrentTransactions, ..12) => Error::NotEnoughReplicas,
+            _ => e,
+        };
         let mut results = (0..).zip(&self.results);
         let mut bare = self.bare.iter().peekable();
         let mut one = |(p, (n, result)): (
@@ -225,9 +244,9 @@ impl Parts<Stored> {
             },
             Err(e) => PartitionProduceResponse {
                 index: p.index,
-                error_code: e.code(),
+                error_code: known(*e).code(),
                 base_offset: -1,
-                error_message: e.message(),
+                error_message: known(*e).message(),
                 record_errors: bare.next_if(|b| b.0 == n).map_or(Vec::new(), |b| {
                     b.1.iter().map(|n| BatchIndexAndErrorMessage { batch_index: *n, ..Default::default() }).collect()
                 }),

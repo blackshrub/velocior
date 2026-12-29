@@ -143,6 +143,13 @@ changes! {
     }
     /// The end of what a producer has open: all of it counts, or nothing. After that the producer has this number and epoch.
     17 End { producer: i64, next: (i64, i16), commit: bool, time: i64 }
+    /// Only in a snapshot. What a producer has open: the epoch it began with, and for each partition the offsets as in `stable::Runs`. The groups
+    /// are those for which it has positions.
+    18 Opened { producer: i64, id: (i64, i16), kept: bool, slots: Vec<(u64, i64, &'a [u8], (i64, i64))>, groups: Vec<&'a str> }
+    /// Only in a snapshot. From where to where nothing counts in a partition, because it was aborted.
+    19 Aborted { slot: u64, runs: Vec<(i64, i64)> }
+    /// Names for transactions that nobody uses any more.
+    20 NoOwners { producers: Vec<i64> }
     30 GroupSettings { kind: i8, name: &'a str, configs: Vec<(&'a str, &'a str)> }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
     22 Slots { next: u64 }
@@ -242,6 +249,15 @@ mod tests {
                 members: vec![member],
             },
             Change::Producer { slot: 1, id: 5, epoch: 2, time: 3, batches: vec![(0, 10, 500), (10, 1, 510)] },
+            Change::Opened {
+                producer: 5,
+                id: (4, 9),
+                kept: true,
+                slots: vec![(3, 100, &[1, 2, 0x80, 1], (900, 901)), (1 << 40, 0, &[], (0, 5))],
+                groups: vec!["g", ""],
+            },
+            Change::Aborted { slot: 3, runs: vec![(5, 9), (1 << 50, i64::MAX)] },
+            Change::NoOwners { producers: vec![1 << 52, 3] },
             Change::Consumer { group: "g", epoch: 7, member: consumer },
             Change::NoConsumer { group: "g", epoch: 8, time: 1, id: Some("m-1") },
             Change::Rules {

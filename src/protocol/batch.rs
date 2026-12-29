@@ -97,6 +97,11 @@ impl Batch {
         self.attributes & 8 != 0
     }
 
+    /// It belongs to a transaction, so it counts when that is committed.
+    pub fn in_transaction(&self) -> bool {
+        self.attributes & 0x10 != 0
+    }
+
     /// Everything a producer has to get right. One request holds one batch for each partition.
     pub fn check(b: &[u8]) -> Result<Batch, Error> {
         let batch = Batch::sound(b)?;

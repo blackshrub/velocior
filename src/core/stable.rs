@@ -20,6 +20,15 @@ impl Runs {
         Runs { first: offsets.start, before: Vec::new(), last: offsets }
     }
 
+    /// What a snapshot holds of it, and the way back.
+    pub fn parts(&self) -> (i64, &[u8], (i64, i64)) {
+        (self.first, &self.before, (self.last.start, self.last.end))
+    }
+
+    pub fn read((first, before, last): (i64, &[u8], (i64, i64))) -> Runs {
+        Runs { first, before: before.into(), last: last.0..last.1 }
+    }
+
     /// The next batch. It comes after all others.
     pub fn add(&mut self, offsets: Range<i64>) {
         debug_assert!(offsets.start >= self.last.end, "a batch at {offsets:?} after {:?}", self.last);
@@ -91,6 +100,11 @@ impl Marks {
             runs.all().for_each(|run| m.abort(run));
         }
         self.tidy();
+    }
+
+    /// The same for something that was aborted before the server started.
+    pub fn abort(&mut self, run: Range<i64>) {
+        self.0.get_or_insert_default().abort(run);
     }
 
     /// Nobody can read anything before this offset any more.
