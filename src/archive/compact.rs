@@ -1308,6 +1308,15 @@ mod tests {
 
         /// Whoever reads from the start gets the newest value of every key, and nothing that was never there.
         fn check(&mut self) {
+            for p in &self.archive.segments.read().unwrap().sides.parts {
+                assert_eq!(
+                    Some(&p.bytes),
+                    self.ever.get(&(p.slot, p.end)),
+                    "slot {}: the bytes up to {}",
+                    p.slot,
+                    p.end
+                );
+            }
             for slot in 0..self.rows.len() as u64 {
                 let (start, end) =
                     (self.starts[slot as usize].min(self.rows[slot as usize].end), self.rows[slot as usize].end);
@@ -1432,7 +1441,6 @@ mod tests {
             for p in &sides.parts {
                 let live = batches.iter().filter(|b| b.0 == p.slot && Batch::head(&b.1).unwrap().base < p.end);
                 assert_eq!(p.live, live.map(|b| b.1.len() as i64).sum::<i64>(), "seed {seed}, slot {}", p.slot);
-                assert_eq!(Some(&p.bytes), s.ever.get(&(p.slot, p.end)), "seed {seed}, slot {}", p.slot);
                 // Others in the same file may not be worth it yet.
                 let size: u64 = sides.of(p.slot, i64::MIN).iter().map(Side::size).sum();
                 let is_there = s.starts[p.slot as usize] < p.end;
@@ -1474,6 +1482,33 @@ mod tests {
             settle(&archive, 1 + n as u64, &[(0, n, n as u64, one)], &[row], 1 + n as u64);
         }
         (store, archive)
+    }
+
+    /// A few bytes can be so many when they are opened that nobody else could clean for a long time, and the memory would be gone.
+    #[test]
+    fn what_opens_to_very_much_takes_many_steps() {
+        let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+        let archive = Archive::new(store, List::default(), (300, 64 << 10), OURS);
+        let (most, mut row, zeros) = (4 * (64 << 10), Row::default(), vec![0; 60_000]);
+        for n in 0..100 {
+            let key = n.to_string();
+            let one = batch::build(&[(n, key.as_bytes(), &zeros)], -1, -1, -1);
+            let mut one = batch::pack(&one, Codec::Zstd).unwrap();
+            assert!(one.len() < 200, "{}", one.len());
+            one[..8].copy_from_slice(&n.to_be_bytes());
+            row = Row { end: n + 1, bytes: row.bytes + one.len() as i64, max_time: n, ..row };
+            settle(&archive, 1 + n as u64, &[(0, n, n as u64, one)], &[row], 1 + n as u64);
+        }
+        let want = Want { slot: 0, ratio: 0., young: i64::MAX, old: i64::MIN, marks: 0 };
+        let mut steps = 0;
+        while archive.compact(&[want], 1000, &|_| 0).unwrap() != Merge::Nothing {
+            let opened = archive.opened.swap(0, Relaxed);
+            assert!(opened <= 2 * most + 4 * 61_000, "{opened} bytes in one step");
+            steps += 1;
+        }
+        assert!(archive.compacted(0) == 100 && steps > 20, "{steps} steps up to {}", archive.compacted(0));
+        assert_eq!(archive.moved().last(), Some(&(0, 100)));
+        assert!(archive.moved().is_empty());
     }
 
     #[test]
