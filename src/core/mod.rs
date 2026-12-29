@@ -21,7 +21,7 @@ mod topics;
 
 pub use crate::turns::Share;
 use crate::{
-    archive::{Archive, Merge, Row, Snapshot, Want},
+    archive::{Archive, Merge, Orders, Row, Snapshot, Want},
     buf::Bytes,
     front::Front,
     hash::{Map, Random, Seed},
@@ -460,6 +460,12 @@ pub struct Out {
     pub freed: Vec<Slice>,
 }
 
+// Keep the usual plan as one vector. Only topics with versioned keys need a choice of order.
+enum Compaction {
+    Offsets(Vec<Want>),
+    Ordered(Box<(Vec<Want>, Orders)>),
+}
+
 /// Work for the archive: which partitions to check for old records, and where the records of every partition begin.
 pub struct Clean {
     /// Slot, and the time and the number of bytes before which records may go.
@@ -469,7 +475,7 @@ pub struct Clean {
     /// See `Settings::most`, and the slots whose records stay nevertheless, in order.
     most: Option<(u64, Vec<u64>)>,
     /// The partitions of compacted topics, in order, and what time it is.
-    compact: Vec<Want>,
+    compact: Compaction,
     now: i64,
     /// Slots from here on did not exist when this was put together.
     known: u64,
@@ -517,7 +523,10 @@ impl Clean {
                 return Ok(merged);
             }
         }
-        let done = archive.compact(&self.compact, self.now, &start)?;
+        let done = match &self.compact {
+            Compaction::Offsets(wants) => archive.compact(wants, self.now, &start),
+            Compaction::Ordered(plan) => archive.compact_by(&plan.0, &plan.1, self.now, &start),
+        }?;
         if done == Merge::Done {
             // The segments may not need these records any more.
             archive.clean(&start, self.known)?;
@@ -1197,6 +1206,22 @@ impl Core {
             }
         }
         compact.sort_unstable_by_key(|w| w.slot);
+        let (mut end, mut orders) = (0, Vec::new());
+        for want in &compact {
+            if want.slot < end {
+                continue;
+            }
+            let (next, configs) = self.topics.config_run(want.slot);
+            end = next;
+            if let Some(order) = self.group_settings.order(configs) {
+                orders.push((want.slot..end, order));
+            }
+        }
+        let compact = if orders.is_empty() {
+            Compaction::Offsets(compact)
+        } else {
+            Compaction::Ordered(Box::new((compact, Orders(orders))))
+        };
         let reserved = self.topics.reserved();
         let clean = Clean { checks, starts, reserved, most, compact, now, known: self.slots };
         // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.

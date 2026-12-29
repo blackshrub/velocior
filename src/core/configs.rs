@@ -14,6 +14,7 @@ pub enum Kind {
     Some(&'static [&'static str]),
     Any,
     Text,
+    Header,
 }
 
 impl Kind {
@@ -21,7 +22,7 @@ impl Kind {
     pub fn code(self) -> i8 {
         match self {
             Bool => 1,
-            OneOf(_) | Text => 2,
+            OneOf(_) | Text | Header => 2,
             Int(_) => 3,
             Long(_) => 5,
             Ratio => 6,
@@ -39,6 +40,7 @@ impl Kind {
             Some(all) => !v.is_empty() && v.split(',').all(|x| all.contains(&x.trim())),
             Any => true,
             Text => v.len() <= 1024,
+            Header => (1..=1024).contains(&v.len()),
         }
     }
 }
@@ -61,10 +63,14 @@ pub(super) const MESSAGE_DEFAULT: &str = "1048588";
 const FOREVER: &str = "9223372036854775807";
 const NO_EFFECT: &str = "Accepted so that existing tools and scripts work. This server has no use for it.";
 
+pub(super) const STRATEGY: Kind = OneOf(&["", "offset", "timestamp", "header"]);
+
 /// Every topic setting of Kafka 4.4. Those that describe how Kafka lays out its files are accepted and change nothing.
 #[rustfmt::skip]
 pub const TOPIC: &[Known] = known! {
     "cleanup.policy" Some(&["delete", "compact"]), "delete", "What happens to old records: delete them, or keep the last one for each key.";
+    "compaction.strategy" STRATEGY, "offset", "Keep the highest offset, timestamp or header value for each key.";
+    "compaction.strategy.header" Header, "version", "Name of the header containing the signed 64-bit version.";
     "compression.type" OneOf(&["producer", "gzip", "snappy", "lz4", "zstd", "uncompressed"]), "producer", "Batches are stored the way the producer compressed them.";
     "compression.gzip.level" Int(-1), "-1", "";
     "compression.lz4.level" Int(1), "9", "";

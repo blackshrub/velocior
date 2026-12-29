@@ -323,7 +323,12 @@ fn settings_come_before_the_records_and_what_is_new_comes_while_it_runs() {
     let source = server("settings-source", Settings::default());
     let copy = server("settings-copy", Settings { follower: Some("word".into()), check: 50, ..Default::default() });
     new_topic(source, "forever", 1, &[("retention.ms", "-1"), ("label.team", "sales")]);
-    new_topic(source, "latest", 1, &[("cleanup.policy", "compact"), ("label.team", "stock")]);
+    new_topic(
+        source,
+        "latest",
+        1,
+        &[("cleanup.policy", "compact"), ("compaction.strategy", "offset"), ("label.team", "stock")],
+    );
     new_topic(source, "known", 2, &[("retention.ms", "-1")]);
     // This one is here already, with other settings and fewer partitions.
     new_topic(copy, "known", 1, &[("retention.ms", "1000"), ("delete.retention.ms", "5")]);
@@ -1078,4 +1083,36 @@ fn deleting_the_only_copied_group_setting_is_a_local_edit() {
     set_option(source, 32, "work", key, Some("53000"));
     let p = Program::start(&data, Some(source));
     until("new group setting", || get(p.1).get(key).is_some_and(|v| v == "53000"));
+}
+
+#[test]
+fn the_source_decides_which_version_survives_even_when_the_brokers_disagree() {
+    let source = server("order-source", Settings::default());
+    let copy = server("order-copy", Settings { follower: Some("word".into()), ..Default::default() });
+    let (strategy, field) = ("log.cleaner.compaction.strategy", "log.cleaner.compaction.strategy.header");
+    set_option(copy, 4, "1", strategy, Some("timestamp"));
+    set_option(copy, 4, "1", field, Some("other"));
+    new_topic(source, "latest", 1, &[("cleanup.policy", "compact")]);
+    follow::start(copy, source.to_string(), "word".into(), Duration::from_millis(200)).unwrap();
+    let check = |order: &str, key: Option<&str>| {
+        until(&format!("the source order is {order} with header {key:?}"), || {
+            set_on(copy, "latest").is_some_and(|set| {
+                set.get("compaction.strategy").map(String::as_str) == Some(order)
+                    && set.get("compaction.strategy.header").map(String::as_str) == key
+            })
+        });
+    };
+    check("offset", None);
+    set_option(source, 4, "1", strategy, Some("header"));
+    check("header", Some("version"));
+    set_option(source, 4, "1", field, Some("other"));
+    check("header", Some("other"));
+    set_option(copy, 4, "1", field, Some("local"));
+    alter(source, "latest", "compaction.strategy.header", Some("sequence"));
+    check("header", Some("sequence"));
+    set_option(source, 4, "1", strategy, None);
+    alter(source, "latest", "compaction.strategy.header", None);
+    check("offset", Some("other"));
+    set_option(source, 4, "1", field, None);
+    check("offset", None);
 }

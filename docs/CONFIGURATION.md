@@ -62,6 +62,8 @@ power loss guarantee as records under `--confirm`. Incompatible startup values p
 | --- | --- | --- |
 | `num.partitions` | `--partitions` | Number of partitions for new topics without an explicit count, from 1 to 100,000. Existing topics keep their partitions. |
 | `auto.create.topics.enable` | `--auto-create` | Set to `true` or `false` to allow or prevent creation by a metadata request. |
+| `log.cleaner.compaction.strategy` | offset | Default choice of record for each key on compacted topics. |
+| `log.cleaner.compaction.strategy.header` | version | Default header name for the header strategy. |
 | `message.max.bytes` | 1048588 | Largest batch in bytes for topics without their own `max.message.bytes`, including existing topics. A produce request keeps the limit it started with. |
 | `velocior.max.log.bytes` | `--max-log-size` | Retention budget in bytes, at least 1000000000, or `-1` for unlimited. Lowering it starts cleanup in the background. Allow extra disk space for journal and spare files. |
 | `group.min.session.timeout.ms`, `group.max.session.timeout.ms` | 6000, 1800000 | Range of session times for classic groups in milliseconds. |
@@ -88,6 +90,8 @@ Names, defaults and allowed values are those of Kafka 4.4.
 | `retention.ms` | `604800000` (7 days) | `-1` or more | How long records are kept, in milliseconds. The age counts from the time in the records. `-1`: no limit. |
 | `retention.bytes` | `-1` | `-1` or more | How many bytes each partition keeps. `-1`: no limit. |
 | `min.cleanable.dirty.ratio` | `0.5` | `0` to `1` | With `compact`: a partition is compacted when this share of its bytes is new since the last time. |
+| `compaction.strategy` | `offset` | `offset`, `timestamp`, `header` | Keep the highest offset (also for an empty setting), record timestamp or header value. Ties go to the highest offset. |
+| `compaction.strategy.header` | `version` | 1 to 1,024 bytes | Use the last header with this name. Its value is a signed 64-bit integer in big-endian order. A missing, null or wrongly sized value ranks below every number. |
 | `min.compaction.lag.ms` | `0` | `0` or more | With `compact`: records stay for at least this long, in milliseconds. |
 | `max.compaction.lag.ms` | `9223372036854775807` (no limit) | `1` or more | With `compact`: after this time a record is compacted, however small the share of new records is. |
 | `delete.retention.ms` | `86400000` (1 day) | `0` or more | With `compact`: how long the marker of a deleted key stays, so that consumers can learn that the key is gone. |
@@ -105,6 +109,10 @@ keeps its records for years therefore does not hold the disk space of the others
 **Compaction.** The newest records of all topics lie in the chunk that is being written, and compaction takes them once the chunk is full. On a server with few new
 records, several versions of a key can therefore stay for a long time. `max.compaction.lag.ms` sets a limit for that: the server then ends the chunk early, at most
 every ten seconds. Offsets do not change, and a compressed batch is compressed again in the same way.
+
+On a compacted topic a change of order applies on the next pass. It cannot restore discarded records. For example, with the header strategy a delayed
+version 8 cannot replace version 9, even if version 9 deletes the key. Consumers rebuilding state before compaction need to compare versions too.
+After a delete marker expires, an older version arriving later can create the key again.
 
 **Labels.** A setting whose name begins with `label.`, such as `label.owner=billing`, is a note about the topic. The server only keeps it. The name can have up to
 100 bytes after `label.`, and the value up to 1,024. Kafka does not allow such settings.

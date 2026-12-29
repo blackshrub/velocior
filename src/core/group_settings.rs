@@ -22,6 +22,8 @@ const SERVER_OPTIONS: &[Known] = known! {
     "num.partitions" Kind::Int(1), "1", "Number of partitions for a new topic when no count is given.";
     "auto.create.topics.enable" Kind::Bool, "true", "Whether a metadata request can create a topic.";
     "message.max.bytes" Kind::Int(1), super::configs::MESSAGE_DEFAULT, "Largest batch in bytes unless the topic has its own limit.";
+    "log.cleaner.compaction.strategy" super::configs::STRATEGY, "offset", "Default order of records for compacted topics.";
+    "log.cleaner.compaction.strategy.header" Kind::Header, "version", "Default name of the header containing the signed 64-bit version.";
     "velocior.max.log.bytes" Kind::Long(-1), "-1", "Total retention budget in bytes, at least 1 GB or -1 for no limit.";
     "group.min.session.timeout.ms" Kind::Int(1), "6000", "Shortest session allowed in a classic group, in milliseconds.";
     "group.max.session.timeout.ms" Kind::Int(1), "1800000", "Longest session allowed in a classic group, in milliseconds.";
@@ -57,13 +59,23 @@ fn value<'a>(set: &'a [(String, String)], key: &str) -> Option<&'a str> {
     set.iter().find(|c| c.0 == key).map(|c| c.1.as_str())
 }
 
+pub(crate) fn parent(topic_key: &str) -> Option<&'static Known> {
+    let key = match topic_key {
+        "max.message.bytes" => "message.max.bytes",
+        "compaction.strategy" => "log.cleaner.compaction.strategy",
+        "compaction.strategy.header" => "log.cleaner.compaction.strategy.header",
+        _ => return None,
+    };
+    find(OF_SERVER, key)
+}
+
 fn check(kind: i8, set: &Configs) -> Result<(), String> {
     for (i, (key, v)) in set.iter().enumerate() {
         let k = find(kind, key).ok_or_else(|| format!("Unknown setting {key}."))?;
         if value(&set[..i], key).is_some() {
             return Err(format!("The setting {key} is given twice."));
         }
-        if v.len() > 64 || !k.kind.allows(v) {
+        if (k.kind != Kind::Header && v.len() > 64) || !k.kind.allows(v) {
             return Err(format!("Invalid value for {key}. {}", k.about));
         }
         if key == "num.partitions" && v.parse::<i32>().unwrap() > super::topics::MOST {
@@ -295,14 +307,14 @@ impl View {
         self.broker("num.partitions").map_or(start, |n| n.parse().unwrap())
     }
 
-    pub(super) fn message(&self) -> (&str, i8) {
-        let key = "message.max.bytes";
+    pub(super) fn inherited(&self, k: &Known) -> (&str, i8) {
+        let key = k.name;
         if let Some(v) = value(&self.layers.broker, key) {
             (v, BROKER)
         } else if let Some(v) = value(&self.layers.cluster, key) {
             (v, CLUSTER)
         } else {
-            (find(OF_SERVER, key).unwrap().default, DEFAULT)
+            (k.default, DEFAULT)
         }
     }
 
@@ -364,6 +376,17 @@ pub(super) struct Book {
 }
 
 impl Book {
+    /// The cleaning plan waits for the journal entry of any option it uses.
+    pub(super) fn order(&self, topic: &Configs) -> Option<crate::archive::Order> {
+        use crate::archive::Order;
+        let pick = |key| value(topic, key).unwrap_or_else(|| self.now.inherited(parent(key).unwrap()).0);
+        match pick("compaction.strategy") {
+            "timestamp" => Some(Order::Timestamp),
+            "header" => Some(Order::Header(pick("compaction.strategy.header").into())),
+            _ => None,
+        }
+    }
+
     pub fn new(start: &Configs) -> Self {
         Self {
             policy: Layers::default().policy(start),
@@ -500,7 +523,7 @@ impl Book {
                 let before = budget(&view);
                 view.put(update);
                 clean |= before != budget(&view);
-                directory.set_message_limit(view.message().0.parse().unwrap());
+                directory.set_message_limit(view.inherited(parent("max.message.bytes").unwrap()).0.parse().unwrap());
             } else {
                 view.put(update);
             }

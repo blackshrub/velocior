@@ -14,6 +14,7 @@
 use super::*;
 use crate::hash::Seed;
 use std::{
+    cell::Cell,
     collections::{HashMap, btree_map::Entry},
     hash::{BuildHasher, BuildHasherDefault, Hasher},
     sync::atomic::Ordering::Relaxed,
@@ -186,13 +187,124 @@ impl Hasher for Same {
     }
 }
 
+/// One entry per run of a versioned topic. Runs are sorted and never overlap.
+#[derive(Default)]
+pub(crate) struct Orders(pub Vec<(Range<u64>, Order)>);
+
+impl Orders {
+    fn get(&self, slot: u64) -> Option<&Order> {
+        let i = self.0.partition_point(|(range, _)| range.end <= slot);
+        self.0.get(i).filter(|(range, _)| range.contains(&slot)).map(|(_, order)| order)
+    }
+}
+
+/// Absence means offset order. Pin this choice when the pass starts, including every turn of a huge batch.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Order {
+    Timestamp,
+    Header(Arc<str>),
+}
+
+impl Order {
+    fn header(&self) -> Option<&[u8]> {
+        match self {
+            Self::Header(name) => Some(name.as_bytes()),
+            Self::Timestamp => None,
+        }
+    }
+
+    fn rank(&self, k: &batch::Keyed, header: Option<i64>) -> (Option<i64>, i64) {
+        let version = match self {
+            Self::Timestamp => Some(k.time),
+            Self::Header(_) => header,
+        };
+        (version, k.offset)
+    }
+}
+
+type KeyIndex = HashMap<(u64, u64), i64, BuildHasherDefault<Same>>;
+
+enum Scratch {
+    Offsets(Vec<((u64, u64), i64)>),
+    Versions(Box<Versions>),
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::Offsets(Vec::new())
+    }
+}
+
+struct Versions {
+    order: Order,
+    winners: Vec<Winner>,
+    // Positions in a huge batch, across all turns. Sparse offsets cannot enlarge this bitmap.
+    lost: Vec<Cell<u64>>,
+}
+
+struct Winner {
+    rank: (Option<i64>, i64),
+    position: usize,
+    lost: Cell<bool>,
+}
+
+impl Versions {
+    fn discard(lost: &[Cell<u64>], pos: usize) {
+        if let Some(bits) = lost.get(pos / 64) {
+            bits.set(bits.get() | (1 << (pos % 64)));
+        }
+    }
+
+    fn learn(
+        &mut self,
+        all: &mut KeyIndex,
+        huge: Option<&Huge>,
+        bytes: &[u8],
+        most: usize,
+        opened: &mut u64,
+    ) -> Option<usize> {
+        // Validate the entire batch before any of its records can displace a previous winner.
+        let (mut count, mut records) = (0, 0usize);
+        batch::read_keys(bytes, false, opened, |k| {
+            count += k.key.is_some() as usize;
+            records += 1;
+            true
+        })
+        .ok()?;
+        if huge.is_some() {
+            self.lost.resize_with(records.div_ceil(64), Cell::default);
+        } else if all.len() + count > most {
+            return Some(count);
+        }
+        let header = self.order.header();
+        let _ = batch::read_versions(bytes, true, opened, header, |k, version, position| {
+            let Some(key) = k.key.map(halves) else { return true };
+            if huge.is_some_and(|h| h.seed.hash_one(key.1) % h.turns != h.turn) {
+                return true;
+            }
+            let rank = self.order.rank(&k, version);
+            let index = *all.entry(key).or_insert(self.winners.len() as i64) as usize;
+            let winner = Winner { rank, position, lost: Cell::new(false) };
+            if index == self.winners.len() {
+                self.winners.push(winner);
+            } else if rank > self.winners[index].rank {
+                Self::discard(&self.lost, self.winners[index].position);
+                self.winners[index] = winner;
+            } else {
+                Self::discard(&self.lost, position);
+            }
+            true
+        });
+        None
+    }
+}
+
 /// What a pass knows about the new records.
 #[derive(Default)]
 struct Keys {
-    /// The offset of the newest record of each key.
-    all: HashMap<(u64, u64), i64, BuildHasherDefault<Same>>,
-    /// The keys of the batch that is read just now.
-    some: Vec<((u64, u64), i64)>,
+    /// Offset of the newest record, or index of its entry in Versions.
+    all: KeyIndex,
+    some: Scratch,
     huge: Option<Huge>,
 }
 
@@ -231,10 +343,34 @@ fn halves(key: u128) -> (u64, u64) {
 }
 
 impl Keys {
+    fn new(order: Option<&Order>) -> Self {
+        let Some(order) = order else { return Self::default() };
+        let versions = Versions { order: order.clone(), winners: Vec::new(), lost: Vec::new() };
+        Self { some: Scratch::Versions(Box::new(versions)), ..Self::default() }
+    }
+
+    fn header(&self) -> Option<&[u8]> {
+        match &self.some {
+            Scratch::Offsets(_) => None,
+            Scratch::Versions(v) => v.order.header(),
+        }
+    }
+
+    fn limit(&self, most: usize) -> usize {
+        match self.some {
+            Scratch::Offsets(_) => most,
+            Scratch::Versions(_) => (most / 3).max(1),
+        }
+    }
+
     /// Remembers all keys of a batch. If something in it cannot be read, a consumer may get none of its records, so older ones with these keys stay.
     /// With more than `most` keys it remembers none of them, and returns how many there may be in this batch.
     fn learn(&mut self, bytes: &[u8], most: usize, opened: &mut u64) -> Option<usize> {
         let Keys { all, some, huge } = self;
+        let some = match some {
+            Scratch::Offsets(some) => some,
+            Scratch::Versions(v) => return v.learn(all, huge.as_ref(), bytes, most, opened),
+        };
         if let Some(h) = huge {
             let _ = batch::read_keys(bytes, true, opened, |k| {
                 let Some(key) = k.key.map(halves).filter(|key| h.seed.hash_one(key.1) % h.turns == h.turn) else {
@@ -281,6 +417,8 @@ struct See<'a> {
     keys: &'a Keys,
     /// Whether these records come from the sides, where no key is there twice.
     clean: bool,
+    /// A mark cannot expire during the move to a separate file before a large batch is examined.
+    pending: bool,
     now: i64,
     /// Until then the marks of deleted keys stay that are new in the sides.
     until: i64,
@@ -289,7 +427,27 @@ struct See<'a> {
 impl See<'_> {
     /// Whether anybody still needs this record of a batch whose marks can go from `until` on. A record without a key comes from a time when the topic
     /// was not compacted. Kafka removes it as well.
-    fn needs(&self, k: &batch::Keyed, until: Option<i64>) -> bool {
+    fn needs(&self, k: &batch::Keyed, version: Option<i64>, pos: usize, until: Option<i64>) -> bool {
+        if let Scratch::Versions(v) = &self.keys.some {
+            let Some(key) = k.key else { return false };
+            if !self.clean && self.keys.huge.is_some() {
+                return v.lost.get(pos / 64).is_none_or(|bits| bits.get() >> (pos % 64) & 1 == 0);
+            }
+            if let Some(index) = self.keys.all.get(&halves(key)) {
+                let best = &v.winners[*index as usize];
+                if !self.clean {
+                    return best.rank.1 == k.offset && !best.lost.get();
+                }
+                if best.rank >= v.order.rank(k, version) {
+                    return false;
+                }
+                // An earlier record can beat a later one. Remember this even if the whole file stays in place.
+                best.lost.set(true);
+                Versions::discard(&v.lost, best.position);
+            }
+            // A winning delete must survive until every losing record is durably gone, even across a crash.
+            return k.value || self.pending || until.is_none_or(|u| self.now < u);
+        }
         let is_newest = |key| match &self.keys.huge {
             Some(h) if !self.clean => !h.is_old(k.offset),
             _ => self.keys.all.get(&halves(key)).is_none_or(|newest| *newest <= k.offset),
@@ -422,7 +580,13 @@ impl<'a> Writer<'a> {
             batch::Rest::All
         } else {
             let mut opened = 0;
-            let rest = batch::compact(bytes, see.until, &mut opened, |k| see.needs(&k, batch::marks(b)));
+            let rest = batch::compact_by(
+                bytes,
+                see.until,
+                &mut opened,
+                if see.clean { see.keys.header() } else { None },
+                |k, v, n| see.needs(&k, v, n, batch::marks(b)),
+            );
             self.archive.opened.fetch_add(opened, Relaxed);
             // What cannot be read stays.
             rest.unwrap_or(batch::Rest::All)
@@ -547,8 +711,18 @@ impl Archive {
         std::mem::take(&mut self.work.lock().unwrap().moved)
     }
 
-    /// Does the next step of the compaction. `start` is the one of the last cleaning.
     pub fn compact(&self, wants: &[Want], now: i64, start: &dyn Fn(u64) -> i64) -> io::Result<Merge> {
+        self.compact_by(wants, &Orders::default(), now, start)
+    }
+
+    /// Does the next step of the compaction. `start` is the one of the last cleaning.
+    pub(crate) fn compact_by(
+        &self,
+        wants: &[Want],
+        orders: &Orders,
+        now: i64,
+        start: &dyn Fn(u64) -> i64,
+    ) -> io::Result<Merge> {
         let mut work = self.work.lock().unwrap();
         if work.stopped {
             return Ok(Merge::Nothing);
@@ -557,7 +731,7 @@ impl Archive {
             let list = self.segments.read().unwrap().clone();
             // Whoever writes knows the partition it is at, if something is wrong with that one.
             let (mut at, mut begun) = (None, list.sides.next);
-            match self.step(&mut work, &list, wants, now, start, (&mut at, &mut begun)) {
+            match self.step(&mut work, &list, (wants, orders), now, start, (&mut at, &mut begun)) {
                 Ok(Some(None)) => return Ok(Merge::Done),
                 Ok(Some(Some(step))) => work.step = Some(step),
                 Ok(None) => return Ok(Merge::Nothing),
@@ -626,7 +800,7 @@ impl Archive {
         &self,
         work: &mut Work,
         list: &List,
-        wants: &[Want],
+        (wants, orders): (&[Want], &Orders),
         now: i64,
         start: &dyn Fn(u64) -> i64,
         (at, begun): (&mut Option<u64>, &mut u64),
@@ -668,7 +842,7 @@ impl Archive {
         let is_alone = |p: &&Part| p.live > self.side() as i64 || work.heavy.contains(&p.slot);
         let large = sides.parts.iter().filter(is_alone).map(|p| p.slot);
         let alone: BTreeSet<u64> = due.iter().filter(|d| is_large(d)).map(|d| d.want.slot).chain(large).collect();
-        let step = self.together(&due, &alone, list, segments, now, start, (at, begun))?;
+        let step = self.together(&due, orders, &alone, list, segments, now, start, (at, begun))?;
         if step.is_some() {
             return Ok(step.map(Some));
         }
@@ -681,7 +855,7 @@ impl Archive {
         };
         let share = |d: &Due| d.bytes as f64 / (d.live + d.bytes) as f64;
         let Some(d) = due.iter().filter(is_worth).max_by(|a, b| share(a).total_cmp(&share(b))) else { return Ok(None) };
-        let (keys, at, marks) = (Keys::default(), i64::MIN, i64::MAX);
+        let (keys, at, marks) = (Keys::new(orders.get(d.want.slot)), i64::MIN, i64::MAX);
         work.pass = Some(Pass { want: d.want, keys, read: d.from, upto: d.upto, at, marks, over: false });
         Ok(Some(None))
     }
@@ -822,7 +996,7 @@ impl Archive {
             if let Some(h) = &mut keys.huge {
                 h.base = b.base;
             }
-            too_many = keys.learn(all, self.most_keys(), &mut more);
+            too_many = keys.learn(all, keys.limit(self.most_keys()), &mut more);
             self.opened.fetch_add(more, Relaxed);
             if too_many.is_some() {
                 return Ok(false);
@@ -852,6 +1026,7 @@ impl Archive {
     fn together(
         &self,
         due: &[Due],
+        orders: &Orders,
         alone: &BTreeSet<u64>,
         list: &List,
         segments: &[u64],
@@ -967,7 +1142,7 @@ impl Archive {
                     *at = Some(slot);
                     let (part, begin) = (sides.part(slot), start(slot));
                     let clean = part.map_or(0, |p| p.end);
-                    let (mut to, mut keys) = (clean, Keys::default());
+                    let (mut to, mut keys) = (clean, Keys::new(orders.get(slot)));
                     let begun = self.opened.load(Relaxed);
                     if let Some(d) = due.filter(|d| d.from < d.upto && !self.is_enough(opened)) {
                         let too_many;
@@ -982,7 +1157,8 @@ impl Archive {
                         continue;
                     }
                     let until = now.saturating_add(due.map_or(0, |d| d.want.marks));
-                    let mut see = See { keys: &keys, clean: true, now, until };
+                    let pending = due.is_some_and(|d| d.from < d.upto);
+                    let mut see = See { keys: &keys, clean: true, pending, now, until };
                     writer.begin(slot, part.map_or(0, |p| p.live as u64) + due.map_or(0, |d| d.bytes))?;
                     self.each(&mut shelf, &files, (slot, begin, clean), &mut |b, bytes, moment| {
                         writer.add(b, bytes, moment, &see).map(|_| true)
@@ -1052,7 +1228,7 @@ impl Archive {
                 self.learn(&mut shelf, new(from)?, (slot, from, pass.upto), (self.large, opened), &mut pass.keys)?;
             if let Some(count) = too_many {
                 if is_first && read == from {
-                    let turns = count.div_ceil(self.most_keys()) as u64;
+                    let turns = count.div_ceil(pass.keys.limit(self.most_keys())) as u64;
                     pass.keys.huge = Some(Huge { turn: 0, turns, seed: Seed(now as u64), base: 0, old: Vec::new() });
                     return Ok(Some(None));
                 }
@@ -1071,11 +1247,14 @@ impl Archive {
         if let Some(h) = pass.keys.huge.as_mut().filter(|h| pass.at >= clean && h.turn + 1 < h.turns) {
             h.turn += 1;
             pass.keys.all.clear();
+            if let Scratch::Versions(v) = &mut pass.keys.some {
+                v.winners.clear();
+            }
             (pass.read, pass.at, pass.marks) = (clean.max(begin), i64::MIN, i64::MAX);
             return Ok(Some(None));
         }
         let (keys, until) = (&pass.keys, now.saturating_add(pass.want.marks));
-        let mut see = See { keys, clean: true, now, until };
+        let mut see = See { keys, clean: true, pending: clean < pass.upto, now, until };
         let alone = BTreeSet::from([slot]);
         let mut writer = Writer::new(self, &alone, sides.next, most);
         writer.begin(slot, 0)?;
@@ -1094,8 +1273,8 @@ impl Archive {
                         marks = marks.min(until.unwrap_or(i64::MAX));
                         if b.records > 0 && !see.needs_all(b) {
                             let mut opened = 0;
-                            let _ = batch::read_keys(bytes, true, &mut opened, |k| {
-                                dead = !see.needs(&k, until);
+                            let _ = batch::read_versions(bytes, true, &mut opened, keys.header(), |k, v, n| {
+                                dead = !see.needs(&k, v, n, until);
                                 !dead
                             });
                             self.opened.fetch_add(opened, Relaxed);
@@ -1630,6 +1809,158 @@ mod tests {
         assert!(archive.compacted(0) == 100 && steps > 20, "{steps} steps up to {}", archive.compacted(0));
         assert_eq!(archive.moved().last(), Some(&(0, 100)));
         assert!(archive.moved().is_empty());
+    }
+
+    fn kept(archive: &Archive, end: i64) -> Vec<i64> {
+        let list = archive.segments.read().unwrap().clone();
+        let ids: Vec<_> = list.sides.files.iter().map(|f| f.id).collect();
+        let mut found = Vec::new();
+        archive
+            .each(&mut Shelf::default(), &ids, (0, 0, end), &mut |b, bytes, _| {
+                if b.records > 0 {
+                    batch::keys(bytes, true, |k| {
+                        found.push(k.offset);
+                        true
+                    })?;
+                }
+                Ok(true)
+            })
+            .unwrap();
+        found
+    }
+
+    fn finish(archive: &Archive, order: &Order, now: i64) -> u64 {
+        let orders = Orders(vec![(0..1, order.clone())]);
+        let mut turns = 0;
+        for _ in 0..5000 {
+            let want = Want { marks: 100, ..ANY };
+            if archive.compact_by(&[want], &orders, now, &|_| 0).unwrap() == Merge::Nothing {
+                return turns;
+            }
+            if let Some(pass) = &archive.work.lock().unwrap().pass {
+                turns = turns.max(pass.keys.huge.as_ref().map_or(0, |h| h.turn + 1));
+            }
+        }
+        panic!("compaction never finished")
+    }
+
+    #[test]
+    fn versions_in_a_header_can_override_order_and_time() {
+        let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+        let archive = Archive::new(store, List::default(), (300, 64 << 10), OURS);
+        let mut row = Row::default();
+        let order = Order::Header("v".into());
+        let keys = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i"];
+        for round in 0..2 {
+            let records: Vec<batch::Written> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| (100 + round, Some(&key[..]), (i != 7 || round != 0).then_some(&b"value"[..])))
+                .collect();
+            let long = |n: i64| Some(n.to_be_bytes().to_vec());
+            let mut bytes = batch::versions(&records, |i| {
+                if round == 0 {
+                    return vec![(b"v", long([5, i64::MIN, -2, -3, 4, 6, 3, 20, -3][i]))];
+                }
+                match i {
+                    0 => vec![(b"v", long(5))],
+                    1 => vec![(b"vv", long(7))],
+                    2 => vec![(b"v", Some(vec![1; 7]))],
+                    3 => vec![(b"v", Some(vec![1; 9]))],
+                    4 => vec![(b"v", long(-1))],
+                    5 => vec![(b"v", long(8)), (b"v", None)],
+                    6 => vec![(b"v", long(2)), (b"v", long(4)), (b"x", long(1))],
+                    7 => vec![(b"v", long(19))],
+                    _ => vec![(b"v", long(-1))],
+                }
+            });
+            let base = row.end;
+            bytes[..8].copy_from_slice(&base.to_be_bytes());
+            row = Row { end: base + 9, bytes: row.bytes + bytes.len() as i64, max_time: 100 + round, ..row };
+            settle(&archive, 1 + round as u64, &[(0, base, 0, bytes)], &[row], 1 + round as u64);
+            finish(&archive, &order, 1000 + round);
+        }
+        assert_eq!(kept(&archive, row.end), [1, 2, 3, 4, 5, 7, 9, 15, 17]);
+        finish(&archive, &order, 1101);
+        assert_eq!(kept(&archive, row.end), [1, 2, 3, 4, 5, 9, 15, 17]);
+    }
+
+    #[test]
+    fn versions_in_many_passes_match_a_map_of_the_best_record_of_each_key() {
+        for seed in 1..=8 {
+            let mut random = Random(seed);
+            let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+            let sizes = (300, 16 << 10);
+            let mut archive = Archive::new(store.clone(), List::default(), sizes, OURS);
+            let mut row = Row::default();
+            let mut best = BTreeMap::new();
+            let mut turns = 0;
+            for (chunk, count) in [6, 12, 310, 280, 9, 390, 128, 60].into_iter().enumerate() {
+                let order =
+                    if (chunk as u64 + seed).is_multiple_of(3) { Order::Timestamp } else { Order::Header("v".into()) };
+                let keys: Vec<_> = (0..count).map(|_| random.below(256).to_be_bytes()).collect();
+                let time = |n: i64| (n * 19 + 13) % 53;
+                let version = |n: i64| (n % 7 != 0).then_some((n * 17 + 10) % 31 - 15);
+                let value = |n: i64| (n % 13 != 1).then_some(&b"long enough to need several files"[..]);
+                let base = row.end;
+                let records: Vec<batch::Written> = (base..)
+                    .zip(&keys)
+                    .map(|(n, key)| {
+                        let priority = |i| match order {
+                            Order::Timestamp => (Some(time(i)), i),
+                            _ => (version(i), i),
+                        };
+                        let old = best.entry(*key).or_insert(n);
+                        if priority(n) > priority(*old) {
+                            *old = n;
+                        }
+                        (time(n), Some(&key[..]), value(n))
+                    })
+                    .collect();
+                let plain = batch::versions(&records, |i| {
+                    vec![(b"v", version(base + i as i64).map(|x| x.to_be_bytes().to_vec()))]
+                });
+                let mut bytes = batch::pack(&plain, Codec::ALL[chunk % 4]).unwrap();
+                bytes[..8].copy_from_slice(&base.to_be_bytes());
+                row = Row { end: base + count, bytes: row.bytes + bytes.len() as i64, max_time: 52, ..row };
+                settle(&archive, 1 + chunk as u64, &[(0, base, 0, bytes)], &[row], 1 + chunk as u64);
+                turns = turns.max(finish(&archive, &order, 1000));
+                assert_eq!(archive.compacted(0), row.end);
+                let mut wanted: Vec<_> = best.values().copied().collect();
+                wanted.sort_unstable();
+                assert_eq!(kept(&archive, row.end), wanted, "seed {seed} chunk {chunk}");
+                if chunk == 3 {
+                    archive = Archive::open(store.clone(), sizes, OURS).unwrap().0;
+                }
+            }
+            assert!(turns >= 4);
+        }
+    }
+
+    #[test]
+    fn versions_keep_the_order_of_a_pass_until_the_next_one() {
+        let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+        let archive = Archive::new(store, List::default(), (300, 8192), OURS);
+        let mut row = Row::default();
+        let stamp = Order::Timestamp;
+        let orders = Orders(vec![(0..1, stamp)]);
+        let changed = Order::Header("v".into());
+        let data = vec![7; 3000];
+        for round in 0..2 {
+            let mut bytes = batch::versions(&[(20, Some(b"a"), Some(&data)), (10, Some(b"a"), Some(&data))], |i| {
+                vec![(b"v", Some((i as i64).to_be_bytes().to_vec()))]
+            });
+            let base = row.end;
+            bytes[..8].copy_from_slice(&base.to_be_bytes());
+            row = Row { end: base + 2, bytes: row.bytes + bytes.len() as i64, max_time: 20, ..row };
+            settle(&archive, 1 + round, &[(0, base, 0, bytes)], &[row], 1 + round);
+            if round == 0 {
+                archive.compact_by(&[ANY], &orders, 1000, &|_| 0).unwrap();
+                assert!(archive.work.lock().unwrap().pass.is_some());
+            }
+            finish(&archive, &changed, 1000);
+            assert_eq!(kept(&archive, row.end), [if round == 0 { 0 } else { 3 }]);
+        }
     }
 
     /// The keys of one batch may need more memory than there is for all of them, however it was packed.

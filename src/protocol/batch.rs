@@ -219,12 +219,23 @@ pub fn keys(b: &[u8], count: bool, each: impl FnMut(Keyed) -> bool) -> io::Resul
 
 /// The same, and adds the bytes of the records to `opened`, also if there is a mistake later.
 pub fn read_keys(b: &[u8], count: bool, opened: &mut u64, mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
+    read_versions(b, count, opened, None, |k, _, _| each(k))
+}
+
+/// Only the header strategy opens the headers. Number records by position, even where offsets have gaps.
+pub(crate) fn read_versions(
+    b: &[u8],
+    count: bool,
+    opened: &mut u64,
+    header: Option<&[u8]>,
+    mut each: impl FnMut(Keyed, Option<i64>, usize) -> bool,
+) -> io::Result<()> {
     let most = *opened + MOST;
     let batch = Batch::read(b).ok_or(InvalidData)?;
     let codec = codec::Codec::of(batch.attributes).map_err(|_| InvalidData)?;
     let mut all = codec::open(codec, &b[HEAD..batch.len as usize])?;
     let mut next = 0;
-    for _ in 0..batch.records {
+    for index in 0..batch.records {
         let len = u64::try_from(number(&mut all)?).map_err(|_| InvalidData)?;
         *opened += len.min(MOST);
         if *opened > most {
@@ -250,15 +261,37 @@ pub fn read_keys(b: &[u8], count: bool, opened: &mut u64, mut each: impl FnMut(K
         };
         let value = number(&mut one)?;
         pass(&mut one, value.max(0), |_| ())?;
-        // The headers are left.
+        let version = header.and_then(|field| last_header(&mut one, field).ok().flatten());
         let left = one.limit();
         pass(&mut one, left as i64, |_| ())?;
         let time = if batch.stamped() { batch.max_time } else { time };
-        if !each(Keyed { offset: batch.base + place, time, key, value: value >= 0 }) {
+        if !each(Keyed { offset: batch.base + place, time, key, value: value >= 0 }, version, index as usize) {
             return Ok(());
         }
     }
     if all.fill_buf()?.is_empty() { Ok(()) } else { Err(InvalidData.into()) }
+}
+
+/// A null or ill-sized last occurrence also overrides earlier ones. Never allocate from a length on the wire.
+fn last_header(from: &mut impl BufRead, field: &[u8]) -> io::Result<Option<i64>> {
+    let mut found = None;
+    for _ in 0..number(from)? {
+        let mut name = Some(field);
+        let len = number(from)?;
+        pass(from, len, |part| name = name.and_then(|rest| rest.strip_prefix(part)))?;
+        let len = number(from)?;
+        if name == Some(&[][..]) {
+            if len == 8 {
+                let mut value = [0; 8];
+                from.read_exact(&mut value)?;
+                found = Some(i64::from_be_bytes(value));
+                continue;
+            }
+            found = None;
+        }
+        pass(from, len.max(0), |_| ())?;
+    }
+    Ok(found)
 }
 
 /// An answer to a producer names so many wrong records. A few bytes can hold very many of them.
@@ -302,11 +335,21 @@ pub fn marks(b: &Batch) -> Option<i64> {
 ///
 /// A batch is an error if its records do not fit what its header says. Nobody can know what is in it, so it has to stay.
 pub fn compact(b: &[u8], until: i64, opened: &mut u64, mut keep: impl FnMut(Keyed) -> bool) -> io::Result<Rest> {
+    compact_by(b, until, opened, None, |k, _, _| keep(k))
+}
+
+pub(crate) fn compact_by(
+    b: &[u8],
+    until: i64,
+    opened: &mut u64,
+    header: Option<&[u8]>,
+    mut keep: impl FnMut(Keyed, Option<i64>, usize) -> bool,
+) -> io::Result<Rest> {
     let batch = Batch::read(b).ok_or(InvalidData)?;
     // One bit for each record.
     let (mut stays, mut n, mut some, mut marked, mut times) = (Vec::new(), 0, 0, false, None);
-    read_keys(b, true, opened, |k| {
-        let yes = keep(k);
+    read_versions(b, true, opened, header, |k, version, pos| {
+        let yes = keep(k, version, pos);
         if n % 64 == 0 {
             stays.push(0u64);
         }
@@ -465,6 +508,33 @@ pub type Written<'a> = (i64, Option<&'a [u8]>, Option<&'a [u8]>);
 
 /// The same for records that may have no key or no value.
 pub fn build_any(records: &[Written], producer: i64, epoch: i16, sequence: i32) -> Vec<u8> {
+    build_with(records, producer, epoch, sequence, |_, one| put(one, 0))
+}
+
+#[cfg(test)]
+pub(crate) fn versions(
+    records: &[Written],
+    headers: impl Fn(usize) -> Vec<(&'static [u8], Option<Vec<u8>>)>,
+) -> Vec<u8> {
+    build_with(records, -1, -1, -1, |i, one| {
+        let fields = headers(i);
+        put(one, fields.len() as i64);
+        for (name, data) in fields {
+            put(one, name.len() as i64);
+            one.extend_from_slice(name);
+            put(one, data.as_ref().map_or(-1, |d| d.len() as i64));
+            one.extend_from_slice(data.as_deref().unwrap_or_default());
+        }
+    })
+}
+
+fn build_with(
+    records: &[Written],
+    producer: i64,
+    epoch: i16,
+    sequence: i32,
+    headers: impl Fn(usize, &mut Vec<u8>),
+) -> Vec<u8> {
     let first = records.first().map_or(0, |r| r.0);
     let max = records.iter().map(|r| r.0).max().unwrap_or(0);
     let mut o = vec![0; HEAD];
@@ -478,7 +548,7 @@ pub fn build_any(records: &[Written], producer: i64, epoch: i16, sequence: i32) 
             put(&mut one, text.map_or(-1, |t| t.len() as i64));
             one.extend_from_slice(text.unwrap_or(&[]));
         }
-        put(&mut one, 0);
+        headers(i, &mut one);
         put(&mut o, one.len() as i64);
         o.extend_from_slice(&one);
     }

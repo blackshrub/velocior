@@ -35,6 +35,7 @@ use crate::{
     server::files::is_full,
     slice::{Part, Slice, Source},
 };
+pub(crate) use compact::{Order, Orders};
 pub use compact::{SIDE, Want};
 use compact::{Sides, Work};
 use std::{

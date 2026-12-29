@@ -8,14 +8,15 @@ use std::collections::BTreeSet;
 pub type Set = BTreeMap<String, String>;
 
 /// They decide what is deleted. A value that the source has for all its topics counts as set, if topics here begin with another one.
-const DELETE: [&str; 3] = ["cleanup.policy", "retention.bytes", "retention.ms"];
+const DELETE: [&str; 5] =
+    ["cleanup.policy", "retention.bytes", "retention.ms", "compaction.strategy", "compaction.strategy.header"];
 
 /// What is set on these topics, or the error of a topic that does not say it.
-pub fn read(link: &mut Link, names: &[&str]) -> io::Result<HashMap<String, Result<Set, i16>>> {
-    read_kind(link, OF_TOPIC, names)
+pub fn read(link: &mut Link, names: &[&str], source: bool) -> io::Result<HashMap<String, Result<Set, i16>>> {
+    read_kind(link, OF_TOPIC, names, source)
 }
 
-fn read_kind(link: &mut Link, kind: i8, names: &[&str]) -> io::Result<HashMap<String, Result<Set, i16>>> {
+fn read_kind(link: &mut Link, kind: i8, names: &[&str], source: bool) -> io::Result<HashMap<String, Result<Set, i16>>> {
     use describe_configs_request::*;
     let (mut all, mut buf) = (HashMap::new(), Vec::new());
     for names in names.chunks(100) {
@@ -39,7 +40,7 @@ fn read_kind(link: &mut Link, kind: i8, names: &[&str]) -> io::Result<HashMap<St
                 let counts = if kind == OF_GROUP {
                     c.config_source == GROUP
                 } else {
-                    c.config_source == SET || DELETE.contains(&c.name) && TOPIC.iter().any(other)
+                    c.config_source == SET || source && DELETE.contains(&c.name) && TOPIC.iter().any(other)
                 };
                 counts.then_some((c.name.to_string(), c.value?.to_string()))
             });
@@ -61,7 +62,13 @@ pub fn fit(set: Set) -> (Set, Vec<(String, String)>) {
     }
     // Who does not understand what the source deletes must not delete anything.
     if wrong.iter().any(|w| DELETE.contains(&&w.0[..])) {
+        fit.remove("cleanup.policy");
         fit.extend(["retention.bytes", "retention.ms"].map(|name| (name.into(), "-1".into())));
+    } else if fit.get("cleanup.policy").is_some_and(|v| v.split(',').any(|s| s.trim() == "compact")) {
+        // The destination broker may have a different default. Older sources always used offsets.
+        if fit.entry("compaction.strategy".into()).or_insert_with(|| "offset".into()) == "header" {
+            fit.entry("compaction.strategy.header".into()).or_insert_with(|| "version".into());
+        }
     }
     (fit, wrong)
 }
@@ -120,7 +127,7 @@ pub fn groups(there: &mut Link, here: &mut Link, source: Option<&str>) -> io::Re
     let mut issue = None;
     for page in groups.chunks(100) {
         let names: Vec<_> = page.iter().copied().filter(|n| remote.contains(*n)).collect();
-        let values = read_kind(there, OF_GROUP, &names)?;
+        let values = read_kind(there, OF_GROUP, &names, true)?;
         let mut resources = Vec::new();
         for &name in page {
             let mut configs = Vec::new();
@@ -168,7 +175,13 @@ fn what_is_not_understood_deletes_nothing() {
     let set = |all: &[(&str, &str)]| all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Set>();
     let label = ("label.team", "sales");
     let (is, wrong) = fit(set(&[("cleanup.policy", "compact"), label, ("message.format.version", "3.0-IV1")]));
-    assert_eq!((is, wrong.len()), (set(&[("cleanup.policy", "compact"), label]), 1));
+    assert_eq!((is, wrong.len()), (set(&[("cleanup.policy", "compact"), ("compaction.strategy", "offset"), label]), 1));
+    let compact = ("cleanup.policy", "compact,delete");
+    let (is, wrong) = fit(set(&[compact, ("compaction.strategy", "header")]));
+    assert!(wrong.is_empty());
+    assert_eq!(is["compaction.strategy.header"], "version");
+    let (is, wrong) = fit(set(&[compact, ("compaction.strategy", "unknown")]));
+    assert_eq!((is, wrong.len()), (set(&[("retention.bytes", "-1"), ("retention.ms", "-1")]), 1));
     // Kafka takes an empty list and keeps everything then.
     let (is, wrong) = fit(set(&[("cleanup.policy", ""), ("retention.ms", "5"), label]));
     assert_eq!((is, wrong.len()), (set(&[label, ("retention.bytes", "-1"), ("retention.ms", "-1")]), 1));

@@ -406,3 +406,42 @@ fn bad_broker_defaults_leave_the_whole_resource_unchanged() {
         expect(&mut w, OF_SERVER, "1", "auto.create.topics.enable", "true", 4);
     }
 }
+
+#[test]
+fn compaction_order_inherits_the_broker_settings_even_after_a_power_cut() {
+    use velocior::core::configs::OF_TOPIC;
+    let mut w = World::new(212);
+    w.settings.durable = true;
+    w.first_start();
+    let (strategy, header) = ("compaction.strategy", "compaction.strategy.header");
+    let (base, field) = ("log.cleaner.compaction.strategy", "log.cleaner.compaction.strategy.header");
+    let set = change(OF_SERVER, "", &[(base, Some("header")), (field, Some("rev"))]);
+    assert_eq!(code(&w.ask(&set, 0)), 0);
+    let t = create_topics_request::CreatableTopic {
+        name: "a",
+        num_partitions: 1,
+        replication_factor: 1,
+        ..Default::default()
+    };
+    let bytes = w.ask(&CreateTopicsRequest { topics: vec![t], ..Default::default() }, 5);
+    let r = hear::<CreateTopicsResponse<'_>>(&bytes, 5).unwrap().1;
+    let config = r.topics[0].configs.as_ref().unwrap();
+    for (key, v) in [(strategy, "header"), (header, "rev")] {
+        let c = config.iter().find(|c| c.name == key).unwrap();
+        assert_eq!((c.value, c.config_source), (Some(v), 3));
+    }
+    let update = change(OF_TOPIC, "a", &[(strategy, Some("timestamp"))]);
+    assert_eq!(code(&w.ask(&update, 0)), 0);
+    let bad = change(OF_SERVER, "", &[(base, Some("offset")), (field, Some(""))]);
+    assert_eq!(code(&w.ask(&bad, 0)), Error::InvalidConfig.code());
+    let bad = change(OF_TOPIC, "a", &[(strategy, Some("unknown")), (header, Some("x"))]);
+    assert_eq!(code(&w.ask(&bad, 0)), Error::InvalidConfig.code());
+    w.end_with(End::Power);
+    w.start(true);
+    expect(&mut w, OF_TOPIC, "a", strategy, "timestamp", 1);
+    expect(&mut w, OF_TOPIC, "a", header, "rev", 3);
+    assert_eq!(code(&w.ask(&change(OF_TOPIC, "a", &[(strategy, None)]), 0)), 0);
+    expect(&mut w, OF_TOPIC, "a", strategy, "header", 3);
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "1", &[(field, Some("sequence"))]), 0)), 0);
+    expect(&mut w, OF_TOPIC, "a", header, "sequence", 2);
+}

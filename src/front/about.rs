@@ -428,8 +428,6 @@ fn describe_configs(
         start.push(("velocior.max.log.bytes".into(), most.to_string()));
     }
     let broker = directory.group_settings.read().unwrap().read(OF_SERVER, &node);
-    let size = group_settings::find(OF_SERVER, "message.max.bytes").unwrap();
-    let sizes = broker.sources(&start, OF_SERVER, size);
     let one = |name, value, kind, about| Shown { name, value, source: GIVEN_AT_START, kind, about, default: None };
     let server = [
         one("node.id", &node[..], Kind::Int(0), "The number of this server."),
@@ -479,7 +477,9 @@ fn describe_configs(
                         .filter(wanted)
                         .map(|s| {
                             let mut result = shown(s, r);
-                            if *resource_type == OF_TOPIC && s.name == "max.message.bytes" {
+                            if let Some(parent) = group_settings::parent(s.name).filter(|_| *resource_type == OF_TOPIC)
+                            {
+                                let sizes = broker.sources(&start, OF_SERVER, parent);
                                 if s.source == DEFAULT {
                                     result.value = Some(sizes[0].1);
                                     result.config_source = sizes[0].2;

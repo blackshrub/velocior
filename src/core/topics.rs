@@ -89,6 +89,13 @@ impl Topics {
         if slot < end { self.with_id(id) } else { None }
     }
 
+    /// The settings of an existing slot and the first slot beyond its run.
+    pub(super) fn config_run(&self, slot: u64) -> (u64, &Configs) {
+        let (_, &(end, id)) = self.runs.range(..=slot).next_back().unwrap();
+        debug_assert!(slot < end);
+        (end, self.configs(id).unwrap())
+    }
+
     /// Include the slots kept for growth. A partition can appear there while a cleaner is still on its way.
     pub fn reserved(&self) -> Vec<Range<u64>> {
         let mut ranges: Vec<_> = self.runs.iter().map(|(&first, &(end, _))| first..end).collect();
@@ -376,7 +383,6 @@ impl Core {
             .collect();
         let pass = self.pass(call);
         let settings = self.directory.group_settings.read().unwrap();
-        let size = settings.message();
         let topics = r
             .topics
             .iter()
@@ -398,11 +404,12 @@ impl Core {
                                 .iter()
                                 .map(|k| {
                                     let own = t.configs.iter().find(|c| c.name == k.name).and_then(|c| c.value);
-                                    let (value, config_source) = match own {
-                                        Some(v) => (v, 1),
-                                        None if k.name == "max.message.bytes" => size,
-                                        None => (k.default, configs::DEFAULT),
-                                    };
+                                    let (value, config_source) = own
+                                        .map(|v| (v, configs::SET))
+                                        .or_else(|| {
+                                            super::group_settings::parent(k.name).map(|p| settings.inherited(p))
+                                        })
+                                        .unwrap_or((k.default, configs::DEFAULT));
                                     CreatableTopicConfigs {
                                         name: k.name,
                                         value: Some(value),

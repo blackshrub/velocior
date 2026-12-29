@@ -278,9 +278,9 @@ impl Following {
         }
         let every = known.compared.is_none_or(|t| t.elapsed() >= self.look);
         let ask: Vec<&str> = topics.iter().map(|t| t.0).filter(|n| every || !known.topics.contains(*n)).collect();
-        let mut should = settings::read(there, &ask)?;
+        let mut should = settings::read(there, &ask, true)?;
         let ask: Vec<&str> = ask.into_iter().filter(|n| mine.contains_key(n)).collect();
-        let is = settings::read(here, &ask)?;
+        let is = settings::read(here, &ask, false)?;
         if every {
             known.compared = Some(Instant::now());
         }
