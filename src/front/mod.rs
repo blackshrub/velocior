@@ -131,6 +131,7 @@ pub enum State {
     /// The core tells what there is, bit by bit.
     Names(Box<transactions::Names>),
     Writers(Box<transactions::Writers>),
+    Transactions(Box<transactions::Described>),
     /// It can be given when so many more topics exist.
     Topics(Arc<Peer>, Request, usize),
 }
@@ -311,6 +312,7 @@ impl Front {
             Body::ListOffsets(_) => self.list_offsets(from, peer, request),
             Body::DeleteRecords(_) => self.delete_records(from, peer, request),
             Body::ListTransactions(_) => self.list_transactions(from, peer, request),
+            Body::DescribeTransactions(_) => self.describe_transactions(from, peer, request),
             Body::DescribeProducers(_) => self.describe_producers(from, peer, request),
             Body::Metadata(_) => self.metadata(from, peer, request, true),
             Body::FindCoordinator(_) => self.coordinator(from, peer, request),
@@ -358,6 +360,10 @@ impl Front {
             (State::Names(_), Answer::Seen(Seen::Names(list, now))) => {
                 let State::Names(all) = std::mem::replace(state, State::Whole) else { return };
                 self.named(to, all, list, now)
+            }
+            (State::Transactions(_), Answer::Seen(Seen::Transactions(list, rest))) => {
+                let State::Transactions(all) = std::mem::replace(state, State::Whole) else { return };
+                self.described(to, all, list, rest)
             }
             (State::Writers(_), Answer::Seen(Seen::Writers(list, left))) => {
                 let State::Writers(all) = std::mem::replace(state, State::Whole) else { return };

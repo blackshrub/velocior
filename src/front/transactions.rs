@@ -6,7 +6,7 @@ use crate::{
         Address, Answer, Ask, Event, Peer, Reply,
         access::{Action, Kind},
         groups::patterns,
-        look::{Look, MOST, Writer},
+        look::{Look, MOST, Rest, Told, Writer},
         transactions::{STATES, Shown},
     },
     hash::Map,
@@ -18,7 +18,10 @@ use crate::{
     },
 };
 use regex_lite::Regex;
-use std::{collections::hash_map::Entry, sync::Arc};
+use std::{
+    collections::{BTreeMap, hash_map::Entry},
+    sync::Arc,
+};
 
 /// How large a pattern may become. A name can have 32,000 bytes, and to match one takes time for each byte and each part of the pattern.
 const PATTERN: usize = 1 << 14;
@@ -45,7 +48,70 @@ pub struct Writers {
     found: Vec<(u32, Writer)>,
 }
 
+/// What transactions are at, as far as the core has told it.
+pub struct Described {
+    permit: Permit,
+    request: Request,
+    /// For each name that the request has: its number in `found`.
+    results: Vec<Result<usize, Error>>,
+    names: Arc<[Box<str>]>,
+    found: Vec<Told>,
+}
+
 impl Front {
+    pub(super) fn describe_transactions(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
+        let Body::DescribeTransactions(r) = request.body() else { unreachable!() };
+        let permit = self.permit(peer);
+        let (pass, mut names) = (permit.pass(), Vec::<Box<str>>::new());
+        let mut seen = Map::with_hasher(self.settings.hashes());
+        let results = r.transactional_ids.iter().map(|&name| {
+            if !pass.may(Action::Describe, Kind::Transaction, name) {
+                return Err(Error::TransactionNotAllowed);
+            }
+            // If a name could come twice, a small question could have an answer without end.
+            if name.is_empty() || seen.insert(name, ()).is_some() {
+                return Err(Error::InvalidRequest);
+            }
+            names.push(name.into());
+            Ok(names.len() - 1)
+        });
+        let results = results.collect();
+        let all = Box::new(Described { results, names: names.into(), found: Vec::new(), permit, request });
+        if all.names.is_empty() {
+            return self.write(from, all.results.len() > HEAVY * self.piece, move || all.told());
+        }
+        self.events.push(Event::Ask(from, Ask::Look(Look::Transactions(all.names.clone(), (0, None)))));
+        State::Transactions(all)
+    }
+
+    /// The core has told what some more transactions are at.
+    pub(super) fn described(
+        &mut self,
+        to: Address,
+        mut all: Box<Described>,
+        list: Vec<Told>,
+        rest: Option<Rest>,
+    ) -> State {
+        self.spent += list.len() / 8;
+        for mut one in list {
+            match all.found.last_mut().filter(|last| last.name == one.name) {
+                Some(last) if one.goes_on => {
+                    last.now = one.now;
+                    last.parts.append(&mut one.parts);
+                }
+                // Another transaction has begun in the meantime.
+                Some(last) => *last = one,
+                None => all.found.push(one),
+            }
+        }
+        if let Some(rest) = rest {
+            self.events.push(Event::Ask(to, Ask::Look(Look::Transactions(all.names.clone(), rest))));
+            return State::Transactions(all);
+        }
+        let parts = all.found.iter().flat_map(|t| &t.parts).map(|p| 4 + p.1.len() / 8).sum::<usize>();
+        self.write(to, all.results.len() + parts > HEAVY * self.piece, move || all.told())
+    }
+
     pub(super) fn list_transactions(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
         let Body::ListTransactions(r) = request.body() else { unreachable!() };
         let pattern = match r.transactional_id_pattern.filter(|text| !text.is_empty()) {
@@ -178,6 +244,47 @@ impl Names {
         let unknown = r.state_filters.iter().filter(|s| !STATES.contains(s)).copied();
         let (unknown_state_filters, transaction_states) = (unknown.collect(), states.collect());
         let message = ListTransactionsResponse { unknown_state_filters, transaction_states, ..Default::default() };
+        answer(&self.request, &message)
+    }
+}
+
+impl Described {
+    fn told(self: Box<Self>) -> Answer {
+        use describe_transactions_response::*;
+        let Body::DescribeTransactions(r) = self.request.body() else { unreachable!() };
+        let pass = self.permit.pass();
+        let states = r.transactional_ids.iter().zip(&self.results).map(|(&transactional_id, result)| {
+            let told = result.map(|n| &self.found[n]);
+            let (now, parts) = match told.map(|told| (&told.now, &told.parts)) {
+                Ok((Some(now), parts)) => (now, parts),
+                other => {
+                    let error_code = other.err().unwrap_or(Error::TransactionNotFound).code();
+                    return TransactionState { error_code, transactional_id, ..Default::default() };
+                }
+            };
+            let (mut topics, mut places) = (Vec::<TopicData<'_>>::new(), BTreeMap::new());
+            for (name, numbers) in parts {
+                let place = *places.entry(&**name).or_insert_with(|| {
+                    pass.topic(Action::Describe, name).ok()?;
+                    topics.push(TopicData { topic: name, partitions: Vec::new() });
+                    Some(topics.len() - 1)
+                });
+                if let Some(place) = place {
+                    topics[place].partitions.extend(numbers);
+                }
+            }
+            TransactionState {
+                error_code: 0,
+                transactional_id,
+                transaction_state: now.0.state,
+                transaction_timeout_ms: now.1,
+                transaction_start_time_ms: now.0.began,
+                producer_id: now.0.id.0,
+                producer_epoch: now.0.id.1,
+                topics,
+            }
+        });
+        let message = DescribeTransactionsResponse { transaction_states: states.collect(), ..Default::default() };
         answer(&self.request, &message)
     }
 }

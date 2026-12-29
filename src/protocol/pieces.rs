@@ -172,9 +172,6 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Piece<Body<'static>>> {
         Body::DeleteGroups(mut r) => {
             parts!(DeleteGroups DeleteGroupsRequest r.groups_names: flat(groups_names, most, |g| 1 + steps(*g)))
         }
-        Body::DescribeTransactions(mut r) => {
-            parts!(DescribeTransactions DescribeTransactionsRequest r.transactional_ids: flat(transactional_ids, most, |t| 1 + steps(*t)))
-        }
         Body::WriteTxnMarkers(mut r) => {
             use write_txn_markers_request::WritableTxnMarker as Marker;
             let one = |mut m: Marker<'static>| {
@@ -255,9 +252,6 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
             }
             a.groups.extend(groups)
         }),
-        DescribeTransactionsRequest::KEY => {
-            joined!(DescribeTransactionsResponse, |a, b, _n| { a.transaction_states.append(&mut b.transaction_states) })
-        }
         WriteTxnMarkersRequest::KEY => joined!(WriteTxnMarkersResponse, |a, b, n| {
             let mut markers = b.markers.into_iter();
             if n > 0

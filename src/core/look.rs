@@ -1,5 +1,9 @@
 //! What the metrics tell about the state, in pieces so small that nobody has to wait for them.
-use super::{Core, topics::Part, transactions::Shown};
+use super::{
+    Core,
+    topics::Part,
+    transactions::{Id, Shown},
+};
 use crate::{hash::Map, protocol::wire::Uuid};
 use std::{
     ops::Bound::{Excluded, Included, Unbounded},
@@ -18,6 +22,8 @@ pub enum Look {
     Traffic,
     /// Names for transactions in their order, those behind this one.
     Names(Box<str>),
+    /// What the transactions of these names are at, from there on.
+    Transactions(Arc<[Box<str>]>, Rest),
     /// The producers of some partitions: a number for the slot of each, and how many of all producers are left to look at.
     Writers(Arc<Map<u64, u32>>, usize),
 }
@@ -36,6 +42,8 @@ pub enum Seen {
     /// In the order of their names. With an `After` there is more to ask for.
     Groups(Vec<Group>, Option<After>),
     Traffic(Traffic),
+    /// What there is for each name, or a part of it, and where to go on.
+    Transactions(Vec<Told>, Option<Rest>),
     /// Also the time of day. If these are fewer than `MOST`, there are no more.
     Names(Vec<Shown>, i64),
     /// Each with the number of its slot, and how many are left to look at. One can come twice, and then the last time counts.
@@ -48,9 +56,27 @@ impl Seen {
         match self {
             Seen::Names(names, _) => names.len() < MOST,
             Seen::Writers(_, left) => *left == 0,
+            Seen::Transactions(_, rest) => rest.is_none(),
             _ => false,
         }
     }
+}
+
+/// Where a look at transactions stopped: before the name with this number, or behind this partition of the transaction that was open then. That one is
+/// known by its producer and by when it began.
+pub type Rest = (usize, Option<(Id, i64, u64)>);
+
+/// What a transaction is at.
+#[derive(Debug)]
+pub struct Told {
+    /// The number of its name.
+    pub name: usize,
+    /// Also how long it may be open. None if nobody has this name.
+    pub now: Option<(Shown, i32)>,
+    /// This goes on where the last one stopped. Otherwise what was told of this name before is not true any more.
+    pub goes_on: bool,
+    /// Some of its partitions, by topic. A topic can come again.
+    pub parts: Vec<(Arc<str>, Vec<i32>)>,
 }
 
 /// What is known of a producer in a partition.
@@ -132,6 +158,7 @@ impl Core {
                 Seen::Names(names, self.now.wall)
             }
             Look::Writers(slots, left) => self.look_at_writers(&slots, left),
+            Look::Transactions(names, rest) => self.look_at_transactions(&names, rest),
         }
     }
 
@@ -150,6 +177,45 @@ impl Core {
         let found: Vec<_> = found.collect();
         self.spent += ((end - start) / 8 + found.len()) as u64;
         Seen::Writers(found, start)
+    }
+
+    fn look_at_transactions(&mut self, names: &[Box<str>], (from, mut behind): Rest) -> Seen {
+        let (mut told, mut rest, mut left) = (Vec::new(), None, 4 * MOST);
+        for (name, text) in names.iter().enumerate().skip(from) {
+            if left == 0 {
+                rest = Some((name, None));
+                break;
+            }
+            // To look for a long name takes longer.
+            left = left.saturating_sub(8 + text.len() / 16);
+            let (mut one, stopped) = (Told { name, now: None, goes_on: false, parts: Vec::new() }, behind.take());
+            if let Some((shown, timeout, open)) = self.transactions.show(text) {
+                let (id, began) = (shown.id, shown.began);
+                let stopped = stopped.filter(|s| (s.0, s.1) == (id, began)).map(|s| s.2);
+                (one.goes_on, one.now) = (stopped.is_some(), Some((shown, timeout)));
+                let from = (stopped.map_or(Unbounded, Excluded), Unbounded);
+                let (mut run, mut number) = (0..0, 0);
+                for (&slot, _) in open.into_iter().flat_map(|open| open.slots.range(from)) {
+                    left = left.saturating_sub(1);
+                    if !run.contains(&slot) {
+                        let Some(topic) = self.topics.at(slot) else { continue };
+                        (run, number) = topic.run(slot).unwrap();
+                        one.parts.push((topic.name.clone(), Vec::new()));
+                    }
+                    one.parts.last_mut().unwrap().1.push(number + (slot - run.start) as i32);
+                    if left == 0 {
+                        rest = Some((name, Some((id, began, slot))));
+                        break;
+                    }
+                }
+            }
+            told.push(one);
+            if rest.is_some() {
+                break;
+            }
+        }
+        self.spent += ((4 * MOST - left) / 4) as u64;
+        Seen::Transactions(told, rest)
     }
 
     fn look_at_groups(&mut self, after: Option<After>) -> Seen {
@@ -198,6 +264,7 @@ mod tests {
     use super::{super::*, *};
     use crate::{
         buf::Buf,
+        core::transactions::{Begin, Next, Place},
         protocol::{batch, request::ask},
     };
 
@@ -252,8 +319,14 @@ mod tests {
 
         /// Stores a batch with this many records, and returns its bytes. A producer with an id may repeat its batch.
         fn append(&mut self, slot: u64, records: usize, producer: i64) -> usize {
+            self.append_in(slot, records, producer, None)
+        }
+
+        /// The same in the transaction of this name, if there is one.
+        fn append_in(&mut self, slot: u64, records: usize, producer: i64, name: Option<&str>) -> usize {
             let (epoch, sequence) = if producer < 0 { (-1, -1) } else { (0, 0) };
-            let bytes = batch::build(&vec![(1, &b"key"[..], &b"value"[..]); records], producer, epoch, sequence);
+            let mut bytes = batch::build(&vec![(1, &b"key"[..], &b"value"[..]); records], producer, epoch, sequence);
+            bytes[22] |= 0x10 * name.is_some() as u8;
             let batch = Batch::read(&bytes).unwrap();
             let a = Append {
                 to: Address::default(),
@@ -261,7 +334,7 @@ mod tests {
                 stamp: false,
                 lag: i64::MAX,
                 placed: false,
-                name: None,
+                name: name.map(Into::into),
                 adds: false,
                 batch,
                 bytes: Bytes::from(&bytes[..]),
@@ -308,6 +381,88 @@ mod tests {
             let Seen::Traffic(t) = self.look(Look::Traffic) else { panic!("another answer") };
             t
         }
+    }
+
+    /// Tools hear bit by bit of a transaction with very many partitions, and everybody sees bit by bit how it ended.
+    #[test]
+    fn a_wide_transaction_takes_many_turns() {
+        let mut w = World::new();
+        let (more, count, me) = (C + 10, 9000, 1 << 52);
+        let slots: Vec<u64> = [A + 1].into_iter().chain(B..C).chain(more..more + count).collect();
+        w.run(|c, _| c.change(&Change::MorePartitions { id: id(1), first: more, count: count as u32 }));
+        let begin = |w: &mut World, name: &str, producer: i64, slots: &[u64]| {
+            w.run(|c, _| {
+                let b = Begin { name, was: None, timeout: 60_000, two_phase: false, keep: false };
+                let Next::Change(id, change) = c.transactions.begin(&b, 0, || producer).unwrap() else {
+                    unreachable!()
+                };
+                c.change(&change);
+                c.transactions.add(name, id, slots.iter().map(|s| Place::Slot(*s)), Now::default()).unwrap();
+            })
+        };
+        begin(&mut w, "wide", me, &slots);
+        begin(&mut w, "small", me + 1, &[C]);
+        // Every 90th partition has a batch of it, and one of somebody else behind that.
+        let used: Vec<u64> = slots.iter().copied().step_by(90).collect();
+        for slot in &used {
+            w.append_in(*slot, 1, me, Some("wide"));
+            w.append(*slot, 1, -1);
+        }
+        w.write();
+        assert!(used.iter().map(|slot| &w.core.parts[slot]).all(|p| (p.stable(), p.durable) == (0, 2)));
+
+        let names: Arc<[Box<str>]> = ["small", "nobody", "wide", "small"].map(Into::into).into();
+        let numbers: Vec<i32> = (0..700 + count as i32).collect();
+        for ends in [false, true] {
+            let (mut rest, mut turns, mut parts) = ((0, None), 0, Vec::new());
+            loop {
+                let look = Look::Transactions(names.clone(), rest);
+                let Seen::Transactions(told, next) = w.core.look_at(look) else { unreachable!() };
+                assert!(told.iter().flat_map(|t| &t.parts).map(|p| p.1.len()).sum::<usize>() <= 4 * MOST);
+                for t in told {
+                    if t.name != 2 {
+                        let shown = t.now.map(|n| (n.0.id, t.parts));
+                        let small = Some(((me + 1, 0), vec![("c".into(), vec![0])]));
+                        assert_eq!(shown, small.filter(|_| t.name != 1), "{}", t.name);
+                        continue;
+                    }
+                    if !t.goes_on {
+                        parts.clear();
+                    }
+                    assert_eq!(t.now.unwrap().0.id, (me, (ends && turns > 0) as i16));
+                    parts.extend(t.parts);
+                }
+                turns += 1;
+                let Some(next) = next else { break };
+                rest = next;
+                if ends && turns == 1 {
+                    // Another one takes the name while the tool looks at it.
+                    begin(&mut w, "wide", me, &[A, B + 5]);
+                }
+            }
+            if ends {
+                assert_eq!(parts, [("a".into(), vec![0]), ("b".into(), vec![5])]);
+                break;
+            }
+            assert_eq!((turns, &parts[0]), (5, &("a".into(), vec![1])));
+            assert!(parts[1..].iter().all(|p| &*p.0 == "b"));
+            assert_eq!(parts[1..].iter().flat_map(|p| p.1.clone()).collect::<Vec<_>>(), numbers);
+        }
+
+        // Its end is one entry.
+        let free = |w: &World| used.iter().filter(|slot| w.core.parts[slot].stable() == 2).count();
+        assert_eq!(free(&w), 0, "nobody may know it before it is on the disk");
+        w.write();
+        let (mut turns, mut before) = (1, free(&w));
+        assert!(before > 0);
+        while w.core.busy() {
+            w.run(|_, _| {});
+            let now = free(&w);
+            assert!(now - before <= 1 + w.core.settings.slice as usize / 90, "too much for one turn");
+            (turns, before) = (turns + 1, now);
+        }
+        assert!(before == used.len() && turns > 5, "{before} after {turns} turns");
+        assert!(w.core.decided.is_empty());
     }
 
     #[test]

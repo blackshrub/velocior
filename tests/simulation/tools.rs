@@ -310,7 +310,9 @@ fn a_tool_ends_a_transaction_as_a_whole() {
             at = next;
         }
     };
-    assert_eq!(describe(&mut w, &["bills"]).unwrap(), [shown("Ongoing", id, &[0, 1])]);
+    let all = describe(&mut w, &["", "bills", "nobody", "bills"]).unwrap();
+    assert_eq!(all.iter().map(|t| t.error).collect::<Vec<_>>(), [42, 0, 105, 42], "a name counts once");
+    assert_eq!(all[1], shown("Ongoing", id, &[0, 1]));
     assert_eq!(visible(&mut w, 0).2, 0);
 
     let end = |w: &mut World, part, id| self::end(w, part, id, false).unwrap();

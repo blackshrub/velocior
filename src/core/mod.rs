@@ -615,7 +615,8 @@ pub struct Core {
     slots: u64,
     producers: Producers,
     transactions: Transactions,
-    /// Transactions that ended, by the entry in the journal that says so. Nobody may see that before it is on the disk.
+    /// Transactions that ended, by the entry in the journal that says so. Nobody may see that before it is on the disk. The first one can have fewer
+    /// partitions than it had, see `show_decided`.
     decided: VecDeque<(u64, Open, bool)>,
     /// When the next one is out of time. This timer can be too early, but never too late.
     overdue: Option<At>,
@@ -1009,6 +1010,11 @@ impl Core {
                 self.loosen();
             }
         }
+        if self.has_decided() {
+            let mut ready = Vec::new();
+            self.show_decided(&mut ready);
+            ready.into_iter().for_each(|id| self.end_wait(id, out));
+        }
         if self.old.is_empty() && std::mem::take(&mut self.again) {
             self.check(out);
         }
@@ -1017,6 +1023,7 @@ impl Core {
         self.watch_transactions();
         self.busy = due(&self.timers)
             || !self.old.is_empty()
+            || self.has_decided()
             || self.again
             || !self.others.is_empty()
             || !self.records.is_empty() && !self.stuck()
@@ -1161,7 +1168,6 @@ impl Core {
             Body::EndTxn(r) => self.end_transaction(&call, r, out),
             Body::AddOffsetsToTxn(r) => self.add_group(&call, r, out),
             Body::TxnOffsetCommit(r) => self.commit_in_transaction(&call, r, out),
-            Body::DescribeTransactions(r) => self.describe_transactions(&call, r, out),
             Body::WriteTxnMarkers(r) => self.write_markers(&call, r, out),
             Body::JoinGroup(r) => self.join_group(&call, r, out),
             Body::SyncGroup(r) => self.sync_group(&call, r, out),
@@ -1184,6 +1190,7 @@ impl Core {
             | Body::ListOffsets(_)
             | Body::DeleteRecords(_)
             | Body::ListTransactions(_)
+            | Body::DescribeTransactions(_)
             | Body::DescribeProducers(_)
             | Body::Metadata(_)
             | Body::ApiVersions(_)
@@ -1480,9 +1487,7 @@ impl Core {
                 }
             }
         }
-        while let Some((_, open, commit)) = self.decided.pop_front_if(|d| d.0 <= self.log.durable) {
-            self.settle(&open, commit, &mut ready);
-        }
+        self.show_decided(&mut ready);
         // Before anybody hears that a topic exists, everybody can know it.
         self.topics.publish(self.log.durable, &self.directory);
         self.rules.publish(self.log.durable, &self.directory);

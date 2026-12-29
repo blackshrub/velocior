@@ -5,7 +5,6 @@ use super::{
     access::{Action, Kind},
     answer,
     change::Change,
-    pass::Pass,
     transactions::{Begin, Id, NOBODY, Next, Open, Place},
 };
 use crate::protocol::{
@@ -14,7 +13,6 @@ use crate::protocol::{
     messages::*,
     wire::{Uuid, Writer},
 };
-use std::collections::BTreeMap;
 
 /// From this version on, a client that decides a transaction gets a new epoch with the answer.
 const RAISES: i16 = 5;
@@ -137,62 +135,6 @@ impl Core {
 
     // ---- What tools ask for.
 
-    /// Tells how far the transactions of some names are, and which partitions they have.
-    pub(super) fn describe_transactions(&mut self, call: &Call, r: &DescribeTransactionsRequest<'_>, out: &mut Out) {
-        use describe_transactions_response::*;
-        let (pass, mut work) = (self.pass(call), 0);
-        let states = r.transactional_ids.iter().map(|&transactional_id| {
-            let error = |e: Error| TransactionState { error_code: e.code(), transactional_id, ..Default::default() };
-            if !pass.may(Action::Describe, Kind::Transaction, transactional_id) {
-                return error(Error::TransactionNotAllowed);
-            } else if transactional_id.is_empty() {
-                return error(Error::InvalidRequest);
-            }
-            let Some((name, timeout, open)) = self.transactions.show(transactional_id) else {
-                return error(Error::TransactionNotFound);
-            };
-            work += open.map_or(0, |open| open.slots.len());
-            TransactionState {
-                error_code: 0,
-                transactional_id,
-                transaction_state: name.state,
-                transaction_timeout_ms: timeout,
-                transaction_start_time_ms: name.began,
-                producer_id: name.id.0,
-                producer_epoch: name.id.1,
-                topics: open.map(|open| self.topics_of(open, &pass)).unwrap_or_default(),
-            }
-        });
-        let message = DescribeTransactionsResponse { transaction_states: states.collect(), ..Default::default() };
-        let answer = answer(call, &message);
-        self.spent += work as u64 / 8;
-        self.reply_after(self.log.added, call.from, answer, out);
-    }
-
-    /// The partitions of a transaction that somebody may see.
-    fn topics_of<'a>(&'a self, open: &Open, pass: &Pass<'_>) -> Vec<describe_transactions_response::TopicData<'a>> {
-        use describe_transactions_response::TopicData;
-        let (mut topics, mut places) = (Vec::<TopicData<'a>>::new(), BTreeMap::new());
-        // Those that lie together are looked up together.
-        let (mut run, mut number, mut place) = (0..0, 0, None);
-        for &slot in open.slots.keys() {
-            if !run.contains(&slot) {
-                let Some(topic) = self.topics.at(slot) else { continue };
-                (run, number) = topic.run(slot).unwrap();
-                place = pass.topic(Action::Describe, &topic.name).ok().map(|_| {
-                    *places.entry(topic.id).or_insert_with(|| {
-                        topics.push(TopicData { topic: &topic.name, partitions: Vec::new() });
-                        topics.len() - 1
-                    })
-                });
-            }
-            if let Some(place) = place {
-                topics[place].partitions.push(number + (slot - run.start) as i32);
-            }
-        }
-        topics
-    }
-
     /// Somebody wants to free partitions from transactions that stay open. Between Kafka's servers this request also carries every decision, but here
     /// that is one entry in the journal.
     pub(super) fn write_markers(&mut self, call: &Call, r: &WriteTxnMarkersRequest<'_>, out: &mut Out) {
@@ -297,11 +239,11 @@ impl Core {
                 }
             }
             _ => {
-                let Some((open, commit)) = self.transactions.apply(change) else { return };
+                let Some((mut open, commit)) = self.transactions.apply(change) else { return };
                 self.end_positions(&open, commit, entry);
                 if entry == 0 {
                     // What a start reads is on the disk.
-                    self.settle(&open, commit, &mut Vec::new());
+                    self.settle(&mut open, commit, u64::MAX, &mut Vec::new());
                 } else {
                     self.decided.push_back((entry, open, commit));
                 }
@@ -309,14 +251,35 @@ impl Core {
         }
     }
 
-    /// Everybody may know how a transaction ended. Fetches that have enough with what counts now go to `ready`. Those that wait where something was
-    /// aborted go on waiting.
-    pub(super) fn settle(&mut self, open: &Open, commit: bool, ready: &mut Vec<u64>) {
-        self.spent += open.slots.len() as u64;
-        for (slot, offsets) in &open.slots {
-            let (Some(offsets), Some(p)) = (offsets, self.parts.get_mut(slot)) else { continue };
+    /// Whether somebody waits for `show_decided`.
+    pub(super) fn has_decided(&self) -> bool {
+        self.decided.front().is_some_and(|d| d.0 <= self.log.durable)
+    }
+
+    /// Goes on with the decisions that are on the disk. One of them can be about very many partitions, so this takes only some at a time. Which
+    /// partition comes first makes no difference: whoever commits hears that it counts, and not that everybody has seen it.
+    pub(super) fn show_decided(&mut self, ready: &mut Vec<u64>) {
+        let until = self.spent + self.settings.slice.div_ceil(4);
+        while self.spent < until
+            && let Some((entry, mut open, commit)) = self.decided.pop_front_if(|d| d.0 <= self.log.durable)
+        {
+            self.settle(&mut open, commit, until, ready);
+            if !open.slots.is_empty() {
+                self.decided.push_front((entry, open, commit));
+            }
+        }
+    }
+
+    /// Everybody may know how a transaction ended, in as many partitions as there is time for. They go from the list. Fetches that have enough with
+    /// what counts now go to `ready`. Those that wait where something was aborted go on waiting.
+    fn settle(&mut self, open: &mut Open, commit: bool, until: u64, ready: &mut Vec<u64>) {
+        while self.spent < until
+            && let Some((slot, offsets)) = open.slots.pop_first()
+        {
+            self.spent += 1;
+            let (Some(offsets), Some(p)) = (offsets, self.parts.get_mut(&slot)) else { continue };
             let before = p.stable();
-            p.marks.end(open.id.0, offsets, commit, p.start);
+            p.marks.end(open.id.0, &offsets, commit, p.start);
             let after = p.stable();
             if after == before || p.waiting.is_empty() {
                 continue;
