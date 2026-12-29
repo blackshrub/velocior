@@ -52,6 +52,16 @@ fn all(directory: &Directory, pass: Pass<'_>) -> Vec<Sought> {
     }
 }
 
+pub(super) fn versions(directory: &Directory, settings: &Settings, error: i16) -> ApiVersionsResponse<'static> {
+    let mut versions = api_versions(error);
+    if !directory.group_settings.read().unwrap().enabled(&settings.group_config) {
+        versions.api_keys.retain(|a| !matches!(a.api_key, 68 | 69));
+        versions.supported_features.retain(|f| f.name != "group.version");
+        versions.finalized_features.retain(|f| f.name != "group.version");
+    }
+    versions
+}
+
 impl Front {
     pub(super) fn about(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
         let (settings, directory, permit) = (self.settings.clone(), self.directory.clone(), self.permit(peer));
@@ -81,15 +91,7 @@ impl Front {
             },
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &permit, r)),
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, permit.pass(), &request, r),
-            _ => {
-                let mut versions = api_versions(0);
-                if !directory.group_settings.read().unwrap().enabled(&settings.group_config) {
-                    versions.api_keys.retain(|a| !matches!(a.api_key, 68 | 69));
-                    versions.supported_features.retain(|f| f.name != "group.version");
-                    versions.finalized_features.retain(|f| f.name != "group.version");
-                }
-                answer(&request, &versions)
-            }
+            _ => answer(&request, &versions(&directory, &settings, 0)),
         })
     }
 

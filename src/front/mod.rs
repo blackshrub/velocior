@@ -19,7 +19,6 @@ use crate::{
     core::{
         Address, Answer, Ask, Call, Event, Found, Now, Peer, Reply, Settings, Stored,
         access::Rules,
-        api_versions,
         directory::{Directory, Lately},
         pass::{Pass, Roles},
         quota::Limits,
@@ -223,7 +222,7 @@ impl Front {
                         });
                         self.begin(to, &peer, request)
                     }
-                    Err(refused) => State::Ready(self::refused(refused)),
+                    Err(refused) => State::Ready(self.refused(refused)),
                 };
                 Helped::Begun(to, Box::new(state), std::mem::take(&mut self.events))
             }
@@ -378,14 +377,15 @@ impl Front {
         }
         state
     }
-}
 
-/// The answer to a request that cannot be read.
-pub fn refused(why: Refused) -> Answer {
-    match why {
-        Refused::Versions { correlation } => {
-            Answer::Bytes(respond(&api_versions(Error::UnsupportedVersion.code()), 0, correlation).buf)
+    /// The answer to a request that cannot be read.
+    pub fn refused(&self, why: Refused) -> Answer {
+        match why {
+            Refused::Versions { correlation } => {
+                let versions = about::versions(&self.directory, &self.settings, Error::UnsupportedVersion.code());
+                Answer::Bytes(respond(&versions, 0, correlation).buf)
+            }
+            Refused::Malformed => Answer::Close,
         }
-        Refused::Malformed => Answer::Close,
     }
 }

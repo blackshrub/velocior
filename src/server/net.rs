@@ -9,7 +9,7 @@ use super::{
 use crate::{
     buf::{Buf, Bytes},
     core::{Address, Answer, Event, Peer, REQUEST, Reply},
-    front::{Front, Helped, Slow, State, refused, talk::Talk},
+    front::{Front, Helped, Slow, State, talk::Talk},
     journal::Hand,
     protocol::request::Refused,
     slice::{Part, Slice},
@@ -1076,7 +1076,7 @@ impl Connection {
                 shared.load.fetch_add(bytes, SeqCst);
             }
             Err(Refused::Malformed) => self.stop(front),
-            Err(why) => self.talk.know(refused(why)),
+            Err(why) => self.talk.know(front.refused(why)),
         }
     }
 

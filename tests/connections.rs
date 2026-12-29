@@ -772,3 +772,19 @@ fn a_cluster_keeps_its_identity() {
     assert_eq!(said("one"), id);
     assert_ne!(said("two"), id);
 }
+
+#[test]
+fn even_an_unknown_version_reports_only_enabled_group_protocols() {
+    let settings = Settings {
+        group_config: vec![("group.coordinator.rebalance.protocols".into(), "classic".into())],
+        ..Settings::default()
+    };
+    let mut c = Client::new(server("classic-only", settings));
+    for version in [0, i16::MAX] {
+        c.say(&ApiVersionsRequest::default(), version);
+        let reply: ApiVersionsResponse = c.hear(0);
+        assert_eq!(reply.error_code, if version == 0 { 0 } else { 35 });
+        assert!(reply.api_keys.iter().any(|api| api.api_key == 11));
+        assert!(!reply.api_keys.iter().any(|api| matches!(api.api_key, 68 | 69)));
+    }
+}
