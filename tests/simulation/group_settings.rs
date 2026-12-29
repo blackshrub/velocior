@@ -444,4 +444,15 @@ fn compaction_order_inherits_the_broker_settings_even_after_a_power_cut() {
     expect(&mut w, OF_TOPIC, "a", strategy, "header", 3);
     assert_eq!(code(&w.ask(&change(OF_SERVER, "1", &[(field, Some("sequence"))]), 0)), 0);
     expect(&mut w, OF_TOPIC, "a", header, "sequence", 2);
+    // The limit is in bytes, and the same on the broker and the topic.
+    let name = "é".repeat(512);
+    for (kind, resource, key, source) in [(OF_SERVER, "1", field, 2), (OF_TOPIC, "a", header, 1)] {
+        assert_eq!(code(&w.ask(&change(kind, resource, &[(key, Some(&name))]), 0)), 0);
+        let too_long = format!("{name}a");
+        let invalid = change(kind, resource, &[(key, Some(&too_long))]);
+        assert_eq!(code(&w.ask(&invalid, 0)), Error::InvalidConfig.code());
+        w.end_with(End::Power);
+        w.start(true);
+        expect(&mut w, OF_TOPIC, "a", header, &name, source);
+    }
 }

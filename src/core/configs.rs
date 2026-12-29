@@ -17,7 +17,17 @@ pub enum Kind {
     Header,
 }
 
+const TEXT_BYTES: usize = 1024;
+
 impl Kind {
+    /// Bound incoming values before combining lists and check the result against the same limit.
+    pub(super) fn broker_limit(self) -> usize {
+        match self {
+            Header | Text => TEXT_BYTES,
+            _ => 64,
+        }
+    }
+
     /// The number the protocol uses for the type.
     pub fn code(self) -> i8 {
         match self {
@@ -39,8 +49,8 @@ impl Kind {
             OneOf(all) => all.contains(&v),
             Some(all) => !v.is_empty() && v.split(',').all(|x| all.contains(&x.trim())),
             Any => true,
-            Text => v.len() <= 1024,
-            Header => (1..=1024).contains(&v.len()),
+            Text => v.len() <= TEXT_BYTES,
+            Header => (1..=TEXT_BYTES).contains(&v.len()),
         }
     }
 }
@@ -362,14 +372,15 @@ impl Core {
                                 (Error::InvalidConfig, format!("Unknown topic config name: {}", c.name))
                             })?
                         } else {
-                            if c.value.is_some_and(|v| v.len() > 64) {
+                            let k = group_settings::find(x.resource_type, c.name)
+                                .ok_or_else(|| (Error::InvalidConfig, format!("Unknown setting {}.", c.name)))?;
+                            if c.value.is_some_and(|v| v.len() > k.kind.broker_limit()) {
                                 return Err((Error::InvalidConfig, format!("Value too long for {}.", c.name)));
                             }
                             if c.config_operation == 1 && c.value.is_some_and(|v| !v.is_empty()) {
                                 return Err((Error::InvalidRequest, "Deleting a setting takes no value.".into()));
                             }
-                            group_settings::find(x.resource_type, c.name)
-                                .ok_or_else(|| (Error::InvalidConfig, format!("Unknown group setting {}.", c.name)))?
+                            k
                         };
                         let at = new.iter().position(|n| n.0 == c.name);
                         let value = combine(k, at.map_or(k.default, |i| &new[i].1), c.config_operation, c.value)?;

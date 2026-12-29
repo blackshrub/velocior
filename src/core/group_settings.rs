@@ -75,7 +75,7 @@ fn check(kind: i8, set: &Configs) -> Result<(), String> {
         if value(&set[..i], key).is_some() {
             return Err(format!("The setting {key} is given twice."));
         }
-        if (k.kind != Kind::Header && v.len() > 64) || !k.kind.allows(v) {
+        if v.len() > k.kind.broker_limit() || !k.kind.allows(v) {
             return Err(format!("Invalid value for {key}. {}", k.about));
         }
         if key == "num.partitions" && v.parse::<i32>().unwrap() > super::topics::MOST {
