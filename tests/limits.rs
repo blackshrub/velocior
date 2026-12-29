@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use velocior::{
@@ -312,6 +312,18 @@ fn work_has_a_limit_too() {
     assert_eq!((found.entries.unwrap().len(), found.throttle_time_ms), (1, 1_000));
 }
 
+/// A server that ends with its test, also if the test fails. Whoever reads what the test says would wait for the server otherwise.
+#[cfg(target_os = "linux")]
+struct Running(Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// However many requests there are, the server works for the client as long as its limit says.
 #[cfg(target_os = "linux")]
 #[test]
@@ -321,13 +333,14 @@ fn the_time_for_a_client_is_measured() {
     // In a process of its own nothing else uses these threads.
     let options =
         ["--listen", "127.0.0.1:0", "--threads", "1", "--confirm", "system", "--data", data.to_str().unwrap()];
-    let mut p = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap();
+    let p = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap();
+    let mut p = Running(p);
     let mut line = String::new();
-    BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    BufReader::new(p.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let address = line.split(' ').nth(2).unwrap().parse().unwrap();
     // How long its thread has worked, and how long it was ready to and had to wait for a processor.
     let worked = || -> [u64; 2] {
-        let threads = fs::read_dir(format!("/proc/{}/task", p.id())).unwrap().map(|t| t.unwrap().path());
+        let threads = fs::read_dir(format!("/proc/{}/task", p.0.id())).unwrap().map(|t| t.unwrap().path());
         let mut net = threads.filter(|t| fs::read_to_string(t.join("comm")).unwrap().starts_with("net-"));
         let all = fs::read_to_string(net.next().unwrap().join("schedstat")).unwrap();
         let mut all = all.split(' ').map(|n| n.parse().unwrap());
@@ -353,8 +366,7 @@ fn the_time_for_a_client_is_measured() {
         work();
     }
     let then = (worked()[0] - after[0]) as f64 / begin.elapsed().as_nanos() as f64 * 100.0;
-    p.kill().unwrap();
-    p.wait().unwrap();
+    drop(p);
     assert!(first > 40.0 && then < 10.0, "{first:.1} ms and then {then:.1} % of a processor");
 }
 
