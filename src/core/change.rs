@@ -150,6 +150,9 @@ changes! {
     19 Aborted { slot: u64, runs: Vec<(i64, i64)> }
     /// Names for transactions that nobody uses any more.
     20 NoOwners { producers: Vec<i64> }
+    /// A power cut may have taken something of the names before this one that was confirmed. So nothing that they have open may be committed. Only
+    /// the state after a segment has this.
+    23 Doubt {}
     30 GroupSettings { kind: i8, name: &'a str, configs: Vec<(&'a str, &'a str)> }
     /// Only in a snapshot: slots below this were given out at some time, and are never given out again.
     22 Slots { next: u64 }
@@ -258,6 +261,7 @@ mod tests {
             },
             Change::Aborted { slot: 3, runs: vec![(5, 9), (1 << 50, i64::MAX)] },
             Change::NoOwners { producers: vec![1 << 52, 3] },
+            Change::Doubt {},
             Change::Consumer { group: "g", epoch: 7, member: consumer },
             Change::NoConsumer { group: "g", epoch: 8, time: 1, id: Some("m-1") },
             Change::Rules {

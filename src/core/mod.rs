@@ -796,6 +796,12 @@ impl Core {
         self.log.moment
     }
 
+    /// The next run begins behind one that did not wait for the disk, so something that was confirmed can be missing here. The journal says that
+    /// with the beginning of the run.
+    pub fn doubt(&mut self) {
+        self.transactions.apply(&Change::Doubt {});
+    }
+
     /// Everything is read back.
     pub fn ready(&mut self, now: Now) {
         self.now = now;
@@ -806,7 +812,7 @@ impl Core {
         self.group_settings.publish(u64::MAX, &self.directory);
         self.timer(self.settings.check, Timer::Check);
         self.wake_groups();
-        self.transactions.wake(now.steady, !self.settings.durable);
+        self.transactions.wake(now.steady);
         self.watch_transactions();
         // What is there already becomes a segment by itself.
         if let Some(lag) = self.topics.sorted().iter().map(|t| t.0.limits.lag()).min() {
@@ -1376,6 +1382,7 @@ impl Core {
             Change::Owner { .. }
             | Change::End { .. }
             | Change::NoOwners { .. }
+            | Change::Doubt {}
             | Change::Opened { .. }
             | Change::Aborted { .. } => self.apply_transaction(change, entry),
             Change::Slots { next } => self.slots = self.slots.max(*next),

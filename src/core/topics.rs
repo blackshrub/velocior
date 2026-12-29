@@ -209,6 +209,9 @@ impl Part {
     /// How many bytes between these two offsets count for readers of committed records. It is a very high number if nobody has to know exactly.
     pub fn counting(&self, offsets: Range<i64>) -> usize {
         const MANY: usize = usize::MAX / 2;
+        if self.marks.after(offsets.start) >= offsets.end {
+            return 0;
+        }
         if offsets.start < self.near() {
             return MANY;
         }

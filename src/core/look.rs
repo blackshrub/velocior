@@ -170,7 +170,8 @@ mod tests {
             signs.files.lock().unwrap().insert(1, journal::Way::Write);
             let journal = Arc::new(Journal::new(shape, 1, 0, signs));
             let first = journal::Mark { run: 1, span: shape.span, counts: vec![0; shape.cells as usize] };
-            journal.start(journal::begin(journal.chunk() + 1, 0, &first, &journal::Mark::default()).write(None).1);
+            journal
+                .start(journal::begin(journal.chunk() + 1, 0, &first, &journal::Mark::default(), false).write(None).1);
             let (core, hand) = (Core::new(settings, journal.clone()), Hand::new(journal.clone()));
             let mut w = World { core, hand, journal, out: Out::default() };
             w.run(|c, _| {

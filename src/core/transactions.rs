@@ -351,6 +351,10 @@ impl Transactions {
     /// Applies one of the changes that are about names. Returns the transaction that ended with it, and whether it was committed.
     pub fn apply(&mut self, change: &Change<'_>) -> Option<(Open, bool)> {
         match *change {
+            Change::Doubt {} => {
+                self.owners.values_mut().for_each(|o| o.doubtful = true);
+                None
+            }
             Change::NoOwners { ref producers } => {
                 producers.iter().for_each(|producer| drop(self.take(*producer)));
                 None
@@ -391,7 +395,13 @@ impl Transactions {
 
     /// Everything a start needs to know about the names, and what they have open.
     pub fn write(&self, w: &mut Writer, now: i64) {
-        for o in self.owners.values() {
+        self.write_some(w, now, true);
+        Change::Doubt {}.write(w);
+        self.write_some(w, now, false);
+    }
+
+    fn write_some(&self, w: &mut Writer, now: i64, doubtful: bool) {
+        for o in self.owners.values().filter(|o| o.doubtful == doubtful) {
             let ((producer, epoch), time) = (o.id, if o.open.is_some() { now } else { o.at });
             let Owner { name, before, timeout, two_phase, .. } = o;
             let (before, timeout, two_phase) = (*before, *timeout, *two_phase);
@@ -412,15 +422,14 @@ impl Transactions {
         }
     }
 
-    /// The server has started. Every transaction that is open gets its whole time again, because its producer could not reach anybody until now.
-    /// `lost` is a server that may have confirmed something that is gone now. Then nobody knows whether a transaction is still whole, so all of them
-    /// are out of time.
-    pub fn wake(&mut self, steady: i64, lost: bool) {
+    /// The server has started. Every transaction that is open gets its whole time again, because its producer could not reach anybody until now. If
+    /// nobody knows whether it is still whole, it is out of time.
+    pub fn wake(&mut self, steady: i64) {
         self.open.clear();
         for (producer, o) in &mut self.owners {
-            (o.sure, o.doubtful) = (false, lost);
+            o.sure = false;
             if o.open.is_some() {
-                o.at = if lost { steady } else { o.ends_at(steady) };
+                o.at = if o.doubtful { steady } else { o.ends_at(steady) };
                 self.open.insert((o.at, *producer));
             }
         }
@@ -855,8 +864,12 @@ mod tests {
                 }
             }
             let lost = self.chance(2);
-            all.wake(self.now, lost);
-            self.doubt = [lost; NAMES.len()];
+            if lost {
+                all.apply(&Change::Doubt {});
+                self.log.push(Entry::Change(write(&Change::Doubt {})));
+                self.doubt = [true; NAMES.len()];
+            }
+            all.wake(self.now);
             all.audit();
             self.all = all;
             for (name, since) in self.since.iter_mut().enumerate() {
@@ -881,7 +894,8 @@ mod tests {
                 open.groups.retain(|_, used| *used);
                 (open.places() > 0).then_some(open)
             };
-            let what = |o: &Owner| (o.name.clone(), o.id, o.before, o.timeout, o.two_phase, o.last, open(o));
+            let what =
+                |o: &Owner| (o.name.clone(), o.id, o.before, o.timeout, o.two_phase, o.last, o.doubtful, open(o));
             assert_eq!(again.owners.len(), self.all.owners.len());
             self.all.owners.iter().for_each(|(id, o)| assert_eq!(what(&again.owners[id]), what(o)));
         }
@@ -993,7 +1007,7 @@ mod tests {
             assert_eq!(end(&mut all, "a", id, commit, false), Ok(id));
         }
         // After a start of the server it can have added something that nobody knows of.
-        all.wake(0, false);
+        all.wake(0);
         for _ in 0..2 {
             assert_eq!(end(&mut all, "a", id, true, false), Ok(id));
         }
@@ -1060,7 +1074,8 @@ mod tests {
             let mut all = Transactions::new(Seed(1), 10);
             let id = begin(&mut all, "a", None, 5, 0).unwrap();
             store(&mut all, id, 1, 0, 0);
-            all.wake(0, true);
+            all.apply(&Change::Doubt {});
+            all.wake(0);
             // Some of its batches can be gone.
             assert_eq!(all.check("a", id, Place::Slot(1), true), Err(Error::ProducerFenced));
             assert_eq!(end(&mut all, "a", id, true, raise), Err(Error::ProducerFenced));

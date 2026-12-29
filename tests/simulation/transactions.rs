@@ -1,0 +1,605 @@
+//! Transactions: whatever goes wrong, each one is there as a whole or not at all, and nobody who reads only what is committed sees anything else.
+//!
+//! Several producers use the same few names, lose their patience, and come back. Others write without transactions in between.
+use crate::world::{HONEST, World};
+use std::collections::{BTreeMap, BTreeSet};
+use velocior::protocol::{batch, messages::*, request, wire::Message, wire::Records};
+
+const TOPIC: &str = "book";
+const PARTS: i32 = 3;
+const NAMES: [&str; 3] = ["bills", "orders", "visits"];
+/// Errors that somebody hears whose name belongs to somebody else by now, or whose time is over.
+const OVER: [i16; 5] = [47, 48, 49, 90, 120];
+
+/// Which transaction a batch belongs to, and its own number. Those of the first one belong to none.
+type Mark = (u64, u64);
+
+/// What is known about a transaction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Commit {
+    /// Nobody asked for it, or it was refused. Nobody may ever see it.
+    No,
+    /// Its producer does not know.
+    Asked,
+    Yes,
+}
+
+struct Deal {
+    /// All that was confirmed: partition and number.
+    batches: Vec<(i32, u64)>,
+    commit: Commit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Asked {
+    Begin,
+    Add(i32),
+    Send(i32, u64),
+    /// Whether to commit, and whether it asks for the first time.
+    End(bool, bool),
+}
+
+/// A producer that sends one request at a time.
+struct Teller {
+    name: usize,
+    /// It gets a new epoch with every end, and adds partitions with its batches.
+    newer: bool,
+    id: Option<(i64, i16)>,
+    /// It has to begin again with the id that it has.
+    renew: bool,
+    line: Option<u64>,
+    asked: Option<(u64, i16, Asked)>,
+    next: [i32; PARTS as usize],
+    added: BTreeSet<i32>,
+    deal: usize,
+    failed: bool,
+    /// It has asked for this and heard nothing.
+    ending: Option<bool>,
+}
+
+/// Somebody who reads on from where it was.
+struct Reader {
+    asked: Option<(u64, i32)>,
+    next: [i64; PARTS as usize],
+    seen: BTreeMap<(i32, i64), Mark>,
+}
+
+pub struct Story {
+    tellers: Vec<Teller>,
+    readers: Vec<Reader>,
+    deals: Vec<Deal>,
+    batches: u64,
+    /// Batches without a transaction that are on their way: request, partition and number.
+    plain: BTreeMap<u64, (i32, u64)>,
+    /// Who has a name, and the last request before that was known.
+    owners: [Option<(usize, u64)>; NAMES.len()],
+    commits: u64,
+    aborts: u64,
+    refused: u64,
+    fetched: u64,
+    /// Somebody waits for this answer alone.
+    waits: Option<u64>,
+}
+
+fn read<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> M {
+    request::hear(bytes, version).expect("an answer that cannot be read").1
+}
+
+/// Waits for the answer. There is none if the server ends.
+fn ask<'a>(w: &mut World, message: &impl Message<'a>, version: i16) -> Option<Vec<u8>> {
+    let number = w.send(message, version);
+    for _ in 0..200_000 {
+        if let Some((_, answer)) = w.answers.extract_if(.., |a| a.0 == number).next() {
+            return Some(answer.bytes().expect("no answer")[4..].to_vec());
+        }
+        if !w.runs() {
+            return None;
+        }
+        if !w.turn() {
+            w.pass(1);
+        }
+    }
+    panic!("no answer: {}", w.state());
+}
+
+/// A batch whose record says what it belongs to.
+fn build(w: &mut World, mark: Mark, id: Option<((i64, i16), i32)>) -> Vec<u8> {
+    let mut value = [mark.0.to_le_bytes(), mark.1.to_le_bytes()].concat();
+    value.resize(16 + w.random.below(3000) as usize, 7);
+    let time = w.now.wall;
+    let Some(((producer, epoch), sequence)) = id else {
+        return batch::build(&[(time, b"key", &value)], -1, -1, -1);
+    };
+    let mut b = batch::build(&[(time, b"key", &value)], producer, epoch, sequence);
+    // The bit for transactions, and the checksum over it.
+    b[22] |= 0x10;
+    let crc = crc32c::crc32c(&b[21..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+    b
+}
+
+fn produce<'a>(name: Option<&'static str>, part: i32, bytes: &'a [u8]) -> ProduceRequest<'a> {
+    use produce_request::*;
+    let data = PartitionProduceData { index: part, records: Records::Here(bytes) };
+    let topic_data = vec![TopicProduceData { name: TOPIC, partition_data: vec![data], ..Default::default() }];
+    ProduceRequest { transactional_id: name, acks: -1, timeout_ms: 1000, topic_data }
+}
+
+fn fetch(part: i32, offset: i64, committed: bool, bytes: i32, wait: i32) -> FetchRequest<'static> {
+    use fetch_request::*;
+    let p = FetchPartition { partition: part, fetch_offset: offset, partition_max_bytes: bytes, ..Default::default() };
+    let topics = vec![FetchTopic { topic: TOPIC, partitions: vec![p], ..Default::default() }];
+    let isolation_level = committed as i8;
+    FetchRequest { max_wait_ms: wait, min_bytes: 1, max_bytes: 1 << 20, isolation_level, topics, ..Default::default() }
+}
+
+/// The batches in an answer with their offsets, and where to go on. The batch that only brings a client past an aborted part holds nothing.
+fn batches(bytes: &[u8], from: i64) -> (Vec<(i64, Mark)>, i64, i64, i64) {
+    let r: FetchResponse<'_> = read(bytes, 11);
+    let p = &r.responses[0].partitions[0];
+    assert_eq!(p.error_code, 0, "at {from}");
+    let (mut all, mut next) = (Vec::new(), from);
+    if let Records::Here(records) = p.records {
+        for (b, bytes) in batch::split(records) {
+            assert!(b.end() > next, "a batch at {} comes after {next}", b.base);
+            next = b.end();
+            if b.attributes & 0x20 == 0 {
+                let value = batch::records(bytes).next().unwrap().value.unwrap().to_vec();
+                let number = |i: usize| u64::from_le_bytes(value[i..i + 8].try_into().unwrap());
+                all.push((b.base, (number(0), number(8))));
+            }
+        }
+    }
+    (all, next, p.last_stable_offset, p.high_watermark)
+}
+
+impl Story {
+    fn new(w: &mut World) -> Story {
+        let teller = |n: usize| Teller {
+            name: n % NAMES.len(),
+            newer: n % 2 == 0,
+            id: None,
+            renew: false,
+            line: None,
+            asked: None,
+            next: [0; PARTS as usize],
+            added: BTreeSet::new(),
+            deal: 0,
+            failed: false,
+            ending: None,
+        };
+        let reader = || Reader { asked: None, next: [0; PARTS as usize], seen: BTreeMap::new() };
+        Story {
+            // Sometimes nobody has to share a name.
+            tellers: (0..3 + w.random.below(4) as usize).map(teller).collect(),
+            readers: vec![reader(), reader()],
+            deals: vec![Deal { batches: Vec::new(), commit: Commit::Yes }],
+            batches: 0,
+            plain: BTreeMap::new(),
+            owners: [None; NAMES.len()],
+            commits: 0,
+            aborts: 0,
+            refused: 0,
+            fetched: 0,
+            waits: None,
+        }
+    }
+
+    /// Without a disk that is waited for, a power cut can take the topic too.
+    fn create(&mut self, w: &mut World) -> Option<()> {
+        use create_topics_request::*;
+        let topic = CreatableTopic { name: TOPIC, num_partitions: PARTS, replication_factor: 1, ..Default::default() };
+        let bytes = ask(w, &CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5)?;
+        let error = read::<CreateTopicsResponse<'_>>(&bytes, 5).topics[0].error_code;
+        assert!([0, 36].contains(&error), "the topic could not be created: {error}");
+        Some(())
+    }
+
+    /// Something of a teller goes to the server.
+    fn say<'a, M: Message<'a>>(&mut self, w: &mut World, n: usize, message: &M, version: i16, what: Asked) {
+        let line = *self.tellers[n].line.get_or_insert_with(|| w.connect(HONEST));
+        let number = w.send_on(line, message, version);
+        trace!("teller {n} asks {what:?} with {:?}, request {number}", self.tellers[n].id);
+        self.tellers[n].asked = Some((number, version, what));
+    }
+
+    fn begin(&mut self, w: &mut World, n: usize) {
+        let t = &self.tellers[n];
+        let was = t.id.filter(|_| t.renew);
+        let version = if was.is_some() { 3 } else { 0 } + w.random.below(3) as i16;
+        let (producer_id, producer_epoch) = was.unwrap_or((-1, -1));
+        let r = InitProducerIdRequest {
+            transactional_id: Some(NAMES[t.name]),
+            transaction_timeout_ms: [500, 5000, 60_000][w.random.below(3) as usize],
+            producer_id,
+            producer_epoch,
+            ..Default::default()
+        };
+        self.say(w, n, &r, version, Asked::Begin);
+    }
+
+    fn end(&mut self, w: &mut World, n: usize, commit: bool) {
+        let t = &mut self.tellers[n];
+        let first = t.ending.replace(commit).is_none();
+        if commit && first && t.deal > 0 {
+            self.deals[t.deal].commit = Commit::Asked;
+        }
+        let (producer_id, producer_epoch) = t.id.unwrap();
+        let version = if t.newer { 5 } else { w.random.below(5) as i16 };
+        let r = EndTxnRequest { transactional_id: NAMES[t.name], producer_id, producer_epoch, committed: commit };
+        self.say(w, n, &r, version, Asked::End(commit, first));
+    }
+
+    /// One batch of the open transaction, or of a new one.
+    fn send(&mut self, w: &mut World, n: usize) {
+        use add_partitions_to_txn_request::*;
+        let part = w.random.below(PARTS as u64) as i32;
+        let t = &mut self.tellers[n];
+        let id = t.id.unwrap();
+        if !t.newer && !t.added.contains(&part) {
+            let r = AddPartitionsToTxnRequest {
+                v3_and_below_transactional_id: NAMES[t.name],
+                v3_and_below_producer_id: id.0,
+                v3_and_below_producer_epoch: id.1,
+                v3_and_below_topics: vec![AddPartitionsToTxnTopic { name: TOPIC, partitions: vec![part] }],
+                ..Default::default()
+            };
+            let version = w.random.below(4) as i16;
+            return self.say(w, n, &r, version, Asked::Add(part));
+        }
+        if t.deal == 0 {
+            self.deals.push(Deal { batches: Vec::new(), commit: Commit::No });
+            t.deal = self.deals.len() - 1;
+        }
+        self.batches += 1;
+        let (number, sequence) = (self.batches, t.next[part as usize]);
+        t.next[part as usize] += 1;
+        let (name, version) = (NAMES[t.name], if t.newer { 12 } else { 3 + w.random.below(9) as i16 });
+        let bytes = build(w, (t.deal as u64, number), Some((id, sequence)));
+        self.say(w, n, &produce(Some(name), part, &bytes), version, Asked::Send(part, number));
+    }
+
+    fn act(&mut self, w: &mut World) {
+        let n = w.random.below(self.tellers.len() as u64 + 1) as usize;
+        let Some(t) = self.tellers.get(n) else {
+            let part = w.random.below(PARTS as u64) as i32;
+            self.batches += 1;
+            let bytes = build(w, (0, self.batches), None);
+            let number = w.send(&produce(None, part, &bytes), 9);
+            self.plain.insert(number, (part, self.batches));
+            return;
+        };
+        let chance = w.random.below(100);
+        match (t.asked, t.id) {
+            (Some(_), _) if chance < 3 => self.give_up(w, n),
+            (Some(_), _) => {}
+            (None, None) => self.begin(w, n),
+            _ if t.renew => self.begin(w, n),
+            // It does not know how its last transaction ended, and asks again or forgets it.
+            _ if t.ending.is_some() && chance < 80 => self.end(w, n, t.ending.unwrap()),
+            _ if t.ending.is_some() || chance < 2 => self.forget(n),
+            _ if t.failed => self.end(w, n, false),
+            _ if chance < 60 => self.send(w, n),
+            _ if chance < 90 => self.end(w, n, chance < 85),
+            _ => {}
+        }
+    }
+
+    /// The next thing it does is to begin like somebody new.
+    fn forget(&mut self, n: usize) {
+        let t = &mut self.tellers[n];
+        (t.id, t.renew, t.ending, t.deal, t.failed) = (None, false, None, 0, false);
+    }
+
+    /// It does not wait any longer. What it has sent can still arrive.
+    fn give_up(&mut self, w: &mut World, n: usize) {
+        let t = &mut self.tellers[n];
+        let line = t.line.take();
+        if let Some(line) = line.filter(|_| w.runs() && w.random.below(2) == 0) {
+            w.hang_up(line);
+        }
+        if let Some((_, _, Asked::Send(..))) = t.asked.take() {
+            t.failed = true;
+        }
+    }
+
+    fn read_on(&mut self, w: &mut World) {
+        let r = &mut self.readers[w.random.below(2) as usize];
+        if r.asked.is_none() {
+            let part = w.random.below(PARTS as u64) as i32;
+            let (bytes, wait) = (1 << w.random.below(16), w.random.below(500) as i32);
+            let number = w.send(&fetch(part, r.next[part as usize], true, bytes, wait), 11);
+            r.asked = Some((number, part));
+        }
+    }
+
+    /// What was read has to be something that its producer wanted.
+    fn may_be_seen(&self, mark: Mark, offset: i64) {
+        let deal = &self.deals[mark.0 as usize];
+        assert_ne!(deal.commit, Commit::No, "{mark:?} at {offset} was never committed");
+    }
+
+    fn hear(&mut self, w: &mut World) {
+        for (number, answer) in std::mem::take(&mut w.answers) {
+            if self.waits == Some(number) {
+                w.answers.push((number, answer));
+                continue;
+            }
+            let bytes = answer.bytes();
+            if let Some((part, mark)) = self.plain.remove(&number) {
+                let bytes = bytes.expect("the server closed a connection");
+                let r: ProduceResponse<'_> = read(&bytes[4..], 9);
+                assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+                self.deals[0].batches.push((part, mark));
+            } else if let Some(n) = self.tellers.iter().position(|t| t.asked.is_some_and(|a| a.0 == number)) {
+                let (_, version, what) = self.tellers[n].asked.take().unwrap();
+                self.told(w, n, number, version, what, &bytes.expect("the server closed a connection")[4..]);
+            } else if let Some(i) = self.readers.iter().position(|r| r.asked.is_some_and(|a| a.0 == number)) {
+                let part = self.readers[i].asked.take().unwrap().1;
+                let from = self.readers[i].next[part as usize];
+                let (all, next, ..) = batches(&bytes.expect("the server closed a connection")[4..], from);
+                for (offset, mark) in all {
+                    self.may_be_seen(mark, offset);
+                    self.readers[i].seen.insert((part, offset), mark);
+                    self.fetched += 1;
+                }
+                self.readers[i].next[part as usize] = next;
+            }
+        }
+    }
+
+    fn told(&mut self, w: &mut World, n: usize, number: u64, version: i16, what: Asked, bytes: &[u8]) {
+        let mine = |s: &Story| s.owners[s.tellers[n].name].is_none_or(|o| o.0 == n || number < o.1);
+        let ours = mine(self);
+        let error = match what {
+            Asked::Begin => {
+                let r: InitProducerIdResponse = read(bytes, version);
+                if r.error_code == 0 {
+                    let t = &mut self.tellers[n];
+                    (t.id, t.renew) = (Some((r.producer_id, r.producer_epoch)), false);
+                    (t.next, t.deal, t.failed, t.ending) = ([0; PARTS as usize], 0, false, None);
+                    t.added.clear();
+                    self.owners[t.name] = Some((n, w.last()));
+                }
+                r.error_code
+            }
+            Asked::Add(part) => {
+                let r: AddPartitionsToTxnResponse<'_> = read(bytes, version);
+                let error = r.results_by_topic_v3_and_below[0].results_by_partition[0].partition_error_code;
+                if error == 0 {
+                    self.tellers[n].added.insert(part);
+                }
+                error
+            }
+            Asked::Send(part, batch) => {
+                let r: ProduceResponse<'_> = read(bytes, version);
+                let error = r.responses[0].partition_responses[0].error_code;
+                let t = &mut self.tellers[n];
+                if error == 0 {
+                    self.deals[t.deal].batches.push((part, batch));
+                } else {
+                    assert!(OVER.contains(&error), "a batch hears {error}");
+                    t.failed = true;
+                    self.refused += 1;
+                    trace!("teller {n} hears {error}");
+                    return;
+                }
+                error
+            }
+            Asked::End(commit, first) => {
+                let r: EndTxnResponse = read(bytes, version);
+                let t = &mut self.tellers[n];
+                if r.error_code == 0 {
+                    assert!(ours, "teller {n} ends a transaction, but somebody else has its name");
+                    if commit && t.deal > 0 {
+                        self.deals[t.deal].commit = Commit::Yes;
+                        self.commits += 1;
+                    }
+                    self.aborts += !commit as u64;
+                    if t.newer {
+                        (t.id, t.next) = (Some((r.producer_id, r.producer_epoch)), [0; PARTS as usize]);
+                    }
+                    // Nobody knows which number comes next after a batch that failed.
+                    t.renew = t.failed && !t.newer;
+                    (t.deal, t.failed, t.ending) = (0, false, None);
+                    t.added.clear();
+                } else if commit && first && t.deal > 0 {
+                    self.deals[t.deal].commit = Commit::No;
+                }
+                r.error_code
+            }
+        };
+        trace!("teller {n} hears {error}");
+        if error != 0 {
+            assert!(OVER.contains(&error), "{what:?} hears {error}");
+            self.refused += 1;
+            self.forget(n);
+        }
+    }
+
+    /// The server starts again, until it runs.
+    fn restart(&mut self, w: &mut World, calm: bool) {
+        while !w.runs() {
+            w.answers.clear();
+            self.plain.clear();
+            for n in 0..self.tellers.len() {
+                self.give_up(w, n);
+            }
+            self.readers.iter_mut().for_each(|r| r.asked = None);
+            if w.start(calm) {
+                // Whatever was confirmed can be gone. But a transaction is still there as a whole or not at all.
+                self.deals[0].batches.clear();
+                self.deals
+                    .iter_mut()
+                    .skip(1)
+                    .filter(|d| d.commit == Commit::Yes)
+                    .for_each(|d| d.commit = Commit::Asked);
+                self.owners = [None; NAMES.len()];
+                self.readers.iter_mut().for_each(|r| (r.next, r.seen) = Default::default());
+            }
+            if w.runs() {
+                self.create(w);
+            }
+        }
+    }
+
+    /// Everything that somebody can read now, and the partitions where more waits for a transaction that is open. None if the server ends.
+    fn all(&self, w: &mut World, committed: bool) -> Option<(BTreeMap<(i32, i64), Mark>, BTreeSet<i32>)> {
+        let (mut found, mut held) = (BTreeMap::new(), BTreeSet::new());
+        for part in 0..PARTS {
+            let mut at = 0;
+            loop {
+                let bytes = ask(w, &fetch(part, at, committed, 1 << 20, 0), 11)?;
+                let (all, next, stable, high) = batches(&bytes, at);
+                found.extend(all.into_iter().map(|(offset, mark)| ((part, offset), mark)));
+                let end = if committed { stable } else { high };
+                assert!(next > at || at == end, "a reader gets no further than {at} of {part}, and the end is {end}");
+                at = next;
+                if at >= end {
+                    if stable < high {
+                        held.insert(part);
+                    }
+                    break;
+                }
+            }
+        }
+        Some((found, held))
+    }
+
+    /// Looks at everything twice: a transaction of which something was there at first is there as a whole after that, except where an older one
+    /// that is open holds it back.
+    fn check(&self, w: &mut World) -> Option<BTreeMap<(i32, i64), Mark>> {
+        let first = self.all(w, true)?.0;
+        let (second, held) = self.all(w, true)?;
+        let numbers: BTreeSet<Mark> = second.values().copied().collect();
+        assert_eq!(numbers.len(), second.len(), "a batch is there twice");
+        second.iter().for_each(|((_, offset), mark)| self.may_be_seen(*mark, *offset));
+        let seen: BTreeSet<u64> = first.values().map(|m| m.0).filter(|deal| *deal > 0).collect();
+        for (i, deal) in (0..).zip(&self.deals) {
+            if deal.commit == Commit::Yes || seen.contains(&i) {
+                for (part, number) in &deal.batches {
+                    let there = held.contains(part) || numbers.contains(&(i, *number));
+                    assert!(there, "batch {number} of {i} in {part} is missing, {:?}", deal.commit);
+                }
+            }
+        }
+        Some(second)
+    }
+
+    /// Everybody finishes what they are at, and every transaction gets its end.
+    fn settle(&mut self, w: &mut World) {
+        w.model.go_on();
+        self.restart(w, true);
+        for _ in 0..200 {
+            while w.turn() {}
+            self.hear(w);
+            // Together that is longer than any transaction may take.
+            w.pass(400);
+        }
+        assert!(self.tellers.iter().all(|t| t.asked.is_none()) && self.plain.is_empty(), "no answer: {}", w.state());
+        let (every, held) = self.all(w, false).unwrap();
+        assert!(held.is_empty(), "a transaction is open for ever in {held:?}");
+        let seen = self.check(w).unwrap();
+        assert!(seen.iter().all(|(place, mark)| every.get(place) == Some(mark)), "readers see different batches");
+        // Whoever has read all the time has missed nothing.
+        for i in 0..self.readers.len() {
+            for part in 0..PARTS {
+                let from = self.readers[i].next[part as usize];
+                let mut at = from;
+                loop {
+                    let (all, next, stable, _) = batches(&ask(w, &fetch(part, at, true, 1 << 20, 0), 11).unwrap(), at);
+                    self.readers[i].seen.extend(all.into_iter().map(|(offset, mark)| ((part, offset), mark)));
+                    at = next;
+                    if at >= stable {
+                        break;
+                    }
+                }
+            }
+            assert!(self.readers[i].seen == seen, "somebody who read on has seen something else");
+        }
+    }
+
+    /// Everybody can go on, and somebody who waits hears of a commit at once, and of nothing before.
+    fn go_on(&mut self, w: &mut World) {
+        for n in 0..self.tellers.len() {
+            self.forget(n);
+            let done = |s: &mut Story, w: &mut World| {
+                for _ in 0..10_000 {
+                    s.hear(w);
+                    if s.tellers[n].asked.is_none() {
+                        return;
+                    }
+                    if !w.turn() {
+                        w.pass(1);
+                    }
+                }
+                panic!("teller {n} gets no answer: {}", w.state());
+            };
+            self.begin(w, n);
+            done(self, w);
+            let commits = self.commits;
+            // The first time an older one only adds the partition.
+            while self.tellers[n].deal == 0 {
+                self.send(w, n);
+                done(self, w);
+            }
+            let part = self.deals.last().unwrap().batches[0].0;
+            let (_, _, stable, high) = batches(&ask(w, &fetch(part, 0, true, 1, 0), 11).unwrap(), 0);
+            assert!(stable < high, "nobody has decided yet");
+            let waiting = w.send(&fetch(part, stable, true, 1 << 20, 400), 11);
+            self.waits = Some(waiting);
+            // Until it really waits.
+            while w.turn() {}
+            w.pass(1);
+            while w.turn() {}
+            assert!(w.answers.iter().all(|a| a.0 != waiting), "somebody hears of a transaction that is open");
+            let since = w.now.steady;
+            let commit = n % 2 == 0 || self.tellers.len() < 4;
+            self.end(w, n, commit);
+            done(self, w);
+            assert_eq!(self.commits, commits + commit as u64);
+            let bytes = w.hear(waiting);
+            let (all, ..) = batches(&bytes, stable);
+            assert_eq!(all.len(), commit as usize);
+            assert_eq!(w.now.steady - since < 300, commit, "a commit wakes those who wait, and an abort nobody");
+        }
+    }
+}
+
+pub fn run(seed: u64) -> [u64; 7] {
+    let mut w = World::new(seed).without_most();
+    let mut s = Story::new(&mut w);
+    w.start(true);
+    s.create(&mut w);
+    let steps = [300, 1500, 4000][w.random.below(3) as usize];
+    for _ in 0..steps {
+        match w.random.below(100) {
+            0..50 => drop(w.turn()),
+            50..80 => s.act(&mut w),
+            80..88 => s.read_on(&mut w),
+            88..96 => {
+                let time = w.random.below(4) as i64;
+                w.pass(time);
+            }
+            96 => {
+                let time = w.random.below(3000) as i64;
+                w.pass(time);
+            }
+            97 if w.random.below(4) == 0 => w.end_soon(),
+            98 if w.random.below(4) == 0 => w.end(),
+            99 if w.random.below(8) == 0 && w.runs() => drop(s.check(&mut w)),
+            _ => {}
+        }
+        if w.runs() {
+            s.hear(&mut w);
+        }
+        s.restart(&mut w, false);
+    }
+    s.settle(&mut w);
+    s.go_on(&mut w);
+    // And what the next start finds.
+    w.end();
+    s.restart(&mut w, true);
+    s.settle(&mut w);
+    [w.starts, w.crashes, s.batches, s.commits, s.aborts, s.refused, s.fetched]
+}

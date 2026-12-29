@@ -310,6 +310,8 @@ pub struct Disk {
     pub durable: bool,
     /// Every segment up to this one is on disk for certain.
     flushed: AtomicU64,
+    /// Something can be missing that was confirmed, and no run that waits for the disk has written that down yet.
+    doubt: AtomicBool,
     chunks: Mutex<Chunks>,
     changed: Condvar,
     /// The first group of the run, for as long as there is no space for its file.
@@ -408,7 +410,7 @@ impl Reader {
         while self.place.pos < self.size && self.place.pos - end <= *span {
             match self.group()? {
                 Some(group) => {
-                    if let Ok(Some([run, _])) = group.begins() {
+                    if let Ok(Some(([run, _], _))) = group.begins() {
                         *span = run.span;
                     }
                     self.place.pos += group.len as u64;
@@ -435,6 +437,8 @@ const EARLIER: u64 = 16 << 30;
 
 /// Holds the number of the last segment that is on disk for certain. Without the file all of them are.
 const FLUSHED: &str = "flushed";
+/// What this file says when all is on the disk by now, but a power cut may have taken something before that, and the journal does not say so yet.
+const DOUBT: u64 = u64::MAX - 1;
 /// The list of the sides, in the folder of the log.
 const SIDES: &str = "compact.list";
 
@@ -448,7 +452,7 @@ impl Disk {
             return Err(io::Error::other(format!("cannot read the data in {}: {why}", data.display())));
         }
         let path = data.join(FLUSHED);
-        let flushed = match files.size(&path)? {
+        let note = match files.size(&path)? {
             Some(_) => {
                 let mut b = [0; 12];
                 let file = files.look(&path)?;
@@ -479,7 +483,8 @@ impl Disk {
             queue: shape.queue,
             heavy: shape.heavy as f64,
             durable: shape.durable,
-            flushed: AtomicU64::new(flushed),
+            flushed: AtomicU64::new(if note == DOUBT { u64::MAX } else { note }),
+            doubt: AtomicBool::new(note != u64::MAX),
             chunks: Mutex::default(),
             changed: Condvar::new(),
             first: Mutex::default(),
@@ -743,7 +748,8 @@ impl Disk {
         // The note says that too, or there is none. It stays, because a later run with the other promise has to write one, also when the disk is full.
         let is_there = self.files.size(&self.data.join(FLUSHED))?.is_some();
         if flushed < u64::MAX || !is_there {
-            self.mark(u64::MAX).or_else(|e| if is_there || !is_full(&e) { Err(e) } else { Ok(()) })?;
+            self.mark(if self.doubt() { DOUBT } else { u64::MAX })
+                .or_else(|e| if is_there || !is_full(&e) { Err(e) } else { Ok(()) })?;
         }
         Ok(())
     }
@@ -753,7 +759,10 @@ impl Disk {
     pub fn start(&self, first: Write) -> io::Result<()> {
         let number = first.place.chunk;
         let chunk = self.chunks.lock().unwrap().files.get(&number).cloned();
-        let result = if chunk.is_some() { self.write(&first) } else { Err(io::ErrorKind::StorageFull.into()) };
+        let result = match &chunk {
+            Some(_) => self.write(&first).and_then(|_| self.begun()),
+            None => Err(io::ErrorKind::StorageFull.into()),
+        };
         let c = &mut *self.chunks.lock().unwrap();
         match (result, chunk) {
             (Ok(()), Some(chunk)) => drop(self.signs.files.lock().unwrap().insert(number, chunk.way)),
@@ -771,6 +780,20 @@ impl Disk {
         Ok(())
     }
 
+    /// Whether something can be missing that was confirmed, because of a run that did not wait for the disk.
+    pub fn doubt(&self) -> bool {
+        self.doubt.load(Relaxed)
+    }
+
+    /// The first group of the run is there. If the run waits for the disk, that group has settled the doubt for good.
+    fn begun(&self) -> io::Result<()> {
+        if self.durable && self.doubt.swap(false, Relaxed) {
+            // Without that, the next start only has the same doubt again.
+            return self.mark(u64::MAX).or_else(|e| if is_full(&e) { Ok(()) } else { Err(e) });
+        }
+        Ok(())
+    }
+
     /// Nobody gets to know the first file of the run before its first group is in it.
     fn lead(&self, number: u64, chunk: Chunk) -> io::Result<Chunk> {
         let mut first = self.first.lock().unwrap();
@@ -780,6 +803,7 @@ impl Disk {
             chunk.file.gather(0, &write.pieces, self.durable)?;
             self.wrote(write.place, &chunk);
             *first = None;
+            self.begun()?;
         }
         Ok(chunk)
     }
@@ -896,8 +920,8 @@ impl Disk {
     }
 
     /// Records that everything up to this segment is on disk.
-    fn mark(&self, segment: u64) -> io::Result<()> {
-        let mut b = segment.to_le_bytes().to_vec();
+    fn mark(&self, note: u64) -> io::Result<()> {
+        let mut b = note.to_le_bytes().to_vec();
         b.extend_from_slice(&crc32c::crc32c(&b).to_le_bytes());
         let path = self.data.join(FLUSHED);
         // So few bytes are written completely or not at all. Only the first time needs care, because the file could exist without them.
@@ -910,7 +934,7 @@ impl Disk {
             self.files.rename(&to, &path)?;
             self.files.sync_folder(&self.data)?;
         }
-        self.flushed.store(segment, Relaxed);
+        self.flushed.store(if note == DOUBT { u64::MAX } else { note }, Relaxed);
         Ok(())
     }
 

@@ -22,6 +22,7 @@ mod limits;
 mod moments;
 mod rules;
 mod sides;
+mod transactions;
 mod turns;
 mod world;
 
@@ -308,4 +309,12 @@ fn a_full_disk_makes_room_by_itself() {
 #[test]
 fn a_copy_keeps_every_offset() {
     runs(follow::run, ["starts", "batches", "records", "searches"]);
+}
+
+#[test]
+fn a_transaction_counts_as_a_whole_or_not_at_all() {
+    let what = ["starts", DEFAULT, "batches", "commits", "aborts", "refusals", "batches that were read"];
+    let (runs, sums) = runs(transactions::run, what);
+    assert!(runs < 100 || sums[3] > runs * 5, "only {} transactions were committed", sums[3]);
+    assert!(runs < 100 || sums[5] > runs, "only {} requests came too late", sums[5]);
 }

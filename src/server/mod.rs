@@ -629,15 +629,22 @@ pub fn open(files: Arc<dyn Files>, data: &Path, settings: Settings, now: Now) ->
     let mut core = Core::new(settings, journal.clone());
     core.restore(&snapshot).map_err(strange)?;
     for old in assemble(mark.clone(), disk.recover(segment, mark.span)?).map_err(strange)? {
+        if old.doubt {
+            core.doubt();
+        }
         let groups = journal.adopt(old.chunk, old.groups);
         old.order.iter().try_for_each(|(g, i)| core.replay(&groups[*g as usize], *i)).map_err(strange)?;
         mark = old.mark;
         journal.adopted(old.chunk, mark.clone(), core.snapshot());
     }
     core.check_group_settings().map_err(io::Error::other)?;
+    let doubt = disk.doubt();
+    if doubt {
+        core.doubt();
+    }
     disk.go_on(segment, journal.chunk())?;
     let first = Mark { run, span: shape.span, counts: vec![0; shape.cells as usize] };
-    let (write, group) = journal::begin(journal.chunk() + 1, now.wall, &first, &mark).write(None);
+    let (write, group) = journal::begin(journal.chunk() + 1, now.wall, &first, &mark, doubt).write(None);
     disk.start(write)?;
     journal.start(group);
     core.ready(now);

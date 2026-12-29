@@ -208,8 +208,9 @@ impl Kept {
         Kept { place, len, time, run, seq: 0, parts, file: None, order, cells: each }
     }
 
-    /// If a run begins with this group: how that run begins, and how far the one before it had come.
-    pub fn begins(&self) -> Result<Option<[Mark; 2]>, Malformed> {
+    /// If a run begins with this group: how that run begins, how far the one before it had come, and whether something can be missing there that
+    /// was confirmed.
+    pub fn begins(&self) -> Result<Option<([Mark; 2], bool)>, Malformed> {
         // Only the server itself writes to the start of a file, so no record can pretend to be that.
         let first = self.parts.first().filter(|p| self.place.pos == 0 && p.0.kind == RUN);
         first.map(|p| beginning(self.run, &p.2)).transpose()
@@ -480,6 +481,8 @@ pub struct Old {
     pub order: Vec<(u32, u32)>,
     /// How far every cell has come at the end of the chunk.
     pub mark: Mark,
+    /// A run begins here, and something can be missing before it that was confirmed.
+    pub doubt: bool,
 }
 
 /// Finds out what counts of the chunks behind the last segment: an unbroken beginning of every cell. A later run goes on from what the start
@@ -491,18 +494,19 @@ pub fn assemble(mut mark: Mark, chunks: Vec<(u64, Vec<Kept>)>) -> Result<Vec<Old
     let mut all: Vec<Old> = Vec::with_capacity(chunks.len());
     let mut chunks = chunks.into_iter().peekable();
     while chunks.peek().is_some() {
+        let mut doubt = false;
         // The chunks of one run. Its first one may say where it began.
         let begins = |c: &[Kept]| c.first().map_or(Ok(None), Kept::begins);
-        if let Some([run, before]) = begins(&chunks.peek().unwrap().1)? {
+        if let Some(([run, before], lost)) = begins(&chunks.peek().unwrap().1)? {
             if before != mark {
                 return if run.is_sure() { Err(Malformed) } else { Ok(all) };
             }
-            mark = run;
+            (mark, doubt) = (run, lost);
         }
         let mut own = vec![chunks.next().unwrap()];
         let (mut limit, mut sure) = (vec![u64::MAX; mark.counts.len()], true);
         while let Some(c) = chunks.peek() {
-            if let Some([run, before]) = begins(&c.1)? {
+            if let Some(([run, before], _)) = begins(&c.1)? {
                 sure = run.is_sure();
                 match before.run == mark.run && before.counts.len() == limit.len() {
                     true => limit = before.counts,
@@ -546,7 +550,7 @@ pub fn assemble(mut mark: Mark, chunks: Vec<(u64, Vec<Kept>)>) -> Result<Vec<Old
             order.sort_unstable();
             order.iter().for_each(|x| mark.counts[x.0 as usize] = mark.counts[x.0 as usize].max(x.1));
             let order = order.into_iter().map(|x| (x.2, x.3)).collect();
-            all.push(Old { chunk, groups, order, mark: mark.clone() });
+            all.push(Old { chunk, groups, order, mark: mark.clone(), doubt: std::mem::take(&mut doubt) });
         }
         if limit != mark.counts {
             return Err(Malformed);
@@ -562,28 +566,30 @@ impl Mark {
     }
 }
 
-/// The first group of a run. It has to be on disk before anything else is written.
-pub fn begin(chunk: u64, time: i64, run: &Mark, before: &Mark) -> Job {
+/// The first group of a run. It has to be on disk before anything else is written. With `doubt`, something can be missing before it that was
+/// confirmed.
+pub fn begin(chunk: u64, time: i64, run: &Mark, before: &Mark, doubt: bool) -> Job {
     let mut w = Writer::default();
     w.u32(run.counts.len() as u32);
     w.u64(run.span);
     w.u64(before.run);
     w.u64(before.span);
     w.list(Some(&before.counts), true, |w, n| w.u64(*n));
+    w.bool(doubt);
     let mut group = Group { chunk, ..Default::default() };
     let (len, crc) = (w.buf.len() as u32, crc32c::crc32c(&w.buf));
     group.add(Entry { kind: RUN, slot: 0, number: 0, moment: 0, base: 0, len, crc }, w.buf[..].into());
     close(run.run, run.counts.len() as u64, time, (Place { chunk, pos: 0 }, Way::Write), group)
 }
 
-fn beginning(run: u64, b: &[u8]) -> Result<[Mark; 2], Malformed> {
+fn beginning(run: u64, b: &[u8]) -> Result<([Mark; 2], bool), Malformed> {
     let mut r = Reader::new(b);
     let (cells, span) = (r.u32()?, r.u64()?);
     let before = Mark { run: r.u64()?, span: r.u64()?, counts: r.list(true, |r| r.u64())? };
     if cells == 0 || cells > 1 << 16 {
         return Err(Malformed);
     }
-    Ok([Mark { run, span, counts: vec![0; cells as usize] }, before])
+    Ok(([Mark { run, span, counts: vec![0; cells as usize] }, before], r.bool()?))
 }
 
 // ---- Writing it.
@@ -1502,7 +1508,7 @@ mod tests {
         assert!(found(&[vec![0; BLOCK], long].concat(), at(1, BLOCK)).is_none());
 
         let run = Mark { run: RUN_1, span: 9, counts: vec![0] };
-        let first = begin(1, 0, &run, &Mark::default()).write(None).1;
+        let first = begin(1, 0, &run, &Mark::default(), false).write(None).1;
         let mut groups = vec![first];
         for (i, kind) in [CHANGE, RUN].into_iter().enumerate() {
             let disk = [vec![0; (i + 1) * BLOCK], fake((i + 1) * BLOCK, 9, kind)].concat();
@@ -1524,7 +1530,7 @@ mod tests {
         let journal = Arc::new(Journal::new(shape, RUN_1, 0, Arc::default()));
         journal.signs.files.lock().unwrap().extend((1..100).map(|n| (n, Way::Put)));
         let run = Mark { run: RUN_1, span: shape.span, counts: vec![0] };
-        journal.start(begin(1, 0, &run, &Mark::default()).write(None).1);
+        journal.start(begin(1, 0, &run, &Mark::default(), false).write(None).1);
         journal
     }
 
@@ -1800,7 +1806,7 @@ mod tests {
     /// A chunk with groups of these changes, each a cell and a number. The first group of a run says what came before it.
     fn chunk(number: u64, run: u64, cells: u32, before: Option<&Mark>, groups: &[&[(u64, u64)]]) -> (u64, Vec<Kept>) {
         let own = Mark { counts: vec![0; cells as usize], ..mark(run, &[]) };
-        let first = before.map(|m| begin(number, 0, &own, m).write(None).1);
+        let first = before.map(|m| begin(number, 0, &own, m, false).write(None).1);
         let others = groups.iter().enumerate().map(|(i, g)| {
             let changes = g.iter().map(|(cell, n)| change(*cell, *n, vec![1])).collect();
             let place = at(number, (i + 1) * BLOCK);
