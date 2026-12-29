@@ -212,6 +212,8 @@ partitions hear about it. A partition repeats nothing that it has heard before, 
 ## Protection against individual clients
 
 - **Turns.** Every thread serves the clients in a fair order: first by address, then by connection. Clients with less usage come first, and the work that one request can cause at a time is limited. A thousand connections from one address receive the same share as one connection from another.
+  With `--confirm system`, up to four connections keep their turn until they have sent four times what they had in line when it began. The average wait
+  stays the same, but more than half of all batches do not wait at all (`src/turns.rs`).
 - **Pieces.** A request with long lists goes through the cells in pieces. Others come in between.
 - **Memory** (*planned*): one number for the whole server. An address may hold as much as is still free, so a server that is alone with one client
   gives it a lot, and a crowd shares.
