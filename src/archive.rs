@@ -2514,8 +2514,14 @@ mod tests {
                     chunk += 1;
                     settle_without(&archive, chunk, &std::mem::take(&mut young), &rows, moment, gone);
                     let ends: Vec<i64> = rows.iter().map(|r| r.end).collect();
-                    for (p, end) in parts.iter_mut().zip(&ends).filter(|_| round > 55 || random.below(3) > 0) {
-                        p.near = *end;
+                    for (p, end) in parts.iter_mut().zip(&ends) {
+                        // The memory goes back bit by bit, and not always up to the end of a segment.
+                        p.near = match random.below(3) {
+                            _ if round > 55 => *end,
+                            0 => p.near,
+                            1 => p.near + random.below((end - p.near) as u64 + 1) as i64,
+                            _ => *end,
+                        };
                         p.marks.let_go(p.near);
                     }
                 }

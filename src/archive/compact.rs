@@ -957,13 +957,16 @@ impl Archive {
             };
             let end = if upto == row.end { row.bytes } else { self.ever(list, slot, upto)? };
             let mut late = false;
-            if want.old > i64::MIN {
-                let (i, _) = self.first(slot, |r| r.end > from)?;
-                if let Some(id) = list.get(i) {
-                    let index = self.index(*id)?;
-                    let first = index.pieces(slot, from).map(|p| p.0.max_time).find(|time| *time >= 0);
-                    late = first.is_some_and(|time| time < want.old);
+            // The first record says how old they are. What was left out before it has no time, and can fill whole segments.
+            let mut at = if want.old > i64::MIN { from } else { upto };
+            while at < upto {
+                let Some(id) = list.get(self.first(slot, |r| r.end > at)?.0) else { break };
+                let index = self.index(*id)?;
+                if let Some(time) = index.pieces(slot, at).map(|p| p.0.max_time).find(|time| *time >= 0) {
+                    late = time < want.old;
+                    break;
                 }
+                at = index.row(slot).map_or(upto, |r| r.end);
             }
             let bytes = (end - begin).max(0) as u64;
             all.insert(slot, Due { want: *want, from, upto, bytes, live, must: marks || late });
@@ -2316,6 +2319,30 @@ mod tests {
         after(&[Want { young: 50, ..any }, Want { ratio: 0.8, ..any }], &[4, 10]);
         // The oldest of the new ones, from the time 50, has waited for too long.
         after(&[Want { young: 50, ..any }, Want { old: 50, ..some }, Want { old: 51, ..some }], &[4, 4, 10]);
+    }
+
+    /// It makes nothing old, and it does not hide that the records after it are.
+    #[test]
+    fn what_was_left_out_does_not_say_how_old_the_others_are() {
+        for together in [true, false] {
+            let archive = plain(4).1;
+            while archive.compact(&[ANY], 1000, &|_| 0).unwrap() != Merge::Nothing {}
+            let mut one = batch::build(&[(70, b"k", &[7; 5000])], -1, -1, -1);
+            one[..8].copy_from_slice(&6i64.to_be_bytes());
+            let before = Row { end: 6, bytes: 30_000, max_time: 40, ..Row::default() };
+            let after = Row { end: 7, bytes: 30_000 + one.len() as i64, max_time: 70, ..before };
+            let (hole, record) = ((0, 4, 4, batch::skip(4..6)), (0, 6, 5, one));
+            if together {
+                settle(&archive, 5, &[hole, record], &[after], 6);
+            } else {
+                settle(&archive, 5, &[hole], &[before], 5);
+                settle(&archive, 6, &[record], &[after], 6);
+            }
+            for (old, end) in [(70, 4), (71, 7)] {
+                while archive.compact(&[Want { ratio: 0.99, old, ..ANY }], 1000, &|_| 0).unwrap() != Merge::Nothing {}
+                assert_eq!(archive.compacted(0), end, "{old}, in one segment: {together}");
+            }
+        }
     }
 
     #[test]
