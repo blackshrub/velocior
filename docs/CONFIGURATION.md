@@ -1,6 +1,6 @@
 # Configuration
 
-Options apply to the whole server and are set when it starts. Topic settings apply to one topic and can change while the server runs.
+Options set the starting values for the server. You can change [group settings](#group-settings) and [topic settings](#topic-settings) while the server runs.
 
 ## Options of the server
 
@@ -15,6 +15,8 @@ Options apply to the whole server and are set when it starts. Topic settings app
 | `--max-log-size SIZE` | None | How much of the disk all topics together may take, as a size (`800GB`, `1.5TiB`) or as a share of the disk (`80%`), at least 1 GB. Above it the oldest records are deleted first, whatever topic they belong to. Topics without a retention limit and topics that are only compacted keep all their records, and the newest quarter of the size always stays. | To protect the disk with one number, instead of a limit for every partition. |
 | `--recent-memory SIZE` | `50%` | Memory for the records that were written last, as a size (`8GB`, `1.5GiB`) or as a share of the memory of the machine or container, at least 100 MB. Consumers that are behind get these records without a wait for the disk. The memory is only borrowed: the operating system takes it back as soon as another program needs it. `0`: no such memory. It has no effect with `--confirm system`, because the operating system keeps the records in memory then. | More, if consumers often fall behind by more records than fit. [How to see that](MONITORING.md#what-to-watch) |
 | `--follow ADDRESS` | None | Host and port of a running Kafka. velocior copies all its topics with their settings, records and offsets, and the positions of all consumer groups. Producers of velocior are told to wait until it starts without this option. | For a [migration](MIGRATION.md#migration-in-three-steps). |
+| `--node-id N` | `1` | Broker number reported to clients, zero or greater. | To match the broker number used by administration tools. |
+| `--group-config KEY=VALUE` | None | Starting value of a [broker setting for groups](#group-settings). Give this option once per key. | For example, `--group-config group.max.size=50` allows up to 50 members per classic group. |
 | `--partitions NUMBER` | `1` | Partitions of a new topic when nobody names a number, from 1 to 200,000. Existing topics do not change. The server holds at most 200,000 partitions, all topics together. | If applications create their topics themselves and several consumers of a group have to share the work. |
 | `--auto-create yes\|no` | `yes` | Whether a topic is created when a client asks for one that does not exist. | `no`, if a wrong name must not create a topic. Every topic then has to be created before its first use. |
 | `--tls ADDRESS` | None | IP address and port for encrypted connections, for example `[::]:9093`. It needs `--cert` and `--key`. The port of `--listen` stays without encryption. | If clients connect over a network that others can read. See [Encryption and access](ENCRYPTION.md). |
@@ -29,11 +31,44 @@ Options apply to the whole server and are set when it starts. Topic settings app
 | `--version`, `--help` | | Prints the version or the options, and ends. | |
 
 An option and its value are two words: `--data /var/lib/velocior`. The form `--data=/var/lib/velocior` is refused. There is no configuration file, and velocior
-defines no environment variables. To change an option, end the server with `SIGTERM` and start it again with the new value. The options are in the line `ExecStart` of
+defines no environment variables. To change a startup option, end the server with `SIGTERM` and start it again with the new value. The options are in the line `ExecStart` of
 [the systemd unit](../packaging/velocior.service) and under `command` in [the compose file](../packaging/compose.yml).
 
 The exit code is 0 after `SIGTERM` or Ctrl+C, 1 if the server could not start, for example because its address is in use, and 2 if an option is wrong. With
 `--follow` it is also 1 if records are still missing at the end.
+
+## Group settings
+
+Use Kafka's `kafka-configs.sh` while clients are connected. For example, give consumers in the `orders` group 50 seconds
+to send a heartbeat, check the result, then restore the inherited timeout.
+
+```sh
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type groups --entity-name orders --alter --add-config consumer.session.timeout.ms=50000
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type groups --entity-name orders --describe --all
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type groups --entity-name orders --alter --delete-config consumer.session.timeout.ms
+```
+
+For a broker setting, use `--entity-type brokers` with `--entity-default` for the cluster or `--entity-name 1` for broker 1.
+The first value found wins, in order from the group to the broker, the cluster, the startup option and the built-in default.
+With access rules, reading needs DescribeConfigs and writing needs AlterConfigs on the group or, for a broker setting, the cluster.
+
+A change takes effect without disconnecting clients. Session times apply when a member joins or renews its session.
+If a value is invalid, none of the changes for that resource take effect. Changes survive a restart and have the same
+power loss guarantee as records under `--confirm`. Incompatible startup values prevent the server from starting.
+
+| Broker setting | Default | Effect |
+| --- | --- | --- |
+| `group.min.session.timeout.ms`, `group.max.session.timeout.ms` | 6000, 1800000 | Range of session times for classic groups in milliseconds. |
+| `group.max.size`, `group.consumer.max.size` | 2147483647 each | Maximum members per classic group and per consumer group, respectively. Lowering a limit does not evict members. |
+| `group.consumer.session.timeout.ms` | 45000 | How long a consumer may stay silent, in milliseconds. |
+| `group.consumer.min.heartbeat.interval.ms`, `group.consumer.heartbeat.interval.ms` | 5000 each | Minimum and usual time between heartbeats, in milliseconds. The interval must be shorter than the session. |
+| `group.consumer.assignment.interval.ms` | 1000 | Minimum time in milliseconds between assignments when consumers join. Zero allows immediate assignment. |
+| `group.coordinator.rebalance.protocols` | `classic,consumer` | Use `classic` to disable the consumer protocol for new clients. |
+
+| Group setting | Default | Effect |
+| --- | --- | --- |
+| `consumer.session.timeout.ms`, `consumer.heartbeat.interval.ms`, `consumer.assignment.interval.ms` | Inherited | Override the corresponding broker setting for one consumer group. The minimum heartbeat interval still applies. |
+| `share.auto.offset.reset` | `latest` | Stores `earliest` or `latest`. Share consumption is not available yet. |
 
 ## Topic settings
 

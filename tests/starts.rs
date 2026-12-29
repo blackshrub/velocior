@@ -13,7 +13,11 @@ use std::{
     time::Duration,
 };
 use velocior::{
-    core::{Now, Settings, configs::TOPIC},
+    core::{
+        Now, Settings,
+        configs::{OF_SERVER, TOPIC},
+        group_settings::{OF_GROUP, options as group_options},
+    },
     server::{
         files::{self, Files},
         open,
@@ -144,16 +148,17 @@ fn the_default_address_answers_over_ipv4_and_ipv6() {
     }
 }
 
-/// Whoever adds an option or a setting of a topic also says what it does, in a row of its own or together with others.
+/// Whoever adds an option or a setting also says what it does, in a row of its own or together with others.
 #[test]
-fn every_option_and_every_topic_setting_is_documented() {
+fn every_option_and_setting_is_documented() {
     let text = fs::read_to_string("docs/CONFIGURATION.md").unwrap();
     let first_cells = text.lines().filter_map(|l| l.strip_prefix("| `")?.split(" | ").next());
     let documented: Vec<&str> = first_cells.flat_map(|cell| cell.split([' ', ',', '`'])).collect();
     let help = Command::new(env!("CARGO_BIN_EXE_velocior")).arg("--help").output().unwrap().stdout;
     let help = String::from_utf8(help).unwrap();
     let options = help.split([' ', ',', '\n']).filter(|word| word.starts_with("--"));
+    let settings = TOPIC.iter().chain(group_options(OF_SERVER)).chain(group_options(OF_GROUP));
     let missing: Vec<&str> =
-        options.chain(TOPIC.iter().map(|k| k.name)).filter(|name| !documented.contains(name)).collect();
+        options.chain(settings.map(|k| k.name)).filter(|name| !documented.contains(name)).collect();
     assert!(missing.is_empty(), "docs/CONFIGURATION.md has no row for {missing:?}");
 }
