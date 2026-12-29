@@ -131,7 +131,7 @@ impl Default for Settings {
             durable: true,
             chunk: 64 << 20,
             chunks: 4,
-            flights: 8,
+            flights: 4,
             flying: 32 << 20,
             write: 1 << 20,
             span: 8 << 20,

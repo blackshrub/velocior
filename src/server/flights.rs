@@ -199,3 +199,25 @@ mod kernel {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_endian = "little"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whoever_asks_waits_until_a_write_is_over() {
+        let path = std::env::temp_dir().join(format!("velocior-flights-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Some systems for containers do not have this part of the kernel.
+        let Some(kernel) = kernel::Kernel::new().map(Arc::new) else { return };
+        let other = kernel.clone();
+        let back = thread::spawn(move || other.back());
+        // This is longer than any nap.
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!back.is_finished(), "nothing is on its way");
+        kernel.send(&file, 0, Bytes::from(&[7; 100][..]), false, 5).unwrap();
+        let back = back.join().unwrap();
+        assert!(matches!(back[..], [(5, Ok(()))]), "{back:?}");
+    }
+}

@@ -96,6 +96,10 @@ const FREE: u64 = 8;
 const LARGE: usize = 64 << 10;
 /// A flush leaves chunks out that were not written to before this time. A moment later they would be gone, and the disk had their records twice.
 const YOUNG: Duration = Duration::from_secs(2);
+/// A write up to this size, all alone, tells how long the disk takes to answer. For each of these times one more can be on its way, up to so many.
+const SMALL: usize = 256 << 10;
+const FAR: Duration = Duration::from_micros(250);
+const MORE: u128 = 12;
 /// Between two looks at the memory for recent records, while somebody uses it and otherwise.
 const SOON: Duration = Duration::from_millis(25);
 const LATER: Duration = Duration::from_secs(1);
@@ -169,6 +173,19 @@ impl Chunks {
 struct Flights {
     all: BTreeMap<u64, (Arc<Write>, Kept)>,
     count: u64,
+    /// A small one that was alone when it began, and that time.
+    lone: Option<(u64, Duration)>,
+    /// The shortest time that such a write took. So long the disk needs for an answer, and whatever took longer had to wait for something else.
+    least: Option<Duration>,
+}
+
+impl Flights {
+    /// Returns how many writes more the disk needs, so that it has something to do while an answer is on its way.
+    fn learn(&mut self, time: Duration) -> usize {
+        let least = self.least.map_or(time, |l| l.min(time));
+        self.least = Some(least);
+        (least.as_micros() / FAR.as_micros()).min(MORE) as usize
+    }
 }
 
 /// What became of a group.
@@ -1369,6 +1386,9 @@ impl Disk {
         let mut f = self.flights.lock().unwrap();
         f.count += 1;
         let number = f.count;
+        if write.len <= SMALL && f.all.is_empty() {
+            f.lone = Some((number, self.files.clock()));
+        }
         f.all.insert(number, (Arc::new(write), group));
         number
     }
@@ -1381,7 +1401,14 @@ impl Disk {
     pub fn back(&self) -> Vec<Result<Kept, u64>> {
         let over = |(number, result): (u64, io::Result<()>)| {
             result.map_err(|_| number)?;
-            let place = self.flights.lock().unwrap().all[&number].0.place;
+            let place = {
+                let mut f = self.flights.lock().unwrap();
+                if let Some((_, begin)) = f.lone.take_if(|l| l.0 == number) {
+                    let far = f.learn(self.files.clock().saturating_sub(begin));
+                    self.signs.far.store(far, Relaxed);
+                }
+                f.all[&number].0.place
+            };
             let chunk = self.chunks.lock().unwrap().files[&place.chunk].clone();
             self.wrote(place, &chunk);
             Ok(self.leave(number))
@@ -1929,6 +1956,19 @@ impl Sink for Growing<'_> {
 mod tests {
     use super::{super::files::System, *};
     use crate::core::Settings;
+
+    #[test]
+    fn a_disk_that_answers_late_gets_more_writes_at_a_time() {
+        let after = |times: &[u64]| {
+            let mut f = Flights::default();
+            times.iter().map(|t| f.learn(Duration::from_micros(*t))).last().unwrap()
+        };
+        assert_eq!(after(&[90]), 0, "it is in the same machine");
+        assert_eq!(after(&[9_000, 90]), 0, "the first write after a start takes longer");
+        assert_eq!(after(&[90, 40_000]), 0, "and so do those that have to wait for something else");
+        assert_eq!(after(&[1_900, 1_000, 1_200]), 4, "it lies behind a network");
+        assert_eq!(after(&[100_000]), 12);
+    }
 
     #[test]
     fn a_chunk_can_be_younger_than_the_flush() {

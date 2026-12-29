@@ -601,7 +601,8 @@ pub struct Shape {
     /// Chunks with at least so many bytes together become one segment. Files for the journal should be small, because they stay in memory, and
     /// those for segments large, because there are many of them. With 0 every chunk becomes a segment.
     pub segment: u64,
-    /// Writes on their way at the same time, and their bytes. Small ones use only half of them, because they gain more from being gathered.
+    /// Writes on their way at the same time, and their bytes. More than the disk needs to be busy only wait there, and none of them knows for how
+    /// long. See `Signs::far` for a disk that needs more. Small ones use only half of them, because they gain more from being gathered.
     pub flights: usize,
     pub flying: u64,
     /// Most bytes in one write, unless a single batch is larger.
@@ -643,6 +644,8 @@ pub struct Signs {
     pub long: AtomicBool,
     /// So many bytes the disk writes in a second, or 0 if nobody knows it yet.
     pub disk: AtomicU64,
+    /// So many writes more can be on their way, because the disk takes long to answer: it may lie behind a network.
+    pub far: AtomicUsize,
     /// Chunks whose file is there, and how groups get into it.
     pub files: Mutex<BTreeMap<u64, Way>>,
     /// The last one of them that was asked for. While nobody has locked the list, the files after it can go again.
@@ -1068,7 +1071,7 @@ impl Journal {
         let c = s.of(chunk);
         let behind = c.end + if c.row > 0 && c.row + size > ROW { BLOCK as u64 } else { 0 };
         let put = way == Way::Put && behind + size <= shape.chunk;
-        let most = if small { shape.flights.div_ceil(2) } else { shape.flights };
+        let most = if small { shape.flights.div_ceil(2) } else { shape.flights } + self.signs.far.load(Relaxed);
         let near = c.writes.first().is_none_or(|w| c.end <= w.pos.saturating_add(shape.span));
         let pos = if put { behind } else { c.end };
         if put || way == Way::Copy {
@@ -1562,6 +1565,18 @@ mod tests {
         assert_eq!(next(&journal, 2030), Some((Way::Put, 3, 0)));
         assert_eq!(next(&journal, 5), Some((Way::Put, 4, 0)));
         journal.audit(0);
+    }
+
+    #[test]
+    fn more_writes_are_on_their_way_if_the_disk_answers_late() {
+        let journal = memory_first();
+        allow(&journal, 1 << 20, 1 << 20);
+        journal.signs.files.lock().unwrap().insert(1, Way::Write);
+        let goes = || next(&journal, 100).is_some();
+        assert_eq!([goes(), goes(), goes()], [true, true, false]);
+        journal.signs.far.store(2, Relaxed);
+        assert!(take(&journal).is_some(), "it has waited for this");
+        assert_eq!([goes(), goes()], [true, false]);
     }
 
     #[test]
