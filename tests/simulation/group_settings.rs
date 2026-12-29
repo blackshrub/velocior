@@ -273,14 +273,14 @@ fn a_list_names_only_groups_with_settings_of_their_own() {
             .collect::<Vec<_>>()
     };
     assert_eq!(code(&w.ask(&change(OF_SERVER, "", &[(MIN, Some("500"))]), 0)), 0);
-    assert!(list(&mut w, 1, &[], 0).is_empty());
+    assert!(list(&mut w, 1, &[OF_GROUP], 0).is_empty());
     let groups: Vec<_> = (0..258).map(|i| format!("g-{i:03}")).collect();
     for name in &groups {
         assert_eq!(code(&w.ask(&change(OF_GROUP, name, &[(ASSIGN, Some("333"))]), 0)), 0);
     }
     assert!(list(&mut w, 0, &[], 0).is_empty());
     assert!(list(&mut w, 1, &[16], 0).is_empty());
-    assert!(list(&mut w, 1, &[OF_GROUP, OF_SERVER], Error::UnsupportedVersion.code()).is_empty());
+    assert!(list(&mut w, 1, &[OF_GROUP, 77], Error::UnsupportedVersion.code()).is_empty());
     assert_eq!(list(&mut w, 1, &[16, OF_GROUP, OF_GROUP], 0), groups);
     let n = w.send_from(GUEST, &ListConfigResourcesRequest::default(), 1);
     let bytes = w.hear(n);
@@ -290,5 +290,28 @@ fn a_list_names_only_groups_with_settings_of_their_own() {
     assert_eq!(code(&w.ask(&change(OF_GROUP, &groups[0], &[(ASSIGN, None)]), 0)), 0);
     w.end_with(End::Power);
     w.start(true);
-    assert_eq!(list(&mut w, 1, &[], 0), groups[1..]);
+    assert_eq!(list(&mut w, 1, &[OF_GROUP], 0), groups[1..]);
+}
+
+#[test]
+fn an_unfiltered_list_includes_the_broker_its_logger_groups_and_topics() {
+    use create_topics_request::CreatableTopic;
+    let mut w = World::new(229);
+    w.settings.node = 7;
+    w.first_start();
+    let topic = CreatableTopic { name: "events", num_partitions: 1, replication_factor: 1, ..Default::default() };
+    let create = CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() };
+    let bytes = w.ask(&create, 5);
+    assert_eq!(hear::<CreateTopicsResponse>(&bytes, 5).unwrap().1.topics[0].error_code, 0);
+    assert_eq!(code(&w.ask(&change(OF_GROUP, "g", &[(ASSIGN, Some("300"))]), 0)), 0);
+    for resource_types in [vec![], vec![2, 4, 8, 16, 32], vec![8, 2, 8]] {
+        let ask = ListConfigResourcesRequest { resource_types };
+        let bytes = w.ask(&ask, 1);
+        let r = hear::<ListConfigResourcesResponse>(&bytes, 1).unwrap().1;
+        assert_eq!(r.error_code, 0);
+        let got: Vec<_> = r.config_resources.iter().map(|c| (c.resource_type, c.resource_name)).collect();
+        let expected = [(32, "g"), (8, "7"), (4, "7"), (2, "events")];
+        let wanted = |(k, _): &(i8, &str)| ask.resource_types.is_empty() || ask.resource_types.contains(k);
+        assert_eq!(got, expected.into_iter().filter(wanted).collect::<Vec<_>>());
+    }
 }

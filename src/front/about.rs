@@ -92,7 +92,9 @@ impl Front {
                 }
             },
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &permit, r)),
-            Body::ListConfigResources(r) => list_configs(&directory, permit.pass(), &request, &r.0.resource_types),
+            Body::ListConfigResources(r) => {
+                list_configs(settings.node, &directory, permit.pass(), &request, &r.0.resource_types)
+            }
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, permit.pass(), &request, r),
             _ => answer(&request, &versions(&directory, &settings, 0)),
         })
@@ -351,32 +353,49 @@ fn find_coordinator<'a>(
     }
 }
 
-fn list_configs(directory: &Directory, pass: Pass<'_>, request: &Request, types: &[i8]) -> Answer {
+fn list_configs(node: i32, directory: &Directory, pass: Pass<'_>, request: &Request, types: &[i8]) -> Answer {
     use list_config_resources_response::*;
+    const BROKER_LOGGER: i8 = 8;
     const CLIENT_METRICS: i8 = 16;
     let mut response = ListConfigResourcesResponse::default();
     let v = request.version;
     if let Err(e) = pass.cluster(Action::DescribeConfigs) {
         response.error_code = e.code();
-    } else if types.iter().any(|&kind| !matches!(kind, OF_GROUP | CLIENT_METRICS)) {
+    } else if types
+        .iter()
+        .any(|&kind| !matches!(kind, OF_TOPIC | OF_SERVER | BROKER_LOGGER | OF_GROUP | CLIENT_METRICS))
+    {
         response.error_code = Error::UnsupportedVersion.code();
-    } else if v > 0 && (types.is_empty() || types.contains(&OF_GROUP)) {
-        // Only group overrides exist here. Version zero asks for client metrics alone.
-        // Take names in pages so a long answer never holds up a change to a group.
-        let mut names: Vec<Arc<str>> = Vec::new();
-        loop {
-            let last = names.last().map_or("", |n| &**n);
-            let page = directory.group_settings.read().unwrap().after(last, 256);
-            let done = page.len() < 256;
-            names.extend(page);
-            if done {
-                break;
+    } else if v > 0 {
+        // Version zero asks for client metrics alone. There are no client metrics subscriptions here.
+        let wanted = |kind| types.is_empty() || types.contains(&kind);
+        let mut names: Vec<(i8, Arc<str>)> = Vec::new();
+        for kind in [OF_GROUP, BROKER_LOGGER, OF_SERVER, OF_TOPIC].into_iter().filter(|&k| wanted(k)) {
+            if matches!(kind, BROKER_LOGGER | OF_SERVER) {
+                names.push((kind, node.to_string().into()));
+                continue;
+            }
+            // Take names in pages so a long answer never holds up a change to the directory.
+            const PAGE: usize = 256;
+            let first = names.len();
+            loop {
+                let last = names[first..].last().map_or("", |(_, name)| &**name);
+                let page = if kind == OF_GROUP {
+                    directory.group_settings.read().unwrap().after(last, PAGE)
+                } else {
+                    directory.after(last, PAGE).iter().map(|t| t.name.clone()).collect()
+                };
+                let done = page.len() < PAGE;
+                names.extend(page.into_iter().map(|name| (kind, name)));
+                if done {
+                    break;
+                }
             }
         }
         let w = respond_with::<ListConfigResourcesResponse>(v, request.correlation, |w| {
             response.write_with_config_resources(w, v, |w, compact| {
-                w.list(Some(&names), compact, |w, resource_name| {
-                    ConfigResource { resource_name, resource_type: OF_GROUP }.write(w, v);
+                w.list(Some(&names), compact, |w, (kind, resource_name)| {
+                    ConfigResource { resource_name, resource_type: *kind }.write(w, v);
                 });
             });
         });
