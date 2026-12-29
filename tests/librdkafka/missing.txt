@@ -1,11 +1,8 @@
 # Tests of librdkafka 2.16.0 that need something velocior does not have yet. docs/ROADMAP.md says when it comes.
 0061_consumer_lag expects the offset of a marker, velocior writes none
 0081_admin settings of the server and of consumer groups that change while it runs, and users that a request creates
-0098_consumer_txn three replicas
 0101_fetch_from_follower three replicas
-0103_transactions three replicas
-0107_topic_recreate three replicas
-0111_delay_create_topics three replicas
+0103_transactions its last part expects the offset of a marker, velocior writes none
 0135_sasl_credentials three replicas for the share consumer
 0137_barrier_batch_consume expects the offset of a marker, velocior writes none
 0170_share_consumer_subscription share groups
