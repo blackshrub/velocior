@@ -35,10 +35,7 @@ fn world(seed: u64) -> World {
 fn a_second_try_at_a_segment_leaves_nothing_of_the_first() {
     let mut left = 0;
     for mut w in (1..200).map(world).filter(World::remembers).take(20) {
-        // With a ring, as the world says.
-        w.same = true;
-        w.start(true);
-        w.same = false;
+        w.first_start();
         let (disk, id) = (w.disk(), 1 << 20);
         let ring = disk.recent.as_ref().unwrap();
         // The first call only asks for memory.
@@ -64,7 +61,7 @@ fn a_second_try_at_a_segment_leaves_nothing_of_the_first() {
 fn a_new_partition_is_not_taken_for_a_deleted_one() {
     let mut worlds = (1..100).map(world).filter(World::durable);
     for mut w in worlds.by_ref().take(5) {
-        w.start(true);
+        w.first_start();
         w.hold(Role::Cleaner, true);
         let name = "new";
         let topic = CreatableTopic { name, num_partitions: 3, replication_factor: 1, ..Default::default() };
@@ -817,10 +814,7 @@ fn beat(w: &mut World, member_epoch: i32, pattern: Option<&str>) -> (i16, i32, O
 #[test]
 fn a_pattern_finds_topics_that_come_later() {
     for mut w in (1..100).map(World::new).filter(World::durable).take(5) {
-        // The first server keeps what it confirmed.
-        w.same = true;
-        w.start(true);
-        w.same = false;
+        w.first_start();
         let make = |w: &mut World, name, num_partitions| {
             let topic = CreatableTopic { name, num_partitions, replication_factor: 1, ..Default::default() };
             w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);

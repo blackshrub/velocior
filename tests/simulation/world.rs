@@ -284,6 +284,13 @@ impl World {
         self.server.as_ref().map_or(0, |s| s.archive.segments())
     }
 
+    /// Starts the server for the first time, with the options that the story has chosen. So whatever it confirms is as safe as they say.
+    pub fn first_start(&mut self) {
+        self.same = true;
+        self.start(true);
+        self.same = false;
+    }
+
     /// Starts the server, again after it ended. It may end on the way, and is then started once more. True if something confirmed can be lost:
     /// the power went, and only the system had it.
     pub fn start(&mut self, calm: bool) -> bool {

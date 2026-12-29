@@ -303,7 +303,7 @@ fn wrong_password_and_unknown_name() {
 #[test]
 fn nobody_holds_up_the_others() {
     let (server, _) = server("many");
-    let mut all: Vec<_> = (0..20).map(|_| Client::new(server)).collect();
+    let mut all: Vec<_> = (0..40).map(|_| Client::new(server)).collect();
     let last: Vec<_> = all.iter_mut().map(|c| c.begin(Mechanism::Sha256, "anna", "wrong").0).collect();
     let begin = Instant::now();
     for (c, last) in all.iter_mut().zip(&last) {
@@ -314,8 +314,8 @@ fn nobody_holds_up_the_others() {
         assert_eq!(outcome(&c.answer().unwrap()).0, WRONG);
         assert_eq!(c.answer(), None);
     }
-    // One after the other would take two seconds.
-    assert!(begin.elapsed() < Duration::from_millis(1500), "{:?}", begin.elapsed());
+    // One after the other would take four seconds. Much else can go on in the machine.
+    assert!(begin.elapsed() < Duration::from_secs(3), "{:?}", begin.elapsed());
 }
 
 #[test]
