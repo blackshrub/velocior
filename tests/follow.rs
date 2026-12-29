@@ -1284,13 +1284,16 @@ fn a_transaction_that_is_open_holds_up_the_switch_and_has_a_name() {
         put(&mut TcpStream::connect(source).unwrap(), None, "orders", 0, &b);
     };
     for (name, value, commit) in [("done", "counts", true), ("failed", "aborted", false)] {
-        let mut t = Open::begin(source, name, &["orders"]);
-        t.put("orders", value);
+        let mut t = Open::begin(source, name, &["orders", "clicks"]);
+        ["orders", "clicks"].iter().for_each(|topic| t.put(topic, value));
         t.end(commit);
     }
     plain("before");
     let mut billing = Open::begin(source, "billing", &["orders", "clicks"]);
     ["orders", "clicks"].iter().for_each(|topic| billing.put(topic, "undecided"));
+    // The older one of the two is what holds up everything.
+    let mut second = Open::begin(source, "second", &["clicks"]);
+    second.put("clicks", "aborted");
     plain("behind");
 
     let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("open-here");
@@ -1299,11 +1302,11 @@ fn a_transaction_that_is_open_holds_up_the_switch_and_has_a_name() {
     let mut p = Program::start(&data, Some(source));
     until("what is decided is here", || end_of(p.1, "orders") == 3);
     let (all, said) = p.end();
-    assert!(!all && said.contains("records missing here: 3 (in 2 of 2 partitions"), "{said}");
+    assert!(!all && said.contains("records missing here: 4 (in 2 of 2 partitions"), "{said}");
     let why = format!(
-        "topic clicks partition 0 waits at offset 0 for a transaction that is still open there (transactional.id billing), and 1 other \
+        "topic clicks partition 0 waits at offset 2 for a transaction that is still open there (transactional.id billing), and 1 other \
          partition waits too. If its program does not come back, end the transaction: kafka-transactions.sh --bootstrap-server {source} \
-         abort --topic clicks --partition 0 --start-offset 0\n"
+         abort --topic clicks --partition 0 --start-offset 2\n"
     );
     assert!(said.contains(&why), "{said}");
     drop(p);
@@ -1311,6 +1314,7 @@ fn a_transaction_that_is_open_holds_up_the_switch_and_has_a_name() {
     // The program goes on with it after all, and another one fails while the copy runs.
     let mut p = Program::start(&data, Some(source));
     billing.end(true);
+    second.end(false);
     let mut late = Open::begin(source, "late", &["orders"]);
     late.put("orders", "aborted too");
     plain("last");
@@ -1322,7 +1326,7 @@ fn a_transaction_that_is_open_holds_up_the_switch_and_has_a_name() {
     let p = Program::start(&data, None);
     let orders = [(0, "counts"), (2, "before"), (3, "undecided"), (4, "behind"), (6, "last")];
     assert_eq!(committed(p.1, "orders"), orders.map(|(at, value)| (at, value.to_string())));
-    assert_eq!(committed(p.1, "clicks"), [(0, "undecided".to_string())]);
+    assert_eq!(committed(p.1, "clicks"), [(0, "counts"), (2, "undecided")].map(|(at, value)| (at, value.to_string())));
     for topic in ["orders", "clicks"] {
         assert_eq!((committed(source, topic), end_of(source, topic)), (committed(p.1, topic), end_of(p.1, topic)));
     }
