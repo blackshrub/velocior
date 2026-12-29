@@ -5,6 +5,7 @@ import org.apache.kafka.clients.admin.*;
 import org.apache.kafka.clients.consumer.*;
 import org.apache.kafka.clients.producer.*;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.apache.kafka.common.protocol.ApiKeys;
@@ -151,6 +152,13 @@ void all() throws Exception {
     if (tool("kafka-broker-api-versions.sh", "--bootstrap-server", OLD).stream().noneMatch(l -> l.contains("ConsumerGroupHeartbeat(68)") && !l.contains("UNSUPPORTED"))) {
         PROTOCOL.put("two", "classic"); System.out.println("NOTE   " + SOURCE + " lacks the consumer protocol for groups (ConsumerGroupHeartbeat), so the group two is a classic one there");
     }
+    // A group can have its own settings before the first member joins or commits an offset.
+    var idle = new ConfigResource(ConfigResource.Type.GROUP, "idle");
+    var option = new ConfigEntry("consumer.session.timeout.ms", "51000");
+    if (SOURCE.equals("Kafka")) {
+        var changes = List.of(new AlterConfigOp(option, AlterConfigOp.OpType.SET));
+        there.incrementalAlterConfigs(Map.of(idle, changes)).all().get();
+    }
     there.createTopics(TOPICS.entrySet().stream().map(t -> new NewTopic(t.getKey(), t.getValue(), (short) 1)).toList()).all().get();
     write("plain", 5000, 0, "none"); write("packed", 4500, 0, "zstd", "lz4", "gzip", "snappy"); write("cut", 4000, 0, "none");
     for (int i = 0; i < 8; i++) for (var t : TOPICS.keySet()) write(t, TOPICS.get(t), 0, "none"); // programs that wrote one record per partition and ended
@@ -176,6 +184,11 @@ void all() throws Exception {
     waits.get(30, TimeUnit.SECONDS); long through = System.nanoTime(); early.close(); first.close();
     since.merge(all.get(3), 0L, Long::sum); since.merge(new TopicPartition("plain", 0), 1L, Long::sum); since.merge(new TopicPartition("plain", 1), 1L, Long::sum);
     for (int i = 0; i < 12; i++) try (var p = producer(NEW, "none")) { for (var t : all) { p.send(make(t.topic(), t.partition()), heard); since.merge(t, 1L, Long::sum); } } // new programs, one record per partition each
+    if (SOURCE.equals("Kafka")) {
+        var copied = here.describeConfigs(List.of(idle)).all().get().get(idle).get(option.name());
+        check(copied != null && option.value().equals(copied.value()) && copied.source() == ConfigEntry.ConfigSource.DYNAMIC_GROUP_CONFIG,
+            "a group without a position kept its setting through the switch");
+    }
     // What was there.
     boolean own = SOURCE.equals("Redpanda"); if (own) System.out.println("NOTE   " + SOURCE + " lacks files that kafka-dump-log can read, so its batches are looked at as it sends them");
     var dump = own ? sent(offsets(there, OffsetSpec.earliest()), ends) : tool("kafka-dump-log.sh", "--files", all.stream().map(t -> S + "/kafka/" + t + "/00000000000000000000.log").collect(Collectors.joining(",")));

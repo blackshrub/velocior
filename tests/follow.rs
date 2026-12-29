@@ -262,19 +262,28 @@ fn new_topic(at: SocketAddr, name: &str, num_partitions: i32, set: &[(&str, &str
 
 /// What is set on a topic, without the defaults.
 fn set_on(at: SocketAddr, resource_name: &str) -> Option<BTreeMap<String, String>> {
+    configured(at, 2, resource_name)
+}
+
+fn configured(at: SocketAddr, resource_type: i8, resource_name: &str) -> Option<BTreeMap<String, String>> {
     use describe_configs_request::*;
-    let resources = vec![DescribeConfigsResource { resource_type: 2, resource_name, configuration_keys: None }];
+    let resources = vec![DescribeConfigsResource { resource_type, resource_name, configuration_keys: None }];
     let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
     let ask = DescribeConfigsRequest { resources, ..Default::default() };
     let r: DescribeConfigsResponse<'_> = call(&mut c, &mut buf, &ask, 1);
-    let set = r.results[0].configs.iter().filter(|c| c.config_source == 1);
+    let source = if resource_type == 2 { 1 } else { 8 };
+    let set = r.results[0].configs.iter().filter(|c| c.config_source == source);
     (r.results[0].error_code == 0).then(|| set.map(|c| (c.name.into(), c.value.unwrap().into())).collect())
 }
 
 fn alter(at: SocketAddr, resource_name: &str, name: &str, value: Option<&str>) {
+    set_option(at, 2, resource_name, name, value)
+}
+
+fn set_option(at: SocketAddr, resource_type: i8, resource_name: &str, name: &str, value: Option<&str>) {
     use incremental_alter_configs_request::*;
     let configs = vec![AlterableConfig { name, config_operation: value.is_none() as i8, value }];
-    let resources = vec![AlterConfigsResource { resource_type: 2, resource_name, configs }];
+    let resources = vec![AlterConfigsResource { resource_type, resource_name, configs }];
     let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
     let ask = IncrementalAlterConfigsRequest { resources, ..Default::default() };
     assert_eq!(call::<IncrementalAlterConfigsResponse<'_>>(&mut c, &mut buf, &ask, 0).responses[0].error_code, 0);
@@ -925,4 +934,39 @@ fn replace_while_fetching(by_id: bool) {
     same(source, copy, "other", 0);
     assert_eq!(end_of(copy, "old"), 3);
     assert!(!f.finish(Duration::from_millis(250)));
+}
+
+#[test]
+fn group_settings_follow_even_without_members_or_offsets() {
+    let source = server("group-settings-source", Settings::default());
+    let copy = server("group-settings-copy", Settings { follower: Some("word".into()), ..Default::default() });
+    let key = "consumer.session.timeout.ms";
+    let interval = "consumer.assignment.interval.ms";
+    let set = |at, group, value| set_option(at, 32, group, key, value);
+    let get = |group| configured(copy, 32, group).unwrap();
+    set(source, "empty", Some("52000"));
+    set_option(copy, 32, "empty", interval, Some("2000"));
+    let f = follow::start(copy, source.to_string(), "word".into(), Duration::from_millis(100)).unwrap();
+    until("explicit group setting", || get("empty").get(key).is_some_and(|v| v == "52000"));
+    assert_eq!(get("empty").len(), 2);
+    set(source, "empty", Some("53000"));
+    until("group setting changed", || get("empty")[key] == "53000");
+    set(source, "empty", None);
+    until("last source setting deleted", || !get("empty").contains_key(key));
+    assert_eq!(get("empty")[interval], "2000");
+    set(source, "late", Some("54000"));
+    assert!(f.finish(Duration::from_secs(5)));
+    assert_eq!(get("late")[key], "54000");
+}
+
+#[test]
+fn a_conflicting_local_group_setting_prevents_a_silent_switch() {
+    let source = server("conflict-source", Settings::default());
+    let copy = server("conflict-copy", Settings { follower: Some("word".into()), ..Default::default() });
+    let key = "consumer.session.timeout.ms";
+    set_option(source, 32, "work", key, Some("51000"));
+    set_option(copy, 32, "work", key, Some("60000"));
+    let f = follow::start(copy, source.to_string(), "word".into(), Duration::from_millis(100)).unwrap();
+    assert!(!f.finish(Duration::from_secs(1)));
+    assert_eq!(configured(copy, 32, "work").unwrap()[key], "60000");
 }

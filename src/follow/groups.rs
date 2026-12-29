@@ -16,6 +16,8 @@ pub const SOON: Duration = Duration::from_millis(20);
 #[derive(Default)]
 pub struct Groups {
     links: HashMap<String, Link>,
+    /// Only explicit overrides, never the inherited defaults.
+    settings: HashMap<String, settings::Set>,
     /// By group and partition: what was written here.
     written: HashMap<String, HashMap<(String, i32), Written>>,
     /// Groups that somebody else has moved here.
@@ -97,6 +99,17 @@ impl Groups {
         if !r.api_keys.iter().any(|k| k.api_key == OffsetFetchRequest::KEY && k.max_version >= POSITIONS) {
             return Err(wrong("the positions of its groups can only be read since Kafka 2.5"));
         }
+        let lists = r
+            .api_keys
+            .iter()
+            .any(|k| k.api_key == ListConfigResourcesRequest::KEY && (k.min_version..=k.max_version).contains(&1));
+        let configured = if lists {
+            settings::groups(&mut there, &mut here, &mut self.settings)
+        } else if self.settings.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong("the source no longer lists the settings of its groups"))
+        };
         there.say(&MetadataRequest { topics: Some(vec![]), ..Default::default() }, METADATA)?;
         let r: MetadataResponse<'_> = there.hear(&mut buf, METADATA)?;
         self.links.insert(String::new(), there);
@@ -147,6 +160,7 @@ impl Groups {
             }
             waiting.retain(|_, list| !list.is_empty());
             if waiting.is_empty() || Instant::now() >= until || !last && f.last.load(Relaxed) {
+                configured?;
                 return Ok(complete && waiting.is_empty());
             }
             thread::sleep(SOON);

@@ -22,6 +22,10 @@ of the server changes, and the data is copied while the existing system remains 
    velocior --data /var/lib/velocior --follow kafka-1:9092
    ```
 
+   If the source supports ListConfigResources version 1, the copy includes explicit group settings, even for groups without members or positions.
+   Broker defaults stay local. Avoid editing the same group on both sides. A conflicting value or an unsupported setting prevents a successful switch.
+   On older sources, transfer group settings separately.
+
 2. **Stop the applications.** Wait for the message `caught up`, which says that all existing records are copied, and stop the producers and consumers. Then end
    velocior with Ctrl+C or `SIGTERM`. It copies the last records and positions, reports `all records are here` and returns the exit code 0. If records are missing, it
    states their number and returns the exit code 1.

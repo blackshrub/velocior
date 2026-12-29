@@ -14,7 +14,7 @@ use std::{
 pub const OF_GROUP: i8 = 32;
 const BROKER: i8 = 2;
 const CLUSTER: i8 = 3;
-const GROUP: i8 = 8;
+pub(crate) const GROUP: i8 = 8;
 
 const SERVER_OPTIONS: &[Known] = known! {
     "group.min.session.timeout.ms" Kind::Int(1), "6000", "Shortest session allowed in a classic group, in milliseconds.";
