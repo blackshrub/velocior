@@ -1169,3 +1169,136 @@ fn the_source_decides_which_version_survives_even_when_the_brokers_disagree() {
     set_option(source, 4, "1", field, None);
     check("offset", None);
 }
+
+/// A producer with a name, in the middle of a transaction.
+struct Open(TcpStream, &'static str, i64, i16);
+
+impl Open {
+    fn begin(at: SocketAddr, name: &'static str, topics: &[&str]) -> Open {
+        use add_partitions_to_txn_request::AddPartitionsToTxnTopic;
+        let (mut c, mut buf) = (TcpStream::connect(at).unwrap(), Vec::new());
+        let ask = InitProducerIdRequest {
+            transactional_id: Some(name),
+            transaction_timeout_ms: 600_000,
+            ..Default::default()
+        };
+        let r: InitProducerIdResponse = call(&mut c, &mut buf, &ask, 4);
+        assert_eq!(r.error_code, 0);
+        let (id, epoch) = (r.producer_id, r.producer_epoch);
+        let ask = AddPartitionsToTxnRequest {
+            v3_and_below_transactional_id: name,
+            v3_and_below_producer_id: id,
+            v3_and_below_producer_epoch: epoch,
+            v3_and_below_topics: topics
+                .iter()
+                .map(|name| AddPartitionsToTxnTopic { name, partitions: vec![0] })
+                .collect(),
+            ..Default::default()
+        };
+        let r: AddPartitionsToTxnResponse<'_> = call(&mut c, &mut buf, &ask, 3);
+        assert!(
+            r.results_by_topic_v3_and_below
+                .iter()
+                .flat_map(|t| &t.results_by_partition)
+                .all(|p| p.partition_error_code == 0)
+        );
+        Open(c, name, id, epoch)
+    }
+
+    fn put(&mut self, topic: &str, value: &str) {
+        let mut b = batch::build(&[(now(), &b"key"[..], value.as_bytes())], self.2, self.3, 0);
+        // The bit for transactions, and the checksum over it.
+        b[22] |= 0x10;
+        let crc = crc32c::crc32c(&b[batch::COVERED..]);
+        b[17..21].copy_from_slice(&crc.to_be_bytes());
+        put(&mut self.0, Some(self.1), topic, 0, &b);
+    }
+
+    fn end(mut self, committed: bool) {
+        let Open(_, transactional_id, producer_id, producer_epoch) = self;
+        let ask = EndTxnRequest { transactional_id, producer_id, producer_epoch, committed };
+        let mut buf = Vec::new();
+        assert_eq!(call::<EndTxnResponse>(&mut self.0, &mut buf, &ask, 3).error_code, 0);
+    }
+}
+
+/// Every value that a reader of committed records gets from a partition, with its offset.
+fn committed(from: SocketAddr, topic: &str) -> Vec<(i64, String)> {
+    use fetch_request::*;
+    let (mut c, mut buf) = (TcpStream::connect(from).unwrap(), Vec::new());
+    let (mut at, mut all) = (0, Vec::new());
+    loop {
+        let p = FetchPartition { partition: 0, fetch_offset: at, partition_max_bytes: 1 << 20, ..Default::default() };
+        let topics = vec![FetchTopic { topic, partitions: vec![p], ..Default::default() }];
+        let ask = FetchRequest { max_bytes: 1 << 20, isolation_level: 1, topics, ..Default::default() };
+        let r: FetchResponse<'_> = call(&mut c, &mut buf, &ask, 11);
+        let p = &r.responses[0].partitions[0];
+        assert_eq!(p.error_code, 0);
+        if let Records::Here(bytes) = p.records {
+            for (b, one) in batch::split(bytes) {
+                at = b.end();
+                if b.producer >= 0 || b.attributes & 0x20 == 0 {
+                    let values = batch::records(one).map(|r| String::from_utf8(r.value.unwrap().into()).unwrap());
+                    all.extend((b.base..).zip(values));
+                }
+            }
+        }
+        if at >= p.last_stable_offset {
+            return all;
+        }
+    }
+}
+
+/// Nobody but the source decides how a transaction ends. Until then its records and those behind it are missing, and whoever moves hears why.
+#[test]
+fn a_transaction_that_is_open_holds_up_the_switch_and_has_a_name() {
+    let source = server("open-source", Settings::default());
+    ["orders", "clicks"].iter().for_each(|name| new_topic(source, name, 1, &[]));
+    let plain = |value: &str| {
+        let b = batch::build(&[(now(), &b"key"[..], value.as_bytes())], -1, -1, -1);
+        put(&mut TcpStream::connect(source).unwrap(), None, "orders", 0, &b);
+    };
+    for (name, value, commit) in [("done", "counts", true), ("failed", "aborted", false)] {
+        let mut t = Open::begin(source, name, &["orders"]);
+        t.put("orders", value);
+        t.end(commit);
+    }
+    plain("before");
+    let mut billing = Open::begin(source, "billing", &["orders", "clicks"]);
+    ["orders", "clicks"].iter().for_each(|topic| billing.put(topic, "undecided"));
+    plain("behind");
+
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("open-here");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_file(data.with_extension("out"));
+    let mut p = Program::start(&data, Some(source));
+    until("what is decided is here", || end_of(p.1, "orders") == 3);
+    let (all, said) = p.end();
+    assert!(!all && said.contains("records missing here: 3 (in 2 of 2 partitions"), "{said}");
+    let why = format!(
+        "topic clicks partition 0 waits at offset 0 for a transaction that is still open there (transactional.id billing), and 1 other \
+         partition waits too. If its program does not come back, end the transaction: kafka-transactions.sh --bootstrap-server {source} \
+         abort --topic clicks --partition 0 --start-offset 0\n"
+    );
+    assert!(said.contains(&why), "{said}");
+    drop(p);
+
+    // The program goes on with it after all, and another one fails while the copy runs.
+    let mut p = Program::start(&data, Some(source));
+    billing.end(true);
+    let mut late = Open::begin(source, "late", &["orders"]);
+    late.put("orders", "aborted too");
+    plain("last");
+    until("the decision is here", || end_of(p.1, "orders") == 5);
+    late.end(false);
+    let (all, said) = p.end();
+    assert!(all && said.contains("all records are here"), "{said}");
+    drop(p);
+    let p = Program::start(&data, None);
+    let orders = [(0, "counts"), (2, "before"), (3, "undecided"), (4, "behind"), (6, "last")];
+    assert_eq!(committed(p.1, "orders"), orders.map(|(at, value)| (at, value.to_string())));
+    assert_eq!(committed(p.1, "clicks"), [(0, "undecided".to_string())]);
+    for topic in ["orders", "clicks"] {
+        assert_eq!((committed(source, topic), end_of(source, topic)), (committed(p.1, topic), end_of(p.1, topic)));
+    }
+}

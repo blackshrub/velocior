@@ -1,37 +1,8 @@
 // Started by run.sh. Kafka runs at OLD, or the SOURCE that stands in its place. This fills it, starts velocior at NEW with --follow, makes the switch and compares.
-import java.time.Duration;
-import java.util.concurrent.atomic.*;
-import org.apache.kafka.clients.admin.*;
-import org.apache.kafka.clients.consumer.*;
-import org.apache.kafka.clients.producer.*;
-import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.common.config.ConfigResource;
-import org.apache.kafka.common.Uuid;
-import org.apache.kafka.common.header.internals.RecordHeaders;
-import org.apache.kafka.common.protocol.ApiKeys;
-import org.apache.kafka.common.requests.AbstractResponse;
-import org.apache.kafka.common.requests.FetchRequest;
-import org.apache.kafka.common.requests.FetchResponse;
-import org.apache.kafka.common.requests.RequestHeader;
-import org.apache.kafka.common.serialization.*;
-
-String OLD = "127.0.0.1:9092", NEW = "127.0.0.1:9192", S = System.getProperty("folder"), SOURCE = System.getProperty("source");
 Map<String, Integer> TOPICS = new TreeMap<>(Map.of("plain", 3, "packed", 2, "cut", 1));
 Map<String, List<String>> GROUPS = new TreeMap<>(Map.of("one", List.of("plain", "packed", "cut"), "two", List.of("packed", "cut")));
 Map<String, String> PROTOCOL = new TreeMap<>(Map.of("one", "classic", "two", "consumer")); // at the source. velocior has only the classic one
 long CUT = 2010, START = System.currentTimeMillis() - 3 * 86_400_000L;
-int wrong = 0;
-void check(boolean ok, String what) { if (!ok) wrong++; System.out.println((ok ? "OK     " : "WRONG  ") + what); }
-void sleep(long ms) { try { Thread.sleep(ms); } catch (InterruptedException e) { throw new RuntimeException(e); } }
-void until(String what, int seconds, Callable<Boolean> done) throws Exception {
-    for (long end = System.nanoTime() + seconds * 1_000_000_000L; !done.call(); sleep(1)) if (System.nanoTime() > end) throw new IllegalStateException(what + ": not within " + seconds + " s");
-}
-long ms(long from, long to) { return (to - from + 500_000) / 1_000_000; }
-Properties props(String server, String... more) {
-    var p = new Properties(); p.put("bootstrap.servers", server);
-    for (int i = 0; i < more.length; i += 2) p.put(more[i], more[i + 1]);
-    return p;
-}
 List<TopicPartition> parts(Collection<String> topics) {
     var l = new ArrayList<TopicPartition>();
     for (var t : new TreeSet<>(topics)) for (int i = 0; i < TOPICS.get(t); i++) l.add(new TopicPartition(t, i));
@@ -67,9 +38,6 @@ void write(String topic, int count, long wait, String... codecs) {
 // Reading as a member of a group: after every poll a commit with a note.
 Map<String, Map<TopicPartition, List<Long>>> read = new ConcurrentHashMap<>();
 int count(String group) { return read.get(group).values().stream().mapToInt(List::size).sum(); }
-KafkaConsumer<byte[], byte[]> consumer(String server, String... more) {
-    var p = props(server, more); p.put("enable.auto.commit", "false"); return new KafkaConsumer<>(p, new ByteArrayDeserializer(), new ByteArrayDeserializer());
-}
 void read(String server, String group, String reset, String most, long wait, Predicate<Map<TopicPartition, Long>> enough) {
     var mine = read.computeIfAbsent(group, g -> new ConcurrentHashMap<>());
     try (var c = consumer(server, "group.id", group, "group.protocol", server.equals(OLD) ? PROTOCOL.get(group) : "classic", "auto.offset.reset", reset, "max.poll.records", most, "max.partition.fetch.bytes", "16384")) {
@@ -94,24 +62,6 @@ void read(String server, String group, String reset, Predicate<Map<TopicPartitio
 Map<TopicPartition, Long> offsets(Admin a, OffsetSpec which) throws Exception {
     var ask = new HashMap<TopicPartition, OffsetSpec>(); for (var t : parts(TOPICS.keySet())) ask.put(t, which);
     var out = new HashMap<TopicPartition, Long>(); a.listOffsets(ask).all().get().forEach((t, i) -> out.put(t, i.offset())); return out;
-}
-String hex(byte[] b) { return b == null ? "null" : "'" + HexFormat.of().formatHex(b) + "'"; }
-TreeMap<Long, String> records(String server, TopicPartition t, long end) {
-    var out = new TreeMap<Long, String>();
-    try (var c = consumer(server)) {
-        c.assign(List.of(t)); c.seekToBeginning(List.of(t));
-        while (c.position(t) < end) for (var r : c.poll(Duration.ofMillis(50))) {
-            var h = new StringBuilder(); r.headers().forEach(x -> h.append(' ').append(x.key()).append('=').append(hex(x.value())));
-            out.put(r.offset(), r.timestampType() + " " + r.timestamp() + " key " + hex(r.key()) + " value " + hex(r.value()) + " headers" + h);
-        }
-    }
-    return out;
-}
-List<String> tool(String name, String... args) {
-    try {
-        var c = new ArrayList<String>(List.of(System.getProperty("kafka") + "/bin/" + name)); c.addAll(List.of(args));
-        var p = new ProcessBuilder(c).redirectErrorStream(true).start(); var out = new String(p.getInputStream().readAllBytes()); p.waitFor(); return out.lines().toList();
-    } catch (Exception e) { throw new RuntimeException(e); }
 }
 /** The batches as the source sends them, in the words of kafka-dump-log. */
 List<String> sent(Map<TopicPartition, Long> starts, Map<TopicPartition, Long> ends) throws Exception {
@@ -138,14 +88,6 @@ TreeSet<String> described(String server) {
     }
     return out;
 }
-Process velocior;
-void start(String... more) throws Exception {
-    var c = new ArrayList<String>(List.of(System.getProperty("velocior"), "--listen", NEW, "--data", S + "/velocior")); c.addAll(List.of(more));
-    velocior = new ProcessBuilder(c).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(new File(S + "/velocior.log"))).start();
-    until("velocior is up", 60, () -> { if (!velocior.isAlive()) throw new IllegalStateException("velocior ended with " + velocior.exitValue()); try (var s = new Socket("127.0.0.1", 9192)) { return true; } catch (IOException e) { return false; } });
-}
-Thread run(Runnable r) { var t = new Thread(() -> { try { r.run(); } catch (Throwable e) { check(false, "a thread stopped: " + e); } }); t.start(); return t; }
-
 void all() throws Exception {
     // 1. The source.
     var there = Admin.create(props(OLD)); var all = parts(TOPICS.keySet());
@@ -240,10 +182,5 @@ void all() throws Exception {
     // 4. The pause.
     check(true, "producers stood still for " + ms(last, accepted) + " ms: the group stops " + ms(last, quiet) + ", velocior brings the rest and ends " + ms(quiet, gone) + ", starts " + ms(gone, up) + ", takes the first record " + ms(up, accepted));
 }
-Map<String, Long> text(Map<TopicPartition, Long> m) { var out = new TreeMap<String, Long>(); m.forEach((t, o) -> out.put(t.toString(), o)); return out; }
-long begin = System.nanoTime();
-try { all(); } catch (Throwable e) { check(false, "it stopped: " + e); for (var l : e.getStackTrace()) if (l.toString().contains("REPL")) System.out.println("  " + l); }
-if (velocior != null) velocior.destroyForcibly();
-if (Files.exists(Path.of(S, "velocior.log"))) for (var l : Files.readAllLines(Path.of(S, "velocior.log"))) System.out.println("log:   " + l);
-System.out.println((wrong == 0 ? "All right" : wrong + " WRONG") + ", " + (System.nanoTime() - begin) / 1_000_000_000L + " s without the start of " + SOURCE);
+tell(() -> { all(); return null; });
 /exit wrong

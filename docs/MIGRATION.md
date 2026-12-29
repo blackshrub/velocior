@@ -33,6 +33,9 @@ of the server changes, and the data is copied while the existing system remains 
    velocior with Ctrl+C or `SIGTERM`. It copies the last records and positions, reports `all records are here` and returns the exit code 0. If records are missing, it
    states their number and returns the exit code 1.
 
+   A transaction counts here once the existing system has decided it. If a program ended in the middle of one, the copy waits at its first record, and velocior names the
+   program (`transactional.id`) and the command that ends the transaction. Then start with `--follow` again.
+
 3. **Change the address.** Start velocior without `--follow`, and the applications with one changed line in their configuration. Every consumer group continues at its
    exact position.
 
@@ -54,6 +57,9 @@ compression and also in a topic with a deleted beginning. All records were ident
 - Confluent Community 8.4.1: 17,917 of 17,917 records, 28 December 2026
 - Redpanda 26.2.2: 18,023 of 18,023 records, 28 December 2026
 
+Programs with transactions move too. In the test of 29 December 2026, one program adds up what three others write in transactions. Its total was correct after the switch,
+although one of the others had stopped in the middle of a transaction.
+
 With Kafka, one consumer group moved in the middle of its work: it had read 7,076 records there and read the remaining 11,217 in velocior.
 
 ### The way back
@@ -69,7 +75,7 @@ consumer group received 476 of 12,000 records twice. If Kafka has already delete
 
 ### Not yet tested
 
-WarpStream and AutoMQ as the source, and sources with several brokers, transactions or compacted topics.
+WarpStream and AutoMQ as the source, and sources with several brokers or compacted topics.
 
 ## Compatibility today
 

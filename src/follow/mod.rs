@@ -4,6 +4,7 @@ mod copy;
 mod cut;
 mod groups;
 mod link;
+mod open;
 mod settings;
 
 use crate::protocol::{
@@ -66,6 +67,8 @@ pub struct Following {
     last: AtomicBool,
     topics: AtomicUsize,
     records: AtomicU64,
+    /// Partitions where the copy has come to a transaction that the source has not decided: the offset, and since when it waits there.
+    held: Mutex<BTreeMap<(String, i32), (i64, Instant)>>,
     /// Partitions that have not caught up yet, and whether it was said that there are none any more.
     behind: Mutex<HashSet<(String, i32)>>,
     ready: AtomicBool,
@@ -116,6 +119,7 @@ pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> 
         last: AtomicBool::new(false),
         topics: AtomicUsize::new(0),
         records: AtomicU64::new(0),
+        held: Default::default(),
         behind: Default::default(),
         ready: AtomicBool::new(false),
         told: Default::default(),
@@ -181,6 +185,7 @@ impl Following {
         }
         self.again.store(false, Relaxed);
         known.compared = None;
+        self.held.lock().unwrap().clear();
         let mut taken: HashMap<(String, i32), String> = HashMap::new();
         let mut threads: HashMap<String, Sender<Vec<Part>>> = HashMap::new();
         let (news, heard) = mpsc::channel();
@@ -221,6 +226,7 @@ impl Following {
                     next = next.min(Instant::now() + pause);
                 }
                 pause = if next == regular { PAUSE.0 } else { (pause * 2).min(PAUSE.1) };
+                self.tell_what_hangs(&mut known.said);
             }
         })
     }
@@ -419,6 +425,11 @@ impl Following {
                 self.source
             ),
             Err(e) => println!("Following {}: nobody can say whether all records are here, {e}", self.source),
+        }
+        if !matches!(missing, Ok((0, ..)))
+            && let Some(why) = self.waits(Duration::ZERO)
+        {
+            println!("Following {}: {}", self.source, self.why(why));
         }
         positions && matches!(missing, Ok((0, ..)))
     }

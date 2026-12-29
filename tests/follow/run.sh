@@ -1,18 +1,21 @@
 #!/bin/bash
 # Does a running Apache Kafka, Confluent or Redpanda move to velocior with one command, and is everything where it was?
 #
-#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/follow/run.sh
+#   sudo KAFKA=/path/to/kafka VELOCIOR=target/release/velocior tests/follow/run.sh [move] [transactions]
 #   sudo KAFKA=/path/to/kafka SOURCE=confluent CONFLUENT=/path/to/confluent VELOCIOR=target/release/velocior tests/follow/run.sh
 #   sudo KAFKA=/path/to/kafka SOURCE=redpanda REDPANDA=/path/to/redpanda VELOCIOR=target/release/velocior tests/follow/run.sh
 #
-# The source gets three topics (one of them with five kinds of batches, one with a deleted beginning) and two groups. velocior copies them with --follow while programs
-# write and a group reads. Then they stop, velocior is ended and started without --follow, and they go on there. Kafka's own client library compares every
-# record with its offset, timestamp, key, value and headers, the beginning and end of each partition and the position of each group, and it counts what the
-# groups read twice or not at all.
+# Two stories, side by side, each with a source of its own:
+# move          The source gets three topics (one of them with five kinds of batches, one with a deleted beginning) and two groups. velocior copies them with --follow
+#               while programs write and a group reads. Then they stop, velocior is ended and started without --follow, and they go on there. Kafka's own client
+#               library compares every record with its offset, timestamp, key, value and headers, the beginning and end of each partition and the position of each
+#               group, and it counts what the groups read twice or not at all.
+# transactions  Programs commit and abort transactions, and one adds up what they write with exactly once. One is gone in the middle of a transaction: velocior has to say
+#               which one holds up the switch, and the command that it names has to end it. After the switch the same programs go on, and every number counts once.
 # SOURCE is what runs before the move: kafka (when it is not set), confluent or redpanda. KAFKA is an unpacked release of Apache Kafka 4 (needs Java 17 with
 # jshell): its client library and its tools are used with every source. CONFLUENT is an unpacked release of Confluent Community, REDPANDA the folder of Redpanda
 # with lib and libexec, or the one that has it in opt/redpanda. Everything runs in a network of its own. One line for each check, OK or WRONG, and a NOTE where a
-# source lacks something. Ends with the number of wrong ones.
+# source lacks something. Ends with the number of wrong ones, or with 1 if there were two stories.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 export KAFKA=$(realpath "${KAFKA:?the folder of Apache Kafka}") VELOCIOR=$(realpath "${VELOCIOR:-$here/../../target/release/velocior}") WORK=${WORK:-${TMPDIR:-/tmp}/velocior-follow}
@@ -23,8 +26,16 @@ case $SOURCE in
   redpanda) home=${REDPANDA:?the folder of Redpanda}; [ -e "$home/libexec" ] || home=$home/opt/redpanda ;;
   *) echo "SOURCE is kafka, confluent or redpanda, not $SOURCE" >&2; exit 2 ;;
 esac
+[ $# = 0 ] && set -- move transactions
+if [ $# -gt 1 ]; then
+  mkdir -p "$WORK"; all=0
+  for story; do WORK=$WORK/$story "$0" "$story" > "$WORK/$story.txt" 2>&1 & runs+=($!); done
+  for story; do wait "${runs[0]}" || all=1; runs=("${runs[@]:1}"); echo "== $story"; cat "$WORK/$story.txt"; done
+  exit $all
+fi
+[ -e "$here/$1.jsh" ] && [ "$1" != common ] || { echo "there is no story $1" >&2; exit 2; }
 # Every server ends with this script, however it ends.
-[ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net --pid --fork --kill-child --mount-proc "$0"
+[ -n "${INSIDE:-}" ] || INSIDE=1 exec unshare --net --pid --fork --kill-child --mount-proc "$0" "$1"
 ip link set lo up; rm -rf "$WORK"; mkdir -p "$WORK/tmp"
 at=127.0.0.1; replicas=(offsets.topic transaction.state.log share.coordinator.state.topic)
 export LOG_DIR=$WORK/logs KAFKA_HEAP_OPTS='-Xms256M -Xmx1G' KAFKA_OPTS="-Djava.io.tmpdir=$WORK/tmp"
@@ -44,6 +55,9 @@ else
 fi
 for _ in $(seq 300); do (exec 3<> /dev/tcp/$at/9092) 2> /dev/null && break; sleep 0.1; done
 timeout 120 jshell --class-path "$(printf '%s:' "$KAFKA"/libs/*.jar)" -R-Dfolder="$WORK" -R-Dkafka="$KAFKA" -R-Dsource="${SOURCE^}" -R-Dvelocior="$VELOCIOR" \
-  -R-Djava.io.tmpdir="$WORK/tmp" "$here/move.jsh" 2>&1 |
-  grep -vE 'SLF4J|StatusLogger'
-exit "${PIPESTATUS[0]}"
+  -R-Djava.io.tmpdir="$WORK/tmp" "$here/common.jsh" "$here/$1.jsh" 2>&1 |
+  grep -vE 'SLF4J|StatusLogger' | tee "$WORK/story.txt"
+code=${PIPESTATUS[0]}
+# jshell goes on after a line that it cannot read, and ends as if nothing had happened.
+[ "$code" != 0 ] || grep -q '^All right' "$WORK/story.txt" || { echo "WRONG  the story did not come to its end"; code=1; }
+exit "$code"

@@ -406,6 +406,7 @@ impl Copy<'_> {
     fn end(&mut self, i: usize, why: &str) {
         let p = &mut self.parts[i];
         self.all.leave_out(p, why);
+        self.all.hold(p, None);
         p.over = true;
         self.all.caught_up(p);
     }
@@ -413,6 +414,7 @@ impl Copy<'_> {
     /// Perhaps somebody else leads it now. The others go on.
     fn lose(&mut self, i: usize, why: &str) {
         let p = &mut self.parts[i];
+        self.all.hold(p, None);
         p.over = true;
         self.news.send(News::Lost(p.topic.clone(), p.index, wrong(format!("{} {} {why}", p.topic, p.index)))).ok();
     }
@@ -466,6 +468,7 @@ impl Copy<'_> {
                 }
             }
             p.deleted = false;
+            self.all.hold(p, open::undecided(a.last_stable_offset, a.high_watermark, p.from));
             // A reader at the end still gets successful fetches when the source deletes a prefix.
             if a.log_start_offset > p.start {
                 p.new = true;
