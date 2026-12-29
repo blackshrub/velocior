@@ -8,6 +8,13 @@ const TRANSACTIONS: i16 = 0;
 /// So many looks at the source without a change, 15 minutes: Kafka lets no transaction take longer, unless that was set. This one hangs.
 const LOOKS: u32 = 90;
 
+/// Since when a partition waits, where, and whether somebody was told.
+pub(super) struct Held {
+    at: i64,
+    since: Instant,
+    said: bool,
+}
+
 /// A partition that waits for a transaction.
 pub(super) struct Waits {
     topic: String,
@@ -64,17 +71,18 @@ impl Following {
         }
         let key = (p.topic.clone(), p.index);
         match at {
-            Some(at) if held.get(&key).is_some_and(|h| h.0 == at) => {}
-            Some(at) => _ = held.insert(key, (at, Instant::now())),
+            Some(at) if held.get(&key).is_some_and(|h| h.at == at) => {}
+            Some(at) => _ = held.insert(key, Held { at, since: Instant::now(), said: false }),
             None => _ = held.remove(&key),
         }
     }
 
-    /// Says once for each transaction that it hangs, one in each look. The next one comes up when this one has ended.
-    pub(super) fn tell_what_hangs(&self, said: &mut HashSet<String>) {
-        if let Some(w) = self.waits(self.look * LOOKS) {
-            self.once(said, &format!("{} {} {}", w.topic, w.partition, w.offset), || self.why(w));
-        }
+    /// What to say about a transaction that hangs, once for each. The next one comes up when this one has ended.
+    pub(super) fn what_hangs(&self) -> Option<String> {
+        let w = self.waits(self.look * LOOKS)?;
+        let new = |h: &mut Held| h.at == w.offset && !std::mem::replace(&mut h.said, true);
+        let new = self.held.lock().unwrap().get_mut(&(w.topic.clone(), w.partition)).is_some_and(new);
+        new.then(|| self.why(w))
     }
 
     /// Names the transaction, if the source does, and the way to end it.
@@ -87,9 +95,9 @@ impl Following {
     /// The first partition that has waited for so long.
     pub(super) fn waits(&self, long: Duration) -> Option<Waits> {
         let held = self.held.lock().unwrap();
-        let mut all = held.iter().filter(|(_, (_, since))| since.elapsed() >= long);
-        let ((topic, partition), (offset, _)) = all.next()?;
-        let (topic, partition, offset, others) = (topic.clone(), *partition, *offset, all.count());
+        let mut all = held.iter().filter(|(_, h)| h.since.elapsed() >= long);
+        let ((topic, partition), h) = all.next()?;
+        let (topic, partition, offset, others) = (topic.clone(), *partition, h.at, all.count());
         Some(Waits { topic, partition, offset, others, producer: None, name: None, tool: true })
     }
 
@@ -117,19 +125,26 @@ impl Following {
             return Ok(());
         };
         w.producer = Some(producer);
-        // Each server knows only the transactions that it looks after.
-        for address in r.brokers.iter().filter_map(|b| leader(&r, b.node_id)) {
-            let (mut link, mut buf) = (Link::new(&address)?, Vec::new());
-            let ask = ListTransactionsRequest { producer_id_filters: vec![producer], ..Default::default() };
-            link.say(&ask, TRANSACTIONS)?;
-            let r: ListTransactionsResponse<'_> = link.hear(&mut buf, TRANSACTIONS)?;
-            if let Some(t) = r.transaction_states.iter().find(|t| t.producer_id == producer) {
-                w.name = Some(t.transactional_id.to_string());
-                break;
-            }
-        }
+        // Each server knows only the transactions that it looks after. One that does not answer may not be the one.
+        w.name = r.brokers.iter().filter_map(address).find_map(|address| name(&address, producer).ok()?);
         Ok(())
     }
+}
+
+/// The name of this producer, if the server at this address looks after its transactions.
+fn name(address: &str, producer: i64) -> io::Result<Option<String>> {
+    let (mut link, mut buf) = (Link::new(address)?, Vec::new());
+    let ask = ListTransactionsRequest { producer_id_filters: vec![producer], ..Default::default() };
+    link.say(&ask, TRANSACTIONS)?;
+    let r: ListTransactionsResponse<'_> = link.hear(&mut buf, TRANSACTIONS)?;
+    let mut all = r.transaction_states.iter();
+    Ok(all.find(|t| t.producer_id == producer).map(|t| shown(t.transactional_id)))
+}
+
+/// Some client at the source chose this name, and here it goes to a terminal.
+fn shown(name: &str) -> String {
+    let some: String = name.chars().take(250).collect();
+    some.escape_debug().to_string()
 }
 
 #[cfg(test)]
@@ -141,10 +156,11 @@ mod tests {
         // Nobody is there, so nobody names the transaction.
         let f = start(([127, 0, 0, 1], 1).into(), "127.0.0.1:1".into(), "word".into(), Duration::ZERO).unwrap();
         let part = |index| Part::new("orders".into(), index, Default::default());
-        let (one, two, mut said) = (part(1), part(2), HashSet::new());
+        let (one, two) = (part(1), part(2));
+        let mut said = 0;
         let mut lines = |f: &Following| {
-            (0..3).for_each(|_| f.tell_what_hangs(&mut said));
-            said.len()
+            said += (0..3).filter_map(|_| f.what_hangs()).count();
+            said
         };
         assert_eq!(lines(&f), 0);
         f.hold(&two, Some(7));
@@ -156,7 +172,7 @@ mod tests {
         let w = Waits { tool: false, others: 0, producer: Some(4), ..f.waits(Duration::ZERO).unwrap() };
         assert!(w.text("a:1").ends_with("there (producer 4). If its program does not come back, the source ends the transaction once its timeout is over"));
         // The same transaction for longer, and then the next one.
-        let since = |f: &Following| f.held.lock().unwrap()[&("orders".to_string(), 1)].1;
+        let since = |f: &Following| f.held.lock().unwrap()[&("orders".to_string(), 1)].since;
         let first = since(&f);
         f.hold(&one, Some(5));
         assert_eq!((since(&f), lines(&f)), (first, 1));
@@ -166,12 +182,17 @@ mod tests {
         f.hold(&one, None);
         assert_eq!((lines(&f), f.waits(Duration::ZERO).unwrap().partition), (3, 2));
         f.hold(&two, None);
-        assert!(f.waits(Duration::ZERO).is_none());
+        assert!(f.waits(Duration::ZERO).is_none() && f.held.lock().unwrap().is_empty(), "nothing stays behind");
         // With the usual time between two looks it is too early to say anything.
         let f = start(([127, 0, 0, 1], 1).into(), "127.0.0.1:1".into(), "word".into(), LOOK).unwrap();
         f.hold(&one, Some(6));
-        f.tell_what_hangs(&mut said);
-        assert_eq!(said.len(), 3);
+        assert!(f.what_hangs().is_none());
+    }
+
+    #[test]
+    fn a_name_from_the_source_does_nothing_to_a_terminal() {
+        assert_eq!(shown("bills-\u{e9}\u{1b}[2J\n"), "bills-\u{e9}\\u{1b}[2J\\n");
+        assert_eq!(shown(&"x".repeat(30_000)).len(), 250);
     }
 
     #[test]

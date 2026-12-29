@@ -68,7 +68,7 @@ pub struct Following {
     topics: AtomicUsize,
     records: AtomicU64,
     /// Partitions where the copy has come to a transaction that the source has not decided: the offset, and since when it waits there.
-    held: Mutex<BTreeMap<(String, i32), (i64, Instant)>>,
+    held: Mutex<BTreeMap<(String, i32), open::Held>>,
     /// Partitions that have not caught up yet, and whether it was said that there are none any more.
     behind: Mutex<HashSet<(String, i32)>>,
     ready: AtomicBool,
@@ -226,7 +226,9 @@ impl Following {
                     next = next.min(Instant::now() + pause);
                 }
                 pause = if next == regular { PAUSE.0 } else { (pause * 2).min(PAUSE.1) };
-                self.tell_what_hangs(&mut known.said);
+                if let Some(text) = self.what_hangs() {
+                    println!("Following {}: {text}", self.source);
+                }
             }
         })
     }
@@ -531,7 +533,11 @@ impl Following {
 
 /// The address of the server that leads a partition.
 fn leader(r: &MetadataResponse<'_>, id: i32) -> Option<String> {
-    let b = r.brokers.iter().find(|b| b.node_id == id && (0..=65535).contains(&b.port))?;
+    r.brokers.iter().find(|b| b.node_id == id).and_then(address)
+}
+
+fn address(b: &metadata_response::MetadataResponseBroker<'_>) -> Option<String> {
+    (0..=65535).contains(&b.port).then_some(())?;
     Some(if b.host.contains(':') { format!("[{}]:{}", b.host, b.port) } else { format!("{}:{}", b.host, b.port) })
 }
 
