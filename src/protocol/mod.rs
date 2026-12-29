@@ -1,5 +1,6 @@
 //! The Kafka protocol: messages, headers, record batches and error codes.
 pub mod batch;
+pub mod codec;
 pub mod error;
 pub mod messages;
 pub mod operation;

@@ -1,6 +1,8 @@
 //! Record batches, format 2. The server stores them as they come: it checks the header and the checksum and fills in the offset.
-use super::{error::Error, wire::Reader};
+use super::{codec, error::Error, wire::Reader};
 use crate::buf::Bytes;
+use aws_lc_rs::digest;
+use std::io::{self, BufRead, ErrorKind::InvalidData, Read};
 
 /// Bytes before the first record.
 pub const HEAD: usize = 61;
@@ -187,6 +189,87 @@ pub fn records(b: &[u8]) -> impl Iterator<Item = Record<'_>> {
     read.take(batch.map_or(0, |x| x.records.max(0) as usize))
 }
 
+/// What compaction has to know about a record.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Keyed {
+    pub offset: i64,
+    pub time: i64,
+    /// Stands for the key: two keys never have the same number. Nothing for a record without a key.
+    pub key: Option<u128>,
+    /// Without a value it says that the key was deleted.
+    pub value: bool,
+}
+
+/// Goes through all records of a batch, also if they are compressed, and tells `each` about them until it says no. A batch whose records do not fit what its
+/// header says is an error, and those before the mistake were told by then. It needs the same small memory for every batch: a key goes into
+/// its number piece by piece, and a value is passed over.
+pub fn keys(b: &[u8], mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
+    let batch = Batch::read(b).ok_or(InvalidData)?;
+    let codec = codec::Codec::of(batch.attributes).map_err(|_| InvalidData)?;
+    let mut all = codec::open(codec, &b[HEAD..batch.len as usize])?;
+    let mut next = 0;
+    for _ in 0..batch.records {
+        let len = number(&mut all)?;
+        let mut one = all.by_ref().take(u64::try_from(len).map_err(|_| InvalidData)?);
+        one.read_exact(&mut [0])?;
+        let time = batch.first_time.checked_add(number(&mut one)?).ok_or(InvalidData)?;
+        let place = number(&mut one)?;
+        // Offsets only go up, and stay within what the batch covers.
+        if !(next..batch.count as i64).contains(&place) {
+            return Err(InvalidData.into());
+        }
+        next = place + 1;
+        let key = match number(&mut one)? {
+            -1 => None,
+            len => {
+                let mut sum = digest::Context::new(&digest::SHA256);
+                pass(&mut one, len, |part| sum.update(part))?;
+                Some(u128::from_be_bytes(at(sum.finish().as_ref(), 0)))
+            }
+        };
+        let value = number(&mut one)?;
+        pass(&mut one, value.max(0), |_| ())?;
+        // The headers are left.
+        let left = one.limit();
+        pass(&mut one, left as i64, |_| ())?;
+        let time = if batch.stamped() { batch.max_time } else { time };
+        if !each(Keyed { offset: batch.base + place, time, key, value: value >= 0 }) {
+            return Ok(());
+        }
+    }
+    if all.fill_buf()?.is_empty() { Ok(()) } else { Err(InvalidData.into()) }
+}
+
+/// The same as `varint`, out of a stream.
+fn number(from: &mut impl BufRead) -> io::Result<i64> {
+    let mut n = 0u64;
+    for shift in (0..64).step_by(7) {
+        let b = *from.fill_buf()?.first().ok_or(InvalidData)?;
+        from.consume(1);
+        n |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Ok((n >> 1) as i64 ^ -((n & 1) as i64));
+        }
+    }
+    Err(InvalidData.into())
+}
+
+/// Shows the next `len` bytes piece by piece.
+fn pass(from: &mut impl BufRead, len: i64, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+    let mut left = usize::try_from(len).map_err(|_| InvalidData)?;
+    while left > 0 {
+        let part = from.fill_buf()?;
+        let n = part.len().min(left);
+        if n == 0 {
+            return Err(InvalidData.into());
+        }
+        each(&part[..n]);
+        from.consume(n);
+        left -= n;
+    }
+    Ok(())
+}
+
 /// The first record of a batch from `start` on that is at least as new as `time`: its offset and time. A compressed batch is not opened: the
 /// consumer skips to the right record itself.
 pub fn find_time(b: &[u8], start: i64, time: i64) -> Option<(i64, i64)> {
@@ -284,6 +367,63 @@ pub fn thin(b: &[u8], keep: impl Fn(i64) -> bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch as a client compresses it.
+    fn packed(b: &[u8], codec: codec::Codec) -> Vec<u8> {
+        let mut o = [&b[..HEAD], &codec.pack(&b[HEAD..]).unwrap()].concat();
+        let len = o.len() as i32 - 12;
+        o[8..12].copy_from_slice(&len.to_be_bytes());
+        o[22] |= codec as u8 + 1;
+        let crc = crc32c::crc32c(&o[COVERED..]);
+        o[17..21].copy_from_slice(&crc.to_be_bytes());
+        o
+    }
+
+    #[test]
+    fn keys_are_found_in_every_kind_of_batch() {
+        let long = vec![7; 100_000];
+        let plain = build(&[(10, b"a", b"1"), (12, &long, b"2"), (11, b"", b""), (13, b"a", &long)], 7, 0, 0);
+        let read = |b: &[u8]| {
+            let mut all = Vec::new();
+            keys(b, |k| {
+                all.push(k);
+                true
+            })
+            .map(|_| all)
+        };
+        let all = read(&plain).unwrap();
+        assert_eq!(all.iter().map(|k| (k.offset, k.time)).collect::<Vec<_>>(), [(0, 10), (1, 12), (2, 11), (3, 13)]);
+        assert!(
+            all[0].key == all[3].key && all[0].key != all[1].key && all[1].key != all[2].key && all[2].key.is_some()
+        );
+        for codec in codec::tests::ALL {
+            let b = packed(&plain, codec);
+            assert!(Batch::check(&b).is_ok() && read(&b).unwrap() == all, "{codec:?}");
+            assert_eq!(read(&thin(&plain, |o| o != 1)).unwrap(), [all[0], all[2], all[3]]);
+            // One byte more or less than the header says.
+            let changed = |records: &[u8]| {
+                let b = [&plain[..HEAD], records].concat();
+                read(&packed(&b, codec)).is_err()
+            };
+            assert!(changed(&[&plain[HEAD..], &[0]].concat()) && changed(&plain[HEAD..plain.len() - 1]), "{codec:?}");
+        }
+        // One without a key, one without a value, and a stop in between.
+        let bare = [&[14, 0, 0, 0, 1, 2, b'x', 0][..], &[14, 0, 0, 2, 2, b'k', 1, 0]].concat();
+        let two = build(&[(5, b"", b""), (5, b"", b"")], -1, -1, -1);
+        let mut b = [&two[..HEAD], &bare].concat();
+        b[8..12].copy_from_slice(&(HEAD as i32 - 12 + 16).to_be_bytes());
+        assert_eq!(
+            read(&b).unwrap().iter().map(|k| (k.key.is_some(), k.value)).collect::<Vec<_>>(),
+            [(false, true), (true, false)]
+        );
+        let mut seen = 0;
+        keys(&b, |k| {
+            seen += 1;
+            k.key.is_some()
+        })
+        .unwrap();
+        assert_eq!(seen, 1);
+    }
 
     #[test]
     fn a_batch_is_checked_and_searched() {

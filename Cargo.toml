@@ -24,11 +24,15 @@ homepage.workspace = true
 [dependencies]
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 crc32c = "0.6.9"
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 libc = "0.2.192"
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["no_thp"] }
+lz4_flex = { version = "0.13.2", default-features = false, features = ["frame", "safe-decode", "safe-encode", "checked-decode"] }
 mio = { version = "1.2.6", features = ["os-poll", "net"] }
 regex-lite = "0.1.9"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+snap = "1.1.2"
+zstd = { version = "0.14.6", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
