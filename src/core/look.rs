@@ -286,6 +286,26 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_write_does_not_publish_a_later_group_setting() {
+        let mut w = World::new();
+        let first = w.journal.take(0).unwrap();
+        let enabled =
+            |w: &World| w.core.directory.group_settings.read().unwrap().enabled(&w.core.settings.group_config);
+        w.run(|c, _| {
+            c.change(&Change::GroupSettings {
+                kind: configs::OF_SERVER,
+                name: "",
+                configs: vec![("group.coordinator.rebalance.protocols", "classic")],
+            })
+        });
+        let written = Event::Written(w.journal.done(first.write(None).1));
+        w.run(|c, out| c.handle(Now::default(), written, out));
+        assert!(enabled(&w));
+        w.write();
+        assert!(!enabled(&w));
+    }
+
+    #[test]
     fn partitions_are_told_as_they_are_on_disk() {
         let mut w = World::new();
         let (five, one) = (w.append(A, 5, -1) as i64, w.append(C, 1, -1) as i64);

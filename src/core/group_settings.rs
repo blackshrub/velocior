@@ -397,3 +397,45 @@ impl super::Core {
         self.group_settings.bounds.check(self.group_settings.policy)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::{Core, Settings},
+        journal::{Journal, Signs},
+    };
+
+    fn server(start: Configs) -> Core {
+        let settings = Settings { group_config: start, ..Default::default() };
+        let journal = Journal::new(settings.shape(), 1, 0, Arc::new(Signs::default()));
+        Core::new(settings, Arc::new(journal))
+    }
+
+    #[test]
+    fn a_snapshot_keeps_only_overrides_and_checks_the_new_startup_values() {
+        const MIN: &str = "group.min.session.timeout.ms";
+        const MAX: &str = "group.max.session.timeout.ms";
+        let mut old = server(vec![(MIN.into(), "600".into())]);
+        let mut apply = |kind, name, configs| old.apply(&Change::GroupSettings { kind, name, configs }).unwrap();
+        apply(OF_SERVER, "", vec![(MAX, "3000")]);
+        apply(OF_SERVER, "1", vec![("group.max.size", "10")]);
+        apply(OF_GROUP, "gone", vec![("consumer.assignment.interval.ms", "777")]);
+        apply(OF_GROUP, "gone", Vec::new());
+        apply(OF_GROUP, "g", vec![("consumer.session.timeout.ms", "50000")]);
+        let snapshot = old.snapshot();
+        let mut new = server(vec![(MIN.into(), "700".into())]);
+        new.restore(&snapshot).unwrap();
+        new.check_group_settings().unwrap();
+        let policy = new.group_settings.for_group("g");
+        assert_eq!((policy.min, policy.max, policy.classic_size, policy.session), (700, 3000, 10, 50000));
+        assert_eq!(new.group_settings.now.groups.len(), 1);
+        assert_eq!(snapshot.changes, new.snapshot().changes);
+        let mut changed = server(vec![]);
+        changed.restore(&snapshot).unwrap();
+        assert!(changed.check_group_settings().is_err());
+        assert!(
+            changed.apply(&Change::GroupSettings { kind: OF_SERVER, name: "", configs: vec![(MAX, "bad")] }).is_err()
+        );
+    }
+}

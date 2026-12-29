@@ -206,3 +206,51 @@ fn a_provider_request_never_echoes_the_file_or_its_contents() {
     assert!(!message.contains("/private") && !message.contains("secret"));
     expect(&mut w, OF_SERVER, "1", MIN, "6000", 5);
 }
+
+#[test]
+fn a_protocol_change_affects_new_clients_and_keeps_live_members() {
+    let mut w = World::new(97);
+    w.first_start();
+    let (error, epoch, _) = beat(&mut w, "one", 0);
+    assert_eq!(error, 0);
+    let key = "group.coordinator.rebalance.protocols";
+    for (v, enabled) in [(Some("classic"), false), (None, true)] {
+        assert_eq!(code(&w.ask(&change(OF_SERVER, "1", &[(key, v)]), 0)), 0);
+        let bytes = w.ask(&ApiVersionsRequest::default(), 0);
+        let r = hear::<ApiVersionsResponse<'_>>(&bytes, 0).unwrap().1;
+        assert_eq!(r.api_keys.iter().any(|api| api.api_key == 68), enabled);
+        assert_eq!(beat(&mut w, "one", epoch).0, 0);
+        assert_eq!(beat(&mut w, "two", 0).0, if enabled { 0 } else { Error::UnsupportedVersion.code() });
+    }
+}
+
+#[test]
+fn a_full_classic_group_allows_replacement_but_not_an_unused_invitation() {
+    use join_group_request::JoinGroupRequestProtocol;
+    let mut w = World::new(56);
+    w.settings.group_config = vec![("group.max.size".into(), "1".into())];
+    w.first_start();
+    let join = |w: &mut World, member_id, group_instance_id| {
+        let r = JoinGroupRequest {
+            group_id: "g",
+            member_id,
+            group_instance_id,
+            session_timeout_ms: 6000,
+            rebalance_timeout_ms: 6000,
+            protocol_type: "consumer",
+            protocols: vec![JoinGroupRequestProtocol { name: "range", metadata: b"" }],
+            ..Default::default()
+        };
+        w.ask(&r, 5)
+    };
+    fn answer(bytes: &[u8]) -> JoinGroupResponse<'_> {
+        hear(bytes, 5).unwrap().1
+    }
+    let invitation = join(&mut w, "", None);
+    let invited = answer(&invitation);
+    assert_eq!(invited.error_code, Error::MemberIdRequired.code());
+    assert_eq!(answer(&join(&mut w, "", Some("worker"))).error_code, 0);
+    assert_eq!(answer(&join(&mut w, invited.member_id, None)).error_code, Error::GroupMaxSizeReached.code());
+    assert_eq!(answer(&join(&mut w, "", Some("worker"))).error_code, 0);
+    w.audit();
+}
