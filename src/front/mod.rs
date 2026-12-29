@@ -7,6 +7,7 @@
 //! have a front of their own.
 mod about;
 mod allowance;
+mod groups;
 mod records;
 pub mod scram;
 mod sign_in;
@@ -123,6 +124,7 @@ pub enum State {
     /// Those batches that have a place in the list of results are with the core, or it has answered.
     Produce(Parts<Stored>),
     List(Parts<Found>),
+    Groups(Box<groups::Groups>),
     Cut(Parts<i64>),
     /// It can be given when so many more topics exist.
     Topics(Arc<Peer>, Request, usize),
@@ -300,6 +302,7 @@ impl Front {
                 self.produce(from, peer, &mut state);
                 state
             }
+            Body::ListGroups(_) => self.list_groups(from, peer, request),
             Body::ListOffsets(_) => self.list_offsets(from, peer, request),
             Body::DeleteRecords(_) => self.delete_records(from, peer, request),
             Body::Metadata(_) => self.metadata(from, peer, request, true),
@@ -340,6 +343,10 @@ impl Front {
                 }
                 let State::Cut(p) = std::mem::replace(state, State::Whole) else { return };
                 self.write(to, p.results.len() > HEAVY * self.piece, move || p.cut())
+            }
+            (State::Groups(_), Answer::Listed(list, more)) => {
+                let State::Groups(groups) = std::mem::replace(state, State::Whole) else { return };
+                self.listed(to, groups, list, more)
             }
             (State::Topics(_, _, left), Answer::Made(count)) => {
                 *left -= count;

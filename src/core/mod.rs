@@ -39,6 +39,7 @@ use crate::{
 use change::Change;
 pub use data::Fetched;
 use directory::Directory;
+pub use groups::Listed;
 use look::{Look, Seen, Traffic};
 use pass::{Pass, User};
 use producers::{Producer, Producers};
@@ -345,6 +346,8 @@ pub enum Ask {
     Cut(Vec<(u32, u64, i64)>),
     /// To create topics, because somebody asked for them.
     Make(Vec<Box<str>>, u32),
+    /// The first group names, or more between the last name seen and the last one at the start.
+    ListGroups(Option<(Arc<str>, Arc<str>)>),
     /// To tell what there is, for the metrics.
     Look(Look),
 }
@@ -387,6 +390,7 @@ pub enum Answer {
     Found(Vec<(u32, Result<Found, Error>)>),
     Cut(Vec<(u32, Result<i64, Error>)>),
     Made(usize),
+    Listed(Vec<Listed>, Option<(Arc<str>, Arc<str>)>),
     /// About what `Ask::Look` says.
     Seen(Seen),
     /// The client has to wait for so many milliseconds until it changes more partitions.
@@ -1060,6 +1064,7 @@ impl Core {
                 self.spent += 10 * EVENT * names.len() as u64;
                 self.make(from, &names, count, out)
             }
+            Ask::ListGroups(range) => self.list_groups(from, range, out),
             Ask::Look(look) => {
                 let seen = self.look_at(look);
                 self.reply(from, Answer::Seen(seen), out)
@@ -1096,7 +1101,6 @@ impl Core {
             Body::OffsetCommit(r) => self.commit_offsets(&call, r, out),
             Body::OffsetFetch(r) => self.fetch_offsets(&call, r, out),
             Body::OffsetDelete(r) => self.delete_offsets(&call, r, out),
-            Body::ListGroups(r) => self.list_groups(&call, r, out),
             Body::DescribeGroups(r) => self.describe_groups(&call, r, out),
             Body::DeleteGroups(r) => self.delete_groups(&call, r, out),
             Body::ConsumerGroupHeartbeat(r) => self.consumer_heartbeat(&call, r, out),
@@ -1107,6 +1111,7 @@ impl Core {
             Body::DescribeClientQuotas(r) => self.describe_limits(&call, r, out),
             Body::AlterClientQuotas(r) => self.change_limits(&call, r, out),
             Body::Produce(_)
+            | Body::ListGroups(_)
             | Body::ListOffsets(_)
             | Body::DeleteRecords(_)
             | Body::Metadata(_)

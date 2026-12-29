@@ -23,7 +23,7 @@ use super::{
     change::{self, Change},
     directory::Topic,
     members,
-    pass::{CLUSTER, Pass},
+    pass::Pass,
     topics::Topics,
 };
 use crate::buf::Bytes;
@@ -40,6 +40,14 @@ use std::{
     },
     sync::Arc,
 };
+
+/// A group as it was when this part of the list was read.
+pub struct Listed {
+    pub id: Arc<str>,
+    pub protocol: Arc<str>,
+    pub state: &'static str,
+    pub kind: &'static str,
+}
 
 /// When a member joins an empty group, others are probably on their way. The group begins once nobody came for a while: at least the first of
 /// these times, and longer if it took longer until now. The second is the end of it, and the time that Kafka always waits.
@@ -252,7 +260,7 @@ impl Members {
 pub struct Group {
     phase: Phase,
     /// The type of protocol. Empty for a group that only stores offsets.
-    kind: String,
+    kind: Arc<str>,
     generation: i32,
     /// Numbers that the next generation leaves out. See `wake_groups`.
     skip: i32,
@@ -315,7 +323,7 @@ impl Group {
                 && !r.protocol_type.is_empty()
                 && !r.protocols.is_empty();
         }
-        self.kind == r.protocol_type && r.protocols.iter().any(|p| self.all_know(p.name))
+        &*self.kind == r.protocol_type && r.protocols.iter().any(|p| self.all_know(p.name))
     }
 
     fn all_know(&self, protocol: &str) -> bool {
@@ -351,7 +359,7 @@ impl Group {
         if let Some(c) = self.consumers() {
             return Some(c.topics());
         }
-        if self.kind != CONSUMER {
+        if &*self.kind != CONSUMER {
             return None;
         }
         let mut all = BTreeSet::new();
@@ -797,7 +805,7 @@ impl Core {
         if r.generation_id != g.generation {
             return Err(Error::IllegalGeneration);
         }
-        if r.protocol_type.is_some_and(|t| t != g.kind)
+        if r.protocol_type.is_some_and(|t| t != &*g.kind)
             || r.protocol_name.is_some_and(|n| g.protocol.as_deref() != Some(n))
         {
             return Err(Error::InconsistentGroupProtocol);
@@ -1274,7 +1282,7 @@ impl Core {
             _ if !pass.may(Action::Delete, Kind::Group, r.group_id) => Error::GroupNotAllowed,
             None => Error::GroupIdNotFound,
             // What members of another kind read is not known.
-            Some(g) if g.phase != Phase::Empty && g.kind != CONSUMER => Error::NonEmptyGroup,
+            Some(g) if g.phase != Phase::Empty && &*g.kind != CONSUMER => Error::NonEmptyGroup,
             _ => Error::None,
         };
         let (mut topics, mut list) = (Vec::new(), Vec::new());
@@ -1329,29 +1337,33 @@ impl Core {
 
     // ---- Looking after the groups.
 
-    pub(super) fn list_groups(&mut self, call: &Call, r: &ListGroupsRequest<'_>, out: &mut Out) {
-        use list_groups_response::*;
-        let kind = |g: &Group| if g.consumers().is_some() { "Consumer" } else { "Classic" };
-        let wanted = |list: &[&str], x: &str| list.is_empty() || list.iter().any(|l| l.eq_ignore_ascii_case(x));
-        // Whoever may look at the server sees all groups.
-        let pass = self.pass(call);
-        let all = pass.may(Action::Describe, Kind::Cluster, CLUSTER);
-        let mut groups: Vec<_> = self
-            .groups
-            .iter()
-            .filter(|(_, g)| wanted(&r.states_filter, g.state()) && wanted(&r.types_filter, kind(g)))
-            .filter(|(id, _)| all || pass.may(Action::Describe, Kind::Group, id))
-            .map(|(id, g)| ListedGroup {
-                group_id: id,
-                protocol_type: &g.kind,
-                group_state: g.state(),
-                group_type: kind(g),
-            })
-            .collect();
-        groups.sort_unstable_by_key(|g| g.group_id);
-        let after = self.groups.values().map(|g| g.changed).fold(self.groups_gone, u64::max);
-        let answer = answer(call, &ListGroupsResponse { groups, ..Default::default() });
-        self.reply_after(after, call.from, answer, out);
+    /// Use the same ordered names as the metrics. The cursor also works if the last group has since gone.
+    pub(super) fn list_groups(&mut self, from: super::Address, range: Option<(Arc<str>, Arc<str>)>, out: &mut Out) {
+        use std::ops::Bound::Included;
+        let (start, end) = match range {
+            Some((last, end)) => (Excluded(last), Included(end)),
+            None => (Unbounded, self.names.last().cloned().map_or(Unbounded, Included)),
+        };
+        let mut after = self.groups_gone;
+        let mut list = Vec::new();
+        for id in self.names.range((start, end.clone())).take(super::look::MOST) {
+            let g = &self.groups[id];
+            after = after.max(g.changed);
+            list.push(Listed {
+                id: id.clone(),
+                protocol: g.kind.clone(),
+                state: g.state(),
+                kind: if g.consumers().is_some() { "Consumer" } else { "Classic" },
+            });
+        }
+        self.spent += list.len() as u64;
+        let more = match (list.last(), end) {
+            (Some(last), Included(end)) if list.len() == super::look::MOST && last.id < end => {
+                Some((last.id.clone(), end))
+            }
+            _ => None,
+        };
+        self.reply_after(after, from, Answer::Listed(list, more), out);
     }
 
     pub(super) fn describe_groups(&mut self, call: &Call, r: &DescribeGroupsRequest<'_>, out: &mut Out) {
@@ -1540,4 +1552,55 @@ fn a_private_position_survives_a_snapshot_but_not_topic_deletion() {
     assert_eq!((private.offset, &*private.note), (17, "source"));
     other.forget_topic(id);
     assert!(other.followed.offsets.is_empty());
+}
+
+#[test]
+fn listing_groups_resumes_by_name_and_waits_for_the_journal() {
+    use crate::{
+        buf::Buf,
+        core::{Address, Event, Settings, look::MOST},
+        front::State,
+        journal::Journal,
+        protocol::request::{Request, ask, hear},
+    };
+    let settings = Settings::default();
+    let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Default::default()));
+    let mut core = Core::new(settings, journal);
+    let count = 2 * MOST + 3;
+    for i in (0..count).rev() {
+        core.group(&format!("{i:06}"));
+    }
+    let to = Address::default();
+    let peer = Arc::new(Peer::new("local".into(), ("here".into(), 9092)));
+    let mut front = core.front(count);
+    let request = ListGroupsRequest { states_filter: vec!["empty"], types_filter: vec!["CLASSIC"] };
+    let frame = ask(&request, 5, 42, "test");
+    let request = Request::read(Arc::new(Buf::copy(&frame[4..]))).unwrap();
+    let mut state = front.begin(to, &peer, request);
+    let mut out = Out::default();
+    let mut turns = 0;
+    while let Some(Event::Ask(_, ask)) = front.events.pop() {
+        let before = core.spent;
+        core.ask(to, ask, &mut out);
+        assert!(core.spent - before <= super::EVENT + MOST as u64);
+        let answer = out.replies.pop().unwrap().answer;
+        if turns == 0 {
+            core.remove_group(&format!("{:06}", MOST - 1));
+            core.group("later");
+        }
+        turns += 1;
+        front.go_on(&mut state, to, answer);
+    }
+    assert_eq!(turns, count.div_ceil(MOST));
+    let State::Ready(Answer::Bytes(bytes)) = state else { panic!("incomplete group list") };
+    let (id, r) = hear::<ListGroupsResponse>(&bytes[4..], 5).unwrap();
+    assert_eq!((id, r.groups.len()), (42, count));
+    for (i, group) in r.groups.iter().enumerate() {
+        assert_eq!(group.group_id, format!("{i:06}"));
+    }
+
+    core.group("000001").changed = core.log.durable + 1;
+    core.list_groups(to, None, &mut out);
+    assert!(out.replies.is_empty());
+    assert_eq!(core.held.len(), 1);
 }

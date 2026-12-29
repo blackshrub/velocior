@@ -589,6 +589,40 @@ fn a_transaction_is_not_a_group() {
     assert_eq!(producer(&mut anna, Some("pay-2")).0, NO);
 }
 
+#[test]
+fn listing_groups_respects_filters_and_access_rules() {
+    use offset_commit_request::*;
+    let (_, mut anna, mut bo) = with_rules("list-groups");
+    let mut b = Vec::new();
+    let topic = create_topics_request::CreatableTopic {
+        name: "orders",
+        num_partitions: 1,
+        replication_factor: 1,
+        ..Default::default()
+    };
+    let create = CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() };
+    assert_eq!(bo.get::<CreateTopicsResponse<'_>>(&create, 5, &mut b).topics[0].error_code, 0);
+    for group_id in ["billing", "accounts"] {
+        let partitions = vec![OffsetCommitRequestPartition::default()];
+        let topics = vec![OffsetCommitRequestTopic { name: "orders", partitions, ..Default::default() }];
+        let commit = OffsetCommitRequest { group_id, topics, ..Default::default() };
+        assert_eq!(bo.get::<OffsetCommitResponse<'_>>(&commit, 8, &mut b).topics[0].partitions[0].error_code, 0);
+    }
+    let mut names = |states_filter, types_filter| {
+        let request = ListGroupsRequest { states_filter, types_filter };
+        let r: ListGroupsResponse<'_> = anna.get(&request, 5, &mut b);
+        assert_eq!(r.error_code, 0);
+        r.groups.iter().map(|g| g.group_id.to_string()).collect::<Vec<_>>()
+    };
+    assert!(names(vec![], vec![]).is_empty());
+    allow(&mut bo, "User:anna", (3, "billing"), 8);
+    assert_eq!(names(vec!["emPTY"], vec!["classic"]), ["billing"]);
+    assert!(names(vec!["Stable"], vec![]).is_empty());
+    assert!(names(vec![], vec!["Consumer"]).is_empty());
+    allow(&mut bo, "User:anna", (4, "kafka-cluster"), 8);
+    assert_eq!(names(vec![], vec![]), ["accounts", "billing"]);
+}
+
 /// Whoever may read a topic cannot make a group forget where it is in it, and does not hear which groups there are.
 #[test]
 fn offsets_go_only_with_a_right_for_the_group() {
