@@ -891,3 +891,31 @@ fn a_read_left_for_the_next_round_still_gets_its_answer() {
         assert_eq!(c.hear::<ApiVersionsResponse>(0).error_code, 0);
     }
 }
+
+#[test]
+fn a_group_lookup_makes_one_internal_partition_even_without_auto_creation() {
+    let addr = server("coordinator", Settings { auto_create: false, partitions: 9, ..Default::default() });
+    let mut c = Client::new(addr);
+    let find = FindCoordinatorRequest { key: "one", ..Default::default() };
+    for _ in 0..2 {
+        c.say(&find, 0);
+        assert_eq!(c.hear::<FindCoordinatorResponse<'_>>(0).error_code, 0);
+    }
+    let mut other = Client::new(addr);
+    for name in ["__transaction_state", "__share_group_state", "__orders"] {
+        other.create(name, 2, &[]);
+    }
+    let names = ["__consumer_offsets", "__transaction_state", "__share_group_state", "__orders"];
+    for v in [1, 9, 12] {
+        let topics = Some(names.iter().map(|name| topic(name)).collect());
+        other.say(&MetadataRequest { topics, ..Default::default() }, v);
+        let reply: MetadataResponse<'_> = other.hear(v);
+        assert_eq!(reply.topics.len(), names.len());
+        for (i, t) in reply.topics.iter().enumerate() {
+            assert_eq!(t.name, Some(names[i]));
+            assert_eq!(t.error_code, 0, "version {v}, {}", names[i]);
+            assert_eq!(t.is_internal, i < 3);
+            assert_eq!(t.partitions.len(), if i == 0 { 1 } else { 2 });
+        }
+    }
+}

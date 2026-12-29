@@ -303,11 +303,11 @@ impl Front {
             Body::ListOffsets(_) => self.list_offsets(from, peer, request),
             Body::DeleteRecords(_) => self.delete_records(from, peer, request),
             Body::Metadata(_) => self.metadata(from, peer, request, true),
+            Body::FindCoordinator(_) => self.coordinator(from, peer, request),
             Body::ApiVersions(_)
             | Body::DescribeCluster(_)
             | Body::DescribeQuorum(_)
             | Body::DescribeUserScramCredentials(_)
-            | Body::FindCoordinator(_)
             | Body::ListConfigResources(_)
             | Body::DescribeConfigs(_) => self.about(from, peer, request),
             // Nobody has to sign in, or this client has done it.
@@ -347,7 +347,10 @@ impl Front {
                     return;
                 }
                 let State::Topics(peer, request, _) = std::mem::replace(state, State::Whole) else { return };
-                self.metadata(to, &peer, request, false)
+                match request.body() {
+                    Body::FindCoordinator(_) => self.about(to, &peer, request),
+                    _ => self.metadata(to, &peer, request, false),
+                }
             }
             (State::Pieces(p), answer) => {
                 p.left -= 1;

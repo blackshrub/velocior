@@ -8,6 +8,9 @@ pub mod pieces;
 pub mod request;
 pub mod wire;
 
+pub(crate) const GROUP_METADATA: &str = "__consumer_offsets";
+pub(crate) const INTERNAL: [&str; 3] = [GROUP_METADATA, "__transaction_state", "__share_group_state"];
+
 #[cfg(test)]
 mod tests {
     use super::wire::{Message, Reader, Writer};

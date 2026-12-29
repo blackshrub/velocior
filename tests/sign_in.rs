@@ -665,3 +665,31 @@ fn a_bad_line_stops_the_start() {
     let why = start(options("bad", Some(text))).unwrap_err().to_string();
     assert!(why.contains("line 2") && !why.contains("bert"), "{why}");
 }
+
+#[test]
+fn the_group_coordinator_publishes_its_topic_only_after_an_authorized_lookup() {
+    let (_, mut anna, mut bo) = with_rules("group-topic");
+    let mut b = Vec::new();
+    let ask = FindCoordinatorRequest { coordinator_keys: vec!["other", "buyers"], ..Default::default() };
+    let all = MetadataRequest { topics: None, ..Default::default() };
+    let list = |user: &mut Client| {
+        let mut bytes = Vec::new();
+        let response: MetadataResponse<'_> = user.get(&all, 12, &mut bytes);
+        response
+            .topics
+            .iter()
+            .map(|t| (t.name.unwrap().to_owned(), t.is_internal, t.partitions.len()))
+            .collect::<Vec<_>>()
+    };
+    let denied: FindCoordinatorResponse<'_> = anna.get(&ask, 4, &mut b);
+    assert!(denied.coordinators.iter().all(|c| c.error_code == 30));
+    assert!(list(&mut bo).is_empty());
+    allow(&mut bo, "User:anna", (3, "buyers"), 8);
+    let reply: FindCoordinatorResponse<'_> = anna.get(&ask, 4, &mut b);
+    assert_eq!(reply.coordinators.iter().map(|c| c.error_code).collect::<Vec<_>>(), [30, 0]);
+    assert!(list(&mut anna).is_empty());
+    let expected = vec![("__consumer_offsets".to_owned(), true, 1)];
+    assert_eq!(list(&mut bo), expected);
+    allow(&mut bo, "User:anna", (2, "__consumer_offsets"), 8);
+    assert_eq!(list(&mut anna), expected);
+}

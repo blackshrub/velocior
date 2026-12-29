@@ -7,6 +7,7 @@ mod link;
 mod settings;
 
 use crate::protocol::{
+    INTERNAL,
     messages::*,
     wire::{Message, Uuid},
 };
@@ -26,7 +27,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const INTERNAL: [&str; 3] = ["__consumer_offsets", "__transaction_state", "__share_group_state"];
 /// The versions it speaks. Kafka has all of them since 2.3.
 const METADATA: i16 = 8;
 /// Older sources can still be compared by their records, but cannot prove a topic was not recreated.

@@ -11,6 +11,7 @@ use crate::{
         pass::{CLUSTER, Pass},
     },
     protocol::{
+        GROUP_METADATA, INTERNAL,
         error::Error,
         messages::*,
         request::{Body, Request, respond, respond_with},
@@ -63,6 +64,27 @@ pub(super) fn versions(directory: &Directory, settings: &Settings, error: i16) -
 }
 
 impl Front {
+    /// Kafka publishes the group's internal topic on the first authorized lookup. One coordinator owns all groups.
+    /// The offsets themselves are journal changes, accessed with OffsetCommit and OffsetFetch.
+    pub(super) fn coordinator(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
+        let Body::FindCoordinator(r) = request.body() else { unreachable!() };
+        if r.key_type == GROUP && self.topics.find(GROUP_METADATA, Uuid::ZERO).is_err() {
+            if self.share > 0 && request.work() > HEAVY * self.piece {
+                self.slow.push(super::Slow::Request(from, peer.clone(), request.frame().clone()));
+                return State::Away;
+            }
+            let permit = self.permit(peer);
+            let allowed = |key: &str| permit.pass().group(Action::Describe, key).is_ok();
+            let authorized =
+                if request.version < 4 { allowed(r.key) } else { r.coordinator_keys.iter().any(|k| allowed(k)) };
+            if authorized {
+                self.events.push(Event::Ask(from, Ask::Make(vec![GROUP_METADATA.into()], 1)));
+                return State::Topics(peer.clone(), request, 1);
+            }
+        }
+        self.about(from, peer, request)
+    }
+
     pub(super) fn about(&mut self, from: Address, peer: &Arc<Peer>, request: Request) -> State {
         let (settings, directory, permit) = (self.settings.clone(), self.directory.clone(), self.permit(peer));
         let users =
@@ -194,6 +216,7 @@ fn describe(settings: &Settings, permit: &Permit, cluster_id: &str, request: &Re
                     let topic = MetadataResponseTopic {
                         name: Some(&t.name),
                         topic_id: t.id,
+                        is_internal: INTERNAL.contains(&t.name.as_ref()),
                         topic_authorized_operations: pass.actions(on_topic, access::Kind::Topic, &t.name),
                         ..Default::default()
                     };
