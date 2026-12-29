@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use velocior::{
-    archive::Store,
+    archive::{IN_CHUNK, Store},
     core::Answer,
     protocol::{
         batch,
@@ -54,6 +54,37 @@ fn a_second_try_at_a_segment_leaves_nothing_of_the_first() {
         }
     }
     assert!(left > 2, "the ring had the first try {left} times");
+}
+
+/// Consumers that are only a little behind do not wait for the disk, although nothing of what was written there directly is in the system's memory.
+#[test]
+fn what_was_just_written_is_still_in_memory() {
+    let mut there = 0;
+    for mut w in (1..200).map(world).filter(World::remembers).take(20) {
+        w.first_start();
+        // The first call only asks for memory.
+        let recent = w.disk();
+        let recent = recent.recent.as_ref().unwrap();
+        recent.ring.take(1);
+        recent.tend();
+        let topic = CreatableTopic { name: "new", num_partitions: 3, replication_factor: 1, ..Default::default() };
+        w.ask(&CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 5);
+        while w.turn() {}
+        let disk = w.disk();
+        let places = (1..4).flat_map(|chunk| (0..1000).map(move |block| (chunk, IN_CHUNK + block * 4096)));
+        let found: Vec<_> = places.filter_map(|(id, at)| Some((id, at, disk.recent(id, at, 100)?))).collect();
+        // Whoever reads there checks nothing, so it has to be what the file has at this place. Some files are gone by now.
+        let mut compared = 0;
+        for (id, at, bytes) in &found {
+            let mut there = [0; 100];
+            if w.model.aside(|| disk.read(*id, *at, &mut there)).is_ok() {
+                assert_eq!(bytes[..], there, "chunk {id}, {at}");
+                compared += 1;
+            }
+        }
+        there += (compared > 0) as usize;
+    }
+    assert!(there > 15, "only {there} of 20 times");
 }
 
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.

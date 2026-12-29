@@ -184,7 +184,8 @@ impl Settings {
             flying: self.flying,
             write: self.write,
             span: self.span,
-            cache: self.cache,
+            // What goes to the disk directly stays in the memory for recent records anyway, if there is any.
+            cache: if self.recent > 0 { self.cache / 4 } else { self.cache },
             recent: self.recent,
             long: self.long as u64,
             heavy: self.heavy,

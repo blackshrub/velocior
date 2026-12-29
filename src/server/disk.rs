@@ -97,7 +97,7 @@ const LARGE: usize = 64 << 10;
 /// A flush leaves chunks out that were not written to before this time. A moment later they would be gone, and the disk had their records twice.
 const YOUNG: Duration = Duration::from_secs(2);
 /// Between two looks at the memory for recent records, while somebody uses it and otherwise.
-const SOON: Duration = Duration::from_millis(100);
+const SOON: Duration = Duration::from_millis(25);
 const LATER: Duration = Duration::from_secs(1);
 
 struct Chunk {
@@ -318,8 +318,6 @@ pub struct Disk {
     ring: AtomicU64,
     /// What went directly to the disk, for consumers that are a little behind.
     pub recent: Option<Recent>,
-    /// The records of the last chunk went into another file, in another order. Then nobody will ask for the file of the next one either.
-    sorted: AtomicBool,
 }
 
 /// What a file is, from its name.
@@ -476,7 +474,6 @@ impl Disk {
             signs: Arc::default(),
             ring: AtomicU64::new(0),
             recent: Recent::new(shape.recent),
-            sorted: AtomicBool::new(false),
         };
         // What an interrupted run left half written.
         for p in disk.files.list(&disk.log)?.iter().filter(|p| p.extension().is_some_and(|x| x == "new")) {
@@ -1285,7 +1282,7 @@ impl Disk {
         let in_file = if way == Way::Put { self.memory(&chunk, place, job.len) } else { None };
         let there = in_file.is_some();
         chunk.around.fetch_or(!there, Relaxed);
-        let recent = way == Way::Write && chunk.file.direct() && !self.sorted.load(Relaxed);
+        let recent = way == Way::Write && chunk.file.direct();
         let memory = in_file.or_else(|| self.recent.as_ref().filter(|_| recent)?.ring.take(job.len));
         let (write, mut group) = job.write(memory);
         if there || way == Way::Copy {
@@ -1617,7 +1614,6 @@ impl Store for Disk {
             return Err(e);
         }
         let pieces = if file.direct() && !self.durable { PIECES } else { 1 };
-        self.sorted.store(!index, Relaxed);
         // An earlier try may have written something else.
         self.forget((*chunks.end(), false));
         let recent = file.direct();

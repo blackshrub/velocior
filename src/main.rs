@@ -37,7 +37,7 @@ Usage: velocior [options]
   --max-log-size SIZE   how much of the disk all topics together may take, as in 800GB or 80% (no limit). Then the
                         oldest records are removed first, except those of topics without any retention
   --recent-memory SIZE  memory for the records that were written last, as in 8GB or 10%, so that consumers that are a
-                        little behind do not wait for the disk (25%). Other programs get it as soon as they need it. With
+                        little behind do not wait for the disk (50%). Other programs get it as soon as they need it. With
                         0 there is none
   --follow ADDRESS      copy all topics and groups of the Kafka at this address, with their offsets, while it runs.
                         Until you start without this option, producers here are told to wait
@@ -149,12 +149,12 @@ fn main() {
         Some(_) => stop("--max-log-size has to be 1GB or more"),
         None => stop(&format!("--max-log-size does not accept {text}, but for example 800GB, 1.5TiB or 80%")),
     });
-    let text = recent.unwrap_or("25%".into());
+    let text = recent.unwrap_or("50%".into());
     options.settings.recent = match size(&text, server::memory) {
         _ if text == "0" => 0,
         Some(size) if size >= 100_000_000 => size,
         // Nobody has asked for this much.
-        size if text == "25%" => size.unwrap_or(0),
+        size if text == "50%" => size.unwrap_or(0),
         Some(_) => stop("--recent-memory has to be 100MB or more, or 0 for none"),
         None => stop(&format!("--recent-memory does not accept {text}, but for example 8GB, 1.5GiB or 10%")),
     };
