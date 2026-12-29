@@ -303,6 +303,12 @@ pub struct Limits {
     pub retention_bytes: i64,
     pub delete: bool,
     pub compact: bool,
+    /// For a compacted topic: the share of new records that makes it worth it, and for how long they stay as they are at least and at most, and the
+    /// marks of deleted keys.
+    pub ratio: f64,
+    pub least_lag: i64,
+    pub most_lag: i64,
+    pub marks: i64,
     pub stamp: bool,
     pub early: i64,
     pub late: i64,
@@ -322,6 +328,10 @@ impl Limits {
             retention_bytes: number("retention.bytes"),
             delete: policy("delete"),
             compact: policy("compact"),
+            ratio: value("min.cleanable.dirty.ratio").parse().unwrap_or(0.5),
+            least_lag: number("min.compaction.lag.ms"),
+            most_lag: number("max.compaction.lag.ms"),
+            marks: number("delete.retention.ms"),
             stamp: value("message.timestamp.type") == "LogAppendTime",
             early: number("message.timestamp.before.max.ms"),
             late: number("message.timestamp.after.max.ms"),

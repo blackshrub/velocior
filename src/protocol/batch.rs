@@ -2,12 +2,17 @@
 use super::{codec, error::Error, wire::Reader};
 use crate::buf::Bytes;
 use aws_lc_rs::digest;
-use std::io::{self, BufRead, ErrorKind::InvalidData, Read};
+use std::{
+    io::{self, BufRead, ErrorKind::InvalidData, Read, Write},
+    ops::Range,
+};
 
 /// Bytes before the first record.
 pub const HEAD: usize = 61;
 /// The checksum covers everything from here on. What comes before it is the server's to change.
 pub const COVERED: usize = 21;
+/// The attribute of a batch whose first time says until when its marks of deleted keys stay.
+const MARKS: i16 = 1 << 6;
 
 /// What the server needs to know about a batch.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,6 +258,115 @@ pub fn keyed(b: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// What compaction leaves of a batch.
+#[derive(Debug, PartialEq)]
+pub enum Rest {
+    /// It stays as it is.
+    All,
+    /// It covers the same offsets with fewer records, or says now until when its deleted keys stay.
+    Some(Vec<u8>),
+    Nothing,
+}
+
+/// Until when the marks of deleted keys in this batch stay, if a compaction has said so.
+pub fn marks(b: &Batch) -> Option<i64> {
+    (b.attributes & MARKS != 0).then_some(b.first_time)
+}
+
+/// Takes the records out of a batch that `keep` does not want, also if it is compressed. A record without a value says that its key was deleted. Such
+/// a mark has to stay for a while, so that consumers hear of it, and its time begins when it is compacted for the first time. From then on the
+/// batch says until when, in the field of its first time, as KIP-534 wants it: `until`.
+///
+/// A batch is an error if its records do not fit what its header says. Nobody can know what is in it, so it has to stay.
+pub fn compact(b: &[u8], until: i64, mut keep: impl FnMut(Keyed) -> bool) -> io::Result<Rest> {
+    let batch = Batch::read(b).ok_or(InvalidData)?;
+    // One bit for each record.
+    let (mut stays, mut n, mut some, mut marked, mut times) = (Vec::new(), 0, 0, false, None);
+    keys(b, true, |k| {
+        let yes = keep(k);
+        if n % 64 == 0 {
+            stays.push(0u64);
+        }
+        if yes {
+            stays[n / 64] |= 1 << (n % 64);
+            (some, marked) = (some + 1, marked | !k.value);
+            times = times.map_or(Some((k.time, k.time)), |(first, latest)| Some((first, k.time.max(latest))));
+        }
+        n += 1;
+        true
+    })?;
+    let old = marks(&batch);
+    let Some((earliest, latest)) = times else { return Ok(Rest::Nothing) };
+    if some == batch.records && marked == old.is_some() {
+        return Ok(Rest::All);
+    }
+    // The times of the records are distances from the first one.
+    let (first, attributes) = match old {
+        // The last mark is gone, and this is a time again.
+        Some(_) if !marked => (earliest, batch.attributes & !MARKS),
+        _ if !marked => (batch.first_time, batch.attributes),
+        Some(until) => (until, batch.attributes),
+        None => (until, batch.attributes | MARKS),
+    };
+    let codec = codec::Codec::of(batch.attributes).map_err(|_| InvalidData)?;
+    let mut all = codec::open(codec, &b[HEAD..batch.len as usize])?;
+    let mut o = codec::Packer::new(codec, b[..HEAD].to_vec())?;
+    let (mut start, mut whole) = (Vec::new(), Vec::new());
+    for n in 0..n {
+        let len = number(&mut all)?;
+        let mut one = all.by_ref().take(len as u64);
+        if stays[n / 64] & 1 << (n % 64) == 0 {
+            let left = one.limit();
+            pass(&mut one, left as i64, |_| ())?;
+            continue;
+        }
+        let mut attributes = [0];
+        one.read_exact(&mut attributes)?;
+        start.clear();
+        start.extend_from_slice(&attributes);
+        let time = batch.first_time.wrapping_add(number(&mut one)?);
+        put(&mut start, time.wrapping_sub(first));
+        let left = one.limit() as i64;
+        whole.clear();
+        put(&mut whole, start.len() as i64 + left);
+        whole.extend_from_slice(&start);
+        o.write_all(&whole)?;
+        let mut result = Ok(());
+        pass(&mut one, left, |part| {
+            if result.is_ok() {
+                result = o.write_all(part);
+            }
+        })?;
+        result?;
+    }
+    let mut o = o.finish()?;
+    let len = i32::try_from(o.len() - 12).map_err(|_| InvalidData)?;
+    o[8..12].copy_from_slice(&len.to_be_bytes());
+    o[21..23].copy_from_slice(&attributes.to_be_bytes());
+    o[27..35].copy_from_slice(&first.to_be_bytes());
+    o[35..43].copy_from_slice(&latest.to_be_bytes());
+    o[57..61].copy_from_slice(&some.to_be_bytes());
+    let crc = crc32c::crc32c(&o[COVERED..]);
+    o[17..21].copy_from_slice(&crc.to_be_bytes());
+    Ok(Rest::Some(o))
+}
+
+/// A batch without records. It says that these offsets have none any more.
+pub fn hole(offsets: Range<i64>, time: i64) -> Vec<u8> {
+    let mut o = vec![0; HEAD];
+    let mut set = |i: usize, b: &[u8]| o[i..i + b.len()].copy_from_slice(b);
+    set(0, &offsets.start.to_be_bytes());
+    set(8, &(HEAD as i32 - 12).to_be_bytes());
+    set(16, &[2]);
+    set(23, &((offsets.end - offsets.start - 1) as i32).to_be_bytes());
+    set(27, &time.to_be_bytes());
+    set(35, &time.to_be_bytes());
+    set(43, &[0xff; 14]);
+    let crc = crc32c::crc32c(&o[COVERED..]);
+    o[17..21].copy_from_slice(&crc.to_be_bytes());
+    o
+}
+
 /// The same as `varint`, out of a stream.
 fn number(from: &mut impl BufRead) -> io::Result<i64> {
     let mut n = 0u64;
@@ -308,16 +422,26 @@ pub fn latest(b: &[u8], start: i64) -> Option<i64> {
     records(b).filter(|r| r.offset >= start).map(|r| r.time.min(head.max_time)).max()
 }
 
+fn put(o: &mut Vec<u8>, n: i64) {
+    let mut n = ((n << 1) ^ (n >> 63)) as u64;
+    while n >= 0x80 {
+        o.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    o.push(n as u8);
+}
+
 /// Writes an uncompressed batch. The server itself needs it only in tests and in the load tool.
 pub fn build(records: &[(i64, &[u8], &[u8])], producer: i64, epoch: i16, sequence: i32) -> Vec<u8> {
-    fn put(o: &mut Vec<u8>, n: i64) {
-        let mut n = ((n << 1) ^ (n >> 63)) as u64;
-        while n >= 0x80 {
-            o.push(n as u8 | 0x80);
-            n >>= 7;
-        }
-        o.push(n as u8);
-    }
+    let records: Vec<Written> = records.iter().map(|r| (r.0, Some(r.1), Some(r.2))).collect();
+    build_any(&records, producer, epoch, sequence)
+}
+
+/// The time, the key and the value of a record.
+pub type Written<'a> = (i64, Option<&'a [u8]>, Option<&'a [u8]>);
+
+/// The same for records that may have no key or no value.
+pub fn build_any(records: &[Written], producer: i64, epoch: i16, sequence: i32) -> Vec<u8> {
     let first = records.first().map_or(0, |r| r.0);
     let max = records.iter().map(|r| r.0).max().unwrap_or(0);
     let mut o = vec![0; HEAD];
@@ -327,10 +451,10 @@ pub fn build(records: &[(i64, &[u8], &[u8])], producer: i64, epoch: i16, sequenc
         one.push(0);
         put(&mut one, time - first);
         put(&mut one, i as i64);
-        put(&mut one, key.len() as i64);
-        one.extend_from_slice(key);
-        put(&mut one, value.len() as i64);
-        one.extend_from_slice(value);
+        for text in [key, value] {
+            put(&mut one, text.map_or(-1, |t| t.len() as i64));
+            one.extend_from_slice(text.unwrap_or(&[]));
+        }
         put(&mut one, 0);
         put(&mut o, one.len() as i64);
         o.extend_from_slice(&one);

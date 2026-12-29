@@ -35,7 +35,7 @@
 //! segment everything is on disk, and a start checks what comes after it.
 use super::files::{File, Files, Room, is_full};
 use crate::{
-    archive::{IN_CHUNK, Sink, Store, TURN, last_chunk},
+    archive::{IN_CHUNK, SIDE, Sink, Store, TURN, last_chunk},
     buf::{BLOCK, Buf, Bytes, Map},
     journal::{self, Job, Kept, Place, Shape, Signs, Space, Way, Write},
     recent::{self, Recent},
@@ -345,6 +345,8 @@ enum Kind {
     Segment,
     /// Merged from others, with so many chunks up to its last one.
     Merged(u64),
+    /// Compacted records. The last letters are those of a segment, so a version that knows nothing about compaction leaves the folder alone.
+    Side,
 }
 
 fn kind(path: &Path) -> Option<(u64, Kind)> {
@@ -353,6 +355,7 @@ fn kind(path: &Path) -> Option<(u64, Kind)> {
         "chunk" => Kind::Chunk,
         "index" => Kind::Index,
         "segment" => Kind::Segment,
+        "compact.segment" => return Some((number.parse::<u64>().ok()? | SIDE, Kind::Side)),
         _ => {
             let (turn, chunks) = end.strip_suffix(".merged")?.split_once('.')?;
             let id = number.parse::<u64>().ok()? | turn.parse::<u64>().ok()? << TURN;
@@ -432,6 +435,8 @@ const EARLIER: u64 = 16 << 30;
 
 /// Holds the number of the last segment that is on disk for certain. Without the file all of them are.
 const FLUSHED: &str = "flushed";
+/// The list of the sides, in the folder of the log.
+const SIDES: &str = "compact.list";
 
 impl Disk {
     pub fn open(files: Arc<dyn Files>, data: &Path, shape: &Shape) -> io::Result<Disk> {
@@ -529,6 +534,7 @@ impl Disk {
             Kind::Chunk => "chunk",
             Kind::Index => "index",
             Kind::Segment => "segment",
+            Kind::Side => return self.log.join(format!("{:020}.compact.segment", id & !SIDE)),
             Kind::Merged(chunks) => {
                 return self.log.join(format!("{:020}.{}.{chunks}.merged", last_chunk(id), id >> TURN));
             }
@@ -539,9 +545,19 @@ impl Disk {
     /// The names the segment's own file can have.
     fn own(&self, id: u64) -> Vec<PathBuf> {
         match self.merged.lock().unwrap().get(&id) {
+            _ if id >= SIDE => vec![self.path(id, Kind::Side)],
             Some(chunks) => vec![self.path(id, Kind::Merged(*chunks))],
             None => vec![self.path(id, Kind::Segment), self.path(id, Kind::Index)],
         }
+    }
+
+    /// A new file for old records. Nobody reads them now, so they do not take the memory of others.
+    fn create_quietly(&self, id: u64, path: PathBuf, size: u64) -> io::Result<Box<dyn Sink + '_>> {
+        let path = path.with_extension("new");
+        let file = self.files.open(&path, true)?;
+        file.reserve(size, false)?;
+        let (index, recent, buf, chunks) = (false, false, Buf::new(STEP), id..=id);
+        Ok(Box::new(Growing { disk: self, path, file, chunks, index, pieces: 1, recent, buf, have: 0, at: 0 }))
     }
 
     /// Whether everything is on disk for certain that was decided before the first of these calls.
@@ -1611,7 +1627,7 @@ impl Disk {
 impl Store for Disk {
     fn list(&self) -> io::Result<Vec<u64>> {
         let files = self.files.list(&self.log)?;
-        let own = files.iter().filter_map(|p| kind(p)).filter(|k| k.1 != Kind::Chunk);
+        let own = files.iter().filter_map(|p| kind(p)).filter(|k| !matches!(k.1, Kind::Chunk | Kind::Side));
         let mut all: Vec<u64> = own.map(|k| k.0).collect();
         all.sort_unstable_by_key(|id| last_chunk(*id));
         Ok(all)
@@ -1767,12 +1783,7 @@ impl Store for Disk {
 
     fn create_merged(&self, id: u64, chunks: u64, size: u64) -> io::Result<Box<dyn Sink + '_>> {
         self.merged.lock().unwrap().insert(id, chunks);
-        let path = self.path(id, Kind::Merged(chunks)).with_extension("new");
-        // Nobody reads these records now, so they do not take the memory of others.
-        let file = self.files.open(&path, true)?;
-        file.reserve(size, false)?;
-        let (index, recent, buf, chunks) = (false, false, Buf::new(STEP), id..=id);
-        Ok(Box::new(Growing { disk: self, path, file, chunks, index, pieces: 1, recent, buf, have: 0, at: 0 }))
+        self.create_quietly(id, self.path(id, Kind::Merged(chunks)), size)
     }
 
     fn commit_merged(&self, id: u64) -> io::Result<bool> {
@@ -1791,7 +1802,61 @@ impl Store for Disk {
         self.closed.lock().unwrap().retain(|c| c.id() != id);
         for own in self.own(id) {
             let _ = self.files.remove(&own.with_extension("new"));
+            if id >= SIDE {
+                // It can have its name already, but no list names it.
+                let _ = self.files.remove(&own);
+            }
         }
+    }
+
+    fn sides(&self) -> io::Result<Option<Vec<u8>>> {
+        let path = self.log.join(SIDES);
+        let Some(size) = self.files.size(&path)? else { return Ok(None) };
+        let mut b = vec![0; size as usize];
+        self.files.look(&path)?.read(0, &mut b)?;
+        // The last run may have been killed before this was the list for good. From now on records go because it names others.
+        self.files.sync_folder(&self.log)?;
+        Ok(Some(b))
+    }
+
+    fn only_sides(&self, ids: &[u64]) -> io::Result<()> {
+        let files = self.files.list(&self.log)?;
+        let sides: BTreeMap<u64, &PathBuf> =
+            files.iter().filter_map(|p| kind(p).filter(|k| k.1 == Kind::Side).map(|k| (k.0, p))).collect();
+        if let Some(id) = ids.iter().find(|id| !sides.contains_key(id)) {
+            let why = format!("the file {} is missing", self.path(*id, Kind::Side).display());
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        sides.iter().filter(|s| !ids.contains(s.0)).try_for_each(|s| self.files.remove(s.1))
+    }
+
+    fn create_side(&self, id: u64, size: u64) -> io::Result<Box<dyn Sink + '_>> {
+        self.create_quietly(id, self.path(id, Kind::Side), size)
+    }
+
+    fn commit_sides(&self, new: &[u64], turn: u64, list: &[u8]) -> io::Result<bool> {
+        if !self.is_flushed(turn) {
+            return Ok(false);
+        }
+        for id in new {
+            let c = self.closed.lock().unwrap().extract_if(.., |c| c.id() == *id).next().expect("nobody has made it");
+            self.files.sync(&[&*c.file])?;
+            self.files.rename(&c.path, &self.own(*id)[0])?;
+        }
+        // Their names have to be there for good before the list says that they count.
+        self.files.sync_folder(&self.log)?;
+        let (path, whole) = (self.log.join(SIDES), self.log.join(SIDES).with_extension("new"));
+        let file = self.files.open(&whole, false)?;
+        file.write(0, list, false)?;
+        if file.size()? != list.len() as u64 {
+            file.resize(list.len() as u64)?;
+        }
+        file.sync()?;
+        drop(file);
+        self.files.rename(&whole, &path)?;
+        // From here on it may count, so nothing can be given up any more, whatever the reason is.
+        self.files.sync_folder(&self.log).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(true)
     }
 
     fn size(&self, id: u64) -> io::Result<u64> {
@@ -1830,7 +1895,8 @@ impl Store for Disk {
             self.lent.lock().unwrap().insert(id, Arc::downgrade(chunk));
         }
         drop(files);
-        if self.durable {
+        // The list on the disk does not name an old side any more.
+        if self.durable || id >= SIDE {
             return self.delete(&[id]);
         }
         let (last, chunk) = (self.flights.lock().unwrap().count, self.chunks.lock().unwrap().newest);

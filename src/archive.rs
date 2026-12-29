@@ -35,6 +35,8 @@ use crate::{
     server::files::is_full,
     slice::{Part, Slice, Source},
 };
+pub use compact::{SIDE, Want};
+use compact::{Sides, Work};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -44,6 +46,8 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
+
+mod compact;
 
 const MAGIC: u64 = 0x3554_4e45_4d47_4553;
 const TAIL: usize = 32;
@@ -114,6 +118,15 @@ pub trait Store: Send + Sync {
     fn commit_merged(&self, id: u64) -> io::Result<bool>;
     /// Nobody needs what was written for this merged segment.
     fn give_up(&self, id: u64);
+    /// The list of the sides, see `compact`. Nothing if there never was one.
+    fn sides(&self) -> io::Result<Option<Vec<u8>>>;
+    /// Removes all other sides.
+    fn only_sides(&self, ids: &[u64]) -> io::Result<()>;
+    /// A new side of at most about this size.
+    fn create_side(&self, id: u64, size: u64) -> io::Result<Box<dyn Sink + '_>>;
+    /// Lets these sides and this list count, also after a power cut. As with a merged segment, everything has to be on disk that was decided before the
+    /// first call with this `turn`. If this fails and the disk is not full, nobody knows which list counts after a start.
+    fn commit_sides(&self, new: &[u64], turn: u64, list: &[u8]) -> io::Result<bool>;
     /// The size of the segment's own file.
     fn size(&self, id: u64) -> io::Result<u64>;
     /// How much of the disk goes free with this segment.
@@ -513,6 +526,8 @@ pub type Last = (Snapshot, u64, Position);
 #[derive(Clone, Default)]
 struct List {
     ids: Arc<Vec<u64>>,
+    /// Compacted records, see there.
+    sides: Arc<Sides>,
     /// Shared by all lists between two cleanings. So a cleaning knows when nobody can read any more what it removes.
     readers: Arc<()>,
 }
@@ -525,6 +540,13 @@ impl Deref for List {
     }
 }
 
+impl List {
+    /// The files in which a partition goes on from this offset, `i` segments after the first one.
+    fn way(&self, slot: u64, offset: i64, i: usize) -> impl DoubleEndedIterator<Item = u64> {
+        self.sides.of(slot, offset).iter().map(|s| s.id).chain(self.ids[i..].iter().copied())
+    }
+}
+
 pub struct Archive {
     store: Arc<dyn Store>,
     segments: RwLock<List>,
@@ -532,6 +554,7 @@ pub struct Archive {
     made: Mutex<BTreeMap<u64, (u64, Arc<Index>)>>,
     cache: Mutex<Cache>,
     tally: Mutex<Tally>,
+    work: Mutex<Work>,
     /// See `Settings::long`.
     long: usize,
     /// How many bytes a merged segment has at most.
@@ -641,14 +664,14 @@ impl Maker {
         self.moments.push(moment);
     }
 
-    /// Writes everything that comes behind the records. Those end at the byte `pos`.
+    /// Writes everything that comes behind the records. Those end at the byte `pos`. Returns the size of the file, too.
     fn close(
         self,
         mut sink: Box<dyn Sink + '_>,
         mut pos: u64,
         about: About,
         (counts, changes, times): (&[u64], &[u8], &[(i64, u64)]),
-    ) -> io::Result<Index> {
+    ) -> io::Result<(Index, u64)> {
         let Maker { index, moments, .. } = self;
         let moments: Vec<u64> = moments.iter().map(|m| m - about.first).collect();
         let short: Option<Vec<u32>> = moments.iter().map(|m| u32::try_from(*m).ok()).collect();
@@ -670,9 +693,10 @@ impl Maker {
             list.push(Listed { kind, flags, at: pos, len: b.len() as u64, crc: crc32c::crc32c(b), zero: 0 });
             pos += b.len() as u64;
         }
-        sink.write(&Foot::write(pos, &list))?;
+        let foot = Foot::write(pos, &list);
+        sink.write(&foot)?;
         sink.close()?;
-        Ok(index)
+        Ok((index, pos + foot.len() as u64))
     }
 }
 
@@ -704,9 +728,22 @@ impl Old {
 
 impl Archive {
     fn new(store: Arc<dyn Store>, list: List, (long, large): (usize, u64), cluster: Uuid) -> Archive {
-        let (segments, made, cache, tally) = (RwLock::new(list), Mutex::default(), Mutex::default(), Mutex::default());
-        let (sent_records, sent_bytes, sent_recent) = Default::default();
-        Archive { store, segments, made, cache, tally, long, large, cluster, sent_records, sent_bytes, sent_recent }
+        let segments = RwLock::new(list);
+        let (made, cache, tally, work, sent_records, sent_bytes, sent_recent) = Default::default();
+        Archive {
+            store,
+            segments,
+            made,
+            cache,
+            tally,
+            work,
+            long,
+            large,
+            cluster,
+            sent_records,
+            sent_bytes,
+            sent_recent,
+        }
     }
 
     /// `sizes`: from how many bytes on a piece is long, and how large a merged segment gets.
@@ -741,7 +778,8 @@ impl Archive {
             segments.truncate(end);
         }
         let last = segments.last().copied();
-        let list = List { ids: Arc::new(segments), ..Default::default() };
+        let sides = Arc::new(Archive::open_sides(&*store, cluster)?);
+        let list = List { ids: Arc::new(segments), sides, ..Default::default() };
         let archive = Archive::new(store, list, sizes, cluster);
         let Some(id) = last else { return Ok((archive, None)) };
         let foot = archive.foot(id)?;
@@ -856,16 +894,22 @@ impl Archive {
 
     /// The moment of a time. Whatever was decided at that time or later has this moment or a later one, and whatever was confirmed more than 100 ms
     /// before that time has an earlier one. `None`: all segments are older. If the clock was set back, a time came twice, and this is one of the two.
+    /// This is about the segments there are. A compacted record can come from one that is gone, so it may be older than its moment says.
     pub fn moment_at(&self, time: i64) -> io::Result<Option<u64>> {
         let segments = self.segments.read().unwrap().clone();
         moment_at(time, segments.len(), |i| self.times(segments[i]))
     }
 
+    /// The records of a partition before this offset are compacted.
+    pub fn compacted(&self, slot: u64) -> i64 {
+        self.segments.read().unwrap().sides.end(slot)
+    }
+
     /// Every batch in the segments: its partition, its bytes and its moment. Only tests need this.
     #[doc(hidden)]
     pub fn batches(&self) -> io::Result<Vec<(u64, Bytes, u64)>> {
-        let (segments, mut found) = (self.segments.read().unwrap().clone(), Vec::new());
-        for &id in segments.iter() {
+        let (list, mut found) = (self.segments.read().unwrap().clone(), Vec::new());
+        for id in list.sides.files.iter().map(|s| s.id).chain(list.iter().copied()) {
             let (index, moments, before) = (self.index(id)?, self.moments(id)?, found.len());
             for runs in index.runs.chunk_by(|a, b| a.slot == b.slot) {
                 for (mark, end) in index.pieces(runs[0].slot, i64::MIN) {
@@ -878,6 +922,14 @@ impl Archive {
             }
             if found.len() - before != moments.len() {
                 return Err(damaged(id, "it does not have one moment for each batch"));
+            }
+            if id < SIDE {
+                // The others are in the sides.
+                let mut i = 0;
+                found.retain(|(slot, bytes, _)| {
+                    i += 1;
+                    i <= before || Batch::head(bytes).is_none_or(|b| b.base >= list.sides.end(*slot))
+                });
             }
         }
         Ok(found)
@@ -984,7 +1036,7 @@ impl Archive {
             cluster: self.cluster.0,
         };
         let times = times(&job.groups, job.snapshot.moment);
-        maker.close(sink, pos, about, (&job.mark.counts, &job.snapshot.changes, &times))
+        Ok(maker.close(sink, pos, about, (&job.mark.counts, &job.snapshot.changes, &times))?.0)
     }
 
     fn maker(&self, table: Vec<Row>) -> Maker {
@@ -1005,14 +1057,22 @@ impl Archive {
         Ok((low, segments))
     }
 
+    /// The same for the first segment behind the sides that has records from this offset on.
+    fn first_from(&self, slot: u64, offset: i64, far: impl Fn(&Row) -> bool) -> io::Result<(usize, List)> {
+        // If a compaction comes in between, its list has the same records in another place.
+        let clean = self.segments.read().unwrap().sides.end(slot);
+        let (i, list) = self.first(slot, |r| r.end > offset.max(clean) && far(r))?;
+        if list.sides.end(slot) == clean { Ok((i, list)) } else { self.first_from(slot, offset, far) }
+    }
+
     /// Whole batches from the one that holds the first of these offsets on: up to `limit` bytes, and at least one batch if there is any.
     ///
     /// They follow each other without a gap. Records can become too old while somebody is on the way to them. Then this ends before the gap, and
     /// the client hears with its next request that they are gone.
     pub fn read(&self, slot: u64, offsets: Range<i64>, limit: usize) -> io::Result<Vec<Slice>> {
         let (mut found, mut bytes, mut offset) = (Vec::new(), 0, offsets.start);
-        let (i, segments) = self.first(slot, |r| r.end > offset)?;
-        for &id in segments[i..].iter().take(SPAN) {
+        let (i, list) = self.first_from(slot, offset, |_| true)?;
+        for id in list.way(slot, offset, i).take(SPAN) {
             let index = self.index(id)?;
             for (run, marks) in index.runs(slot) {
                 if run.end <= offset {
@@ -1095,8 +1155,9 @@ impl Archive {
 
     /// Asks the disk for so many bytes of a partition from this offset on, and waits for nothing.
     pub fn expect(&self, slot: u64, from: i64, mut bytes: u64) -> io::Result<()> {
-        let (i, segments) = self.first(slot, |r| r.end > from)?;
-        for &id in segments[i..].iter().take(SPAN) {
+        let (i, list) = self.first_from(slot, from, |_| true)?;
+        for id in list.way(slot, from, i).take(SPAN) {
+            let from = if id < SIDE { from.max(list.sides.end(slot)) } else { from };
             for (mark, end) in self.index(id)?.pieces(slot, from) {
                 let len = bytes.min(end - mark.pos);
                 self.store.expect(id, mark.pos, len)?;
@@ -1118,8 +1179,9 @@ impl Archive {
 
     /// The first record from `start` on that is at least as new as `time`: its offset and time.
     pub fn find_time(&self, slot: u64, start: i64, time: i64) -> io::Result<Option<(i64, i64)>> {
-        let (i, segments) = self.first(slot, |r| r.max_time >= time && r.end > start)?;
-        for &id in &segments[i..] {
+        let (i, list) = self.first_from(slot, start, |r| r.max_time >= time)?;
+        for id in list.way(slot, start, i) {
+            let start = if id < SIDE { start.max(list.sides.end(slot)) } else { start };
             let index = self.index(id)?;
             for piece in index.pieces(slot, start).filter(|p| p.0.max_time >= time) {
                 let buf = self.piece(id, piece)?;
@@ -1134,20 +1196,25 @@ impl Archive {
 
     /// The latest record from `start` on: its offset and time.
     pub fn find_latest(&self, slot: u64, start: i64) -> io::Result<Option<(i64, i64)>> {
-        let segments = self.segments.read().unwrap().clone();
-        let Some(&last) = segments.last() else { return Ok(None) };
+        let last = self.segments.read().unwrap().last().copied();
+        let Some(last) = last else { return Ok(None) };
         // The table counts deleted records too, but nearly always the latest one is still there. Then this finds it at once.
         let Some(newest) = self.index(last)?.row(slot).map(|r| r.max_time) else { return Ok(None) };
         if let Some(found) = self.find_time(slot, start, newest)? {
             return Ok(Some(found));
         }
-        let (i, segments) = self.first(slot, |r| r.end > start)?;
-        let mut latest = None;
-        // From the newest on: nothing up to the end of a segment is later than its table says.
-        for &id in segments[i..].iter().rev() {
+        let (i, list) = self.first_from(slot, start, |_| true)?;
+        let (mut latest, mut over) = (None, false);
+        // From the newest on: nothing up to the end of a segment is later than its table says. The one of a side only speaks for that side.
+        for id in list.way(slot, start, i).rev() {
+            if id < SIDE && over {
+                continue;
+            }
+            let start = if id < SIDE { start.max(list.sides.end(slot)) } else { start };
             let index = self.index(id)?;
             if index.row(slot).is_some_and(|r| latest >= Some(r.max_time)) {
-                break;
+                over = true;
+                continue;
             }
             for piece in index.pieces(slot, start) {
                 let time = if piece.0.first >= start {
@@ -1166,6 +1233,14 @@ impl Archive {
 
     /// The offset up to which a partition's settled records may go: those older than `time`, and those before the byte `bytes`.
     pub fn expired(&self, slot: u64, time: i64, bytes: i64) -> io::Result<i64> {
+        let end = self.expired_there(slot, time, bytes)?;
+        let sides = self.segments.read().unwrap().sides.clone();
+        // What the segments say about records in the sides was true before those were compacted.
+        if end > sides.end(slot) { Ok(end) } else { self.expired_side(&sides, slot, time, bytes) }
+    }
+
+    /// The same, if none of them were compacted.
+    fn expired_there(&self, slot: u64, time: i64, bytes: i64) -> io::Result<i64> {
         let mut end = 0;
         for far in [&(|r: &Row| r.max_time >= time) as &dyn Fn(&Row) -> bool, &|r: &Row| r.bytes > bytes] {
             let (kept, segments) = self.first(slot, far)?;
@@ -1188,7 +1263,8 @@ impl Archive {
     /// The last one always stays, because it holds the state. So does the last one that is on disk for certain, and everything after it: a start
     /// after a power cut may have to go back to it, and takes a missing number behind it for a loss.
     pub fn clean(&self, start: &dyn Fn(u64) -> i64, known: u64) -> io::Result<usize> {
-        let segments = self.segments.read().unwrap().ids.clone();
+        let (segments, start) = self.begin(start);
+        let start = &start;
         let mut tally = self.tally.lock().unwrap();
         let mut look: BTreeSet<usize> =
             (0..segments.len()).filter(|i| !tally.weights.contains_key(&segments[*i])).collect();
@@ -1228,7 +1304,10 @@ impl Archive {
     /// take all the space, and then nobody else would have any records.
     pub fn beyond(&self, most: u64, stays: &[u64]) -> io::Result<Option<u64>> {
         let mut tally = self.tally.lock().unwrap();
-        let segments = self.segments.read().unwrap().ids.clone();
+        let (segments, sides) = {
+            let list = self.segments.read().unwrap();
+            (list.ids.clone(), list.sides.size())
+        };
         let Tally { starts, weights, bad, stays: before, over, .. } = &mut *tally;
         if before != stays {
             *before = stays.to_vec();
@@ -1236,12 +1315,13 @@ impl Archive {
         }
         // What a merge frees counts as free already.
         let size = |id: &u64, w: &Weight| if w.half() && !bad.contains(id) { w.live + w.index } else { w.all };
-        let all: u64 = segments.iter().filter_map(|id| Some(size(id, weights.get(id)?))).sum();
+        let newer: u64 = segments.iter().filter_map(|id| Some(size(id, weights.get(id)?))).sum();
+        let all = newer + sides;
         if all <= most {
             *over = false;
             return Ok(None);
         }
-        let (mut left, mut newer, mut last) = (all, all, None);
+        let (mut left, mut newer, mut last) = (all, newer, None);
         let start = |slot| match stays.binary_search(&slot) {
             Ok(_) => starts.get(slot as usize).copied().unwrap_or(0),
             Err(_) => i64::MAX,
@@ -1275,6 +1355,13 @@ impl Archive {
         Ok(self.index(id)?.row(slot).map_or(0, |r| r.end))
     }
 
+    /// The segments, and where the records of each partition begin in them. Those before that are in the sides.
+    fn begin<'a>(&self, start: &'a dyn Fn(u64) -> i64) -> (Arc<Vec<u64>>, impl Fn(u64) -> i64 + use<'a>) {
+        let list = self.segments.read().unwrap();
+        let sides = list.sides.clone();
+        (list.ids.clone(), move |slot| start(slot).max(sides.end(slot)))
+    }
+
     fn weigh(&self, id: u64, index: &Index, start: &dyn Fn(u64) -> i64) -> io::Result<Weight> {
         let records: u64 = index.runs.iter().filter(|r| r.pos < IN_CHUNK).map(|r| r.len).sum();
         Ok(Weight {
@@ -1301,7 +1388,7 @@ impl Archive {
     /// From now on nobody finds these segments, and maybe finds this one in their place. Then their files go.
     fn swap(&self, old: &[u64], new: Option<u64>) -> io::Result<()> {
         let is_old = |id: &u64| old.binary_search_by_key(&last_chunk(*id), |o| last_chunk(*o)).is_ok();
-        let mut readers = {
+        let readers = {
             let mut all = self.segments.write().unwrap();
             let at = all.partition_point(|id| last_chunk(*id) < last_chunk(old[0]));
             let mut ids: Vec<u64> = all.iter().copied().filter(|id| !is_old(id)).collect();
@@ -1309,6 +1396,11 @@ impl Archive {
             all.ids = Arc::new(ids);
             std::mem::take(&mut all.readers)
         };
+        self.remove(readers, old)
+    }
+
+    /// Nobody finds these files any more. As soon as nobody reads from them, they go.
+    fn remove(&self, mut readers: Arc<()>, old: &[u64]) -> io::Result<()> {
         // Their files are used again, and nobody may look for them then. That does not take long, because no reader waits for a client.
         while Arc::get_mut(&mut readers).is_none() {
             self.store.wait();
@@ -1323,8 +1415,9 @@ impl Archive {
     /// the records somebody still needs. `start` is the one of the last cleaning.
     pub fn merge(&self, start: &dyn Fn(u64) -> i64) -> io::Result<Merge> {
         let mut tally = self.tally.lock().unwrap();
+        let (segments, start) = self.begin(start);
+        let start = &start;
         if tally.pending.is_none() {
-            let segments = self.segments.read().unwrap().ids.clone();
             let large = self.large.min(self.store.room());
             let Some(old) = tally.choose(self.settled(&segments), large) else { return Ok(Merge::Nothing) };
             let turn = old.iter().map(|id| id >> TURN).max().unwrap() + 1;
@@ -1367,17 +1460,17 @@ impl Archive {
         Ok(Merge::Done)
     }
 
+    fn old(&self, id: u64) -> io::Result<Old> {
+        let (foot, index, moments) = (self.foot(id)?, self.peek(id)?, self.moments(id)?);
+        Ok(Old { id, foot, index, moments, buf: Vec::new(), from: 0 })
+    }
+
     /// The state after these segments is the one after the last of them, so everything that says so is taken from there as it is.
     fn write_merged(&self, old: &[u64], new: u64, size: u64, start: &dyn Fn(u64) -> i64) -> io::Result<Index> {
-        let open = |id: &u64| {
-            let foot = self.foot(*id)?;
-            if foot.parts.iter().any(|p| p.kind > TIMES) {
-                return Err(later(*id));
-            }
-            let (index, moments) = (self.peek(*id)?, self.moments(*id)?);
-            Ok(Old { id: *id, foot, index, moments, buf: Vec::new(), from: 0 })
-        };
-        let mut old = old.iter().map(open).collect::<io::Result<Vec<Old>>>()?;
+        let mut old = old.iter().map(|id| self.old(*id)).collect::<io::Result<Vec<Old>>>()?;
+        if let Some(o) = old.iter().find(|o| o.foot.parts.iter().any(|p| p.kind > TIMES)) {
+            return Err(later(o.id));
+        }
         let last = old.last().unwrap();
         let (foot, begin) = (&last.foot, last_chunk(old[0].id) + 1 - old[0].foot.about.chunks as u64);
         let chunks = last_chunk(new) + 1 - begin;
@@ -1406,7 +1499,7 @@ impl Archive {
                         if b.end() <= from {
                             continue;
                         }
-                        if Batch::check(bytes).is_err() {
+                        if Batch::sound(bytes).is_err() {
                             return Err(damaged(o.id, "a batch does not match its checksum"));
                         }
                         sink.write(bytes)?;
@@ -1429,7 +1522,7 @@ impl Archive {
         let (step, last) = (times.len().div_ceil(MOST_TIMES.max(maker.moments.len())), times.len().saturating_sub(1));
         let times: Vec<_> =
             (0..times.len()).filter(|i| i.is_multiple_of(step) || *i == last).map(|i| times[i]).collect();
-        maker.close(sink, pos, about, (&counts, &changes, &times))
+        Ok(maker.close(sink, pos, about, (&counts, &changes, &times))?.0)
     }
 
     pub fn segments(&self) -> usize {
@@ -1451,23 +1544,44 @@ mod tests {
 
     /// Segments, and the file of a chunk where the records stay unless there is none.
     #[derive(Default)]
-    struct Memory {
-        segments: Mutex<BTreeMap<u64, Vec<u8>>>,
-        chunk: Vec<u8>,
+    pub(super) struct Memory {
+        pub segments: Mutex<BTreeMap<u64, Vec<u8>>>,
+        pub(super) chunk: Vec<u8>,
+        pub(super) sides: Mutex<Option<Vec<u8>>>,
         /// There is no space for a merged segment.
-        full: AtomicBool,
+        pub full: AtomicBool,
         /// The next one has to wait before it counts.
-        late: AtomicBool,
-        flushed: u64,
+        pub late: AtomicBool,
+        pub flushed: u64,
         /// Where somebody read, and how much.
-        reads: Mutex<Vec<(u64, usize)>>,
+        pub(super) reads: Mutex<Vec<(u64, usize)>>,
         /// Somebody who still reads from some segments, and how often the others have to wait for that.
-        reader: Mutex<Option<(u32, List)>>,
+        pub(super) reader: Mutex<Option<(u32, List)>>,
+    }
+
+    /// Lets an archive make a segment of one chunk with these batches: slot, first offset, moment and bytes. `rows` is the state after them.
+    pub(super) fn settle(archive: &Archive, chunk: u64, all: &[(u64, i64, u64, Vec<u8>)], rows: &[Row], next: u64) {
+        let bytes: Vec<u8> = all.iter().flat_map(|b| &b.3).copied().collect();
+        let mut buf = Buf::new(bytes.len());
+        buf.copy_from_slice(&bytes);
+        let (buf, mut at) = (Arc::new(buf), 0);
+        let part = |(slot, base, moment, b): &(u64, i64, u64, Vec<u8>)| {
+            let len = b.len() as u32;
+            let entry = Entry { kind: BATCH, slot: *slot, number: 0, moment: *moment, base: *base, len, crc: 0 };
+            at += b.len();
+            (entry, (at - b.len()) as u32, Bytes::new(&buf, at - b.len(), b.len()))
+        };
+        let (parts, order) = (all.iter().map(part).collect(), (0..all.len() as u32).collect());
+        let group = Arc::new(Kept::new(Place { chunk, pos: 0 }, bytes.len(), next as i64 * 10, 1, parts, order, 1));
+        let snapshot = Snapshot { table: rows.to_vec(), changes: chunk.to_le_bytes().to_vec(), moment: next };
+        let mark = Position { run: 1, span: chunk, counts: vec![chunk; 2] };
+        let chunks = chunk..=chunk;
+        archive.settle(&Settle { chunks, groups: vec![group], snapshot, mark, hold: Arc::default() }).unwrap();
     }
 
     impl Store for Memory {
         fn list(&self) -> io::Result<Vec<u64>> {
-            let mut all: Vec<u64> = self.segments.lock().unwrap().keys().copied().collect();
+            let mut all: Vec<u64> = self.segments.lock().unwrap().keys().copied().filter(|id| *id < SIDE).collect();
             all.sort_by_key(|id| last_chunk(*id));
             Ok(all)
         }
@@ -1499,6 +1613,27 @@ mod tests {
 
         fn takes(&self, id: u64) -> io::Result<u64> {
             self.size(id)
+        }
+
+        fn sides(&self) -> io::Result<Option<Vec<u8>>> {
+            Ok(self.sides.lock().unwrap().clone())
+        }
+
+        fn only_sides(&self, ids: &[u64]) -> io::Result<()> {
+            self.segments.lock().unwrap().retain(|id, _| *id < SIDE || ids.contains(id));
+            Ok(())
+        }
+
+        fn create_side(&self, id: u64, _: u64) -> io::Result<Box<dyn Sink + '_>> {
+            self.create_merged(id, 0, 0)
+        }
+
+        fn commit_sides(&self, _: &[u64], turn: u64, list: &[u8]) -> io::Result<bool> {
+            let counts = self.commit_merged(turn)?;
+            if counts {
+                *self.sides.lock().unwrap() = Some(list.to_vec());
+            }
+            Ok(counts)
         }
 
         fn commit(&self, _: u64) -> io::Result<()> {
@@ -1590,7 +1725,7 @@ mod tests {
     const ROW: Row = Row { slot: 3, start: 0, end: 2, bytes: 90, max_time: 7 };
     /// Where `about` begins in the segment that `made` makes.
     const HERE: usize = 450;
-    const OURS: Uuid = Uuid([7; 16]);
+    pub(super) const OURS: Uuid = Uuid([7; 16]);
 
     /// A segment with one batch, and the file of its chunk.
     fn made() -> (Vec<u8>, Vec<u8>) {
@@ -1936,7 +2071,7 @@ mod tests {
         /// One more segment with batches of these partitions, in this order.
         fn add(&mut self, slots: &[u64]) {
             self.segments += 1;
-            let (mut found, mut buf) = (Vec::new(), Vec::new());
+            let mut found = Vec::new();
             for &slot in slots {
                 let (row, time) = (&mut self.rows[slot as usize], self.moment as i64 * 10);
                 let value = vec![slot as u8; 1 + self.random.below(200) as usize];
@@ -1945,24 +2080,11 @@ mod tests {
                 one[..8].copy_from_slice(&row.end.to_be_bytes());
                 let base = row.end;
                 (row.end, row.bytes, row.max_time) = (base + count as i64, row.bytes + one.len() as i64, time);
-                let entry =
-                    Entry { kind: BATCH, slot, number: 0, moment: self.moment, base, len: one.len() as u32, crc: 0 };
-                found.push((entry, buf.len(), one.len()));
-                buf.extend_from_slice(&one);
+                found.push((slot, base, self.moment, one.clone()));
                 self.all.insert((slot, base), (self.moment, time, one));
                 self.moment += count;
             }
-            let mut kept = Buf::new(buf.len());
-            kept.copy_from_slice(&buf);
-            let kept = Arc::new(kept);
-            let parts = found.iter().map(|(e, at, len)| (*e, *at as u32, Bytes::new(&kept, *at, *len))).collect();
-            let (place, order) = (Place { chunk: self.segments, pos: 0 }, (0..slots.len() as u32).collect());
-            let group = Arc::new(Kept::new(place, buf.len(), self.moment as i64 * 10, 1, parts, order, 1));
-            let changes = self.segments.to_le_bytes().to_vec();
-            let snapshot = Snapshot { table: self.rows.clone(), changes, moment: self.moment };
-            let mark = Position { run: 1, span: self.segments, counts: vec![self.segments; 2] };
-            let chunks = self.segments..=self.segments;
-            self.archive.settle(&Settle { chunks, groups: vec![group], snapshot, mark, hold: Arc::default() }).unwrap();
+            settle(&self.archive, self.segments, &found, &self.rows, self.moment);
         }
 
         fn clean(&self) -> usize {

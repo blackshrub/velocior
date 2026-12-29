@@ -137,6 +137,10 @@ pub struct World {
     pub flushes: (u64, u64),
     /// How often old segments were merged.
     pub merges: u64,
+    /// How many batches had lost some of their records, or all of them, in all starts together.
+    pub compacted: u64,
+    /// There are compacted topics.
+    pub compacts: bool,
     /// How often records went because all topics together were too large.
     pub full: u64,
     /// Everything that the server has found at its start is on the disk.
@@ -203,6 +207,8 @@ impl World {
             given: BTreeMap::new(),
             flushes: (0, 0),
             merges: 0,
+            compacted: 0,
+            compacts: false,
             full: 0,
             solid: true,
             late: false,
@@ -406,13 +412,21 @@ impl World {
                     before.is_none_or(|x| x <= b.base),
                     "{slot} has at {at} a later moment than the offsets behind it"
                 );
+                self.compacted += (b.records as i64 != b.end() - b.base) as u64;
+                if b.records == 0 && b.base < archive.compacted(slot) {
+                    // Many batches were here, and this is the moment of the last one.
+                    end = at + 1;
+                    continue;
+                }
                 let (known, time) = self.moments.get(&(slot, b.base)).copied().unwrap_or((at, None));
                 assert_eq!(at, known, "{slot} has another moment at {} than when it was written", b.base);
                 seen.insert((slot, b.base), (at, time));
                 self.batches.push((bytes, at));
             }
         }
-        assert_eq!(next, end, "the server does not go on behind the last change that counts");
+        // Compaction leaves nothing of a batch that is deleted, and that can be the last one.
+        let right = next == end || next > end && self.compacts;
+        assert!(right, "the server goes on at {next}, and the last change that counts ends at {end}");
         trace!(
             "{} of {} batches have the moment they had",
             seen.keys().filter(|k| self.moments.contains_key(*k)).count(),
@@ -438,7 +452,8 @@ impl World {
             assert!(from <= came, "the time {time} begins at {from}, but {came} came then");
             let is_late =
                 |(at, made): (u64, Option<i64>)| at >= from && made.is_some_and(|t| t.max(front(at)) <= time - 100);
-            let late = seen.iter().find(|s| is_late(*s.1));
+            // Nobody knows any more when the compacted ones came.
+            let late = seen.iter().find(|s| is_late(*s.1) && s.0.1 >= archive.compacted(s.0.0));
             assert!(late.is_none(), "the time {time} begins at {from}, but {late:?} was made before it");
         }
         // What is lost comes back with another one.

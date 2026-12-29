@@ -44,7 +44,7 @@ static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var("TRACE").is_ok());
 static CLOCK: AtomicI64 = AtomicI64::new(0);
 
 /// One life of a server, with everything that happens to it.
-fn run(seed: u64) -> [u64; 9] {
+fn run(seed: u64) -> [u64; 10] {
     let mut w = World::new(seed);
     // In some runs the disk is full of records sooner or later, and nothing may be lost by that either.
     if w.random.below(4) == 0 {
@@ -158,7 +158,18 @@ fn run(seed: u64) -> [u64; 9] {
         operator.check(&mut w, &mut c, unsure);
     }
     c.check_order(&w);
-    [w.starts, w.crashes, c.checked, g.commits, h.answers, w.merges, w.full, guard.answers, operator.changes]
+    [
+        w.starts,
+        w.crashes,
+        c.checked,
+        g.commits,
+        h.answers,
+        w.merges,
+        w.full,
+        guard.answers,
+        operator.changes,
+        w.compacted,
+    ]
 }
 
 /// Much more is sent than the disk can take, and every partition may only keep a little. Nobody helps the server, so it has to make room by itself, every
@@ -272,8 +283,10 @@ fn nothing_that_was_promised_is_ever_lost() {
         "times too much of all topics",
         "questions about access",
         "changes of limits",
+        "compacted batches",
     ];
     let (runs, sums) = runs(run, what);
+    assert!(runs < 100 || sums[9] > runs, "only {} batches were compacted", sums[9]);
     assert!(runs < 100 || sums[5] > runs, "old segments were only merged {} times", sums[5]);
     assert!(runs < 100 || sums[6] > runs / 10, "the limit for all topics was only passed {} times", sums[6]);
     assert!(runs < 100 || sums[7] > runs * 10, "only {} questions about access were answered", sums[7]);

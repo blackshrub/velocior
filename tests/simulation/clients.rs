@@ -54,6 +54,9 @@ pub struct Topic {
     pub asked: Vec<(u64, i64)>,
     retention: Option<i64>,
     bytes: Option<i64>,
+    compact: bool,
+    /// Records only go because there are newer ones with their keys.
+    only: bool,
     /// Somebody wants to delete it, and since when it is deleted.
     pub ending: bool,
     gone: Option<u64>,
@@ -65,6 +68,13 @@ struct Wanted {
     parts: usize,
     retention: Option<i64>,
     bytes: Option<i64>,
+    compact: bool,
+    only: bool,
+}
+
+/// The key of a record, which follows from its batch and its place in it. There are few of them, so each one comes again soon.
+fn key(batch: u64, i: usize) -> Vec<u8> {
+    format!("key-{}", batch.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(20 + 5 * i as u32) % 9).into_bytes()
 }
 
 struct Flight {
@@ -144,6 +154,8 @@ pub struct Clients {
     pub stored: u64,
     /// How many bytes each partition may keep, if it is the same for all of them.
     pub most: Option<i64>,
+    /// The offsets of the records that were read last from a compacted partition.
+    there: BTreeSet<i64>,
 }
 
 pub fn read<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> M {
@@ -183,6 +195,7 @@ impl Clients {
             refusals: 0,
             stored: 0,
             most: None,
+            there: BTreeSet::new(),
         }
     }
 
@@ -253,20 +266,41 @@ impl Clients {
             self.names += 1;
             format!("topic-{}", self.names)
         });
-        let wanted = Wanted {
+        // One that is only compacted keeps its records, whatever it says about their age and size.
+        let policy = w.random.below(6);
+        let only = policy == 0 && self.most.is_none();
+        let mut wanted = Wanted {
             name: name.clone(),
             // Every partition keeps at least one batch, and with it a whole segment.
             parts: if self.most.is_some() { 1 } else { [1, 1, 3, 40][w.random.below(4) as usize] },
             retention: (w.random.below(3) == 0).then(|| 1000 << w.random.below(12)),
             bytes: self.most.or_else(|| (w.random.below(4) == 0).then(|| 10_000 << w.random.below(8))),
+            compact: policy < 3,
+            only,
         };
+        if only {
+            (wanted.retention, wanted.bytes) = (None, None);
+        }
         self.send_create(w, wanted);
     }
 
     fn send_create(&mut self, w: &mut World, wanted: Wanted) {
         use create_topics_request::*;
+        let only = wanted.only;
+        w.compacts |= wanted.compact;
         let texts = [("retention.ms", wanted.retention), ("retention.bytes", wanted.bytes)];
-        let texts: Vec<(&str, String)> = texts.iter().map(|t| (t.0, t.1.unwrap_or(-1).to_string())).collect();
+        let most = if only { 1 } else { -1 };
+        let mut texts: Vec<(&str, String)> = texts.iter().map(|t| (t.0, t.1.unwrap_or(most).to_string())).collect();
+        if wanted.compact {
+            texts.push(("cleanup.policy", if only { "compact" } else { "compact,delete" }.into()));
+            texts.push(("min.cleanable.dirty.ratio", ["0", "0.1", "0.5"][w.random.below(3) as usize].into()));
+            if w.random.below(4) == 0 {
+                texts.push(("min.compaction.lag.ms", w.random.below(5000).to_string()));
+            }
+            if w.random.below(4) == 0 {
+                texts.push(("max.compaction.lag.ms", (5000 + w.random.below(100_000)).to_string()));
+            }
+        }
         let configs = texts.iter().map(|(name, v)| CreatableTopicConfig { name, value: Some(v) }).collect();
         let topic = CreatableTopic {
             name: &wanted.name.clone(),
@@ -320,6 +354,10 @@ impl Clients {
         use delete_records_request::*;
         let Some(id) = self.any_topic(w) else { return };
         let t = self.topics.get_mut(&id).unwrap();
+        if t.only {
+            // The server refuses that.
+            return;
+        }
         let part = w.random.below(t.parts.len() as u64) as usize;
         let p = &mut t.parts[part];
         let offset = p.known.last_key_value().map_or(0, |k| w.random.below(k.1.end as u64 + 1) as i64);
@@ -349,7 +387,9 @@ impl Clients {
     }
 
     fn build(records: &[(i64, Vec<u8>)], id: i64, sequence: i32) -> Vec<u8> {
-        let all: Vec<(i64, &[u8], &[u8])> = records.iter().map(|r| (r.0, &b"key"[..], &r.1[..])).collect();
+        let number = |value: &[u8]| u64::from_le_bytes(value[..8].try_into().unwrap());
+        let keys: Vec<_> = records.iter().enumerate().map(|(i, r)| key(number(&r.1), i)).collect();
+        let all: Vec<(i64, &[u8], &[u8])> = records.iter().zip(&keys).map(|(r, k)| (r.0, &k[..], &r.1[..])).collect();
         batch::build(&all, id, if id < 0 { -1 } else { 0 }, sequence)
     }
 
@@ -678,8 +718,10 @@ impl Clients {
                     let deleted = p.starts.iter().filter(|s| s.1 <= before).map(|s| s.0).max().unwrap_or(0);
                     assert!(a.offset < 0 || a.offset >= deleted, "{} is the answer to {time}, and deleted", a.offset);
                     // Batches that were there when somebody asked, and would have been a better answer.
+                    let compact = self.topics[&id].compact;
                     let better = |(_, k): &(&i64, &Known)| match (p.sent[&k.batch].max_time, time) {
-                        _ if k.fact > before => false,
+                        // A better one may be gone, because a later one has its key.
+                        _ if k.fact > before || compact && time != -1 => false,
                         (_, -1) => k.end > a.offset,
                         (_, -2) => false,
                         (new, -3) => new > a.timestamp,
@@ -710,6 +752,8 @@ impl Clients {
             asked: vec![(0, 0); wanted.parts],
             retention: wanted.retention,
             bytes: wanted.bytes,
+            compact: wanted.compact,
+            only: wanted.only,
             ending: false,
             gone: None,
         };
@@ -802,8 +846,22 @@ impl Clients {
         for (n, (b, one)) in batch::split(bytes).enumerate() {
             let right = if n == 0 { b.base <= offset && offset < b.end() } else { b.base == next };
             assert!(right, "wanted records from {next} on, got {} to {}", b.base, b.end());
-            assert!(Batch::check(one).is_ok(), "a damaged batch at {}", b.base);
             assert!(b.end() <= a.high_watermark, "records that are not confirmed yet");
+            next = b.end();
+            if self.topics[&id].compact {
+                assert!(Batch::sound(one).is_ok(), "a damaged batch at {}", b.base);
+                for r in batch::records(one) {
+                    let value = r.value.unwrap();
+                    let batch = u64::from_le_bytes(value[..8].try_into().unwrap());
+                    let i = u32::from_le_bytes(value[8..12].try_into().unwrap()) as usize;
+                    assert_eq!(r.key, Some(&key(batch, i)[..]), "a record has the key of another one");
+                    assert!(value[12..].iter().all(|x| *x == batch as u8 ^ i as u8), "a record has changed");
+                    self.learn(id, part, r.offset - i as i64, batch);
+                    self.there.insert(r.offset);
+                }
+                continue;
+            }
+            assert!(Batch::check(one).is_ok(), "a damaged batch at {}", b.base);
             let mut number = None;
             for (i, r) in batch::records(one).enumerate() {
                 let value = r.value.unwrap();
@@ -813,7 +871,6 @@ impl Clients {
                 assert!(value[12..].iter().all(|x| *x == batch as u8 ^ i as u8), "a record has changed");
             }
             self.learn(id, part, b.base, number.expect("a batch without records"));
-            next = b.end();
         }
         Some((next, a.high_watermark, a.log_start_offset))
     }
@@ -985,6 +1042,7 @@ impl Clients {
         let deleted = of(self).unwrap_or(0);
         let (mut next, mut found) = (0, BTreeSet::new());
         let (mut high, mut start, mut empty) = (0, 0, 0);
+        self.there.clear();
         for round in 0.. {
             assert!(round < 1_000_000, "the partition never ends");
             let limit = 1 << (10 + w.random.below(12));
@@ -1029,12 +1087,22 @@ impl Clients {
             // A producer that has heard nothing of it can send it once more.
             p.sent.get_mut(&k.batch).unwrap().base = None;
         }
-        let mut last = start;
-        for (base, k) in p.known.iter().filter(|k| k.1.end > start) {
-            assert!(*base <= last, "a hole from {last} to {base}");
-            last = k.end;
+        if t.compact {
+            let records = p
+                .known
+                .iter()
+                .flat_map(|(&base, k)| (base..k.end).map(move |o| (o, key(k.batch, (o - base) as usize))));
+            let newest: BTreeMap<_, _> = records.filter(|r| r.0 >= start).map(|(offset, key)| (key, offset)).collect();
+            let lost = newest.iter().find(|k| !self.there.contains(k.1));
+            assert!(lost.is_none(), "the newest record of a key is lost: {lost:?}, from {start} to {high}");
+        } else {
+            let mut last = start;
+            for (base, k) in p.known.iter().filter(|k| k.1.end > start) {
+                assert!(*base <= last, "a hole from {last} to {base}");
+                last = k.end;
+            }
+            assert!(last >= high, "a hole from {last} to {high}");
         }
-        assert!(last >= high, "a hole from {last} to {high}");
         // All topics together can be too large, and then everybody with a limit loses the oldest records. An index can be as large as its chunk.
         let full = (retention.is_some() || bytes.is_some()) && w.most().is_some_and(|most| 2 * w.written() > most);
         // Records may only be gone for a reason.

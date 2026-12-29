@@ -33,30 +33,84 @@ impl Codec {
 
     /// Compresses in the form that Kafka's own client writes, because every other one can read that.
     pub fn pack(self, b: &[u8]) -> io::Result<Vec<u8>> {
-        match self {
-            Codec::Gzip => {
-                let mut o = GzEncoder::new(Vec::new(), Compression::default());
-                o.write_all(b)?;
-                o.finish()
+        let mut o = Packer::new(Some(self), Vec::new())?;
+        o.write_all(b)?;
+        o.finish()
+    }
+}
+
+/// Compresses what it gets, behind the bytes that are there already.
+pub enum Packer {
+    Plain(Vec<u8>),
+    Gzip(GzEncoder<Vec<u8>>),
+    /// What is done, and the next block.
+    Snappy(Vec<u8>, Vec<u8>),
+    Lz4(FrameEncoder<Vec<u8>>),
+    Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
+}
+
+impl Packer {
+    pub fn new(codec: Option<Codec>, mut o: Vec<u8>) -> io::Result<Packer> {
+        Ok(match codec {
+            None => Packer::Plain(o),
+            Some(Codec::Gzip) => Packer::Gzip(GzEncoder::new(o, Compression::default())),
+            Some(Codec::Snappy) => {
+                o.extend_from_slice(FRAMED);
+                o.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1]);
+                Packer::Snappy(o, Vec::with_capacity(BLOCK))
             }
-            Codec::Snappy => {
-                let mut o = [FRAMED, &[0, 0, 0, 1, 0, 0, 0, 1]].concat();
-                for part in b.chunks(32 << 10) {
-                    let one = snap::raw::Encoder::new().compress_vec(part)?;
-                    o.extend_from_slice(&(one.len() as u32).to_be_bytes());
-                    o.extend_from_slice(&one);
-                }
-                Ok(o)
-            }
-            Codec::Lz4 => {
+            Some(Codec::Lz4) => {
                 // Kafka's client refuses blocks that need the one before.
                 let info = FrameInfo::new().block_mode(BlockMode::Independent).block_size(BlockSize::Max64KB);
-                let mut o = FrameEncoder::with_frame_info(info, Vec::new());
-                o.write_all(b)?;
-                Ok(o.finish()?)
+                Packer::Lz4(FrameEncoder::with_frame_info(info, o))
             }
-            Codec::Zstd => zstd::bulk::compress(b, zstd::DEFAULT_COMPRESSION_LEVEL),
+            Some(Codec::Zstd) => Packer::Zstd(zstd::stream::write::Encoder::new(o, zstd::DEFAULT_COMPRESSION_LEVEL)?),
+        })
+    }
+
+    pub fn finish(mut self) -> io::Result<Vec<u8>> {
+        if let Packer::Snappy(o, block) = &mut self {
+            put_block(o, block)?;
         }
+        Ok(match self {
+            Packer::Plain(o) | Packer::Snappy(o, _) => o,
+            Packer::Gzip(o) => o.finish()?,
+            Packer::Lz4(o) => o.finish()?,
+            Packer::Zstd(o) => o.finish()?,
+        })
+    }
+}
+
+fn put_block(o: &mut Vec<u8>, block: &mut Vec<u8>) -> io::Result<()> {
+    if !block.is_empty() {
+        let one = snap::raw::Encoder::new().compress_vec(block)?;
+        o.extend_from_slice(&(one.len() as u32).to_be_bytes());
+        o.extend_from_slice(&one);
+        block.clear();
+    }
+    Ok(())
+}
+
+impl Write for Packer {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Packer::Plain(o) => o.write(b),
+            Packer::Gzip(o) => o.write(b),
+            Packer::Snappy(o, block) => {
+                let n = b.len().min(BLOCK - block.len());
+                block.extend_from_slice(&b[..n]);
+                if block.len() == BLOCK {
+                    put_block(o, block)?;
+                }
+                Ok(n)
+            }
+            Packer::Lz4(o) => o.write(b),
+            Packer::Zstd(o) => o.write(b),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -106,6 +160,8 @@ impl BufRead for Opened<'_> {
 
 /// How the blocks of Kafka's client begin. Behind it stand two numbers for its version, and then every block with its length.
 const FRAMED: &[u8] = b"\x82SNAPPY\0";
+/// The bytes in one of its blocks.
+const BLOCK: usize = 32 << 10;
 
 /// Snappy itself only knows blocks. Kafka's client puts many of them behind each other, librdkafka sends a single one with nothing around it.
 struct Snappy<'a> {

@@ -20,7 +20,7 @@ mod topics;
 
 pub use crate::turns::Share;
 use crate::{
-    archive::{Archive, Merge, Row, Snapshot},
+    archive::{Archive, Merge, Row, Snapshot, Want},
     buf::Bytes,
     front::Front,
     hash::{Map, Random, Seed},
@@ -457,6 +457,9 @@ pub struct Clean {
     starts: Map<u64, i64>,
     /// See `Settings::most`, and the slots whose records stay nevertheless, in order.
     most: Option<(u64, Vec<u64>)>,
+    /// The partitions of compacted topics, in order, and what time it is.
+    compact: Vec<Want>,
+    now: i64,
     /// Slots from here on did not exist when this was put together.
     known: u64,
 }
@@ -487,9 +490,22 @@ impl Clean {
         Ok((self.checks.iter().map(end).collect::<io::Result<_>>()?, again))
     }
 
-    /// Merges a few segments, see there.
+    /// Merges a few segments, or compacts some records if no segments are worth it.
     pub fn merge(&self, archive: &Archive) -> io::Result<Merge> {
-        archive.merge(&|slot| self.start(slot))
+        let start = |slot| self.start(slot);
+        // Whoever waits for the disk already comes first.
+        if !archive.compacts() {
+            let merged = archive.merge(&start)?;
+            if merged != Merge::Nothing {
+                return Ok(merged);
+            }
+        }
+        let done = archive.compact(&self.compact, self.now, &start)?;
+        if done == Merge::Done {
+            // The segments may not need these records any more.
+            archive.clean(&start, self.known)?;
+        }
+        Ok(done)
     }
 }
 
@@ -1072,7 +1088,15 @@ impl Core {
         // A partition can appear in a free slot before the segments are looked at.
         starts.extend(self.topics.free().map(|slot| (slot, 0)));
         // A segment may only go when a start of the server would find the same offsets, so this waits for the journal too.
-        let clean = Clean { checks, starts, most, known: self.slots };
+        let (mut compact, now) = (Vec::new(), self.now.wall);
+        for (t, _) in self.topics.sorted().into_iter().filter(|t| t.0.limits.compact) {
+            let l = t.limits;
+            let young = if l.least_lag == 0 { i64::MAX } else { now.saturating_sub(l.least_lag) };
+            let old = if l.most_lag == i64::MAX { i64::MIN } else { now.saturating_sub(l.most_lag) };
+            compact.extend(t.slots().map(|slot| Want { slot, ratio: l.ratio, young, old, marks: l.marks }));
+        }
+        compact.sort_unstable_by_key(|w| w.slot);
+        let clean = Clean { checks, starts, most, compact, now, known: self.slots };
         if self.log.durable == self.log.added {
             out.clean = Some(clean)
         } else {
