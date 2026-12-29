@@ -151,7 +151,8 @@ impl Front {
         let Body::ListOffsets(r) = request.body() else { unreachable!() };
         let topics =
             r.topics.iter().map(|t| (t.name, t.partitions.iter().map(|p| (p.partition_index, p.timestamp)).collect()));
-        let (results, left) = self.ask_each(from, peer, Action::Describe, topics, |_| Ok(()), Ask::Find);
+        let find = if r.isolation_level == 1 { |all| Ask::Find(all, true) } else { |all| Ask::Find(all, false) };
+        let (results, left) = self.ask_each(from, peer, Action::Describe, topics, |_| Ok(()), find);
         let parts = Parts { request, results, left, bare: Vec::new(), message_limit: 0 };
         if left == 0 { self.found(from, parts) } else { State::List(parts) }
     }
@@ -249,7 +250,7 @@ impl Parts<Found> {
         let Body::ListOffsets(r) = self.request.body() else { unreachable!() };
         let mut results = self.results.iter();
         let one = |(p, result): (&list_offsets_request::ListOffsetsPartition, &Result<Found, Error>)| {
-            let found = result.as_ref().ok().and_then(|f| f.at);
+            let found = result.as_ref().ok().and_then(|f| f.at.filter(|at| at.0 < f.end));
             let (offset, timestamp) = found.unwrap_or((-1, -1));
             ListOffsetsPartitionResponse {
                 partition_index: p.partition_index,

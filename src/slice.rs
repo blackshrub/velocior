@@ -86,6 +86,14 @@ impl Slice {
         }
     }
 
+    /// The offset after the last record. A piece of a file begins exactly at `start`, the offset that somebody asked for.
+    pub fn end(&self, start: i64) -> i64 {
+        match self {
+            Slice::Here(b) => batch::split(b).last().map_or(start, |(b, _)| b.end()),
+            Slice::There(p) => start + p.records,
+        }
+    }
+
     /// How many records there are.
     pub fn records(&self) -> i64 {
         match self {

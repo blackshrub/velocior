@@ -30,6 +30,8 @@ use std::{
 /// A fetch that waits for more records.
 pub(super) struct Wait {
     pub call: Call,
+    /// It asks only for what is committed.
+    pub committed: bool,
     pub slots: Vec<u64>,
     pub need: usize,
     pub have: usize,
@@ -63,6 +65,8 @@ struct Cold {
     slot: u64,
     /// Up to what is confirmed now. More can be there by the time this is read, but the answer says already where the end is.
     offsets: Range<i64>,
+    /// What was aborted in there and has to be left out. The first offset was not.
+    aborted: Vec<Range<i64>>,
     limit: usize,
 }
 
@@ -70,6 +74,7 @@ struct Place {
     index: i32,
     error: Error,
     high: i64,
+    stable: i64,
     start: i64,
     slices: Range<usize>,
 }
@@ -82,8 +87,9 @@ impl Fetched {
             partition_index: p.index,
             error_code: p.error.code(),
             high_watermark: p.high,
-            last_stable_offset: p.high,
+            last_stable_offset: p.stable,
             log_start_offset: p.start,
+            // There is nothing for the client to leave out, see `leave_out`.
             aborted_transactions: self.committed.then(Vec::new),
             records: match self.slices[p.slices.clone()].iter().map(|s| s.len()).sum() {
                 0 => Records::Here(&[]),
@@ -117,7 +123,10 @@ impl Fetched {
                 if slice.len() > left && !self.slices.is_empty() {
                     break;
                 }
-                hot.add(slice.records(), slice.len());
+                // The control batch that advances past an abort takes space but carries no user records.
+                if !matches!(slice, Slice::Here(b) if batch::Batch::read(b).is_some_and(|h| h.attributes & 0x20 != 0)) {
+                    hot.add(slice.records(), slice.len());
+                }
                 left = left.saturating_sub(slice.len());
                 self.slices.push(slice.clone());
             }
@@ -127,14 +136,17 @@ impl Fetched {
                 if limit == 0 && !first_batch {
                     continue;
                 }
-                let mut next = c.offsets.start;
+                let (mut next, first) = (c.offsets.start, self.slices.len());
                 for slice in unless_gone(archive.read_part(c.slot, c.offsets.clone(), limit, first_batch))? {
-                    next += slice.records();
+                    let offsets = next..slice.end(next);
+                    next = offsets.end;
+                    leave_out(slice, offsets, &c.aborted, &mut self.slices)?;
+                }
+                for slice in &self.slices[first..] {
                     left = left.saturating_sub(slice.len());
                     cold.add(slice.records(), slice.len());
                     recent +=
                         if matches!(&slice, Slice::Here(b) if b.place().is_some()) { slice.len() as u64 } else { 0 };
-                    self.slices.push(slice);
                 }
                 // The next request will ask for what follows. The disk carries out many reads at the same time, so it can have that in memory by
                 // then. This is only advice: if something is wrong with these files, the next read says so.
@@ -174,6 +186,29 @@ impl Fetched {
         out.extend_from_slice(&w.buf[at..]);
         out
     }
+}
+
+/// Adds the batches of a slice with these offsets, but not the aborted ones. Kafka sends all of them, with a list of those that the client has to
+/// throw away.
+fn leave_out(slice: Slice, offsets: Range<i64>, aborted: &[Range<i64>], out: &mut Vec<Slice>) -> io::Result<()> {
+    let mut gone = aborted[aborted.partition_point(|a| a.end <= offsets.start)..].iter().peekable();
+    if gone.peek().is_none_or(|a| a.start >= offsets.end) {
+        out.push(slice);
+        return Ok(());
+    }
+    let (all, mut at, mut keep) = (slice.read()?, 0, 0..0);
+    for (b, bytes) in batch::split(&all) {
+        while gone.next_if(|a| a.end <= b.base).is_some() {}
+        let counts = gone.peek().is_none_or(|a| b.end() <= a.start);
+        if counts && keep.end != at {
+            out.extend((!keep.is_empty()).then(|| Slice::Here(all.part(keep.start, keep.len()))));
+            keep.start = at;
+        }
+        at += bytes.len();
+        keep.end = if counts { at } else { keep.end };
+    }
+    out.extend((!keep.is_empty()).then(|| Slice::Here(all.part(keep.start, keep.len()))));
+    Ok(())
 }
 
 /// The batches in memory that decide a search by time. The headers say enough about all others.
@@ -317,37 +352,51 @@ impl Core {
             limit: most(call, r),
         };
         let (mut slots, mut bytes, mut done) = (Vec::with_capacity(count), 0, false);
+        // So many aborted parts are looked at for one answer. With more of them it ends earlier.
+        let mut parts = 1024usize;
         let pass = self.pass(call);
         for t in &r.topics {
             let first = found.parts.len();
             let topic = pass.check(Action::Read, t.topic, self.topics.find(t.topic, t.topic_id));
             for p in &t.partitions {
                 let from = found.slices.len();
-                let mut one = Place { index: p.partition, error: Error::None, high: -1, start: -1, slices: from..from };
+                let (index, slices) = (p.partition, from..from);
+                let mut one = Place { index, error: Error::None, high: -1, stable: -1, start: -1, slices };
                 match topic.and_then(|t| self.place(t, p.partition)) {
                     Ok((slot, part)) => {
-                        (one.high, one.start) = (part.durable, part.start);
+                        (one.high, one.stable, one.start) = (part.durable, part.stable(), part.start);
                         slots.push(slot);
                         if p.current_leader_epoch > 0 {
                             one.error = Error::UnknownLeaderEpoch;
                         } else if p.fetch_offset < part.start || p.fetch_offset > part.end {
                             one.error = Error::OffsetOutOfRange;
-                            one.high = -1;
+                            (one.high, one.stable) = (-1, -1);
                         } else {
                             let left = found.limit.saturating_sub(bytes);
                             let limit = left.min(p.partition_max_bytes.max(0) as usize);
-                            if p.fetch_offset < part.near() {
+                            let (at, end) = match found.committed {
+                                true => (part.marks.after(p.fetch_offset), part.stable()),
+                                false => (p.fetch_offset, part.durable),
+                            };
+                            if at < end && at < part.near() {
                                 if limit > 0 || bytes == 0 {
-                                    found.cold.push(Cold {
-                                        part: found.parts.len(),
-                                        slot,
-                                        offsets: p.fetch_offset..part.durable,
-                                        limit,
-                                    });
+                                    let (mut offsets, mut aborted) = (at..end, Vec::new());
+                                    let gone = found.committed.then(|| part.marks.aborted(at, end));
+                                    for run in gone.into_iter().flatten() {
+                                        if parts == 0 && !aborted.is_empty() {
+                                            offsets.end = run.start;
+                                            break;
+                                        }
+                                        parts = parts.saturating_sub(1);
+                                        aborted.push(run);
+                                    }
+                                    found.cold.push(Cold { part: found.parts.len(), slot, offsets, aborted, limit });
                                     bytes += limit.max(1);
                                 }
                             } else {
-                                let (more, full) = self.collect(part, p.fetch_offset, limit, bytes == 0, &mut found);
+                                let first = bytes == 0;
+                                let (more, full) =
+                                    self.collect(part, p.fetch_offset, at..end, limit, first, &mut found);
                                 bytes += more;
                                 // Nothing that comes later would still fit.
                                 done |= full && limit == left;
@@ -366,18 +415,42 @@ impl Core {
         (found, bytes, slots, done)
     }
 
-    /// Adds the batches from `offset` on, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck. Returns
-    /// how many bytes that are, and whether the next batch did not fit.
-    fn collect(&self, part: &Part, offset: i64, limit: usize, first: bool, found: &mut Fetched) -> (usize, bool) {
+    /// Adds the batches with these offsets, up to `limit` bytes. The first batch of an answer may be larger, or a consumer could get stuck. Returns
+    /// how many bytes that are, and whether the next batch did not fit. The client asked for `asked`, but up to the first offset all is aborted.
+    fn collect(
+        &self,
+        part: &Part,
+        asked: i64,
+        offsets: Range<i64>,
+        limit: usize,
+        first: bool,
+        found: &mut Fetched,
+    ) -> (usize, bool) {
         let mut bytes = 0;
-        let start = part.recent.partition_point(|s| s.end <= offset);
-        for s in part.recent.range(start..) {
+        if asked < offsets.end && offsets.is_empty() {
+            let past = batch::past(offsets.end - 1);
+            if past.len() > limit && !first {
+                return (0, true);
+            }
+            bytes = past.len();
+            found.slices.push(Slice::Here(Bytes::from(&past[..])));
+            return (bytes, false);
+        }
+        let gone = found.committed.then(|| part.marks.aborted(offsets.start, offsets.end));
+        let mut gone = gone.into_iter().flatten().peekable();
+        let mut i = part.recent.partition_point(|s| s.end <= offsets.start);
+        while let Some(s) = part.recent.get(i).filter(|s| s.base < offsets.end) {
+            if let Some(run) = gone.next_if(|run| run.start <= s.base) {
+                i = part.recent.partition_point(|s| s.end <= run.end);
+                continue;
+            }
             if bytes + s.bytes.len() > limit && !(first && bytes == 0) {
                 return (bytes, true);
             }
             found.slices.push(s.bytes.clone());
             found.hot.add(s.end - s.base, s.bytes.len());
             bytes += s.bytes.len();
+            i += 1;
         }
         (bytes, false)
     }
@@ -386,7 +459,7 @@ impl Core {
         let Body::Fetch(r) = call.request.body() else { return };
         let (found, bytes, slots, done) = self.look(&call, r);
         let need = most(&call, r).min(r.min_bytes.max(0) as usize);
-        let wait = r.max_wait_ms;
+        let (wait, committed) = (r.max_wait_ms, found.committed);
         if done || bytes >= need || wait <= 0 || slots.is_empty() || call.peer.is_gone() {
             return self.fetched(call.from, found, out);
         }
@@ -398,7 +471,7 @@ impl Core {
             }
         }
         self.fetching.insert(call.from.connection, id);
-        self.waits.insert(id, Wait { call, slots, need, have: bytes, timer });
+        self.waits.insert(id, Wait { call, committed, slots, need, have: bytes, timer });
     }
 
     pub(super) fn stop_waiting(&mut self, id: u64) -> Option<Wait> {
@@ -439,16 +512,17 @@ impl Core {
 
     // ---- List offsets.
 
-    pub(super) fn find(&self, slot: u64, time: i64) -> Result<Found, Error> {
+    /// Somebody who reads only what is committed finds nothing beyond that, and the end is there.
+    pub(super) fn find(&self, slot: u64, time: i64, committed: bool) -> Result<Found, Error> {
         let part = self.partition(slot).ok_or(Error::UnknownTopicOrPartition)?;
-        let start = part.start;
+        let (start, end) = (part.start, if committed { part.stable() } else { part.durable });
         let at = match time {
-            -1 => Some((part.durable, -1)),
+            -1 => Some((end, -1)),
             -2 | -4 => Some((start, -1)),
             _ => None,
         };
         if time < 0 && time != -3 {
-            return Ok(Found { at, rest: None });
+            return Ok(Found { at, rest: None, end: i64::MAX });
         }
         let (mut near, older) = (decide(part, time), start < part.near());
         let here = |s: &Slice| if let Slice::Here(b) = s { Some(b.clone()) } else { None };
@@ -457,7 +531,7 @@ impl Core {
             batch::search(&all, start, time)
         });
         let rest = (older || !near.is_empty()).then_some(Rest { slot, start, time, near, older });
-        Ok(Found { at: at.flatten(), rest })
+        Ok(Found { at: at.flatten(), rest, end })
     }
 
     /// Records before an offset go, although they are not old yet. Returns where the partition begins now. -1 stands for everything there is.
@@ -473,5 +547,90 @@ impl Core {
             self.loosen();
         }
         Ok(start)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{hash::Random, slice};
+
+    struct File(Vec<u8>);
+
+    impl slice::Source for File {
+        fn copy(&self, at: u64, to: &mut [u8]) -> io::Result<()> {
+            to.copy_from_slice(&self.0[at as usize..][..to.len()]);
+            Ok(())
+        }
+
+        fn is_near(&self, _: &Range<u64>) -> bool {
+            true
+        }
+
+        fn file(&self) -> Option<&std::fs::File> {
+            None
+        }
+    }
+
+    /// Batches in memory and in files, and everywhere between them some that were aborted.
+    #[test]
+    fn what_was_aborted_is_left_out() {
+        let (mut whole, mut parts) = (0, 0);
+        for seed in 0..2_000 {
+            let mut random = Random(seed);
+            let first = random.below(1_000) as i64;
+            let (mut slices, mut aborted, mut truth) = (Vec::new(), Vec::<Range<i64>>::new(), Vec::new());
+            let mut next = first;
+            for _ in 0..1 + random.below(4) {
+                let (mut bytes, start) = (Vec::new(), next);
+                for _ in 0..1 + random.below(6) {
+                    let records = vec![(5, &b"key"[..], &b"value"[..]); 1 + random.below(3) as usize];
+                    let mut b = batch::build(&records, -1, -1, -1);
+                    b[..8].copy_from_slice(&next.to_be_bytes());
+                    let offsets = next..next + records.len() as i64;
+                    next = offsets.end;
+                    // The first offset of a request is never an aborted one.
+                    match aborted.last_mut() {
+                        _ if offsets.start == first || random.below(3) > 0 => truth.push(b.clone()),
+                        Some(a) if a.end == offsets.start => a.end = offsets.end,
+                        _ => aborted.push(offsets),
+                    }
+                    bytes.extend_from_slice(&b);
+                }
+                slices.push(match random.below(2) {
+                    0 => Slice::Here(Bytes::from(&bytes[..])),
+                    _ => {
+                        let (at, len) = (random.below(100), bytes.len());
+                        let file = File([&vec![0; at as usize][..], &bytes].concat());
+                        Slice::There(slice::Part::new(Arc::new(file), at, len, next - start))
+                    }
+                });
+            }
+            let (mut at, mut out) = (first, Vec::new());
+            for slice in slices {
+                let offsets = at..slice.end(at);
+                at = offsets.end;
+                leave_out(slice, offsets, &aborted, &mut out).unwrap();
+            }
+            assert_eq!(at, next);
+            assert!(out.iter().all(|s| s.len() > 0), "a slice with nothing in it");
+            whole += out.iter().filter(|s| matches!(s, Slice::There(_))).count();
+            parts += out.len();
+            let out: Vec<u8> = out.iter().flat_map(|s| s.read().unwrap().to_vec()).collect();
+            assert_eq!(out, truth.concat(), "seed {seed}");
+        }
+        assert!(whole > 500 && parts > 5_000, "too easy: {whole} of {parts} straight from a file");
+    }
+
+    #[test]
+    fn what_brings_a_client_past_an_offset_is_a_whole_batch() {
+        for offset in [0, 7, 1 << 40] {
+            let b = batch::past(offset);
+            let head = batch::Batch::read(&b).unwrap();
+            assert_eq!((head.base, head.end(), head.len as usize), (offset, offset + 1, b.len()));
+            assert_eq!((head.attributes, head.producer, head.crc), (0x30, -1, crc32c::crc32c(&b[batch::COVERED..])));
+            let one = batch::records(&b).next().unwrap();
+            assert_eq!((one.offset, one.key), (offset, Some(&[0, 0, 0, 1][..])));
+        }
     }
 }

@@ -5,6 +5,7 @@ use aws_lc_rs::digest;
 use std::{
     io::{self, BufRead, ErrorKind::InvalidData, Read, Write},
     ops::Range,
+    sync::LazyLock,
 };
 
 /// Bytes before the first record.
@@ -431,6 +432,20 @@ pub fn hole(offsets: Range<i64>, time: i64) -> Vec<u8> {
     let crc = crc32c::crc32c(&o[COVERED..]);
     o[17..21].copy_from_slice(&crc.to_be_bytes());
     o
+}
+
+/// A batch that says that somebody has committed something. Clients keep it to themselves and go on after its offset. Nothing else brings all of them
+/// past offsets where nothing is left for them: some take a batch without records for one that is too long.
+pub fn past(offset: i64) -> Vec<u8> {
+    static ONE: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        let mut o = build_any(&[(-1, Some(&[0, 0, 0, 1]), Some(&[0; 6]))], -1, -1, -1);
+        o[COVERED..COVERED + 2].copy_from_slice(&0x30i16.to_be_bytes());
+        let crc = crc32c::crc32c(&o[COVERED..]);
+        o[17..21].copy_from_slice(&crc.to_be_bytes());
+        o
+    });
+    // The checksum does not cover the offset.
+    [&offset.to_be_bytes(), &ONE[8..]].concat()
 }
 
 /// The same as `varint`, out of a stream.

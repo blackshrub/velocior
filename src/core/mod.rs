@@ -17,6 +17,8 @@ pub mod pass;
 mod producers;
 pub mod quota;
 mod rules;
+#[allow(dead_code, reason = "no request leads here yet")]
+mod stable;
 mod topics;
 #[allow(dead_code, reason = "no request leads here yet")]
 mod transactions;
@@ -342,8 +344,8 @@ pub struct Append {
 pub enum Ask {
     /// Everything.
     Call(Box<Call>),
-    /// To find offsets by time. Each has the place of the partition in the request, its slot, and the time.
-    Find(Vec<(u32, u64, i64)>),
+    /// To find offsets by time. Each has the place of the partition in the request, its slot, and the time. Whether only what is committed counts.
+    Find(Vec<(u32, u64, i64)>, bool),
     /// To delete all records before an offset, although they are not old yet. Place, slot and offset.
     Cut(Vec<(u32, u64, i64)>),
     /// To create topics, because somebody asked for them.
@@ -410,6 +412,8 @@ pub struct Stored {
 pub struct Found {
     /// An offset and its time, as far as the records in memory tell.
     pub at: Option<(i64, i64)>,
+    /// An offset from here on is none for whoever asked.
+    pub end: i64,
     /// Where a better answer can be. Whoever looks there may have to wait for the disk.
     pub rest: Option<Rest>,
 }
@@ -1052,9 +1056,10 @@ impl Core {
         self.spent += EVENT;
         match ask {
             Ask::Call(call) => self.call(*call, out),
-            Ask::Find(all) => {
+            Ask::Find(all, committed) => {
                 self.spent += all.len() as u64;
-                let found = all.into_iter().map(|(place, slot, time)| (place, self.find(slot, time))).collect();
+                let find = |(place, slot, time)| (place, self.find(slot, time, committed));
+                let found = all.into_iter().map(find).collect();
                 self.reply(from, Answer::Found(found), out)
             }
             Ask::Cut(all) => {
@@ -1428,8 +1433,10 @@ impl Core {
         p.recent.push_back(Span { base, end, newest, since, bytes: group.payload(part) });
         self.log.recent.push_back((group.seq, slot));
         p.durable = end;
+        // Who reads only what is committed hears of this batch when nothing before it is open any more.
+        let stable = p.stable() == end;
         for id in &p.waiting {
-            if let Some(w) = self.waits.get_mut(id) {
+            if let Some(w) = self.waits.get_mut(id).filter(|w| stable || !w.committed) {
                 let before = w.have;
                 w.have += part.0.len as usize;
                 if before < w.need && w.have >= w.need {

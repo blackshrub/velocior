@@ -7,6 +7,7 @@ use super::{
     configs::{self, Limits},
     directory::{Configs, Directory, Entry, NAME, Topic},
     pass::Pass,
+    stable::Marks,
 };
 use crate::{
     hash::{Map, Seed},
@@ -187,6 +188,8 @@ pub struct Part {
     /// Records before this offset were compacted. Those that are still in memory may be older versions, so they are read from the segments.
     pub clean: i64,
     pub recent: VecDeque<Span>,
+    /// What transactions have open or have aborted here.
+    pub marks: Marks,
     /// Fetches that wait for records in this partition.
     pub waiting: BTreeSet<u64>,
 }
@@ -195,7 +198,12 @@ impl Part {
     pub const fn new() -> Part {
         let recent = VecDeque::new();
         let waiting = BTreeSet::new();
-        Part { start: 0, end: 0, durable: 0, bytes: 0, max_time: -1, clean: 0, recent, waiting }
+        Part { start: 0, end: 0, durable: 0, bytes: 0, max_time: -1, clean: 0, recent, marks: Marks::NONE, waiting }
+    }
+
+    /// How far readers of committed records may read.
+    pub fn stable(&self) -> i64 {
+        self.marks.undecided().min(self.durable).max(self.start)
     }
 
     /// From this offset on, records are read from memory.

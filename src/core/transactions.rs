@@ -13,13 +13,14 @@
 //! journal. Only the list of partitions that were added and got nothing yet is lost with the server, see `Owner::sure`.
 //!
 //! There is no network, no disk and no clock in here: the caller brings the time, and writes down each change before it takes effect.
-use super::change::Change;
+use super::{change::Change, stable::Runs};
 use crate::{
     hash::{Map, Seed},
     protocol::{error::Error, wire::Writer},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -46,8 +47,9 @@ pub struct Open {
     pub id: Id,
     /// It waits for a decision by a producer that came back for it, and takes nothing more.
     kept: bool,
-    /// The partitions and groups, and whether there is something of the transaction in them.
-    pub slots: BTreeMap<u64, bool>,
+    /// The partitions, and what the transaction has stored there if there is anything yet.
+    pub slots: BTreeMap<u64, Option<Runs>>,
+    /// The groups, and whether it has positions for them.
     pub groups: BTreeMap<Arc<str>, bool>,
 }
 
@@ -63,13 +65,11 @@ impl Open {
         }
     }
 
-    fn add(&mut self, place: Place<'_>, used: bool) {
+    fn add(&mut self, place: Place<'_>) {
         match place {
-            Place::Slot(slot) => *self.slots.entry(slot).or_default() |= used,
-            Place::Group(group) => match self.groups.get_mut(group) {
-                Some(before) => *before |= used,
-                None => drop(self.groups.insert(group.into(), used)),
-            },
+            Place::Slot(slot) => drop(self.slots.entry(slot).or_default()),
+            Place::Group(group) if !self.groups.contains_key(group) => drop(self.groups.insert(group.into(), false)),
+            Place::Group(_) => {}
         }
     }
 }
@@ -199,7 +199,7 @@ impl Transactions {
         let o = self.named(name).filter(|o| o.id.0 == id.0).ok_or(Error::InvalidProducerIdMapping)?;
         o.may_add(id)?;
         let open = self.open(id.0, now);
-        places.into_iter().for_each(|p| open.add(p, false));
+        places.into_iter().for_each(|p| open.add(p));
         Ok(())
     }
 
@@ -211,11 +211,27 @@ impl Transactions {
         if known { Ok(()) } else { Err(Error::InvalidTxnState) }
     }
 
-    /// Something was stored, now or before this start of the server. A batch whose producer has no name here came from another server, which had
-    /// decided its transaction.
-    pub fn took(&mut self, id: Id, place: Place<'_>, now: i64) {
+    /// A batch was stored, now or before this start of the server. Returns whether it is the first one of its transaction in this partition. One whose
+    /// producer has no name here came from another server, which had decided its transaction.
+    pub fn took(&mut self, id: Id, slot: u64, offsets: Range<i64>, now: i64) -> bool {
+        if !self.owners.get(&id.0).is_some_and(|o| o.may_add(id).is_ok()) {
+            return false;
+        }
+        let runs = self.open(id.0, now).slots.entry(slot).or_default();
+        match runs {
+            Some(runs) => runs.add(offsets),
+            None => {
+                *runs = Some(Runs::new(offsets));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The same for positions of a group.
+    pub fn took_positions(&mut self, id: Id, group: &str, now: i64) {
         if self.owners.get(&id.0).is_some_and(|o| o.may_add(id).is_ok()) {
-            self.open(id.0, now).add(place, true);
+            self.open(id.0, now).groups.insert(group.into(), true);
         }
     }
 
@@ -404,6 +420,14 @@ mod tests {
         if slot == SLOTS - 1 { Place::Group("app") } else { Place::Slot(slot) }
     }
 
+    /// Every batch has one offset: its place in the journal of the story.
+    fn store(all: &mut Transactions, id: Id, slot: u64, offset: i64, now: i64) {
+        match place(slot) {
+            Place::Group(group) => all.took_positions(id, group, now),
+            Place::Slot(slot) => drop(all.took(id, slot, offset..offset + 1, now)),
+        }
+    }
+
     /// Something that was sent in a transaction. The number says which one that was.
     #[derive(Debug, Clone, Copy)]
     struct Sent {
@@ -499,7 +523,7 @@ mod tests {
             assert!(open.next().is_none(), "two transactions of {} were open", NAMES[name]);
             match (ended, one) {
                 (Some((o, commit)), one) => {
-                    let used = o.slots.iter().filter(|s| *s.1).map(|s| *s.0);
+                    let used = o.slots.iter().filter(|s| s.1.is_some()).map(|s| *s.0);
                     let used: BTreeSet<u64> =
                         used.chain(o.groups.values().filter(|g| **g).map(|_| SLOTS - 1)).collect();
                     let stored = one.as_ref().map(|t| t.1.clone()).unwrap_or_default();
@@ -633,7 +657,7 @@ mod tests {
             assert_eq!(result.is_ok(), right, "{result:?} for a batch of {:?}", s);
             if result.is_ok() {
                 assert_eq!(self.truth[s.number].2, None, "a batch came after the end of its transaction");
-                self.all.took(s.id, place(s.slot), self.now);
+                store(&mut self.all, s.id, s.slot, self.log.len() as i64, self.now);
                 self.log.push(Entry::Stored(s.id, s.slot));
                 self.truth[s.number].1.insert(s.slot);
                 self.since[name].get_or_insert(self.now);
@@ -727,10 +751,10 @@ mod tests {
                 }
             }
             let mut all = Transactions::new(Seed(self.seed), 100);
-            for entry in &self.log {
+            for (offset, entry) in self.log.iter().enumerate() {
                 match entry {
                     Entry::Change(bytes) => drop(all.apply(&Change::read(&mut Reader::new(bytes)).unwrap())),
-                    Entry::Stored(id, slot) => all.took(*id, place(*slot), 0),
+                    Entry::Stored(id, slot) => store(&mut all, *id, *slot, offset as i64, 0),
                 }
             }
             all.wake(self.now);
@@ -843,7 +867,7 @@ mod tests {
         let mut all = Transactions::new(Seed(1), 10);
         let mut id = begin(&mut all, "a", None, 5, 0).unwrap();
         for (commit, wrong) in [(true, Error::InvalidTxnState), (false, Error::ProducerFenced)] {
-            all.took(id, Place::Slot(1), 0);
+            store(&mut all, id, 1, 0, 0);
             let next = end(&mut all, "a", id, commit, true).unwrap();
             assert_eq!(end(&mut all, "a", id, !commit, true), Err(wrong));
             assert_eq!(end(&mut all, "a", id, commit, true), Ok(next));
@@ -851,7 +875,7 @@ mod tests {
         }
         // An older client keeps its epoch.
         for commit in [true, false] {
-            all.took(id, Place::Slot(1), 0);
+            store(&mut all, id, 1, 0, 0);
             assert_eq!(end(&mut all, "a", id, commit, false), Ok(id));
             assert_eq!(end(&mut all, "a", id, !commit, false), Err(Error::InvalidTxnState));
             assert_eq!(end(&mut all, "a", id, commit, false), Ok(id));
@@ -871,7 +895,7 @@ mod tests {
     fn names_that_nobody_uses_are_forgotten() {
         let mut all = Transactions::new(Seed(1), 3);
         let busy = begin(&mut all, "busy", None, 1, 0).unwrap();
-        all.took(busy, Place::Slot(1), 0);
+        store(&mut all, busy, 1, 0, 0);
         for n in 2..50 {
             begin(&mut all, &format!("name-{n}"), None, n, n).unwrap();
             assert!(all.owners.len() <= 3 && all.of("busy").is_some());
@@ -884,8 +908,8 @@ mod tests {
         assert_eq!(all.check(others[0], Place::Slot(1), true), Err(Error::InvalidProducerIdMapping));
         // Somebody whose name was forgotten begins with another number.
         assert_eq!(begin(&mut all, "name-48", Some(others[0]), 60, 0), Ok((60, 0)));
-        all.took((60, 0), Place::Slot(1), 0);
-        all.took(others[1], Place::Slot(1), 0);
+        store(&mut all, (60, 0), 1, 0, 0);
+        store(&mut all, others[1], 1, 0, 0);
         assert_eq!(begin(&mut all, "one more", None, 61, 0), Err(Error::ConcurrentTransactions));
         end(&mut all, "busy", busy, true, true).unwrap();
         assert_eq!(begin(&mut all, "one more", None, 61, 0), Ok((61, 0)));

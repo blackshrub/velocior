@@ -273,15 +273,15 @@ mod tests {
         let mut restored = Core::new(Settings::default(), w.journal.clone());
         restored.restore(&snapshot).unwrap();
         assert_eq!(restored.parts.len(), 1);
-        assert_eq!(restored.find(first, -1).unwrap().at, Some((0, -1)));
-        assert_eq!(restored.find(last, -1).unwrap().at, Some((3, -1)));
+        assert_eq!(restored.find(first, -1, false).unwrap().at, Some((0, -1)));
+        assert_eq!(restored.find(last, -1, false).unwrap().at, Some((3, -1)));
         assert_eq!(restored.cut(first, -1), Ok(0));
         assert_eq!(restored.cut(first, 1), Err(Error::OffsetOutOfRange));
-        assert!(restored.find(first - 1, -1).is_err());
-        assert!(restored.find(last + 1, -1).is_err());
+        assert!(restored.find(first - 1, -1, false).is_err());
+        assert!(restored.find(last + 1, -1, false).is_err());
         restored.apply(&Change::NoTopic { id: id(1) }).unwrap();
-        assert!(restored.find(first, -1).is_err());
-        assert!(restored.find(last, -1).is_err());
+        assert!(restored.find(first, -1, false).is_err());
+        assert!(restored.find(last, -1, false).is_err());
         assert!(restored.parts.is_empty());
     }
 
