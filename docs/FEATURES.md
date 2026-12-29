@@ -1,6 +1,6 @@
 # Features
 
-Every feature has a name, one sentence and its proof. All of them belong to the one edition.
+Every feature has a name, one sentence and its proof.
 
 ## One Log
 
@@ -84,11 +84,10 @@ Kafka 4.4, all 18,219 records were identical in offset, timestamp, key, value an
 
 **Prometheus without an exporter.** `--metrics` provides 26 metrics, six alert rules and the health checks for a load balancer. [Monitoring](MONITORING.md)
 
-### One Edition
+### Unlimited Cores
 
-**Every feature free for your business.** There is no paid edition and no limit on processor cores. [What the licence allows](FAQ.md#what-does-the-licence-allow).
-Features that other vendors sell separately are on the
-[roadmap](ROADMAP.md#features-other-vendors-license-separately) of the same edition.
+**Free for any number of cores.** Every feature above is free for your business, without a licence key. The Community Edition of Redpanda is free for
+[up to 50 cores per organization](https://docs.redpanda.com/current/get-started/licensing/overview/). [What the licence allows](FAQ.md#what-does-the-licence-allow)
 
 ## Next
 

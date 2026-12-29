@@ -27,8 +27,9 @@ def component(kind, package):
     entry = {"type": kind, "name": name, "version": version}
     if checksum := checksums[name, version]:
         entry["hashes"] = [{"alg": "SHA-256", "content": checksum}]
-    # Older crates write MIT/Apache-2.0, which means the same.
-    entry["licenses"] = [{"expression": package["license"].replace("/", " OR ")}]
+    # Older crates write MIT/Apache-2.0, which means the same. Only our own licence has no short name of its own.
+    expression = package["license"] if checksum else "LicenseRef-PolyForm-Perimeter-1.0.1"
+    entry["licenses"] = [{"expression": expression.replace("/", " OR ")}]
     entry["purl"] = f"pkg:cargo/{name}@{quote(version)}"
     return entry
 

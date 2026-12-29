@@ -12,7 +12,7 @@ velocior is a source-available streaming platform that takes the place of Apache
 2. Kafka clients work unchanged. A difference is a defect.
 3. Nothing has to be configured before the first message.
 4. A claim is published only with the script that proves it, at the same guarantee for everyone, including where others win.
-5. The whole program is free to use, also in production, and its source is public under the Elastic License 2.0. No limit on cores, no feature behind a key. Nobody may offer it to others as a hosted or managed service.
+5. The program in this repository is free to use, also in production, and its source is public under the PolyForm Perimeter License 1.0.1. No limit on cores, no feature behind a key. Nobody may use it for a product that competes with velocior. A paid edition with further features may follow. It has a repository of its own.
 
 ## Not in scope
 

@@ -1,5 +1,7 @@
-velocior is under the Elastic License 2.0, see LICENSE. Versions up to commit 93a1724 of 29 December 2026 were published under the Apache License,
-Version 2.0, and stay under it.
+Required Notice: Copyright blackshrub (https://velocior.io)
+
+velocior is under the PolyForm Perimeter License 1.0.1, see LICENSE. On 29 December 2026 two earlier licences ended: versions up to commit 93a1724 were
+published under the Apache License, Version 2.0, and commit 54337f5 under the Elastic License 2.0. Those versions stay under these licences.
 
 The message definitions in protocol/messages come from Apache Kafka (https://kafka.apache.org), Copyright The Apache Software
 Foundation, and are used under the Apache License, Version 2.0, see protocol/LICENSE. The code in src/protocol/messages.rs is generated from them.

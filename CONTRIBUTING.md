@@ -49,4 +49,5 @@ Signed-off-by: Your Name <you@example.com>
 ```
 
 With it you confirm the [Developer Certificate of Origin](https://developercertificate.org): you wrote the change, or you have the right to pass it on, and it may be used under the
-[Elastic License 2.0](LICENSE). The line stays in the public history. Commits without it cannot be merged.
+[PolyForm Perimeter License 1.0.1](LICENSE). You also allow the maintainer to publish it under other terms, for example in a paid edition. The line stays in the
+public history. Commits without it cannot be merged.

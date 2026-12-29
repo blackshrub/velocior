@@ -197,13 +197,13 @@ def migration(c):
     side = lambda x, fill: ''.join(bar(x + 12, 12 + y + 4, w, 7, fill, 2) for y, w in rows)
     return ring(1, 5, 92, 68, c['other'], 8) + side(0, c['other']) + ring(251, 5, 92, 68, c['ours'], 8) + side(250, c['ours']) + ''.join(arrow(112, 22 + i * 17, 120, c['soft']) for i in range(3)) + text('18,219 of 18,219 records identical', 0, 104, 18, c['text'], 700)
 
-def edition(c):
-    lock = stroke('M314 33v-3a5 5 0 0 1 10 0v3', c['soft'], 2) + bar(310, 33, 18, 11, c['soft'], 2)
-    return text('Other vendors', 0, 17, 18, c['text'], 500) + text('partly paid', W, 17, 18, c['soft'], 500, 'end') + bar(0, 27, 216, 22, c['other']) + ring(221, 28, 122, 20, c['other'], 3, ' stroke-dasharray="4 4"') + lock \
-        + text('velocior', 0, 77, 18, c['text'], 700) + text('all free', W, 77, 18, c['text'], 700, 'end') + bar(0, 87, W, 22, c['ours'])
+def cores(c):
+    row = lambda y, n, fill: ''.join(bar(i * 14.3, y, 10, 22, fill, 2) for i in range(n))
+    return text('Redpanda Community', 0, 17, 18, c['text'], 500) + text('up to 50 cores', W, 17, 18, c['soft'], 500, 'end') + row(27, 8, c['other']) \
+        + text('velocior', 0, 77, 18, c['text'], 700) + text('no limit', W, 77, 18, c['text'], 700, 'end') + row(87, 24, c['ours'])
 
 
-FEATURES = {'Disk-First Writes': disk, 'Crash-Tested': crash, 'Gapless Scaling': gapless, 'Lean Core': lean, 'Small Footprint': footprint, 'Instant Recovery': recovery, 'Drop-In Switch': switch, 'One-Command Migration': migration, 'One Edition': edition}
+FEATURES = {'Disk-First Writes': disk, 'Crash-Tested': crash, 'Gapless Scaling': gapless, 'Lean Core': lean, 'Small Footprint': footprint, 'Instant Recovery': recovery, 'Drop-In Switch': switch, 'One-Command Migration': migration, 'Unlimited Cores': cores}
 WORDS = (HERE.parent / 'docs/FEATURES.md').read_text()
 def tile(name): return FEATURES[name], name, re.search(rf'^### {re.escape(name)}\n\n\*\*(.+?)\.\*\*', WORDS, re.M)[1]  # name and line stand in the documentation only
 GROUPS = [(part.split('\n')[0], [tile(name) for name in re.findall(r'^### (.+)', part, re.M) if name in FEATURES]) for part in WORDS.split('\n## ')[1:]]

@@ -14,7 +14,7 @@ const PICTURES: Record<string, [string, string]> = {
   'Instant Recovery': ['recovery', 'velocior answers after 0.15 s, Kafka after 15.1 s.'],
   'Drop-In Switch': ['switch', 'Clients for Java, Python, Go, Node.js, .NET and C/C++ work.'],
   'One-Command Migration': ['migration', '18,219 of 18,219 records identical.'],
-  'One Edition': ['edition', 'Products of other vendors are partly paid. velocior is free in all parts.'],
+  'Unlimited Cores': ['cores', 'Redpanda Community is free up to 50 cores. velocior has no limit.'],
 };
 
 export interface Feature { name: string; line: string; to: string; picture?: string; alt?: string }

@@ -17,7 +17,7 @@ or compaction of topics. [Project status](docs/ROADMAP.md#project-status)
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/files/features-phone-night.svg">
   <source media="(max-width: 640px)" srcset="brand/files/features-phone-day.svg">
   <source media="(prefers-color-scheme: dark)" srcset="brand/files/features-night.svg">
-  <img src="brand/files/features-day.svg" width="100%" alt="Disk-First Writes: on disk, then acknowledged. Crash-Tested: 71,808 simulated crashes, no acknowledged record lost. Gapless Scaling: 41 of 41 records received while partitions are added, Kafka 16. Lean Core: 7.0 s of CPU time, Kafka 20.3. Small Footprint: 82 MB of memory, Kafka 1,002. Instant Recovery: 0.15 s without an answer after a crash, Kafka 15.1. Drop-In Switch: clients for Java, Python, Go, Node.js, .NET and C/C++ keep their code. One-Command Migration: 18,219 of 18,219 records identical. One Edition: every feature free for your business.">
+  <img src="brand/files/features-day.svg" width="100%" alt="Disk-First Writes: on disk, then acknowledged. Crash-Tested: 71,808 simulated crashes, no acknowledged record lost. Gapless Scaling: 41 of 41 records received while partitions are added, Kafka 16. Lean Core: 7.0 s of CPU time, Kafka 20.3. Small Footprint: 82 MB of memory, Kafka 1,002. Instant Recovery: 0.15 s without an answer after a crash, Kafka 15.1. Drop-In Switch: clients for Java, Python, Go, Node.js, .NET and C/C++ keep their code. One-Command Migration: 18,219 of 18,219 records identical. Unlimited Cores: free for any number of cores.">
 </picture>
 </a>
 
@@ -91,5 +91,5 @@ velocior --data /var/lib/velocior --follow kafka-1:9092
 
 [Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Encryption and access](docs/ENCRYPTION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-*Velocior* is Latin for "faster" and is pronounced veh-LOH-see-or. [Elastic License 2.0](LICENSE): free to use in your business, not to be offered as a managed service. Kafka, Pulsar and Iggy are trademarks of the Apache Software
+*Velocior* is Latin for "faster" and is pronounced veh-LOH-see-or. [PolyForm Perimeter 1.0.1](LICENSE): free to use in your business, not in a product that competes with velocior. Kafka, Pulsar and Iggy are trademarks of the Apache Software
 Foundation. All other names belong to their respective owners. velocior is not affiliated with any of them.

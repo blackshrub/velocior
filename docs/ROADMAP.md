@@ -190,7 +190,7 @@ Later: access to the same records through the protocols of Redis, a search engin
 
 ## Features other vendors license separately
 
-velocior has one edition. The following features belong to a paid edition or service of another vendor, according to these pages on 27 December 2026:
+Some of the planned features may become part of a paid edition of velocior. The available ones are free. The following features belong to a paid edition or service of another vendor, according to these pages on 27 December 2026:
 [Confluent](https://docs.confluent.io/platform/current/installation/license.html), [Redpanda](https://docs.redpanda.com/current/get-started/licensing/overview/),
 [AutoMQ](https://docs.automq.com/automq/what-is-automq/licensing-and-enterprise-features), [Synadia](https://www.synadia.com/platform) for NATS and
 [Aeron Premium](https://aeron.io/aeron-premium/). Two of them are available in velocior, all others are planned.
