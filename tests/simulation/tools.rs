@@ -222,7 +222,7 @@ fn a_tool_finds_every_producer_of_a_partition() {
     ];
     let question = DescribeProducersRequest { topics };
     let mut next = 5000;
-    for busy in [false, true, true] {
+    for busy in (0..12).map(|round| round > 0) {
         let number = w.send(&question, 0);
         while busy && w.answers.iter().all(|a| a.0 != number) {
             store(&mut w, &mut sent, next);
