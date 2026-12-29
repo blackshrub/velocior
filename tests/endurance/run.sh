@@ -32,7 +32,7 @@ start() {
   server=$!; echo "$server" > "$WORK/server.pid"
   until curl -sf --noproxy '*' -m 2 -o /dev/null http://127.0.0.1:9308/ready; do
     kill -0 "$server" 2> /dev/null || { ended; return; }
-    [ $((${EPOCHREALTIME/[.,]/} - from)) -lt 120000000 ] || { ready='not ready after 120 s'; note "$SECONDS" "WRONG: $ready"; return; }
+    [ $((${EPOCHREALTIME/[.,]/} - from)) -lt 120000000 ] || { ready='not ready after 120 s'; note "$SECONDS" "WRONG: $ready"; timeouts=$((timeouts + 1)); return; }
     sleep 0.1
   done
   ready=$(awk -v time=$((${EPOCHREALTIME/[.,]/} - from)) 'BEGIN { printf "ready after %.1f s", time / 1000000 }')
@@ -53,7 +53,9 @@ disturb() {
   case $1 in
     0) kill -9 "$server"; wait "$server" 2> /dev/null; start; what="killed and started again, $ready" ;;
     1) kill "$server"; for _ in {1..600}; do kill -0 "$server" 2> /dev/null || break; sleep 0.1; done
-       kill -9 "$server" 2> /dev/null && note "$at" 'still there 60 s after SIGTERM, killed'
+       if kill -9 "$server" 2> /dev/null; then
+         note "$at" 'WRONG: still there 60 s after SIGTERM, killed'; timeouts=$((timeouts + 1))
+       fi
        wait "$server" 2> /dev/null; what="ended with code $? and started again"; start; what+=", $ready" ;;
     2) kill -STOP "$server"; sleep 5; kill -CONT "$server"; what='stopped for 5 s' ;;
     3) cat /dev/zero > "$WORK/disk/filler" 2> /dev/null; sleep 5; what='disk full for 10 s'
@@ -67,7 +69,7 @@ disturb() {
   touch "$WORK/disturbed"; note "$at" "$what"
 }
 
-seed=${SEED:-$RANDOM}; RANDOM=$seed; by_itself=0; ready=; turn=0
+seed=${SEED:-$RANDOM}; RANDOM=$seed; by_itself=0; timeouts=0; ready=; turn=0
 note 0 "$duration s with $RATE records a second, SEED=$seed"
 start; touch -d yesterday "$WORK/server.pid"  # the first start is no restart
 SECONDS=0
@@ -86,4 +88,7 @@ wait "$clients"; wrong=$?
 [ "$wrong" -lt 99 ] || { echo "WRONG  the clients broke off, see clients.log in $WORK"; wrong=1; }
 if [ "$by_itself" -eq 0 ]; then echo "OK     the server never ended by itself, with $turn disturbances"
 else echo "WRONG  the server ended by itself, $by_itself times with $turn disturbances, see log.txt and server.log in $WORK"; wrong=$((wrong + 1)); fi
+if [ "$timeouts" -gt 0 ]; then
+  echo "WRONG  $timeouts timeouts during startup or shutdown, see log.txt in $WORK"; wrong=$((wrong + 1))
+fi
 exit "$wrong"

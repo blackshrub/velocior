@@ -54,6 +54,10 @@ def number_of(message):
     return int(message.value().split(b" ", 1)[0])
 
 
+def payload(number):
+    return (b"%d " % number).ljust(1024, b".")
+
+
 def behind():
     return sum(max(0, confirmed - got) for confirmed, got in zip(acknowledged, read))
 
@@ -62,6 +66,10 @@ def check(due, message):
     """Looks at one record. due: the number that comes next in each partition of this consumer, unknown until the first record after an assignment."""
     partition, number, offset = message.partition(), number_of(message), message.offset()
     with lock:
+        if message.key() != str(partition).encode() or message.value() != payload(number):
+            count["changed"] += 1
+            if count["changed"] <= 10:
+                note(f"WRONG: changed key or value in partition {partition} at offset {offset}")
         expected = due.get(partition) or min(number, read[partition] + 1)
         if number > expected:
             count["lost"] += number - expected
@@ -111,7 +119,7 @@ def produce():
     while seconds() < duration:
         partition, number = sent % partitions, sent // partitions + 1
         try:
-            producer.produce(topic, (b"%d " % number).ljust(1024, b"."), str(partition), partition, on_delivery=delivered)
+            producer.produce(topic, payload(number), str(partition), partition, on_delivery=delivered)
             sent += 1
         except BufferError:  # the queue of the client is full, because the server was away for long
             time.sleep(0.1)
@@ -194,15 +202,23 @@ def result(good, text):
     print("OK    " if good else "WRONG ", text, flush=True)
 
 
-result(not (count["lost"] or count["refused"] or count["back"]),
-       f"no record lost: {sum(read)} read in order, {count['lost']} missing, {count['refused']} never confirmed, {count['again']} read again after a rebalance or "
+result(all(not reader.is_alive() for reader in readers), "both consumers stopped and closed their groups")
+result(not (count["lost"] or count["refused"] or count["back"] or count["twice"] or count["changed"]),
+       f"{sum(read)} read, {count['changed']} changed, {count['lost']} missing, {count['refused']} never confirmed, {count['again']} read again after a rebalance or "
        f"a restart ({count['twice']} of them stored twice), {count['back']} times back without a reason")
 result(sum(acknowledged) and not behind(), f"every acknowledged record was read: {behind()} of {sum(acknowledged)} were not")
-result(peaks[0] and peaks[2] <= 1.25 * peaks[0], f"memory in the second half: at most {peaks[2] / 1024:.0f} MB in its last third, {peaks[0] / 1024:.0f} MB in its first")
+result(all(peaks) and peaks[2] <= 1.25 * peaks[0], f"memory in the second half: at most {peaks[2] / 1024:.0f} MB in its last third, {peaks[0] / 1024:.0f} MB in its first")
 first, last = share(quiet[0], 0.99), share(quiet[2], 0.99)
 result(0 < last <= 2 * first, f"latency: 99 % within {last} ms in the last third, {first} ms in the first, both without the disturbed lines")
 group = Consumer(server | {"group.id": "readers"})
 places = group.committed([TopicPartition(topic, partition) for partition in range(partitions)], timeout=30)
-lag = sum(group.get_watermark_offsets(place, timeout=30)[1] - max(place.offset, 0) for place in places)
-result(lag == 0, f"lag at the end: the group is {lag} records before the end of its partitions")
+# One partition ahead of its end must not cancel another one behind.
+caught_up = set()
+for place in places:
+    if place.error is None and 0 <= place.partition < partitions:
+        high = group.get_watermark_offsets(place, timeout=30)[1]
+        if place.offset == high == ends[place.partition] + 1:
+            caught_up.add(place.partition)
+missing = sorted(set(range(partitions)) - caught_up)
+result(not missing, f"partitions where the group, the reader and the end of the log disagree: {missing}")
 os._exit(wrong)
