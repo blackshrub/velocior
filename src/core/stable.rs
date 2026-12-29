@@ -13,6 +13,9 @@ use std::{
 /// What transactions have open in a partition, and what they left behind there. Most partitions have nothing of it, and pay only for a pointer.
 pub struct Marks(Option<Box<Inner>>);
 
+/// Producers, and from where to where something of them was aborted.
+type Parts = Vec<(i64, Range<i64>)>;
+
 #[derive(Default)]
 struct Inner {
     /// The first offset of each transaction that is open.
@@ -24,9 +27,9 @@ struct Inner {
     /// Everything before this offset is in a segment or on the way into one.
     settled: i64,
     /// The part of `young` that the next segment will leave out.
-    next: Vec<(i64, Range<i64>)>,
+    next: Parts,
     /// The parts of `young` that a segment has left out. The batches can still be in memory, which begins to let go of them after this offset.
-    left: VecDeque<(i64, Vec<(i64, Range<i64>)>)>,
+    left: VecDeque<(i64, Parts)>,
 }
 
 impl Marks {

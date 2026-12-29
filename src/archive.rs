@@ -627,11 +627,13 @@ pub enum Merge {
     Done,
 }
 
+/// A merged segment that does not count yet: its number, those it stands for, its index, and what was left out of each partition.
+type Pending = (u64, Vec<u64>, Index, Vec<(u64, Aborted)>);
+
 /// How much each segment weighs. Only the thread that cleans needs this.
 #[derive(Default)]
 struct Tally {
-    /// A merged segment that does not count yet, and those it stands for.
-    pending: Option<(u64, Vec<u64>, Index, Vec<(u64, Aborted)>)>,
+    pending: Option<Pending>,
     /// Written again because of what was aborted there, since the last cleaning.
     again: BTreeSet<u64>,
     /// Last start of each partition with runs in the archive. Slot numbers are never reused.
