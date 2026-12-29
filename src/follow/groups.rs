@@ -5,11 +5,14 @@ use super::{
     link::{Link, wrong},
     *,
 };
+use offset_fetch_request::OffsetFetchRequestTopic;
 
 /// Kafka has them since 2.5: only then it says that a transaction is about to move a position.
 const LIST: i16 = 2;
 const POSITIONS: i16 = 7;
 const COMMIT: i16 = 7;
+/// A transaction that is not decided is about to move this position.
+const UNSTABLE: i16 = 88;
 /// How often it looks whether the records before a position have come.
 pub const SOON: Duration = Duration::from_millis(20);
 
@@ -21,6 +24,8 @@ pub struct Groups {
     /// Groups that somebody else has moved here.
     alone: HashSet<String>,
     said: HashSet<String>,
+    /// A position that the source has not decided at the last look.
+    open: Option<String>,
 }
 
 struct Written {
@@ -41,19 +46,42 @@ struct Position {
 /// The positions of a group, each as its error if it has one.
 type All = Vec<((String, i32), Result<(i64, String), i16>)>;
 
-fn positions(link: &mut Link, group_id: &str) -> io::Result<Result<All, i16>> {
-    link.say(&OffsetFetchRequest { group_id, topics: None, require_stable: true, ..Default::default() }, POSITIONS)?;
+/// In these partitions, or in all where the group has a position.
+fn positions(link: &mut Link, group_id: &str, of: Option<&BTreeMap<String, Vec<i32>>>) -> io::Result<Result<All, i16>> {
+    let one = |(name, parts): (_, &Vec<i32>)| OffsetFetchRequestTopic { name, partition_indexes: parts.clone() };
+    let topics = of.map(|of| of.iter().map(|(name, parts)| one((name.as_str(), parts))).collect());
+    link.say(&OffsetFetchRequest { group_id, topics, require_stable: true, ..Default::default() }, POSITIONS)?;
     let mut buf = Vec::new();
     let r: OffsetFetchResponse<'_> = link.hear(&mut buf, POSITIONS)?;
     if r.error_code != 0 {
         return Ok(Err(r.error_code));
     }
     let all = r.topics.iter().flat_map(|t| t.partitions.iter().map(move |p| (t.name, p)));
+    let all = all.filter(|(_, p)| p.error_code != 0 || p.committed_offset >= 0);
     let all = all.map(|(name, p)| {
         let is = (p.committed_offset, p.metadata.unwrap_or("").to_string());
         ((name.to_string(), p.partition_index), if p.error_code == 0 { Ok(is) } else { Err(p.error_code) })
     });
     Ok(Ok(all.collect()))
+}
+
+/// All positions of a group. A list of them leaves out one that a transaction is about to set for the first time. `last` asks for each partition by its
+/// name too, and there such a position is an error.
+fn every(link: &mut Link, group: &str, last: Option<&BTreeMap<String, Vec<i32>>>) -> io::Result<Result<All, i16>> {
+    let mut all = match positions(link, group, None)? {
+        Ok(all) => all,
+        e => return Ok(e),
+    };
+    if last.is_some() {
+        let named = match positions(link, group, last)? {
+            Ok(named) => named,
+            e => return Ok(e),
+        };
+        let newer: HashSet<_> = named.iter().map(|(key, _)| key).collect();
+        all.retain(|(key, _)| !newer.contains(key));
+        all.extend(named);
+    }
+    Ok(Ok(all))
 }
 
 /// The groups that a server knows, with the type of their protocol. It is empty as long as a group has never had a member.
@@ -112,6 +140,8 @@ impl Groups {
         self.links.insert(String::new(), there);
 
         let (mut complete, mut waiting) = (true, HashMap::new());
+        let copied = last.then(|| f.all_copied());
+        self.open = None;
         // Each server knows only the groups that it looks after.
         for b in &r.brokers {
             let host = if b.host.contains(':') { format!("[{}]", b.host) } else { b.host.to_string() };
@@ -133,10 +163,18 @@ impl Groups {
                 } else if self.alone.contains(&group) {
                     "somebody else has moved it here. Once it is deleted here, its positions are copied again"
                 } else {
-                    match positions(link, &group)? {
+                    match every(link, &group, copied.as_ref())? {
                         Ok(all) => {
-                            let (list, sure) = f.known(all);
+                            let (list, sure, open) = f.known(all);
                             complete &= sure;
+                            if let Some((topic, partition)) = open {
+                                self.open = Some(format!(
+                                    "a transaction that is still open there moves group {} in topic {topic} partition {partition}. See it with \
+                                     kafka-transactions.sh --bootstrap-server {} list",
+                                    open::shown(&group),
+                                    f.source
+                                ));
+                            }
                             waiting.insert(group, list);
                             continue;
                         }
@@ -182,7 +220,7 @@ impl Groups {
         }
         if new.iter().any(|n| !n.3) {
             if let Some(old) = old {
-                let is: HashMap<_, _> = positions(here, group)?.unwrap_or_default().into_iter().collect();
+                let is: HashMap<_, _> = positions(here, group, None)?.unwrap_or_default().into_iter().collect();
                 if old.iter().any(|(key, w)| matches!(is.get(key), Some(Ok(p)) if p.0 != w.to)) {
                     self.alone.insert(group.into());
                     return Ok(());
@@ -232,9 +270,18 @@ impl Groups {
 }
 
 impl Following {
-    /// The positions in partitions that are copied, and whether all of them are certain.
-    fn known(&self, all: All) -> (Vec<Position>, bool) {
+    fn all_copied(&self) -> BTreeMap<String, Vec<i32>> {
+        let mut all: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (topic, partition) in self.copied.lock().unwrap().keys() {
+            all.entry(topic.clone()).or_default().push(*partition);
+        }
+        all
+    }
+
+    /// The positions in partitions that are copied, whether all of them are certain, and one that a transaction is about to move.
+    fn known(&self, all: All) -> (Vec<Position>, bool, Option<(String, i32)>) {
         let (copied, out, mut sure) = (self.copied.lock().unwrap(), self.left_out.lock().unwrap(), true);
+        let mut open = None;
         let mut list = Vec::new();
         for (key, is) in all {
             if out.contains(&key) || INTERNAL.contains(&&key.0[..]) {
@@ -250,12 +297,14 @@ impl Following {
                     list.push(Position { part, copied, from, note });
                 }
                 Ok(_) => {}
-                // Most often a transaction that is about to move it.
-                Err(_) => sure = false,
+                Err(e) => {
+                    sure = false;
+                    open = open.or((e == UNSTABLE).then_some(key));
+                }
             }
         }
         list.sort_by(|a, b| (&a.part.topic, a.part.index).cmp(&(&b.part.topic, b.part.index)));
-        (list, sure)
+        (list, sure, open)
     }
 
     pub(super) fn bring_groups(&self) {
@@ -279,10 +328,11 @@ impl Following {
     pub fn last_look(&self, patience: Duration) -> bool {
         let until = Instant::now() + patience;
         self.last.store(true, Relaxed);
-        let mut result = Err(wrong("there was no time for it"));
+        let (mut result, mut open) = (Err(wrong("there was no time for it")), None);
         while Instant::now() < until && !matches!(result, Ok(true)) {
             if let Ok(mut groups) = self.groups.try_lock() {
                 result = groups.look(self, until, true);
+                open = groups.open.take();
                 if result.is_err() {
                     groups.links.clear();
                 }
@@ -290,7 +340,7 @@ impl Following {
             thread::sleep(SOON);
         }
         let all = matches!(result, Ok(true));
-        let why = result.err().map_or("a transaction or records are missing".into(), |e| e.to_string());
+        let why = result.err().map(|e| e.to_string()).or(open).unwrap_or("a transaction or records are missing".into());
         let what = if all { "are here".into() } else { format!("may be older here than there: {why}") };
         println!("Following {}: it ends, and the group positions and settings {what}", self.source);
         all

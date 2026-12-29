@@ -428,10 +428,10 @@ impl Following {
             ),
             Err(e) => println!("Following {}: nobody can say whether all records are here, {e}", self.source),
         }
-        if !matches!(missing, Ok((0, ..)))
-            && let Some(why) = self.waits(Duration::ZERO)
+        if matches!(missing, Ok((1.., ..)))
+            && let Some(why) = self.what_is_open()
         {
-            println!("Following {}: {}", self.source, self.why(why));
+            println!("Following {}: {why}", self.source);
         }
         positions && matches!(missing, Ok((0, ..)))
     }

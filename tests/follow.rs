@@ -1214,6 +1214,31 @@ impl Open {
         put(&mut self.0, Some(self.1), topic, 0, &b);
     }
 
+    /// Moves the position of a group in partition 0, once this transaction is committed.
+    fn position(&mut self, group_id: &str, name: &str, committed_offset: i64) {
+        use txn_offset_commit_request::*;
+        let (Open(c, transactional_id, producer_id, producer_epoch), mut buf) = (self, Vec::new());
+        let (transactional_id, producer_id, producer_epoch) = (*transactional_id, *producer_id, *producer_epoch);
+        let ask = AddOffsetsToTxnRequest { transactional_id, producer_id, producer_epoch, group_id };
+        assert_eq!(call::<AddOffsetsToTxnResponse>(c, &mut buf, &ask, 3).error_code, 0);
+        let partitions = vec![TxnOffsetCommitRequestPartition {
+            committed_offset,
+            committed_metadata: Some("a note"),
+            ..Default::default()
+        }];
+        let topics = vec![TxnOffsetCommitRequestTopic { name, partitions, ..Default::default() }];
+        let ask = TxnOffsetCommitRequest {
+            transactional_id,
+            group_id,
+            producer_id,
+            producer_epoch,
+            topics,
+            ..Default::default()
+        };
+        let r: TxnOffsetCommitResponse<'_> = call(c, &mut buf, &ask, 3);
+        assert_eq!(r.topics[0].partitions[0].error_code, 0);
+    }
+
     fn end(mut self, committed: bool) {
         let Open(_, transactional_id, producer_id, producer_epoch) = self;
         let ask = EndTxnRequest { transactional_id, producer_id, producer_epoch, committed };
@@ -1301,4 +1326,54 @@ fn a_transaction_that_is_open_holds_up_the_switch_and_has_a_name() {
     for topic in ["orders", "clicks"] {
         assert_eq!((committed(source, topic), end_of(source, topic)), (committed(p.1, topic), end_of(p.1, topic)));
     }
+}
+
+/// A list of the positions of a group says nothing about one that a transaction is about to set for the first time.
+#[test]
+fn the_first_position_of_a_group_in_an_open_transaction_holds_up_the_switch() {
+    let source = server("first-position-source", Settings::default());
+    new_topic(source, "inbox", 1, &[]);
+    put_some(source, "inbox", 0, 8);
+    let mut ledger = Open::begin(source, "ledger", &[]);
+    ledger.position("books", "inbox", 4);
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-position-here");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_file(data.with_extension("out"));
+    let mut p = Program::start(&data, Some(source));
+    until("the records are here", || end_of(p.1, "inbox") == 8);
+    let (all, said) = p.end();
+    let why = format!(
+        "may be older here than there: a transaction that is still open there moves group books in topic inbox partition 0. See it with \
+         kafka-transactions.sh --bootstrap-server {source} list\n"
+    );
+    assert!(!all && said.contains("all records are here") && said.contains(&why), "{said}");
+    drop(p);
+    ledger.end(true);
+    let mut p = Program::start(&data, Some(source));
+    until("the records are here", || end_of(p.1, "inbox") == 8);
+    let (all, said) = p.end();
+    assert!(all, "{said}");
+    drop(p);
+    assert_eq!(position(Program::start(&data, None).1, "books", "inbox", 0), 4);
+}
+
+/// Whoever reads this may be about to end a transaction of somebody else, so it only says what the source has confirmed.
+#[test]
+fn a_source_that_is_gone_says_nothing_about_its_transactions() {
+    let [there, data] = ["silent-source", "silent-here"].map(|name| Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+    for folder in [&there, &data] {
+        let _ = std::fs::remove_dir_all(folder);
+        let _ = std::fs::remove_file(folder.with_extension("out"));
+    }
+    let source = Program::start(&there, None);
+    new_topic(source.1, "orders", 1, &[]);
+    put_some(source.1, "orders", 0, 3);
+    let mut open = Open::begin(source.1, "billing", &["orders"]);
+    open.put("orders", "undecided");
+    let mut p = Program::start(&data, Some(source.1));
+    until("what is decided is here", || end_of(p.1, "orders") == 3);
+    drop(source);
+    let (all, said) = p.end();
+    assert!(!all && said.contains("nobody can say whether all records are here"), "{said}");
+    assert!(!said.contains("abort") && !said.contains("still open"), "{said}");
 }

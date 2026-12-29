@@ -11,7 +11,8 @@
 #               library compares every record with its offset, timestamp, key, value and headers, the beginning and end of each partition and the position of each
 #               group, and it counts what the groups read twice or not at all.
 # transactions  Programs commit and abort transactions, and one adds up what they write with exactly once. One is gone in the middle of a transaction: velocior has to say
-#               which one holds up the switch, and the command that it names has to end it. After the switch the same programs go on, and every number counts once.
+#               which one holds up the switch, and the command that it names has to end it. Another one has only stored the first position of a group, and holds it up too.
+#               After the switch the same programs go on, and every number counts once.
 # SOURCE is what runs before the move: kafka (when it is not set), confluent or redpanda. KAFKA is an unpacked release of Apache Kafka 4 (needs Java 17 with
 # jshell): its client library and its tools are used with every source. CONFLUENT is an unpacked release of Confluent Community, REDPANDA the folder of Redpanda
 # with lib and libexec, or the one that has it in opt/redpanda. Everything runs in a network of its own. One line for each check, OK or WRONG, and a NOTE where a

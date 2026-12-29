@@ -67,7 +67,11 @@ void all() throws Exception {
     var writers = List.of(run(() -> deal(OLD, "shop", "none", 1 << 30, 20)), run(() -> deal(OLD, "phone", "gzip", 1 << 30, 20)));
     start("--follow", OLD); until("the copy has caught up", 60, () -> said().contains("caught up")); until("a sum is there", 60, () -> added.get() > 0); sleep(2_000);
     // 2. A program is killed in the middle of a transaction, and the others go on for a while.
-    var gone = producer(OLD, "gone", "none"); gone.beginTransaction(); gone.send(new ProducerRecord<>("deals", 0, null, bytes(1_000_000))).get(); sleep(1_000);
+    var gone = producer(OLD, "gone", "none"); gone.beginTransaction(); gone.send(new ProducerRecord<>("deals", 0, null, bytes(1_000_000))).get();
+    // Another one has only stored the first position of a group. No record is missing for it, and a list of the positions does not show it.
+    long sixth = records(OLD, ALL.get(1), 100, COMMITTED).keySet().stream().skip(5).findFirst().get(); // a position where Redpanda shows nothing would move to the next record
+    var starts = Map.of(ALL.get(1), new OffsetAndMetadata(sixth, "first")); var newcomer = producer(OLD, "newcomer", "none"); newcomer.beginTransaction();
+    try (var c = consumer(OLD, "group.id", "newcomer")) { newcomer.sendOffsetsToTransaction(starts, c.groupMetadata()); } sleep(1_000);
     long open; try (var c = consumer(OLD, COMMITTED)) { open = c.endOffsets(ALL).get(ALL.get(0)); } // Redpanda begins one with an offset of its own
     dealing.set(false); for (var t : writers) t.join(); adding.set(false); adder.join(); long live = counts.get() - seeded;
     int code = stop(); String log = said(); boolean tool = !SOURCE.equals("Redpanda"); String end = tool ? "abort --topic deals --partition 0 --start-offset " + open : "once its timeout is over";
@@ -81,7 +85,10 @@ void all() throws Exception {
     long until = System.nanoTime() + 10_000_000_000L; boolean ended = false;
     while (!ended && System.nanoTime() < until) try (var c = consumer(OLD, COMMITTED)) { c.assign(ALL); ended = c.endOffsets(ALL).equals(ends(there)); }
     check(ended, (tool ? "the command from the message ends it" : "it is ended") + (ended ? "" : ": " + heard));
-    start("--follow", OLD); code = stop(); String again = said().substring(log.length());
+    start("--follow", OLD); code = stop(); String half = said().substring(log.length());
+    check(code == 1 && half.contains("all records are here") && half.contains("moves group newcomer in topic deals partition 1"), "the first position of a group in an open transaction holds up the switch too: velocior ended with " + code);
+    newcomer.commitTransaction();
+    start("--follow", OLD); code = stop(); String again = said().substring(log.length() + half.length());
     check(code == 0 && again.contains("all records are here"), "started again, velocior ended with " + code + (code == 0 ? " and said that all records are here" : ""));
     // 4. Both have the same.
     var oldEnds = ends(there); start(); var here = Admin.create(props(NEW)); var newEnds = ends(here); int same = 0, all = 0; String other = "";
@@ -93,7 +100,8 @@ void all() throws Exception {
     check(same == all && other.isEmpty() && newEnds.equals(oldEnds), same + " of " + all + " committed records are the same, ends " + new TreeMap<>(text(oldEnds)) + (newEnds.equals(oldEnds) ? "" : " / " + new TreeMap<>(text(newEnds))) + other);
     var x = there.listConsumerGroupOffsets("adder").partitionsToOffsetAndMetadata().get(); var y = here.listConsumerGroupOffsets("adder").partitionsToOffsetAndMetadata().get(); boolean equal = x.size() == 2 && x.keySet().equals(y.keySet());
     for (var t : x.keySet()) equal &= y.containsKey(t) && x.get(t).offset() == y.get(t).offset() && x.get(t).metadata().equals(y.get(t).metadata());
-    check(equal, "the positions that were stored in transactions are the same" + (equal ? "" : ": " + x + " / " + y));
+    var z = here.listConsumerGroupOffsets("newcomer").partitionsToOffsetAndMetadata().get(); equal &= z.equals(starts);
+    check(equal, "the positions that were stored in transactions are the same" + (equal ? "" : ": " + x + " / " + y + " and " + z));
     // 5. The same programs go on at velocior, with the same names.
     long before = sum(NEW, "sums"), moved = counts.get(); dealing.set(true);
     var after = List.of(run(() -> deal(NEW, "shop", "none", 30, 0)), run(() -> deal(NEW, "phone", "zstd", 30, 0)), run(() -> deal(NEW, "gone", "snappy", 30, 0))); for (var t : after) t.join();

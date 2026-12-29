@@ -468,7 +468,9 @@ impl Copy<'_> {
                 }
             }
             p.deleted = false;
-            self.all.hold(p, open::undecided(a.last_stable_offset, a.high_watermark, p.from));
+            // An answer without records says that nothing visible is left before the open transaction. Redpanda has offsets there that it does not show.
+            let from = if quiet { a.last_stable_offset } else { p.from };
+            self.all.hold(p, open::undecided(a.last_stable_offset, a.high_watermark, from));
             // A reader at the end still gets successful fetches when the source deletes a prefix.
             if a.log_start_offset > p.start {
                 p.new = true;
