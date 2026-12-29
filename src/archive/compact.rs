@@ -577,10 +577,9 @@ impl Archive {
         let turn = SIDE | step.sides.next;
         // Before the first file has its name there is a list without files, so a list that is missing later was not simply never written.
         let is_first = self.segments.read().unwrap().sides.next == 0;
-        let ready =
-            if is_first { self.store.commit_sides(&[], turn, &Sides::default().write(self.cluster)) } else { Ok(true) };
+        let initial = is_first.then(|| Sides::default().write(self.cluster));
         let list = step.sides.write(self.cluster);
-        match ready.and_then(|ready| if ready { self.store.commit_sides(&new, turn, &list) } else { Ok(false) }) {
+        match self.store.commit_sides(&new, turn, initial.as_deref(), &list) {
             Ok(true) => {}
             Ok(false) => {
                 work.step = Some(step);

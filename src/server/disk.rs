@@ -560,6 +560,22 @@ impl Disk {
         Ok(Box::new(Growing { disk: self, path, file, chunks, index, pieces: 1, recent, buf, have: 0, at: 0 }))
     }
 
+    /// Replaces the list atomically. Its name has to survive a power cut before any more files change.
+    fn save_sides(&self, list: &[u8]) -> io::Result<()> {
+        let (path, whole) = (self.log.join(SIDES), self.log.join(SIDES).with_extension("new"));
+        let file = self.files.open(&whole, false)?;
+        file.write(0, list, false)?;
+        if file.size()? != list.len() as u64 {
+            file.resize(list.len() as u64)?;
+        }
+        file.sync()?;
+        drop(file);
+        self.files.rename(&whole, &path)?;
+        // From here on it may count, so nothing can be given up any more, whatever the reason is.
+        self.files.sync_folder(&self.log).map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(())
+    }
+
     /// Whether everything is on disk for certain that was decided before the first of these calls.
     fn is_flushed(&self, id: u64) -> bool {
         let mut waits = self.waits.lock().unwrap();
@@ -1838,9 +1854,13 @@ impl Store for Disk {
         self.create_quietly(id, self.path(id, Kind::Side), size)
     }
 
-    fn commit_sides(&self, new: &[u64], turn: u64, list: &[u8]) -> io::Result<bool> {
+    fn commit_sides(&self, new: &[u64], turn: u64, initial: Option<&[u8]>, list: &[u8]) -> io::Result<bool> {
         if !self.is_flushed(turn) {
             return Ok(false);
+        }
+        // A successful flush is consumed once. Both lists belong to this same turn.
+        if let Some(empty) = initial {
+            self.save_sides(empty)?;
         }
         for id in new {
             let c = self.closed.lock().unwrap().extract_if(.., |c| c.id() == *id).next().expect("nobody has made it");
@@ -1849,17 +1869,7 @@ impl Store for Disk {
         }
         // Their names have to be there for good before the list says that they count.
         self.files.sync_folder(&self.log)?;
-        let (path, whole) = (self.log.join(SIDES), self.log.join(SIDES).with_extension("new"));
-        let file = self.files.open(&whole, false)?;
-        file.write(0, list, false)?;
-        if file.size()? != list.len() as u64 {
-            file.resize(list.len() as u64)?;
-        }
-        file.sync()?;
-        drop(file);
-        self.files.rename(&whole, &path)?;
-        // From here on it may count, so nothing can be given up any more, whatever the reason is.
-        self.files.sync_folder(&self.log).map_err(|e| io::Error::other(e.to_string()))?;
+        self.save_sides(list)?;
         Ok(true)
     }
 

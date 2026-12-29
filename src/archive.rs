@@ -128,7 +128,8 @@ pub trait Store: Send + Sync {
     fn create_side(&self, id: u64, size: u64) -> io::Result<Box<dyn Sink + '_>>;
     /// Lets these sides and this list count, also after a power cut. As with a merged segment, everything has to be on disk that was decided before the
     /// first call with this `turn`. If this fails and the disk is not full, nobody knows which list counts after a start.
-    fn commit_sides(&self, new: &[u64], turn: u64, list: &[u8]) -> io::Result<bool>;
+    /// On the first turn, make the initial empty list durable before giving any file its name.
+    fn commit_sides(&self, new: &[u64], turn: u64, initial: Option<&[u8]>, list: &[u8]) -> io::Result<bool>;
     /// The size of the segment's own file.
     fn size(&self, id: u64) -> io::Result<u64>;
     /// How much of the disk goes free with this segment.
@@ -1645,10 +1646,12 @@ mod tests {
             self.create_merged(id, 0, 0)
         }
 
-        fn commit_sides(&self, _: &[u64], turn: u64, list: &[u8]) -> io::Result<bool> {
+        fn commit_sides(&self, _: &[u64], turn: u64, initial: Option<&[u8]>, list: &[u8]) -> io::Result<bool> {
             let counts = self.commit_merged(turn)?;
             if counts {
-                *self.sides.lock().unwrap() = Some(list.to_vec());
+                let mut sides = self.sides.lock().unwrap();
+                assert!(sides.is_some() || initial.is_some());
+                *sides = Some(list.to_vec());
             }
             Ok(counts)
         }
