@@ -22,6 +22,7 @@ import org.apache.kafka.server.fault.FaultHandlerException;
 
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.AfterTestExecutionCallback;
+import org.apache.kafka.server.common.Feature;
 import org.junit.jupiter.api.extension.BeforeEachCallback;
 import org.junit.jupiter.api.extension.Extension;
 import org.junit.jupiter.api.extension.TestTemplateInvocationContext;
@@ -32,6 +33,7 @@ import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -122,10 +124,26 @@ class ExternalClusterInvocationContext implements TestTemplateInvocationContext 
             Map<String, String> unused = new TreeMap<>(properties);
             String partitions = unused.remove("num.partitions");
             String autoCreate = unused.remove("auto.create.topics.enable");
+            var features = new TreeMap<>(config.features());
+            if (features.getOrDefault(Feature.GROUP_VERSION, (short) 1) == 0) {
+                unused.put("group.coordinator.rebalance.protocols", "classic");
+                features.remove(Feature.GROUP_VERSION);
+            }
+            List<String> command = new ArrayList<>(List.of(SERVER, "--listen", bootstrapServers(), "--data", data.toString(),
+                "--node-id", "0", "--partitions", partitions == null ? "1" : partitions,
+                "--auto-create", "false".equals(autoCreate) ? "no" : "yes"));
+            for (String key : List.of("group.min.session.timeout.ms", "group.max.session.timeout.ms", "group.max.size",
+                    "group.consumer.max.size", "group.consumer.heartbeat.interval.ms", "group.consumer.min.heartbeat.interval.ms",
+                    "group.consumer.session.timeout.ms", "group.consumer.assignment.interval.ms", "group.coordinator.rebalance.protocols")) {
+                String value = unused.remove(key);
+                if (value != null) {
+                    command.add("--group-config");
+                    command.add(key + "=" + value);
+                }
+            }
             try {
-                Files.writeString(log, "Not passed on: " + unused + ", features " + config.features() + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-                server = new ProcessBuilder(SERVER, "--listen", bootstrapServers(), "--data", data.toString(),
-                    "--partitions", partitions == null ? "1" : partitions, "--auto-create", "false".equals(autoCreate) ? "no" : "yes")
+                Files.writeString(log, "Not passed on: " + unused + ", features " + features + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                server = new ProcessBuilder(command)
                     .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile())).start();
                 try (Admin admin = admin()) {
                     DescribeClusterResult cluster = admin.describeCluster(new DescribeClusterOptions().timeoutMs(15_000));
