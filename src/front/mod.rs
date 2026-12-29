@@ -301,6 +301,7 @@ impl Front {
             | Body::DescribeQuorum(_)
             | Body::DescribeUserScramCredentials(_)
             | Body::FindCoordinator(_)
+            | Body::ListConfigResources(_)
             | Body::DescribeConfigs(_) => self.about(from, peer, request),
             // Nobody has to sign in, or this client has done it.
             Body::SaslHandshake(_) | Body::SaslAuthenticate(_) => {

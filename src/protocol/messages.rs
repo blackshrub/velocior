@@ -40,6 +40,7 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (60, "DescribeCluster", 0, 2, 0),
     (68, "ConsumerGroupHeartbeat", 0, 1, 0),
     (69, "ConsumerGroupDescribe", 0, 1, 0),
+    (74, "ListConfigResources", 0, 1, 0),
 ];
 
 /// Calls a macro with the name of every message.
@@ -99,6 +100,8 @@ macro_rules! every_message {
             JoinGroupResponse,
             LeaveGroupRequest,
             LeaveGroupResponse,
+            ListConfigResourcesRequest,
+            ListConfigResourcesResponse,
             ListGroupsRequest,
             ListGroupsResponse,
             ListOffsetsRequest,
@@ -7239,6 +7242,163 @@ pub mod leave_group_response {
         const KEY: i16 = 13;
         const VERSIONS: (i16, i16) = (0, 5);
         const FLEXIBLE: i16 = 4;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use list_config_resources_request::ListConfigResourcesRequest;
+pub mod list_config_resources_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ListConfigResourcesRequest {
+        /// The list of resource type. If the list is empty, it uses default supported config resource types.
+        pub resource_types: Vec<i8>,
+    }
+    impl Default for ListConfigResourcesRequest {
+        fn default() -> Self {
+            Self { resource_types: Vec::new() }
+        }
+    }
+    impl ListConfigResourcesRequest {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            if v >= 1 {
+                s.resource_types = r.list(compact, |r| Ok(r.i8()?))?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            if v >= 1 {
+                w.list(Some(&self.resource_types[..]), compact, |w, x| w.i8(*x));
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ListConfigResourcesRequest {
+        const KEY: i16 = 74;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use list_config_resources_response::ListConfigResourcesResponse;
+pub mod list_config_resources_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ConfigResource<'a> {
+        /// The resource name.
+        pub resource_name: &'a str,
+        /// The resource type.
+        pub resource_type: i8,
+    }
+    impl Default for ConfigResource<'_> {
+        fn default() -> Self {
+            Self { resource_name: "", resource_type: 16 }
+        }
+    }
+    impl<'a> ConfigResource<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.resource_name = r.str(compact)?;
+            if v >= 1 {
+                s.resource_type = r.i8()?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.resource_name, compact);
+            if v >= 1 {
+                w.i8(self.resource_type);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ListConfigResourcesResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// Each config resource in the response.
+        pub config_resources: Vec<ConfigResource<'a>>,
+    }
+    impl Default for ListConfigResourcesResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, error_code: 0, config_resources: Vec::new() }
+        }
+    }
+    impl<'a> ListConfigResourcesResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            s.config_resources = r.list(compact, |r| Ok(ConfigResource::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            self.write_with_config_resources(w, v, |w, compact| {
+                w.list(Some(&self.config_resources[..]), compact, |w, x| x.write(w, v))
+            });
+        }
+        pub(crate) fn write_with_config_resources(
+            &self,
+            w: &mut Writer,
+            v: i16,
+            config_resources: impl FnOnce(&mut Writer, bool),
+        ) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            config_resources(w, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ListConfigResourcesResponse<'a> {
+        const KEY: i16 = 74;
+        const VERSIONS: (i16, i16) = (0, 1);
+        const FLEXIBLE: i16 = 0;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)

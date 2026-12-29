@@ -237,6 +237,11 @@ impl View {
         }
     }
 
+    pub fn after(&self, name: &str, most: usize) -> Vec<Arc<str>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.groups.range::<str, _>((Excluded(name), Unbounded)).take(most).map(|(name, _)| name.clone()).collect()
+    }
+
     pub fn enabled(&self, start: &Configs) -> bool {
         let key = "group.coordinator.rebalance.protocols";
         value(&self.layers.broker, key)

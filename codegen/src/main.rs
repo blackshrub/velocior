@@ -304,9 +304,10 @@ impl Message {
             }
             writeln!(o, "Ok(s) }}").unwrap();
             // Writing.
-            // A metadata reply can describe every partition on the server. Let the caller stream its two lists.
+            // Let the caller stream lists that can cover every partition or every configured group.
             let stream = match name.as_str() {
                 "MetadataResponse" => Some("topics"),
+                "ListConfigResourcesResponse" => Some("config_resources"),
                 "MetadataResponseTopic" => Some("partitions"),
                 _ => None,
             };

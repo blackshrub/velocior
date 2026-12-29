@@ -42,6 +42,7 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         60 => p.ask::<DescribeClusterRequest>(),
         68 => p.ask::<ConsumerGroupHeartbeatRequest>(),
         69 => p.ask::<ConsumerGroupDescribeRequest>(),
+        74 => p.ask::<ListConfigResourcesRequest>(),
         _ => panic!("there is no request {key}"),
     }
 }
@@ -85,6 +86,7 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         60 => check::<DescribeClusterResponse>(bytes, version),
         68 => check::<ConsumerGroupHeartbeatResponse>(bytes, version),
         69 => check::<ConsumerGroupDescribeResponse>(bytes, version),
+        74 => check::<ListConfigResourcesResponse>(bytes, version),
         _ => panic!("there is no request {key}"),
     }
 }
@@ -764,5 +766,11 @@ impl<'a> Any<'a> for consumer_group_describe_request::ConsumerGroupDescribeReque
             group_ids: p.list(|p| p.str("ConsumerGroupDescribeRequest", "group_ids")),
             include_authorized_operations: p.bool(),
         }
+    }
+}
+
+impl<'a> Any<'a> for list_config_resources_request::ListConfigResourcesRequest {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { resource_types: p.list(|p| p.number("resource_types") as i8) }
     }
 }

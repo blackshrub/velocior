@@ -29,7 +29,8 @@ macro_rules! bodies {
     };
 }
 
-/// One message holds no text at all, so it borrows nothing. The alias lets the list below treat all the same.
+/// Messages with no text borrow nothing. These aliases let the list below treat them all the same.
+type ListConfigResourcesRequest<'a> = Plain<'a, list_config_resources_request::ListConfigResourcesRequest>;
 type DescribeClusterRequest<'a> = Plain<'a, describe_cluster_request::DescribeClusterRequest>;
 
 /// A message that borrows nothing.
@@ -60,6 +61,7 @@ bodies! {
     InitProducerId InitProducerIdRequest, DescribeConfigs DescribeConfigsRequest, AlterConfigs AlterConfigsRequest,
     CreatePartitions CreatePartitionsRequest, DeleteGroups DeleteGroupsRequest,
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
+    ListConfigResources ListConfigResourcesRequest,
     DescribeQuorum DescribeQuorumRequest, DescribeCluster DescribeClusterRequest,
     ConsumerGroupHeartbeat ConsumerGroupHeartbeatRequest, ConsumerGroupDescribe ConsumerGroupDescribeRequest,
     DescribeAcls DescribeAclsRequest, CreateAcls CreateAclsRequest, DeleteAcls DeleteAclsRequest,
@@ -176,6 +178,7 @@ impl Request {
             self.body,
             DescribeGroups(_)
                 | ConsumerGroupDescribe(_)
+                | ListConfigResources(_)
                 | DescribeConfigs(_)
                 | DescribeCluster(_)
                 | ListGroups(_)
@@ -416,7 +419,7 @@ mod tests {
             FindCoordinatorResponse, JoinGroupResponse, HeartbeatResponse, LeaveGroupResponse, SyncGroupResponse,
             DescribeGroupsResponse, ListGroupsResponse, CreateTopicsResponse, DeleteTopicsResponse, DeleteRecordsResponse,
             InitProducerIdResponse, DescribeAclsResponse, CreateAclsResponse, DeleteAclsResponse, DescribeConfigsResponse,
-            AlterConfigsResponse, CreatePartitionsResponse, DeleteGroupsResponse, IncrementalAlterConfigsResponse,
+            ListConfigResourcesResponse, AlterConfigsResponse, CreatePartitionsResponse, DeleteGroupsResponse, IncrementalAlterConfigsResponse,
             OffsetDeleteResponse, DescribeClientQuotasResponse, AlterClientQuotasResponse, DescribeClusterResponse,
             ConsumerGroupHeartbeatResponse, ConsumerGroupDescribeResponse, DescribeUserScramCredentialsResponse,
         );

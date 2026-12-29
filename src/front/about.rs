@@ -69,7 +69,9 @@ impl Front {
             matches!(request.body(), Body::DescribeUserScramCredentials(_)).then_some(self.users.as_ref()).flatten();
         let users = users.map(|u| u.lock().unwrap().clone());
         let more = users.as_ref().map_or(0, |u| u.count());
-        let (heavy, now) = (request.work() + more > HEAVY * self.piece, self.now.wall);
+        let heavy =
+            matches!(request.body(), Body::ListConfigResources(_)) || request.work() + more > HEAVY * self.piece;
+        let now = self.now.wall;
         // What a helper does is counted there.
         self.spent += if heavy { 0 } else { more };
         self.write(from, heavy, move || match request.body() {
@@ -90,6 +92,7 @@ impl Front {
                 }
             },
             Body::FindCoordinator(r) => answer(&request, &find_coordinator(&settings, &permit, r)),
+            Body::ListConfigResources(r) => list_configs(&directory, permit.pass(), &request, &r.0.resource_types),
             Body::DescribeConfigs(r) => describe_configs(&settings, &directory, permit.pass(), &request, r),
             _ => answer(&request, &versions(&directory, &settings, 0)),
         })
@@ -346,6 +349,40 @@ fn find_coordinator<'a>(
             FindCoordinatorResponse { node_id: -1, port: -1, error_code: e.code(), coordinators, ..Default::default() }
         }
     }
+}
+
+fn list_configs(directory: &Directory, pass: Pass<'_>, request: &Request, types: &[i8]) -> Answer {
+    use list_config_resources_response::*;
+    const CLIENT_METRICS: i8 = 16;
+    let mut response = ListConfigResourcesResponse::default();
+    let v = request.version;
+    if let Err(e) = pass.cluster(Action::DescribeConfigs) {
+        response.error_code = e.code();
+    } else if types.iter().any(|&kind| !matches!(kind, OF_GROUP | CLIENT_METRICS)) {
+        response.error_code = Error::UnsupportedVersion.code();
+    } else if v > 0 && (types.is_empty() || types.contains(&OF_GROUP)) {
+        // Only group overrides exist here. Version zero asks for client metrics alone.
+        // Take names in pages so a long answer never holds up a change to a group.
+        let mut names: Vec<Arc<str>> = Vec::new();
+        loop {
+            let last = names.last().map_or("", |n| &**n);
+            let page = directory.group_settings.read().unwrap().after(last, 256);
+            let done = page.len() < 256;
+            names.extend(page);
+            if done {
+                break;
+            }
+        }
+        let w = respond_with::<ListConfigResourcesResponse>(v, request.correlation, |w| {
+            response.write_with_config_resources(w, v, |w, compact| {
+                w.list(Some(&names), compact, |w, resource_name| {
+                    ConfigResource { resource_name, resource_type: OF_GROUP }.write(w, v);
+                });
+            });
+        });
+        return Answer::Bytes(w.buf);
+    }
+    answer(request, &response)
 }
 
 fn describe_configs(

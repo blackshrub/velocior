@@ -254,3 +254,41 @@ fn a_full_classic_group_allows_replacement_but_not_an_unused_invitation() {
     assert_eq!(answer(&join(&mut w, "", Some("worker"))).error_code, 0);
     w.audit();
 }
+
+#[test]
+fn a_list_names_only_groups_with_settings_of_their_own() {
+    let mut w = World::new(664);
+    w.settings.admins = vec!["admin".into()];
+    w.first_start();
+    let list = |w: &mut World, version, types: &[i8], error| {
+        let bytes = w.ask(&ListConfigResourcesRequest { resource_types: types.to_vec() }, version);
+        let r = hear::<ListConfigResourcesResponse<'_>>(&bytes, version).unwrap().1;
+        assert_eq!(r.error_code, error);
+        r.config_resources
+            .iter()
+            .map(|c| {
+                assert_eq!(c.resource_type, OF_GROUP);
+                c.resource_name.to_string()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(code(&w.ask(&change(OF_SERVER, "", &[(MIN, Some("500"))]), 0)), 0);
+    assert!(list(&mut w, 1, &[], 0).is_empty());
+    let groups: Vec<_> = (0..258).map(|i| format!("g-{i:03}")).collect();
+    for name in &groups {
+        assert_eq!(code(&w.ask(&change(OF_GROUP, name, &[(ASSIGN, Some("333"))]), 0)), 0);
+    }
+    assert!(list(&mut w, 0, &[], 0).is_empty());
+    assert!(list(&mut w, 1, &[16], 0).is_empty());
+    assert!(list(&mut w, 1, &[OF_GROUP, OF_SERVER], Error::UnsupportedVersion.code()).is_empty());
+    assert_eq!(list(&mut w, 1, &[16, OF_GROUP, OF_GROUP], 0), groups);
+    let n = w.send_from(GUEST, &ListConfigResourcesRequest::default(), 1);
+    let bytes = w.hear(n);
+    let r = hear::<ListConfigResourcesResponse<'_>>(&bytes, 1).unwrap().1;
+    assert_eq!(r.error_code, Error::ClusterNotAllowed.code());
+    assert!(r.config_resources.is_empty());
+    assert_eq!(code(&w.ask(&change(OF_GROUP, &groups[0], &[(ASSIGN, None)]), 0)), 0);
+    w.end_with(End::Power);
+    w.start(true);
+    assert_eq!(list(&mut w, 1, &[], 0), groups[1..]);
+}
