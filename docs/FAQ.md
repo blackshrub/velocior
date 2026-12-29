@@ -46,14 +46,14 @@ velocior needs the least CPU time in all seven loads. The others lead in median 
 
 ## What does velocior cost?
 
-Nothing. Every available feature is free, for any number of processor cores and without a licence key. Some of the planned features may become part of a paid
+Nothing. Every available feature is free, for any number of processor cores and without a licence key. Some of the planned features will be part of a paid
 edition.
 
 ## What does the licence allow?
 
-velocior is source-available under the [PolyForm Perimeter License 1.0.1](../LICENSE). You may use it in your business, also in production, change it, pass it
-on, and build it into products of another kind. You may not provide a product to others that competes with velocior, neither as a service nor for installation,
-also not free of charge. The text of the licence decides, not this summary.
+velocior is open source under the [GNU Lesser General Public License, version 3](../LICENSE). You may use it in your business, also in production. The
+applications that connect to it can have any licence. Whoever passes on a changed velocior also passes on the source of the changes, under the same licence.
+The text of the licence decides, not this summary.
 
 ## Where does velocior run?
 

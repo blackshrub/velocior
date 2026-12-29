@@ -59,12 +59,12 @@ const both = (what: string, system: string) => [disk(what, 'velocior'), disk(wha
 const redpanda = (): Rival => {
   const at = 'Redpanda', [cpu, theirs] = both('CPU time', at), [mb, more] = both('Peak memory', at);
   return {
-    name: at, to: 'redpanda-alternative', line: 'Licence, performance, switch', title: 'Redpanda alternative without a limit on cores | velocior', heading: 'Redpanda alternative without a limit on cores',
+    name: at, to: 'redpanda-alternative', line: 'Licence, performance, switch', title: 'Open source Redpanda alternative | velocior', heading: 'Open source Redpanda alternative',
     description: `Kafka-compatible, free for any number of cores. Same load, records on disk first: CPU time ${cpu} against ${theirs}, memory ${mb} against ${more}.`,
-    intro: 'Existing Kafka clients connect without a change to their code. It is free for your business, without a limit on processor cores.',
+    intro: 'Existing Kafka clients connect without a change to their code. It is open source, without a limit on processor cores.',
     bars: first(at, ' Redpanda reserves its memory at the start.'),
     facts: [
-      ['Licence', 'PolyForm Perimeter 1.0.1, free for any number of cores', ['Community Edition, free up to 50 cores', source('docs.redpanda.com/current/get-started/licensing')]],
+      ['Licence', 'GNU LGPL 3.0, free for any number of cores', ['Community Edition, free up to 50 cores', source('docs.redpanda.com/current/get-started/licensing')]],
       ['Source code', 'Public', ['Public repository archived on 12 November 2026', source('github.com/redpanda-data/redpanda')]],
       ['Acknowledgement by default', 'After the disk write', 'After the disk write'],
       ['Memory without load', other('Idle memory', 'velocior'), other('Idle memory', at)],
@@ -85,12 +85,12 @@ const redpanda = (): Rival => {
 const confluent = (): Rival => {
   const at = 'Confluent', [cpu, theirs] = both('CPU time', at), [mb, more] = both('Peak memory', at);
   return {
-    name: at, to: 'confluent-alternative', line: 'Licence, performance, switch', title: 'Confluent alternative in one program | velocior', heading: 'Confluent alternative in one program',
-    description: `Kafka-compatible and free for your business, without a licence key or Java runtime. Same load: CPU time ${cpu} against ${theirs}, memory ${mb} against ${more}.`,
-    intro: 'Existing Kafka clients connect without a change to their code. One program without a Java runtime, and free for your business.',
+    name: at, to: 'confluent-alternative', line: 'Licence, performance, switch', title: 'Open source Confluent alternative | velocior', heading: 'Open source Confluent alternative',
+    description: `Kafka-compatible and open source, without a licence key or Java runtime. Same load: CPU time ${cpu} against ${theirs}, memory ${mb} against ${more}.`,
+    intro: 'Existing Kafka clients connect without a change to their code. One open source program without a Java runtime.',
     bars: first(at),
     facts: [
-      ['Licence', 'PolyForm Perimeter 1.0.1, free without a licence key', ['Community licence, and a paid Enterprise licence', source('docs.confluent.io/platform/current/installation/license')]],
+      ['Licence', 'GNU LGPL 3.0, without a licence key', ['Community licence, and a paid Enterprise licence', source('docs.confluent.io/platform/current/installation/license')]],
       ['Role-based access', ['Available', '/encryption'], 'Available, paid licence'],
       ['Audit log', 'Planned', 'Available, paid licence'],
       ['Tiered storage, second cluster', 'Planned', 'Available, paid licence'],
@@ -111,13 +111,13 @@ const nats = (): Rival => {
   const at = 'NATS', [ours, theirs] = both('Batches of 128 KB', at), throughput = (s: string) => other('Throughput, 4 KB', s);
   return {
     name: at, to: 'nats-alternative', line: 'Durability, performance, limits', title: 'NATS JetStream alternative, durable by default | velocior', heading: 'NATS JetStream alternative, durable by default',
-    description: `Every record on disk before it is acknowledged, at ${ours} against ${theirs} for NATS JetStream with the same promise. Kafka protocol, free for your business.`,
+    description: `Every record on disk before it is acknowledged, at ${ours} against ${theirs} for NATS JetStream with the same promise. Kafka protocol, open source.`,
     intro: `Every record is on disk before it is acknowledged, and velocior writes ${Math.round(number(ours) / number(theirs))} times as much as JetStream with the same promise.`,
     bars: { heading: 'Acknowledged before the disk write', note: `${CORES} With every record on disk first, NATS did not keep up with this load.`, pairs: FOUR.map((what) => pair(what, at, (s) => steady(what, s))), most: most(at) },
     facts: [
       ['Acknowledgement by default', 'After the disk write', ['Before the disk write, flushed every 2 minutes', source('docs.nats.io/learn/clustering')]],
       ['Simulated power failures', ['No acknowledged record lost in 71,808 crashes and power failures, own test', '/features#crash-tested'], ['131,418 of 930,005 messages lost, Jepsen test of version 2.12.1', source('jepsen.io')]],
-      ['Licence', 'PolyForm Perimeter 1.0.1: no competing products', 'Apache License 2.0'],
+      ['Licence', 'GNU LGPL 3.0', 'Apache License 2.0'],
       ['Protocol', 'Kafka', 'NATS'],
       ['NATS clients', 'Planned', 'Available'],
       ['Request and reply, wildcards', 'Planned', 'Available'],

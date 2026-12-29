@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "Turns Kafka's message definitions into Rust"
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

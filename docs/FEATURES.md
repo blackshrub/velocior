@@ -86,7 +86,7 @@ Kafka 4.4, all 18,219 records were identical in offset, timestamp, key, value an
 
 ### Unlimited Cores
 
-**Free for any number of cores.** Every feature above is free for your business, without a licence key. The Community Edition of Redpanda is free for
+**Free for any number of cores.** Every feature above is open source, without a licence key. The Community Edition of Redpanda is free for
 [up to 50 cores per organization](https://docs.redpanda.com/current/get-started/licensing/overview/). [What the licence allows](FAQ.md#what-does-the-licence-allow)
 
 ## Next

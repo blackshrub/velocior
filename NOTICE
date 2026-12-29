@@ -1,7 +1,8 @@
-Required Notice: Copyright blackshrub (https://velocior.io)
+velocior, Copyright (C) 2026 blackshrub (https://velocior.io)
 
-velocior is under the PolyForm Perimeter License 1.0.1, see LICENSE. On 29 December 2026 two earlier licences ended: versions up to commit 93a1724 were
-published under the Apache License, Version 2.0, and commit 54337f5 under the Elastic License 2.0. Those versions stay under these licences.
+velocior is free software under the GNU Lesser General Public License, version 3, see LICENSE. That licence builds on the GNU General Public License,
+version 3, see LICENSES/GPL-3.0.txt. Versions up to commit 93a1724 of 29 December 2026 were published under the Apache License, Version 2.0, and stay
+under it. The two commits after it named other licences for a few hours. The GNU Lesser General Public License applies to them as well.
 
 The message definitions in protocol/messages come from Apache Kafka (https://kafka.apache.org), Copyright The Apache Software
 Foundation, and are used under the Apache License, Version 2.0, see protocol/LICENSE. The code in src/protocol/messages.rs is generated from them.

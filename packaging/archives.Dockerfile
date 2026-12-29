@@ -30,6 +30,7 @@ for arch in amd64:x86_64 arm64:aarch64; do
   install -D -t "/pack/$name" "target/${arch#*:}-unknown-linux-gnu/release/velocior"
   install -m 644 -t "/pack/$name" LICENSE NOTICE packaging/velocior.service
   install -D -m 644 -t "/pack/$name/protocol" protocol/LICENSE
+  install -D -m 644 -t "/pack/$name/LICENSES" LICENSES/GPL-3.0.txt
   tar -C /pack --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner -c "$name" | gzip -n9 > "/out/$name.tar.gz"
 done
 cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu --filter-platform aarch64-unknown-linux-gnu \

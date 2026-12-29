@@ -3,7 +3,7 @@
   <img src="brand/files/wordmark-day.svg" width="240" alt="velocior">
 </picture>
 
-# Self-hosted Kafka alternative on one log
+# Open source Kafka alternative on one log
 
 Kafka-compatible server for event streams. Records are on disk before they are acknowledged, with less than half the CPU time of Kafka.
 
@@ -91,5 +91,5 @@ velocior --data /var/lib/velocior --follow kafka-1:9092
 
 [Local development](docs/LOCAL.md) · [Configuration](docs/CONFIGURATION.md) · [Encryption and access](docs/ENCRYPTION.md) · [Monitoring](docs/MONITORING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Design](docs/DESIGN.md) · [Comparison with ten systems](docs/COMPARISON.md) · [Questions and answers](docs/FAQ.md) · [Report a vulnerability](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-*Velocior* is Latin for "faster" and is pronounced veh-LOH-see-or. [PolyForm Perimeter 1.0.1](LICENSE): free to use in your business, not in a product that competes with velocior. Kafka, Pulsar and Iggy are trademarks of the Apache Software
+*Velocior* is Latin for "faster" and is pronounced veh-LOH-see-or. [GNU LGPL 3.0](LICENSE). Kafka, Pulsar and Iggy are trademarks of the Apache Software
 Foundation. All other names belong to their respective owners. velocior is not affiliated with any of them.
