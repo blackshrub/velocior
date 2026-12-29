@@ -1,4 +1,6 @@
 //! The real server with its sockets and threads, and many clients at once. What the core decides is tested in `simulation`.
+mod broker;
+
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
@@ -732,15 +734,14 @@ fn whoever_hangs_up_while_joining_is_not_waited_for() {
 fn asked_for_a_new_topic(name: &str, options: &[&str]) -> (usize, i16) {
     let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&data);
-    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
-        .args(["--listen", "127.0.0.1:0", "--data"])
-        .arg(&data)
-        .args(options)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut server = broker::start(
+        std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
+            .args(["--listen", "127.0.0.1:0", "--data"])
+            .arg(&data)
+            .args(options),
+    );
     let mut line = String::new();
-    std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut line).unwrap();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(server.0.stdout.take().unwrap()), &mut line).unwrap();
     let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
     let mut seen = (0, 0);
     for _ in 0..50 {
@@ -753,8 +754,6 @@ fn asked_for_a_new_topic(name: &str, options: &[&str]) -> (usize, i16) {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    server.kill().unwrap();
-    server.wait().unwrap();
     seen
 }
 
@@ -824,21 +823,19 @@ fn a_cluster_keeps_its_identity() {
     let _ = std::fs::remove_dir_all(&home);
     let said = |data: &str| {
         let data = home.join(data);
-        let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
-            .args(["--listen", "127.0.0.1:0", "--data"])
-            .arg(&data)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut server = broker::start(
+            std::process::Command::new(env!("CARGO_BIN_EXE_velocior"))
+                .args(["--listen", "127.0.0.1:0", "--data"])
+                .arg(&data),
+        );
         let mut line = String::new();
-        std::io::BufRead::read_line(&mut std::io::BufReader::new(server.stdout.take().unwrap()), &mut line).unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(server.0.stdout.take().unwrap()), &mut line).unwrap();
         let mut c = Client::new(line.split(' ').nth(2).unwrap().parse().unwrap());
         c.say(&MetadataRequest { topics: Some(Vec::new()), ..Default::default() }, 9);
         let id = c.hear::<MetadataResponse<'_>>(9).cluster_id.unwrap().to_string();
         c.say(&DescribeClusterRequest::default(), 0);
         assert_eq!(c.hear::<DescribeClusterResponse<'_>>(0).cluster_id, id);
-        server.kill().unwrap();
-        server.wait().unwrap();
+        drop(server);
         assert!(std::fs::read_to_string(data.join("identity")).unwrap().contains(&format!("\ncluster {id}\n")), "{id}");
         id
     };

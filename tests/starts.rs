@@ -1,10 +1,12 @@
 //! What a start makes of the files that earlier runs have left.
+mod broker;
+
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -84,9 +86,7 @@ fn a_start_waits_for_whoever_still_writes() {
 /// `docker stop` and systemd ask with a signal. Whoever does not answer is killed after a while, and that looks like a fault.
 #[test]
 fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
-    let server = |options: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap()
-    };
+    let server = |options: &[&str]| broker::start(Command::new(env!("CARGO_BIN_EXE_velocior")).args(options));
     let fails = |listen: &str, metrics: &str, data: &Path, why: &str| {
         let options = ["--listen", listen, "--metrics", metrics, "--data", data.to_str().unwrap()];
         let end = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).output().unwrap();
@@ -98,11 +98,11 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
         let data = folder("signal");
         let mut p = server(&["--listen", free, "--data", data.to_str().unwrap()]);
         let mut line = String::new();
-        BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        BufReader::new(p.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
         assert!(line.starts_with("Ready on "), "{line}");
         fails(free, free, &data, &format!("another server uses {}", data.display()));
-        assert_eq!(unsafe { libc::kill(p.id() as i32, signal) }, 0);
-        assert_eq!(p.wait().unwrap().code(), Some(0));
+        assert_eq!(unsafe { libc::kill(p.0.id() as i32, signal) }, 0);
+        assert_eq!(p.0.wait().unwrap().code(), Some(0));
     }
     let taken = TcpListener::bind(free).unwrap();
     let (address, data) = (taken.local_addr().unwrap().to_string(), folder("taken"));
@@ -112,7 +112,7 @@ fn a_signal_ends_the_server_and_a_wrong_option_does_not_look_like_a_fault() {
     fs::write(data.join("file"), "").unwrap();
     let inside = data.join("file/data");
     fails(free, free, &inside, &format!("cannot use the folder {}: ", inside.display()));
-    assert_eq!(server(&["--no-such-option"]).wait().unwrap().code(), Some(2));
+    assert_eq!(server(&["--no-such-option"]).0.wait().unwrap().code(), Some(2));
 }
 
 /// `localhost` leads to `::1` first in many clients. What takes them must not shut out those that come over IPv4.
@@ -134,13 +134,12 @@ fn the_default_address_answers_over_ipv4_and_ipv6() {
     for (listen, ips) in cases {
         let data = folder("addresses");
         let options = ["--listen", listen, "--data", data.to_str().unwrap()];
-        let mut p = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap();
+        let mut p = broker::start(Command::new(env!("CARGO_BIN_EXE_velocior")).args(options));
         let mut line = String::new();
-        BufReader::new(p.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        BufReader::new(p.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let port = line.split(' ').nth(2).and_then(|address| address.rsplit(':').next()).unwrap_or_default();
         let replies: Vec<_> = ips.iter().map(|ip| ask(ip, port)).collect();
-        p.kill().unwrap();
-        p.wait().unwrap();
+        drop(p);
         for (ip, reply) in ips.iter().zip(replies) {
             // The same number, and no error.
             assert_eq!(reply.unwrap()[4..], [0, 0, 0, 7, 0, 0], "{ip} on {listen}: {line}");

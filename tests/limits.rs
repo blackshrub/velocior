@@ -1,9 +1,12 @@
 //! Limits for clients over real sockets: who is over the limit hears how long to wait, its connection is quiet for that long, and nobody else is.
+#[cfg(target_os = "linux")]
+mod broker;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    process::{Child, Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 use velocior::{
@@ -312,18 +315,6 @@ fn work_has_a_limit_too() {
     assert_eq!((found.entries.unwrap().len(), found.throttle_time_ms), (1, 1_000));
 }
 
-/// A server that ends with its test, also if the test fails. Whoever reads what the test says would wait for the server otherwise.
-#[cfg(target_os = "linux")]
-struct Running(Child);
-
-#[cfg(target_os = "linux")]
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// However many requests there are, the server works for the client as long as its limit says.
 #[cfg(target_os = "linux")]
 #[test]
@@ -333,8 +324,7 @@ fn the_time_for_a_client_is_measured() {
     // In a process of its own nothing else uses these threads.
     let options =
         ["--listen", "127.0.0.1:0", "--threads", "1", "--confirm", "system", "--data", data.to_str().unwrap()];
-    let p = Command::new(env!("CARGO_BIN_EXE_velocior")).args(options).stdout(Stdio::piped()).spawn().unwrap();
-    let mut p = Running(p);
+    let mut p = broker::start(Command::new(env!("CARGO_BIN_EXE_velocior")).args(options));
     let mut line = String::new();
     BufReader::new(p.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let address = line.split(' ').nth(2).unwrap().parse().unwrap();
