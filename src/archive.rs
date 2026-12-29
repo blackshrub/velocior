@@ -587,8 +587,8 @@ pub enum Merge {
 struct Tally {
     /// A merged segment that does not count yet, and those it stands for.
     pending: Option<(u64, Vec<u64>, Index)>,
-    /// Where the partition of each slot began when it was last looked at.
-    starts: Vec<i64>,
+    /// Last start of each partition with runs in the archive. Slot numbers are never reused.
+    starts: BTreeMap<u64, i64>,
     weights: BTreeMap<u64, Weight>,
     /// Something is wrong with these, so they stay as they are.
     bad: Vec<u64>,
@@ -1276,11 +1276,14 @@ impl Archive {
         let mut tally = self.tally.lock().unwrap();
         let mut look: BTreeSet<usize> =
             (0..segments.len()).filter(|i| !tally.weights.contains_key(&segments[*i])).collect();
-        tally.starts.resize(known as usize, 0);
-        for (slot, old) in tally.starts.iter_mut().enumerate() {
-            let (slot, new) = (slot as u64, start(slot as u64));
-            let old = std::mem::replace(old, new);
-            if old == new || look.len() == segments.len() {
+        let mut changed = Vec::new();
+        for (&slot, &old) in tally.starts.range(..known) {
+            let new = start(slot);
+            if old == new {
+                continue;
+            }
+            changed.push((slot, new));
+            if look.len() == segments.len() {
                 continue;
             }
             if new == i64::MAX {
@@ -1295,7 +1298,24 @@ impl Archive {
         for id in look.into_iter().map(|i| segments[i]) {
             let index = self.peek(id)?;
             tally.weights.insert(id, self.weigh(id, &index, start)?);
+            for runs in index.runs.chunk_by(|a, b| a.slot == b.slot) {
+                let slot = runs[0].slot;
+                if let std::collections::btree_map::Entry::Vacant(entry) = tally.starts.entry(slot) {
+                    let from = if slot < known { start(slot) } else { 0 };
+                    if from != i64::MAX {
+                        entry.insert(from);
+                    }
+                }
+            }
             self.store.wait();
+        }
+        // Publish new starts only after every affected segment has been weighed. An I/O error must leave the work for the next pass.
+        for (slot, new) in changed {
+            if new == i64::MAX {
+                tally.starts.remove(&slot);
+            } else {
+                tally.starts.insert(slot, new);
+            }
         }
         let busy = |id: &u64| tally.pending.as_ref().is_some_and(|p| p.1.contains(id));
         let is_gone = |id: &u64| tally.weights[id].live == 0 && !busy(id);
@@ -1331,7 +1351,7 @@ impl Archive {
         }
         let (mut left, mut newer, mut last) = (all, newer, None);
         let start = |slot| match stays.binary_search(&slot) {
-            Ok(_) => starts.get(slot as usize).copied().unwrap_or(0),
+            Ok(_) => starts.get(&slot).copied().unwrap_or(0),
             Err(_) => i64::MAX,
         };
         for id in self.settled(&segments) {
@@ -2383,6 +2403,19 @@ mod tests {
             }
             assert!(gone > 3 || stays.len() == 5, "seed {seed}: the limit was passed {gone} times");
         }
+    }
+
+    #[test]
+    fn cleaning_forgets_deleted_partitions_and_skips_unused_slots() {
+        let mut s = Story::new(5, 2, 1 << 16);
+        s.add(&[0]);
+        s.add(&[1]);
+        let clean = |gone| s.archive.clean(&|slot| if gone && slot == 0 { i64::MAX } else { 0 }, 100_000).unwrap();
+        assert_eq!(clean(false), 0);
+        assert_eq!(s.archive.tally.lock().unwrap().starts.len(), 2);
+        assert_eq!(clean(true), 1);
+        assert_eq!(s.archive.tally.lock().unwrap().starts.len(), 1);
+        assert_eq!(clean(true), 0);
     }
 
     #[test]
