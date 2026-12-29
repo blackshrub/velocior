@@ -23,7 +23,7 @@ impl Patterns {
             p.users += 1;
             return true;
         }
-        let Some(regex) = compile(text) else { return false };
+        let Some(regex) = compile(text, 1 << 18) else { return false };
         let names = topics.into_iter().filter(|t| regex.is_match(t)).map(Into::into).collect();
         self.all.insert(text.into(), Pattern { regex, users: 1, names });
         true
@@ -71,12 +71,12 @@ impl Patterns {
     }
 }
 
-/// The expression for whole names, as in Kafka. The text is compiled alone first: `a)|(b` is not valid, but would be between the brackets.
-fn compile(text: &str) -> Option<Regex> {
+/// The expression for whole names, as in Kafka, if it takes no more than `size` bytes. The text is compiled alone first: `a)|(b` is not valid, but would be between the brackets.
+pub fn compile(text: &str, size: usize) -> Option<Regex> {
     if text.is_empty() || text.len() > 1000 {
         return None;
     }
-    let build = |t: &str| RegexBuilder::new(t).size_limit(1 << 18).build().ok();
+    let build = |t: &str| RegexBuilder::new(t).size_limit(size).build().ok();
     build(text)?;
     build(&format!("^(?:{text})$"))
 }

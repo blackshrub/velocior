@@ -2,7 +2,10 @@
 //!
 //! Several producers use the same few names, lose their patience, and come back. Others write without transactions in between. A transaction can
 //! also hold positions of a group, and those count together with its batches.
-use crate::world::{HONEST, Role, World};
+use crate::{
+    tools,
+    world::{HONEST, Role, World},
+};
 use std::collections::{BTreeMap, BTreeSet};
 use velocior::protocol::{
     batch,
@@ -11,8 +14,8 @@ use velocior::protocol::{
     wire::{Message, Records, Uuid},
 };
 
-const TOPIC: &str = "book";
-const PARTS: i32 = 3;
+pub const TOPIC: &str = "book";
+pub const PARTS: i32 = 3;
 const GROUP: &str = "ledger";
 const NAMES: [&str; 3] = ["bills", "orders", "visits"];
 /// Errors that somebody hears whose name belongs to somebody else by now, or whose time is over.
@@ -120,16 +123,18 @@ pub struct Story {
     aborts: u64,
     refused: u64,
     fetched: u64,
+    /// So many transactions a tool has ended.
+    freed: u64,
     /// Somebody waits for this answer alone.
     waits: Option<u64>,
 }
 
-fn read<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> M {
+pub fn read<'a, M: Message<'a>>(bytes: &'a [u8], version: i16) -> M {
     request::hear(bytes, version).expect("an answer that cannot be read").1
 }
 
 /// Waits for the answer. There is none if the server ends.
-fn ask<'a>(w: &mut World, message: &impl Message<'a>, version: i16) -> Option<Vec<u8>> {
+pub fn ask<'a>(w: &mut World, message: &impl Message<'a>, version: i16) -> Option<Vec<u8>> {
     let number = w.send(message, version);
     for _ in 0..200_000 {
         if let Some((_, answer)) = w.answers.extract_if(.., |a| a.0 == number).next() {
@@ -146,7 +151,7 @@ fn ask<'a>(w: &mut World, message: &impl Message<'a>, version: i16) -> Option<Ve
 }
 
 /// A batch whose record says what it belongs to.
-fn build(w: &mut World, mark: Mark, id: Option<((i64, i16), i32)>) -> Vec<u8> {
+pub fn build(w: &mut World, mark: Mark, id: Option<((i64, i16), i32)>) -> Vec<u8> {
     let mut value = [mark.0.to_le_bytes(), mark.1.to_le_bytes()].concat();
     value.resize(16 + w.random.below(3000) as usize, 7);
     let time = w.now.wall;
@@ -161,14 +166,14 @@ fn build(w: &mut World, mark: Mark, id: Option<((i64, i16), i32)>) -> Vec<u8> {
     b
 }
 
-fn produce<'a>(name: Option<&'static str>, part: i32, bytes: &'a [u8]) -> ProduceRequest<'a> {
+pub fn produce<'a>(name: Option<&'a str>, part: i32, bytes: &'a [u8]) -> ProduceRequest<'a> {
     use produce_request::*;
     let data = PartitionProduceData { index: part, records: Records::Here(bytes) };
     let topic_data = vec![TopicProduceData { name: TOPIC, partition_data: vec![data], ..Default::default() }];
     ProduceRequest { transactional_id: name, acks: -1, timeout_ms: 1000, topic_data }
 }
 
-fn fetch(part: i32, offset: i64, committed: bool, bytes: i32, wait: i32) -> FetchRequest<'static> {
+pub fn fetch(part: i32, offset: i64, committed: bool, bytes: i32, wait: i32) -> FetchRequest<'static> {
     use fetch_request::*;
     let p = FetchPartition { partition: part, fetch_offset: offset, partition_max_bytes: bytes, ..Default::default() };
     let topics = vec![FetchTopic { topic: TOPIC, partitions: vec![p], ..Default::default() }];
@@ -234,7 +239,7 @@ fn places_in(bytes: &[u8]) -> Places {
 }
 
 /// The batches in an answer with their offsets, and where to go on. The batch that only brings a client past an aborted part holds nothing.
-fn batches(bytes: &[u8], from: i64) -> (Vec<(i64, Mark)>, i64, i64, i64) {
+pub fn batches(bytes: &[u8], from: i64) -> (Vec<(i64, Mark)>, i64, i64, i64) {
     let r: FetchResponse<'_> = read(bytes, 11);
     let p = &r.responses[0].partitions[0];
     assert_eq!(p.error_code, 0, "at {from}");
@@ -254,7 +259,7 @@ fn batches(bytes: &[u8], from: i64) -> (Vec<(i64, Mark)>, i64, i64, i64) {
 }
 
 impl Story {
-    fn new(w: &mut World) -> Story {
+    pub fn new(w: &mut World) -> Story {
         let teller = |n: usize| Teller {
             name: n % NAMES.len(),
             newer: n.is_multiple_of(2),
@@ -292,12 +297,13 @@ impl Story {
             aborts: 0,
             refused: 0,
             fetched: 0,
+            freed: 0,
             waits: None,
         }
     }
 
     /// Without a disk that is waited for, a power cut can take the topic too.
-    fn create(&mut self, w: &mut World) -> Option<()> {
+    pub fn create(&mut self, w: &mut World) -> Option<()> {
         use create_topics_request::*;
         let topic = CreatableTopic { name: TOPIC, num_partitions: PARTS, replication_factor: 1, ..Default::default() };
         let bytes = ask(w, &CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 7)?;
@@ -485,6 +491,23 @@ impl Story {
             let stable = w.random.below(2) == 0;
             r.asked_places = Some(w.send(&places(stable), 7));
         }
+    }
+
+    /// A tool looks at who writes to a partition, and ends one of the transactions that are open there. None if the server ends.
+    fn free(&mut self, w: &mut World) -> Option<()> {
+        let part = w.random.below(PARTS as u64) as i32;
+        let all = tools::producers(w, part)?;
+        let Some(p) = all.iter().find(|p| p.current_txn_start_offset >= 0) else { return Some(()) };
+        let error = tools::end(w, part, (p.producer_id, p.producer_epoch as i16), false)?;
+        trace!("a tool ends the transaction of {} at {part}/{}: {error}", p.producer_id, p.current_txn_start_offset);
+        // It can have ended before, and then its producer has another epoch.
+        assert!([0, 47].contains(&error), "a tool hears {error}");
+        let same = |now: &&tools::Producer| {
+            (now.producer_id, now.current_txn_start_offset) == (p.producer_id, p.current_txn_start_offset)
+        };
+        assert!(tools::producers(w, part)?.iter().find(same).is_none(), "it is still open");
+        self.freed += (error == 0) as u64;
+        Some(())
     }
 
     /// The server ends while a commit is on its way to the disk. Until then everybody reads, and nobody may have seen what is gone after that.
@@ -753,6 +776,10 @@ impl Story {
         assert!(held.is_empty(), "a transaction is open for ever in {held:?}");
         let open = self.places(w, true).unwrap().1;
         assert!(open.is_empty() && self.plain_places.is_empty(), "nobody decides about positions in {open:?}");
+        let ongoing = ListTransactionsRequest { state_filters: vec!["Ongoing"], ..tools::everything() };
+        assert_eq!(tools::list(w, &ongoing).unwrap(), Vec::new());
+        let all = (0..PARTS).flat_map(|part| tools::producers(w, part).unwrap());
+        assert!(all.into_iter().all(|p| p.current_txn_start_offset == -1), "a tool sees a transaction that is over");
         let seen = self.check(w).unwrap();
         assert!(seen.iter().all(|(place, mark)| every.get(place) == Some(mark)), "readers see different batches");
         // Whoever has read all the time has missed nothing.
@@ -791,13 +818,14 @@ impl Story {
             };
             self.begin(w, n);
             done(self, w);
-            let commits = self.commits;
+            let (commits, began) = (self.commits, w.now.wall);
             // The first time an older one only adds the partition.
             while self.deals[self.tellers[n].deal].batches.is_empty() || self.tellers[n].deal == 0 {
                 self.send(w, n);
                 done(self, w);
             }
             let deal = self.tellers[n].deal;
+            assert!(self.tellers[n].asked.is_none());
             let (place, old) = (n as i32 % PARTS, self.places(w, true).unwrap().0);
             while self.stored.last().is_none_or(|s| s.deal != deal) {
                 self.store(w, n, place);
@@ -810,6 +838,14 @@ impl Story {
             let part = self.deals[deal].batches[0].0;
             let (_, _, stable, high) = batches(&ask(w, &fetch(part, 0, true, 1, 0), 11).unwrap(), 0);
             assert!(stable < high, "nobody has decided yet");
+            let (id, last) = (self.tellers[n].id.unwrap(), self.tellers[n].next[part as usize] - 1);
+            let shown = tools::describe(w, &[NAMES[n % NAMES.len()]]).unwrap().remove(0);
+            assert_eq!((shown.error, &*shown.state, shown.id), (0, "Ongoing", id));
+            assert!(shown.parts.contains(&part), "{part} is not in {:?}", shown.parts);
+            assert!((began..=w.now.wall).contains(&shown.began), "{} is not when it began", shown.began);
+            let all = tools::producers(w, part).unwrap();
+            let me = all.iter().find(|p| p.producer_id == id.0).expect("nobody writes here");
+            assert_eq!((me.producer_epoch, me.last_sequence, me.current_txn_start_offset), (id.1 as i32, last, stable));
             let waiting = w.send(&fetch(part, stable, true, 1 << 20, 400), 11);
             self.waits = Some(waiting);
             // Until it really waits.
@@ -822,6 +858,9 @@ impl Story {
             self.end(w, n, commit);
             done(self, w);
             assert_eq!(self.commits, commits + commit as u64);
+            let shown = tools::describe(w, &[NAMES[n % NAMES.len()]]).unwrap().remove(0);
+            let state = if commit { "CompleteCommit" } else { "CompleteAbort" };
+            assert_eq!((&*shown.state, shown.id, shown.parts.len()), (state, self.tellers[n].id.unwrap(), 0));
             let (found, open) = self.places(w, true).unwrap();
             let now = if commit { Some(&ours) } else { old.get(&place) };
             assert!(open.is_empty() && found.get(&place) == now, "{found:?} counts after the end");
@@ -833,7 +872,7 @@ impl Story {
     }
 }
 
-pub fn run(seed: u64) -> [u64; 8] {
+pub fn run(seed: u64) -> [u64; 9] {
     let mut w = World::new(seed).without_most();
     let mut s = Story::new(&mut w);
     w.start(true);
@@ -848,6 +887,7 @@ pub fn run(seed: u64) -> [u64; 8] {
                     s.cut_off(&mut w);
                 }
             }
+            80 if w.random.below(2) == 0 && w.runs() => drop(s.free(&mut w)),
             80..88 => s.read_on(&mut w),
             88..96 => {
                 let time = w.random.below(4) as i64;
@@ -873,7 +913,7 @@ pub fn run(seed: u64) -> [u64; 8] {
     w.end();
     s.restart(&mut w, true);
     s.settle(&mut w);
-    [w.starts, w.crashes, s.batches, s.commits, s.aborts, s.refused, s.fetched, s.stored.len() as u64]
+    [w.starts, w.crashes, s.batches, s.commits, s.aborts, s.refused, s.fetched, s.stored.len() as u64, s.freed]
 }
 
 /// A full disk leaves the first record of the next run waiting. If the power goes out then,

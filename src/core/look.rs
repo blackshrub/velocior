@@ -1,6 +1,6 @@
 //! What the metrics tell about the state, in pieces so small that nobody has to wait for them.
-use super::{Core, topics::Part};
-use crate::protocol::wire::Uuid;
+use super::{Core, topics::Part, transactions::Shown};
+use crate::{hash::Map, protocol::wire::Uuid};
 use std::{
     ops::Bound::{Excluded, Included, Unbounded},
     sync::Arc,
@@ -16,6 +16,10 @@ pub enum Look {
     /// Groups and what they have committed, from the first one or from where the last answer stopped.
     Groups(Option<After>),
     Traffic,
+    /// Names for transactions in their order, those behind this one.
+    Names(Box<str>),
+    /// The producers of some partitions: a number for the slot of each, and how many of all producers are left to look at.
+    Writers(Arc<Map<u64, u32>>, usize),
 }
 
 /// Where a look at the groups stopped: behind this group, or inside of it behind the offset of this partition.
@@ -32,6 +36,35 @@ pub enum Seen {
     /// In the order of their names. With an `After` there is more to ask for.
     Groups(Vec<Group>, Option<After>),
     Traffic(Traffic),
+    /// Also the time of day. If these are fewer than `MOST`, there are no more.
+    Names(Vec<Shown>, i64),
+    /// Each with the number of its slot, and how many are left to look at. One can come twice, and then the last time counts.
+    Writers(Vec<(u32, Writer)>, usize),
+}
+
+impl Seen {
+    /// Whether this is the end of a list that tells about things which may not be on the disk yet.
+    pub(super) fn is_end(&self) -> bool {
+        match self {
+            Seen::Names(names, _) => names.len() < MOST,
+            Seen::Writers(_, left) => *left == 0,
+            _ => false,
+        }
+    }
+}
+
+/// What is known of a producer in a partition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Writer {
+    pub id: i64,
+    pub epoch: i16,
+    /// The number of its last record, and when that came.
+    pub sequence: i32,
+    pub time: i64,
+    /// It has a name, and a transaction was decided under it.
+    pub decided: bool,
+    /// Where the transaction begins that it has open here.
+    pub first: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,7 +126,30 @@ impl Core {
             }
             Look::Groups(after) => self.look_at_groups(after),
             Look::Traffic => Seen::Traffic(self.traffic),
+            Look::Names(after) => {
+                let names = self.transactions.after(&after, MOST);
+                self.spent += names.len() as u64;
+                Seen::Names(names, self.now.wall)
+            }
+            Look::Writers(slots, left) => self.look_at_writers(&slots, left),
         }
+    }
+
+    /// From the end of the list to its beginning. When one goes, the last one takes its place, so none is missed on this way.
+    fn look_at_writers(&mut self, slots: &Map<u64, u32>, left: usize) -> Seen {
+        let all = self.producers.all();
+        let end = left.min(all.len());
+        let start = end.saturating_sub(4 * MOST);
+        let old = self.now.wall - self.group_settings.policy.producer_life;
+        let found = all[start..end].iter().rev().filter_map(|p| {
+            let (n, (epoch, sequence)) = (*slots.get(&p.slot)?, p.last()?);
+            let (decided, first) = self.transactions.in_slot(p.id, p.slot);
+            let writer = Writer { id: p.id, epoch, sequence, time: p.time, decided, first };
+            (p.time > old || first.is_some()).then_some((n, writer))
+        });
+        let found: Vec<_> = found.collect();
+        self.spent += ((end - start) / 8 + found.len()) as u64;
+        Seen::Writers(found, start)
     }
 
     fn look_at_groups(&mut self, after: Option<After>) -> Seen {

@@ -29,7 +29,7 @@ fn address<'a>(settings: &'a Settings, peer: &'a Peer) -> (&'a str, i32) {
     (&a.0, if peer.secure { peer.reached_at.1 } else { a.1 })
 }
 
-fn answer<'a, M: Message<'a>>(request: &Request, message: &M) -> Answer {
+pub(super) fn answer<'a, M: Message<'a>>(request: &Request, message: &M) -> Answer {
     Answer::Bytes(respond(message, request.version, request.correlation).buf)
 }
 

@@ -1109,7 +1109,8 @@ impl Core {
                 }
             }
             Change::Positions { producer, epoch, group, time, list } => {
-                self.transactions.took_positions((*producer, *epoch), group, self.now.steady);
+                let now = super::Now { wall: *time, ..self.now };
+                self.transactions.took_positions((*producer, *epoch), group, now);
                 let g = self.group(group);
                 g.changed = entry;
                 offsets(list, *time).for_each(|(at, o)| g.open.add(*producer, at, o));

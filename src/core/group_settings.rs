@@ -1,4 +1,4 @@
-//! Broker defaults and settings for group membership. On a heartbeat only the parsed policy and a single group lookup are needed.
+//! Broker defaults and settings for group membership and transactions. On a heartbeat only the parsed policy and a single group lookup are needed.
 use super::{
     change::Change,
     configs::{DEFAULT, GIVEN_AT_START, Kind, Known, OF_SERVER, known},
@@ -25,6 +25,9 @@ const SERVER_OPTIONS: &[Known] = known! {
     "log.cleaner.compaction.strategy" super::configs::STRATEGY, "offset", "Default order of records for compacted topics.";
     "log.cleaner.compaction.strategy.header" Kind::Header, "version", "Default name of the header containing the signed 64-bit version.";
     "velocior.max.log.bytes" Kind::Long(-1), "-1", "Total retention budget in bytes, at least 1 GB or -1 for no limit.";
+    "transaction.max.timeout.ms" Kind::Int(1), "900000", "Longest time in milliseconds that a producer may ask for to finish a transaction.";
+    "transactional.id.expiration.ms" Kind::Int(1), "604800000", "How long an unused transactional id is remembered, in milliseconds.";
+    "producer.id.expiration.ms" Kind::Int(1), "86400000", "How long a partition remembers a producer that sends nothing, in milliseconds.";
     "group.min.session.timeout.ms" Kind::Int(1), "6000", "Shortest session allowed in a classic group, in milliseconds.";
     "group.max.session.timeout.ms" Kind::Int(1), "1800000", "Longest session allowed in a classic group, in milliseconds.";
     "group.max.size" Kind::Int(1), "2147483647", "Maximum members in a classic group.";
@@ -97,8 +100,11 @@ fn check(kind: i8, set: &Configs) -> Result<(), String> {
 
 pub fn validate(start: &Configs) -> Result<(), String> {
     check(OF_SERVER, start)?;
-    if start.iter().any(|(key, _)| !key.starts_with("group.")) {
-        return Err("Use --group-config only for group settings.".into());
+    // The others have an option of their own.
+    if let Some((key, _)) =
+        start.iter().find(|(key, _)| !["group.", "transaction", "producer."].iter().any(|p| key.starts_with(p)))
+    {
+        return Err(format!("The option --config cannot set {key}. Use the option for it, see --help."));
     }
     Layers::default().policy(start).validate()
 }
@@ -115,6 +121,11 @@ pub(super) struct Policy {
     /// None if nobody has set it, see `members::Members::due`.
     pub assignment: Option<i32>,
     pub consumer: bool,
+    /// The longest time that a transaction may ask for.
+    pub transaction: i32,
+    /// How long a name for transactions is remembered, and a producer in a partition.
+    pub name_life: i64,
+    pub producer_life: i64,
 }
 
 impl Policy {
@@ -150,6 +161,9 @@ impl Layers {
             min_heartbeat: number("group.consumer.min.heartbeat.interval.ms"),
             assignment: set("group.consumer.assignment.interval.ms").map(|v| v.parse().unwrap()),
             consumer: get("group.coordinator.rebalance.protocols").split(',').any(|v| v.trim() == "consumer"),
+            transaction: number("transaction.max.timeout.ms"),
+            name_life: number("transactional.id.expiration.ms") as i64,
+            producer_life: number("producer.id.expiration.ms") as i64,
         }
     }
 }

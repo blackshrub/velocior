@@ -60,6 +60,8 @@ bodies! {
     CreateTopics CreateTopicsRequest, DeleteTopics DeleteTopicsRequest, DeleteRecords DeleteRecordsRequest,
     InitProducerId InitProducerIdRequest, AddPartitionsToTxn AddPartitionsToTxnRequest, EndTxn EndTxnRequest,
     AddOffsetsToTxn AddOffsetsToTxnRequest, TxnOffsetCommit TxnOffsetCommitRequest,
+    WriteTxnMarkers WriteTxnMarkersRequest, DescribeProducers DescribeProducersRequest,
+    DescribeTransactions DescribeTransactionsRequest, ListTransactions ListTransactionsRequest,
     DescribeConfigs DescribeConfigsRequest, AlterConfigs AlterConfigsRequest,
     CreatePartitions CreatePartitionsRequest, DeleteGroups DeleteGroupsRequest,
     IncrementalAlterConfigs IncrementalAlterConfigsRequest, OffsetDelete OffsetDeleteRequest,
@@ -186,6 +188,9 @@ impl Request {
                 | ListGroups(_)
                 | DescribeQuorum(_)
                 | DescribeUserScramCredentials(_)
+                | DescribeProducers(_)
+                | DescribeTransactions(_)
+                | ListTransactions(_)
         );
         reads
             || describes
@@ -351,6 +356,7 @@ pub fn client_of(frame: &Frame) -> &str {
 pub fn tell_wait(answer: &mut [u8], key: i16, version: i16, wait: i32) {
     let since = match key {
         SaslHandshakeRequest::KEY | SaslAuthenticateRequest::KEY | DescribeQuorumRequest::KEY => return,
+        WriteTxnMarkersRequest::KEY => return,
         // It stands behind the list, and nobody asks this twice.
         ApiVersionsRequest::KEY => return,
         MetadataRequest::KEY | OffsetCommitRequest::KEY | OffsetFetchRequest::KEY => 3,
@@ -409,7 +415,7 @@ mod tests {
     fn a_wait_is_told_in_every_answer() {
         const WAIT: i32 = 0x0102_0304;
         // They have no place for it, or it is hard to find and not worth it. A fetch is written with the wait.
-        let mut keys = vec![17, 18, 36, 55, 1];
+        let mut keys = vec![17, 18, 27, 36, 55, 1];
         macro_rules! check {
             ($($kind:ident $($list:ident)?),* $(,)?) => {$({
                 let key = key_of(&$kind::default());
@@ -435,12 +441,13 @@ mod tests {
             ListConfigResourcesResponse, AlterConfigsResponse, CreatePartitionsResponse, DeleteGroupsResponse, IncrementalAlterConfigsResponse,
             OffsetDeleteResponse, DescribeClientQuotasResponse, AlterClientQuotasResponse, DescribeClusterResponse,
             ConsumerGroupHeartbeatResponse, ConsumerGroupDescribeResponse, DescribeUserScramCredentialsResponse,
+            DescribeProducersResponse, DescribeTransactionsResponse, ListTransactionsResponse,
         );
         keys.sort();
         let mut offered: Vec<i16> = APIS.iter().map(|a| a.0).collect();
         offered.sort();
         assert_eq!(keys, offered, "is there a new kind of answer? Then tell_wait has to know where its wait is");
-        for key in [17, 18, 36, 55] {
+        for key in [17, 18, 27, 36, 55] {
             let mut bytes = vec![5; 40];
             tell_wait(&mut bytes, key, 0, WAIT);
             assert_eq!(bytes, [5; 40]);

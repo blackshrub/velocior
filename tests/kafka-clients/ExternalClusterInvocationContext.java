@@ -134,10 +134,11 @@ class ExternalClusterInvocationContext implements TestTemplateInvocationContext 
                 "--auto-create", "false".equals(autoCreate) ? "no" : "yes"));
             for (String key : List.of("group.min.session.timeout.ms", "group.max.session.timeout.ms", "group.max.size",
                     "group.consumer.max.size", "group.consumer.heartbeat.interval.ms", "group.consumer.min.heartbeat.interval.ms",
-                    "group.consumer.session.timeout.ms", "group.consumer.assignment.interval.ms", "group.coordinator.rebalance.protocols")) {
+                    "group.consumer.session.timeout.ms", "group.consumer.assignment.interval.ms", "group.coordinator.rebalance.protocols",
+                    "transaction.max.timeout.ms", "transactional.id.expiration.ms", "producer.id.expiration.ms")) {
                 String value = unused.remove(key);
                 if (value != null) {
-                    command.add("--group-config");
+                    command.add("--config");
                     command.add(key + "=" + value);
                 }
             }

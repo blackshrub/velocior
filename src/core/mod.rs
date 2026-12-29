@@ -9,7 +9,7 @@ mod data;
 mod decisions;
 pub mod directory;
 pub mod group_settings;
-mod groups;
+pub mod groups;
 mod limits;
 pub mod look;
 #[allow(dead_code, reason = "the server does not answer the new heartbeat yet")]
@@ -21,7 +21,7 @@ pub mod quota;
 mod rules;
 mod stable;
 mod topics;
-mod transactions;
+pub mod transactions;
 
 pub use crate::turns::Share;
 use crate::{
@@ -63,8 +63,6 @@ pub use topics::allowed;
 use topics::{Part, Span, Topics};
 use transactions::{Open, Transactions};
 
-/// A producer that was silent for this many milliseconds is forgotten.
-const FORGET: i64 = 86_400_000;
 /// The work that comes with every call and every timer, in the steps of `Settings::slice`.
 const EVENT: u64 = 4;
 
@@ -743,7 +741,7 @@ impl Core {
     /// The whole state, written as the changes that lead to it.
     pub fn snapshot(&mut self) -> Snapshot {
         let mut w = Writer::default();
-        let old = self.now.wall - FORGET;
+        let old = self.now.wall - self.group_settings.policy.producer_life;
         Change::Slots { next: self.slots }.write(&mut w);
         for (t, configs) in self.topics.sorted() {
             let configs = configs.iter().map(|c| (c.0.as_str(), c.1.as_str())).collect();
@@ -759,7 +757,11 @@ impl Core {
             .map(|(&slot, p)| Row { slot, start: p.start, end: p.end, bytes: p.bytes, max_time: p.max_time })
             .collect();
         table.sort_unstable_by_key(|r| r.slot);
-        self.producers.keep(|p| p.time > old && (self.parts.contains_key(&p.slot) || self.topics.at(p.slot).is_some()));
+        // Whoever has a transaction open is still there, however long it takes.
+        let is_open = |p: &Producer| self.transactions.in_slot(p.id, p.slot).1.is_some();
+        self.producers.keep(|p| {
+            (p.time > old || is_open(p)) && (self.parts.contains_key(&p.slot) || self.topics.at(p.slot).is_some())
+        });
         for p in self.producers.all() {
             Change::Producer { slot: p.slot, id: p.id, epoch: p.epoch, time: p.time, batches: p.batches().to_vec() }
                 .write(&mut w);
@@ -785,7 +787,7 @@ impl Core {
         if let Some(p) = self.part_mut(e.slot) {
             p.took(&batch, group.time);
             self.producers.took(e.slot, &batch, group.time, &mut self.random);
-            self.note(e.slot, &batch);
+            self.note(e.slot, &batch, group.time);
             self.show(group, part, &mut Vec::new());
         }
         Ok(())
@@ -1102,7 +1104,9 @@ impl Core {
             Ask::ListGroups(range) => self.list_groups(from, range, out),
             Ask::Look(look) => {
                 let seen = self.look_at(look);
-                self.reply(from, Answer::Seen(seen), out)
+                // Whoever hears the end hears it when everything before it is on the disk.
+                let after = if seen.is_end() { self.log.added } else { 0 };
+                self.reply_after(after, from, Answer::Seen(seen), out)
             }
         }
     }
@@ -1133,6 +1137,8 @@ impl Core {
             Body::EndTxn(r) => self.end_transaction(&call, r, out),
             Body::AddOffsetsToTxn(r) => self.add_group(&call, r, out),
             Body::TxnOffsetCommit(r) => self.commit_in_transaction(&call, r, out),
+            Body::DescribeTransactions(r) => self.describe_transactions(&call, r, out),
+            Body::WriteTxnMarkers(r) => self.write_markers(&call, r, out),
             Body::JoinGroup(r) => self.join_group(&call, r, out),
             Body::SyncGroup(r) => self.sync_group(&call, r, out),
             Body::Heartbeat(r) => self.heartbeat(&call, r, out),
@@ -1153,6 +1159,8 @@ impl Core {
             | Body::ListGroups(_)
             | Body::ListOffsets(_)
             | Body::DeleteRecords(_)
+            | Body::ListTransactions(_)
+            | Body::DescribeProducers(_)
             | Body::Metadata(_)
             | Body::ApiVersions(_)
             | Body::FindCoordinator(_)
@@ -1230,7 +1238,6 @@ impl Core {
         // That can wait. An answer about a group may tell nothing that is not on the disk yet, so its consumers would wait for the space too.
         if self.space != Space::Nothing {
             self.check_groups();
-            self.forget_names();
         }
     }
 

@@ -430,6 +430,7 @@ impl Report {
                 text.line(Version, &[("version", env!("CARGO_PKG_VERSION"))], 1);
                 return None;
             }
+            Seen::Names(..) | Seen::Writers(..) => unreachable!("the metrics do not ask for these"),
         };
         (self.text.size <= LIMIT).then_some(look)
     }

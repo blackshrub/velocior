@@ -43,7 +43,8 @@ Usage: velocior [options]
                         Until you start without this option, producers here are told to wait
   --partitions NUMBER   partitions of a topic when nobody says how many (1)
   --node-id N           broker number (1)
-  --group-config KEY=VALUE  set a group option, for example group.max.size=50. Repeat for more options
+  --config KEY=VALUE    set an option for groups, transactions or producers, for example group.max.size=50. Repeat for more
+                        options
   --auto-create yes|no  whether a topic is made when a client asks for one that is not there (yes)
   --tls ADDRESS         where to listen for encrypted connections, for example [::]:9093
   --cert FILE           the certificate for them, followed by those that vouch for it (PEM)
@@ -132,7 +133,7 @@ fn main() {
                 Ok(n) if n >= 0 => options.settings.node = n,
                 _ => wrong(),
             },
-            "--group-config" => match value.split_once('=') {
+            "--config" => match value.split_once('=') {
                 Some((name, value)) => options.settings.group_config.push((name.into(), value.into())),
                 None => wrong(),
             },

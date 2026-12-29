@@ -33,6 +33,12 @@ impl Producer {
         &self.batches[..self.count as usize]
     }
 
+    /// Its epoch and the number of its last record, if there was one.
+    pub fn last(&self) -> Option<(i16, i32)> {
+        let (first, count, _) = *self.batches().last().filter(|b| b.1 > 0)?;
+        Some((self.epoch, ((first as i64 + count as i64 - 1) & i32::MAX as i64) as i32))
+    }
+
     pub fn add(&mut self, batch: (i32, i32, i64)) {
         if self.count as usize == REMEMBERED {
             self.batches.rotate_left(1);
@@ -57,6 +63,11 @@ impl Producers {
 
     pub fn all(&self) -> &[Producer] {
         &self.list
+    }
+
+    /// The epoch with which a producer stored something in a partition last.
+    pub fn epoch(&self, slot: u64, producer: i64) -> Option<i16> {
+        self.places.get(&(slot, producer)).map(|i| self.list[*i as usize].epoch)
     }
 
     /// Whether a producer may add this batch to a partition. Returns the first offset if it is there already.

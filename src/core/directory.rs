@@ -70,6 +70,16 @@ impl Topic {
         self.runs.iter().zip(ends).map(|(r, end)| (r.1, end - r.0))
     }
 
+    /// The partitions that lie together with the one in this slot: their slots, and the number of the first one.
+    pub fn run(&self, slot: u64) -> Option<(std::ops::Range<u64>, i32)> {
+        let mut from = 0;
+        self.runs().find_map(|(first, count)| {
+            let (run, number) = (first..first + count as u64, from);
+            from += count as i32;
+            run.contains(&slot).then_some((run, number))
+        })
+    }
+
     pub fn slots(&self) -> impl Iterator<Item = u64> {
         self.runs().flat_map(|(first, count)| first..first + count as u64)
     }

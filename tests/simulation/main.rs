@@ -22,6 +22,7 @@ mod limits;
 mod moments;
 mod rules;
 mod sides;
+mod tools;
 mod transactions;
 mod turns;
 mod world;
@@ -291,7 +292,7 @@ fn nothing_that_was_promised_is_ever_lost() {
         "positions in hostile transactions",
     ];
     let (runs, sums) = runs(run, what);
-    assert!(runs < 100 || sums[10] > runs / 10, "only {} positions in hostile transactions", sums[10]);
+    assert!(runs < 100 || sums[10] > runs / 2, "only {} positions in hostile transactions", sums[10]);
     assert!(runs < 100 || sums[9] > runs, "only {} batches were compacted", sums[9]);
     assert!(runs < 100 || sums[5] > runs, "old segments were only merged {} times", sums[5]);
     assert!(runs < 100 || sums[6] > runs / 10, "the limit for all topics was only passed {} times", sums[6]);
@@ -316,8 +317,19 @@ fn a_copy_keeps_every_offset() {
 
 #[test]
 fn a_transaction_counts_as_a_whole_or_not_at_all() {
-    let what = ["starts", DEFAULT, "batches", "commits", "aborts", "refusals", "batches that were read", "positions"];
+    let what = [
+        "starts",
+        DEFAULT,
+        "batches",
+        "commits",
+        "aborts",
+        "refusals",
+        "batches that were read",
+        "positions",
+        "ended by a tool",
+    ];
     let (runs, sums) = runs(transactions::run, what);
     assert!(runs < 100 || sums[3] > runs * 3, "only {} transactions were committed", sums[3]);
     assert!(runs < 100 || sums[5] > runs, "only {} requests came too late", sums[5]);
+    assert!(runs < 100 || sums[8] > runs / 2, "only {} transactions were ended by a tool", sums[8]);
 }

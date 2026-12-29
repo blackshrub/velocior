@@ -13,14 +13,14 @@
 //! journal. Only the list of partitions that were added and got nothing yet is lost with the server, see `Owner::sure`.
 //!
 //! There is no network, no disk and no clock in here: the caller brings the time, and writes down each change before it takes effect.
-use super::{change::Change, stable::Runs};
+use super::{Now, change::Change, stable::Runs};
 use crate::{
     hash::{Map, Seed},
     protocol::{error::Error, wire::Writer},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ops::Range,
+    ops::{Bound::*, Range},
     sync::Arc,
 };
 
@@ -30,8 +30,6 @@ pub const NOBODY: Id = (-1, -1);
 
 /// After this epoch the name gets another number, as with Kafka: the highest one is never given out.
 const LAST: i16 = i16::MAX - 1;
-/// A name that nobody used for this many milliseconds is forgotten: seven days, as with Kafka. Its producer can begin again at any time.
-const FORGET: i64 = 7 * 86_400_000;
 
 /// So many partitions and groups all open transactions can have, for each name that there can be.
 const PLACES: usize = 8;
@@ -110,6 +108,8 @@ struct Owner {
     open: Option<Open>,
     /// When the open transaction runs out of time. Without one, when the name was used last.
     at: i64,
+    /// The time of day when the transaction began that is open or was decided last, `NEVER` if there is none.
+    began: i64,
 }
 
 impl Owner {
@@ -118,8 +118,21 @@ impl Owner {
         if self.id.1 >= LAST || self.doubtful { (fresh(), 0) } else { (self.id.0, self.id.1 + 1) }
     }
 
+    fn state(&self) -> &'static str {
+        match (&self.open, self.last) {
+            (Some(_), _) => "Ongoing",
+            (None, None) => "Empty",
+            (None, Some(true)) => "CompleteCommit",
+            (None, Some(false)) => "CompleteAbort",
+        }
+    }
+
     fn ends_at(&self, now: i64) -> i64 {
         if self.two_phase { i64::MAX } else { now + self.timeout as i64 }
+    }
+
+    fn shown(&self, name: &Arc<str>) -> Shown {
+        Shown { name: name.clone(), id: self.id, state: self.state(), began: self.began }
     }
 
     /// Whether this is still the one who has the name, and may add something to its transaction.
@@ -128,6 +141,31 @@ impl Owner {
         if self.id == id && !kept && !self.doubtful { Ok(()) } else { Err(Error::ProducerFenced) }
     }
 }
+
+/// What a transaction can be at, in the words of Kafka. Here it is decided in one go, so it is only ever at one of those in `Owner::state`.
+pub const STATES: [&str; 8] = [
+    "Empty",
+    "Ongoing",
+    "PrepareCommit",
+    "PrepareAbort",
+    "CompleteCommit",
+    "CompleteAbort",
+    "Dead",
+    "PrepareEpochFence",
+];
+
+/// What the tools show of a name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shown {
+    pub name: Arc<str>,
+    pub id: Id,
+    pub state: &'static str,
+    /// See `Owner::began`.
+    pub began: i64,
+}
+
+/// The time of something that did not happen.
+pub const NEVER: i64 = -1;
 
 /// How somebody begins with a name.
 #[derive(Debug, Clone, Copy, Default)]
@@ -152,7 +190,8 @@ pub enum Next<'a> {
 
 pub struct Transactions {
     owners: Map<i64, Owner>,
-    names: Map<Arc<str>, i64>,
+    /// In their order, so that a tool can ask for them bit by bit.
+    names: BTreeMap<Arc<str>, i64>,
     /// Every name is in one of these, by `Owner::at` and the number of its producer.
     open: BTreeSet<(i64, i64)>,
     idle: BTreeSet<(i64, i64)>,
@@ -166,18 +205,51 @@ pub struct Transactions {
 impl Transactions {
     /// `most` is how many names there can be.
     pub fn new(seed: Seed, most: usize) -> Transactions {
-        let (owners, names) = (Map::with_hasher(seed), Map::with_hasher(seed));
-        Transactions { owners, names, open: BTreeSet::new(), idle: BTreeSet::new(), size: 0, most, places: 0 }
+        let (open, idle) = (BTreeSet::new(), BTreeSet::new());
+        Transactions { owners: Map::with_hasher(seed), names: BTreeMap::new(), open, idle, size: 0, most, places: 0 }
     }
 
     fn named(&self, name: &str) -> Option<&Owner> {
         self.names.get(name).map(|id| &self.owners[id])
     }
 
-    /// The transaction that is open under a name.
-    #[allow(dead_code)] // For the tools that list transactions.
-    pub fn of(&self, name: &str) -> Option<&Open> {
-        self.named(name)?.open.as_ref()
+    // ---- The questions of tools.
+
+    /// A name, how long its transactions may be open, and the one that is open now.
+    pub fn show(&self, name: &str) -> Option<(Shown, i32, Option<&Open>)> {
+        let (name, producer) = self.names.get_key_value(name)?;
+        let o = &self.owners[producer];
+        Some((o.shown(name), o.timeout, o.open.as_ref()))
+    }
+
+    /// Names in their order, those behind this one.
+    pub fn after(&self, name: &str, most: usize) -> Vec<Shown> {
+        let names = self.names.range::<str, _>((Excluded(name), Unbounded));
+        names.take(most).map(|(name, producer)| self.owners[producer].shown(name)).collect()
+    }
+
+    /// Whether a producer has a name under which something was decided, and where the transaction begins that it has open in a partition.
+    pub fn in_slot(&self, producer: i64, slot: u64) -> (bool, Option<i64>) {
+        let Some(o) = self.owners.get(&producer) else { return (false, None) };
+        let runs = o.open.as_ref().and_then(|open| open.slots.get(&slot)?.as_ref());
+        (o.last.is_some(), runs.map(|runs| runs.first))
+    }
+
+    /// Somebody wants to end what a producer has open in a partition. All of its transaction ends with that. The producer gets a new epoch, as if
+    /// its time was over.
+    pub fn abort<'a>(
+        &self,
+        id: Id,
+        slot: u64,
+        now: i64,
+        fresh: impl FnOnce() -> i64,
+    ) -> Result<Option<Change<'a>>, Error> {
+        let Some(o) = self.owners.get(&id.0) else { return Ok(None) };
+        match o.open.as_ref().filter(|open| open.slots.get(&slot).is_some_and(Option::is_some)) {
+            None => Ok(None),
+            Some(open) if id.1 < open.id.1 => Err(Error::InvalidProducerEpoch),
+            Some(_) => Ok(Some(Change::End { producer: id.0, next: o.next(fresh), commit: false, time: now })),
+        }
     }
 
     /// Whether the transaction that this producer began has positions for a group. For tests.
@@ -229,7 +301,10 @@ impl Transactions {
         id = fresh.filter(|_| id == NOBODY).map_or(id, |fresh| (fresh(), 0));
         let Begin { name, two_phase, .. } = *b;
         let (producer, epoch) = id;
-        Ok(Next::Change(id, Change::Owner { name, producer, epoch, before, timeout, two_phase, keep, time: now }))
+        Ok(Next::Change(
+            id,
+            Change::Owner { name, producer, epoch, before, timeout, two_phase, keep, time: now, began: NEVER },
+        ))
     }
 
     /// A producer names what it is going to write to. Only older clients do that, newer ones do it with each batch.
@@ -238,7 +313,7 @@ impl Transactions {
         name: &str,
         id: Id,
         places: impl IntoIterator<Item = Place<'a>>,
-        now: i64,
+        now: Now,
     ) -> Result<(), Error> {
         let o = self.named(name).filter(|o| o.id.0 == id.0).ok_or(Error::InvalidProducerIdMapping)?;
         o.may_add(id)?;
@@ -270,7 +345,7 @@ impl Transactions {
 
     /// A batch was stored, now or before this start of the server. Returns whether it is the first one of its transaction in this partition. One whose
     /// producer has no name here came from another server, which had decided its transaction.
-    pub fn took(&mut self, id: Id, slot: u64, offsets: Range<i64>, now: i64) -> bool {
+    pub fn took(&mut self, id: Id, slot: u64, offsets: Range<i64>, now: Now) -> bool {
         if !self.owners.get(&id.0).is_some_and(|o| o.may_add(id).is_ok()) {
             return false;
         }
@@ -295,7 +370,7 @@ impl Transactions {
     }
 
     /// The same for positions of a group.
-    pub fn took_positions(&mut self, id: Id, group: &str, now: i64) {
+    pub fn took_positions(&mut self, id: Id, group: &str, now: Now) {
         if self.owners.get(&id.0).is_some_and(|o| o.may_add(id).is_ok()) {
             let new = self.open(id.0, now).groups.insert(group.into(), true).is_none();
             self.places += new as usize;
@@ -368,8 +443,8 @@ impl Transactions {
                 None
             }
             Change::Opened { producer, id, kept, ref slots, ref groups } => {
-                self.owners.get(&producer)?;
-                let open = self.open(producer, 0);
+                let wall = self.owners.get(&producer)?.began;
+                let open = self.open(producer, Now { wall, steady: 0 });
                 (open.id, open.kept) = (id, kept);
                 open.slots = slots.iter().map(|s| (s.0, Some(Runs::read((s.1, s.2, s.3))))).collect();
                 open.groups = groups.iter().map(|g| ((*g).into(), true)).collect();
@@ -377,24 +452,39 @@ impl Transactions {
                 self.places += places;
                 None
             }
-            Change::Owner { name, producer, epoch, before, timeout, two_phase, keep, time } => {
+            Change::Owner { name, producer, epoch, before, timeout, two_phase, keep, time, began } => {
                 let id = (producer, epoch);
-                let (mut open, mut at) = (None, time);
+                let (mut open, mut at, mut since) = (None, time, began);
                 if let Some(old) = self.names.get(name).copied().and_then(|old| self.take(old)) {
-                    (open, at) = (old.open, if keep { old.at } else { time });
+                    open = old.open;
+                    if keep {
+                        (at, since) = (old.at, old.began);
+                    }
                 }
                 let ended = open.take_if(|_| !keep);
                 open.iter_mut().for_each(|o| o.kept = true);
                 let name = name.into();
-                let (last, sure, doubtful) = (None, true, false);
-                self.put(Owner { name, id, before, timeout, two_phase, last, sure, doubtful, open, at });
+                let (last, sure, doubtful, began) = (None, true, false, since);
+                self.put(Owner { name, id, before, timeout, two_phase, last, sure, doubtful, open, at, began });
                 ended.map(|o| (o, false))
             }
             Change::End { producer, next, commit, time } => {
-                let mut o = self.take(producer)?;
+                let o = self.owners.get_mut(&producer)?;
                 let open = o.open.take();
-                let (before, doubtful) = if next == o.id { (o.before, o.doubtful) } else { (o.id, false) };
-                self.put(Owner { id: next, before, last: Some(commit), sure: true, doubtful, at: time, ..o });
+                let list = if open.is_some() { &mut self.open } else { &mut self.idle };
+                list.remove(&(o.at, producer));
+                self.idle.insert((time, next.0));
+                self.places -= open.as_ref().map_or(0, Open::places);
+                if next != o.id {
+                    (o.before, o.doubtful) = (o.id, false);
+                }
+                (o.id, o.last, o.sure, o.at) = (next, Some(commit), true, time);
+                // Its epochs are used up, so it has another number.
+                if next.0 != producer {
+                    let o = self.owners.remove(&producer).unwrap();
+                    self.names.insert(o.name.clone(), next.0);
+                    self.owners.insert(next.0, o);
+                }
                 open.map(|o| (o, commit))
             }
             _ => None,
@@ -411,9 +501,9 @@ impl Transactions {
     fn write_some(&self, w: &mut Writer, now: i64, doubtful: bool) {
         for o in self.owners.values().filter(|o| o.doubtful == doubtful) {
             let ((producer, epoch), time) = (o.id, if o.open.is_some() { now } else { o.at });
-            let Owner { name, before, timeout, two_phase, .. } = o;
-            let (before, timeout, two_phase) = (*before, *timeout, *two_phase);
-            Change::Owner { name, producer, epoch, before, timeout, two_phase, keep: false, time }.write(w);
+            let Owner { ref name, before, timeout, two_phase, began, .. } = *o;
+            let keep = false;
+            Change::Owner { name, producer, epoch, before, timeout, two_phase, keep, time, began }.write(w);
             if let Some(commit) = o.last {
                 Change::End { producer, next: o.id, commit, time }.write(w);
             }
@@ -443,19 +533,24 @@ impl Transactions {
         }
     }
 
-    /// Some of the names that nobody uses any more.
-    pub fn unused<'a>(&self, now: i64) -> Option<Change<'a>> {
-        let old = self.idle.iter().take_while(|(at, _)| *at < now - FORGET);
+    /// When the name was used last that nobody has used for longest.
+    pub fn idle_since(&self) -> Option<i64> {
+        self.idle.first().map(|i| i.0)
+    }
+
+    /// Some of the names that nobody has used since this time. Their producers can begin again whenever they want.
+    pub fn unused<'a>(&self, since: i64) -> Option<Change<'a>> {
+        let old = self.idle.iter().take_while(|(at, _)| *at < since);
         let producers: Vec<i64> = old.take(TOGETHER).map(|(_, producer)| *producer).collect();
         (!producers.is_empty()).then_some(Change::NoOwners { producers })
     }
 
     /// The transaction of a producer, a new one if there is none.
-    fn open(&mut self, producer: i64, now: i64) -> &mut Open {
+    fn open(&mut self, producer: i64, now: Now) -> &mut Open {
         let o = self.owners.get_mut(&producer).unwrap();
         if o.open.is_none() {
             self.idle.remove(&(o.at, producer));
-            o.at = o.ends_at(now);
+            (o.at, o.began) = (o.ends_at(now.steady), now.wall);
             self.open.insert((o.at, producer));
         }
         o.open.get_or_insert_with(|| Open::new(o.id))
@@ -523,11 +618,21 @@ mod tests {
         if slot == SLOTS - 1 { Place::Group("app") } else { Place::Slot(slot) }
     }
 
+    fn at(time: i64) -> Now {
+        Now { wall: time, steady: time }
+    }
+
+    impl Transactions {
+        fn of(&self, name: &str) -> Option<&Open> {
+            self.show(name)?.2
+        }
+    }
+
     /// Every batch has one offset: its place in the journal of the story.
     fn store(all: &mut Transactions, id: Id, slot: u64, offset: i64, now: i64) {
         match place(slot) {
-            Place::Group(group) => all.took_positions(id, group, now),
-            Place::Slot(slot) => drop(all.took(id, slot, offset..offset + 1, now)),
+            Place::Group(group) => all.took_positions(id, group, at(now)),
+            Place::Slot(slot) => drop(all.took(id, slot, offset..offset + 1, at(now))),
         }
     }
 
@@ -719,7 +824,7 @@ mod tests {
             let (slot, lost) = (self.random.below(SLOTS), self.chance(8));
             let c = &self.clients[n];
             let (Some(id), name) = (c.id, c.name) else { return };
-            let ok = self.all.add(NAMES[name], id, [place(slot)], self.now);
+            let ok = self.all.add(NAMES[name], id, [place(slot)], at(self.now));
             assert_eq!(ok.is_ok(), self.may(n, id), "{ok:?}");
             if ok.is_ok() {
                 self.since[name].get_or_insert(self.now);
@@ -1035,8 +1140,8 @@ mod tests {
             assert!(all.owners.len() <= 3 && all.of("busy").is_some());
         }
         let others = ["name-48", "name-49"].map(|name| all.named(name).unwrap().id);
-        assert_eq!(all.unused(48 + FORGET), None);
-        let old = all.unused(49 + FORGET).unwrap();
+        assert_eq!(all.unused(48), None);
+        let old = all.unused(49).unwrap();
         all.apply(&old);
         all.audit();
         assert!(all.named("name-48").is_none() && all.named("name-49").is_some());
@@ -1066,9 +1171,9 @@ mod tests {
         let mut all = Transactions::new(Seed(1), 2);
         let (a, b) = (begin(&mut all, "a", None, 1, 0).unwrap(), begin(&mut all, "b", None, 2, 0).unwrap());
         store(&mut all, b, 1, 0, 0);
-        all.add("a", a, (0..PLACES as u64 * 2).map(Place::Slot), 0).unwrap();
+        all.add("a", a, (0..PLACES as u64 * 2).map(Place::Slot), at(0)).unwrap();
         all.audit();
-        assert_eq!(all.add("b", b, [Place::Slot(2)], 0), Err(Error::ConcurrentTransactions));
+        assert_eq!(all.add("b", b, [Place::Slot(2)], at(0)), Err(Error::ConcurrentTransactions));
         assert_eq!(all.check("b", b, Place::Slot(2), true), Err(Error::ConcurrentTransactions));
         assert_eq!(all.check("b", b, Place::Slot(1), false), Ok(()));
         end(&mut all, "a", a, false, true).unwrap();

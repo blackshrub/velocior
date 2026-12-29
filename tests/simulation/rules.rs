@@ -60,7 +60,7 @@ impl Guard {
             let (name, user, host) = (name.into(), USERS[1].into(), "*".into());
             Rule { kind, name, prefix: false, user, host, action, allow: true }
         };
-        let mut new = vec![one(Kind::Topic, "*", All), one(Kind::Group, "*", All)];
+        let mut new: Vec<Rule> = [Kind::Topic, Kind::Group, Kind::Transaction].map(|kind| one(kind, "*", All)).into();
         new.extend(
             [Create, Describe, DescribeConfigs, AlterConfigs, IdempotentWrite].map(|a| one(Kind::Cluster, CLUSTER, a)),
         );

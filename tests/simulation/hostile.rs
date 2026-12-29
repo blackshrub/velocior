@@ -105,7 +105,7 @@ impl<'a> Pool<'a> {
             "transaction_timeout_ms" => 1 + r.below(60_000) as i64,
             "resource_type" => [2, 2, 4][r.below(3) as usize],
             "config_operation" => r.below(4) as i64,
-            "producer_id" | "v3_and_below_producer_id" => {
+            "producer_id" | "producer_id_filters" | "v3_and_below_producer_id" => {
                 self.owner.map_or(self.things.producers.last().copied().unwrap_or(-1), |o| o.producer)
             }
             "producer_epoch" | "v3_and_below_producer_epoch" => self.owner.map_or(-1, |o| o.epoch as i64),
@@ -121,6 +121,9 @@ impl<'a> Pool<'a> {
             && !self.mad()
         {
             return &o.name;
+        }
+        if matches!(field, "transactional_ids" | "transactional_id_pattern") && !self.mad() && !t.owners.is_empty() {
+            return &t.owners[self.random.below(t.owners.len() as u64) as usize].name;
         }
         let list = match (of, field) {
             _ if self.mad() => &t.words,
@@ -250,13 +253,15 @@ impl Hostile {
         let bytes = if r.below(8) == 0 && !self.sent.is_empty() {
             let i = r.below(self.sent.len() as u64) as usize;
             damaged(r, self.sent[i].clone())
+        } else if let Some(o) = owner.filter(|_| r.below(8) == 0 && !self.things.made.is_empty()) {
+            self.position(r, &o)
         } else {
             // For a producer with a name, those of transactions come more often.
             let transactions = [0, 0, 1, 24, 25, 26, 28, 28];
             let keys = [0, 0, 1, 1, 8, 8, 9, 11, 11, 11, 14, 14, 12, 3, 19, 22, 22];
             let all = APIS.len() as u64;
             let key = match r.below(4) {
-                0 if owner.is_some() => transactions[r.below(8) as usize],
+                0 if self.things.owners.get(i).is_some() => transactions[r.below(8) as usize],
                 0 | 1 => keys[r.below(keys.len() as u64) as usize],
                 _ => APIS[r.below(all) as usize].0,
             };
@@ -281,6 +286,7 @@ impl Hostile {
         let name = match first.body() {
             Body::InitProducerId(r) => r.transactional_id,
             Body::EndTxn(r) => Some(r.transactional_id),
+            Body::TxnOffsetCommit(r) => Some(r.transactional_id),
             _ => None,
         }
         .map(String::from);
@@ -312,6 +318,24 @@ impl Hostile {
         if self.sent.len() > 20 {
             self.sent.remove(0);
         }
+    }
+
+    /// Nothing is wrong with this one: it stores a position in the transaction of `o`, for whatever comes after that.
+    fn position(&self, r: &mut Random, o: &Owner) -> Vec<u8> {
+        use txn_offset_commit_request::*;
+        let one = |r: &mut Random, list: &[String]| list[r.below(list.len() as u64) as usize].clone();
+        let (group, topic) = (one(r, &self.things.groups), one(r, &self.things.made));
+        let place = TxnOffsetCommitRequestPartition { committed_offset: r.below(20) as i64, ..Default::default() };
+        let topics = vec![TxnOffsetCommitRequestTopic { name: &topic, partitions: vec![place], ..Default::default() }];
+        let question = TxnOffsetCommitRequest {
+            transactional_id: &o.name,
+            group_id: &group,
+            producer_id: o.producer,
+            producer_epoch: o.epoch,
+            topics,
+            ..Default::default()
+        };
+        ask(&question, 5, 7, "evil")[4..].to_vec()
     }
 
     pub fn hear(&mut self, w: &mut World) {
@@ -354,11 +378,24 @@ impl Hostile {
             TxnOffsetCommitRequest::KEY => {
                 let r: TxnOffsetCommitResponse = read(bytes, version);
                 let all = r.topics.iter().flat_map(|t| &t.partitions);
-                self.placed += all.filter(|p| p.error_code == 0).count() as u64;
+                self.placed += all.clone().filter(|p| p.error_code == 0).count() as u64;
+                // Somebody else has the name now, or nobody.
+                if all.into_iter().any(|p| [49, 90].contains(&p.error_code)) {
+                    self.things.owners.retain(|o| Some(&o.name) != name.as_ref());
+                }
             }
             CreateTopicsRequest::KEY => {
                 let r: CreateTopicsResponse = read(bytes, version);
-                r.topics.iter().for_each(|t| keep(&mut self.things.ids, t.topic_id));
+                let new = r.topics.iter().filter(|t| t.error_code == 0);
+                new.for_each(|t| keep(&mut self.things.ids, t.topic_id));
+            }
+            // What is gone would only be refused.
+            DeleteTopicsRequest::KEY => {
+                let r: DeleteTopicsResponse = read(bytes, version);
+                for t in r.responses.iter().filter(|t| t.error_code == 0) {
+                    self.things.made.retain(|name| Some(&**name) != t.name);
+                    self.things.ids.retain(|id| *id != t.topic_id);
+                }
             }
             MetadataRequest::KEY => {
                 let r: MetadataResponse = read(bytes, version);

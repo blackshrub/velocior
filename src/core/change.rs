@@ -130,7 +130,8 @@ changes! {
     13 NoRules { list: Vec<Rule<'a>> }
     /// How much clients may send and read, as in `quota`.
     14 Limits { list: Vec<Limit<'a>> }
-    /// Who has a name for transactions from now on, and with which epoch. What was open under it is aborted, unless it is kept.
+    /// Who has a name for transactions from now on, and with which epoch. What was open under it is aborted, unless it is kept. Only a snapshot
+    /// knows when its last transaction began.
     15 Owner {
         name: &'a str,
         producer: i64,
@@ -140,6 +141,7 @@ changes! {
         two_phase: bool,
         keep: bool,
         time: i64,
+        began: i64,
     }
     /// Positions of a group that belong to a transaction, as in `Offsets`. They count when it is committed.
     16 Positions { producer: i64, epoch: i16, group: &'a str, time: i64, list: Vec<(Uuid, Vec<(i32, i64, i32, &'a str)>)> }

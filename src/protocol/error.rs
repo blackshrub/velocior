@@ -50,7 +50,7 @@ errors! {
     InvalidProducerEpoch = 47, "A newer producer took over this producer id.";
     InvalidTxnState = 48, "The transaction was decided in the other way, or it does not hold this partition.";
     InvalidProducerIdMapping = 49, "The producer id does not belong to this transactional id.";
-    InvalidTransactionTimeout = 50, "A transaction may take from 1 millisecond to 15 minutes.";
+    InvalidTransactionTimeout = 50, "A transaction may take from 1 millisecond to what transaction.max.timeout.ms allows, usually 15 minutes.";
     ConcurrentTransactions = 51, "Too many transactions are open. Try again in a moment.";
     TransactionNotAllowed = 53, "This user may not use this transactional id.";
     NoRules = 54, "The server runs without --admin, so it has no access rules.";
@@ -71,6 +71,7 @@ errors! {
     ResourceNotFound = 91, "There is no user with this name.";
     DuplicateResource = 92, "The request asks for this user twice.";
     UnknownTopicId = 100, "This topic id does not exist.";
+    TransactionNotFound = 105, "Nobody has used this transactional id, or not for a long time.";
     FencedMemberEpoch = 110, "The group knows this member with another epoch. It has to give up its partitions and join again.";
     UnreleasedInstanceId = 111, "Another member still uses this group instance id.";
     UnsupportedAssignor = 112, "The server shares out partitions in one way, called uniform.";

@@ -28,6 +28,7 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         24 => p.ask::<AddPartitionsToTxnRequest>(),
         25 => p.ask::<AddOffsetsToTxnRequest>(),
         26 => p.ask::<EndTxnRequest>(),
+        27 => p.ask::<WriteTxnMarkersRequest>(),
         28 => p.ask::<TxnOffsetCommitRequest>(),
         29 => p.ask::<DescribeAclsRequest>(),
         30 => p.ask::<CreateAclsRequest>(),
@@ -44,6 +45,9 @@ pub fn request(p: &mut Pool<'_>, key: i16) -> (i16, Vec<u8>) {
         50 => p.ask::<DescribeUserScramCredentialsRequest>(),
         55 => p.ask::<DescribeQuorumRequest>(),
         60 => p.ask::<DescribeClusterRequest>(),
+        61 => p.ask::<DescribeProducersRequest>(),
+        65 => p.ask::<DescribeTransactionsRequest>(),
+        66 => p.ask::<ListTransactionsRequest>(),
         68 => p.ask::<ConsumerGroupHeartbeatRequest>(),
         69 => p.ask::<ConsumerGroupDescribeRequest>(),
         74 => p.ask::<ListConfigResourcesRequest>(),
@@ -76,6 +80,7 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         24 => check::<AddPartitionsToTxnResponse>(bytes, version),
         25 => check::<AddOffsetsToTxnResponse>(bytes, version),
         26 => check::<EndTxnResponse>(bytes, version),
+        27 => check::<WriteTxnMarkersResponse>(bytes, version),
         28 => check::<TxnOffsetCommitResponse>(bytes, version),
         29 => check::<DescribeAclsResponse>(bytes, version),
         30 => check::<CreateAclsResponse>(bytes, version),
@@ -92,6 +97,9 @@ pub fn answer(key: i16, version: i16, bytes: &[u8]) {
         50 => check::<DescribeUserScramCredentialsResponse>(bytes, version),
         55 => check::<DescribeQuorumResponse>(bytes, version),
         60 => check::<DescribeClusterResponse>(bytes, version),
+        61 => check::<DescribeProducersResponse>(bytes, version),
+        65 => check::<DescribeTransactionsResponse>(bytes, version),
+        66 => check::<ListTransactionsResponse>(bytes, version),
         68 => check::<ConsumerGroupHeartbeatResponse>(bytes, version),
         69 => check::<ConsumerGroupDescribeResponse>(bytes, version),
         74 => check::<ListConfigResourcesResponse>(bytes, version),
@@ -543,6 +551,34 @@ impl<'a> Any<'a> for end_txn_request::EndTxnRequest<'a> {
     }
 }
 
+impl<'a> Any<'a> for write_txn_markers_request::WritableTxnMarker<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            producer_id: p.number("producer_id") as i64,
+            producer_epoch: p.number("producer_epoch") as i16,
+            transaction_result: p.bool(),
+            topics: p.list(|p| Any::any(p)),
+            coordinator_epoch: p.number("coordinator_epoch") as i32,
+            transaction_version: p.number("transaction_version") as i8,
+        }
+    }
+}
+
+impl<'a> Any<'a> for write_txn_markers_request::WritableTxnMarkerTopic<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            name: p.str("WritableTxnMarkerTopic", "name"),
+            partition_indexes: p.list(|p| p.number("partition_indexes") as i32),
+        }
+    }
+}
+
+impl<'a> Any<'a> for write_txn_markers_request::WriteTxnMarkersRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { markers: p.list(|p| Any::any(p)) }
+    }
+}
+
 impl<'a> Any<'a> for txn_offset_commit_request::TxnOffsetCommitRequest<'a> {
     fn any(p: &mut Pool<'a>) -> Self {
         Self {
@@ -828,6 +864,38 @@ impl<'a> Any<'a> for describe_cluster_request::DescribeClusterRequest {
             include_cluster_authorized_operations: p.bool(),
             endpoint_type: p.number("endpoint_type") as i8,
             include_fenced_brokers: p.bool(),
+        }
+    }
+}
+
+impl<'a> Any<'a> for describe_producers_request::DescribeProducersRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { topics: p.list(|p| Any::any(p)) }
+    }
+}
+
+impl<'a> Any<'a> for describe_producers_request::TopicRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            name: p.str("TopicRequest", "name"),
+            partition_indexes: p.list(|p| p.number("partition_indexes") as i32),
+        }
+    }
+}
+
+impl<'a> Any<'a> for describe_transactions_request::DescribeTransactionsRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self { transactional_ids: p.list(|p| p.str("DescribeTransactionsRequest", "transactional_ids")) }
+    }
+}
+
+impl<'a> Any<'a> for list_transactions_request::ListTransactionsRequest<'a> {
+    fn any(p: &mut Pool<'a>) -> Self {
+        Self {
+            state_filters: p.list(|p| p.str("ListTransactionsRequest", "state_filters")),
+            producer_id_filters: p.list(|p| p.number("producer_id_filters") as i64),
+            duration_filter: p.number("duration_filter") as i64,
+            transactional_id_pattern: p.maybe(|p| p.str("ListTransactionsRequest", "transactional_id_pattern")),
         }
     }
 }

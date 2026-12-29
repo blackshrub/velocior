@@ -172,6 +172,21 @@ pub fn cut(body: Body<'static>, most: usize) -> Vec<Piece<Body<'static>>> {
         Body::DeleteGroups(mut r) => {
             parts!(DeleteGroups DeleteGroupsRequest r.groups_names: flat(groups_names, most, |g| 1 + steps(*g)))
         }
+        Body::DescribeTransactions(mut r) => {
+            parts!(DescribeTransactions DescribeTransactionsRequest r.transactional_ids: flat(transactional_ids, most, |t| 1 + steps(*t)))
+        }
+        Body::WriteTxnMarkers(mut r) => {
+            use write_txn_markers_request::WritableTxnMarker as Marker;
+            let one = |mut m: Marker<'static>| {
+                let topics = std::mem::take(&mut m.topics);
+                let parts = nested(topics, most.saturating_sub(1), |t| t.name, |t| &mut t.partition_indexes, |_| 1);
+                let one = move |(i, (n, _, topics))| (n + (i > 0) as u8, Marker { topics, ..m.clone() });
+                (0..).zip(parts).map(one)
+            };
+            let work =
+                |m: &Marker| 1 + m.topics.iter().map(|t| 1 + steps(t.name) + t.partition_indexes.len()).sum::<usize>();
+            parts!(WriteTxnMarkers WriteTxnMarkersRequest r.markers: pack(markers.into_iter().flat_map(one), most, work))
+        }
         Body::LeaveGroup(mut r) => {
             parts!(LeaveGroup LeaveGroupRequest r.members: flat(members, most, |m| {
                 1 + steps(m.member_id) + steps(m.group_instance_id) + steps(m.reason)
@@ -239,6 +254,19 @@ pub fn join(key: i16, version: i16, parts: &[Part<Vec<u8>>]) -> Vec<u8> {
                 close_up(&mut last.topics, first.topics, n > 1, |t| &mut t.partitions);
             }
             a.groups.extend(groups)
+        }),
+        DescribeTransactionsRequest::KEY => {
+            joined!(DescribeTransactionsResponse, |a, b, _n| { a.transaction_states.append(&mut b.transaction_states) })
+        }
+        WriteTxnMarkersRequest::KEY => joined!(WriteTxnMarkersResponse, |a, b, n| {
+            let mut markers = b.markers.into_iter();
+            if n > 0
+                && let Some(last) = a.markers.last_mut()
+                && let Some(first) = markers.next()
+            {
+                close_up(&mut last.topics, first.topics, n > 1, |t| &mut t.partitions);
+            }
+            a.markers.extend(markers)
         }),
         LeaveGroupRequest::KEY => joined!(LeaveGroupResponse, |a, b, _n| {
             worst(&mut a.error_code, b.error_code);
@@ -312,6 +340,58 @@ mod tests {
         assert_eq!(all, [("a", 25), ("b", 0), ("b", 3), ("d", 4), ("d", 9)]);
         assert!((0..25).eq(answer.topics[0].partitions.iter().map(|p| p.partition_index)));
     }
+
+    /// Its lists are three deep, and the cut can go through each of them.
+    #[test]
+    fn markers_for_many_partitions_are_cut_and_joined() {
+        use {write_txn_markers_request::*, write_txn_markers_response as told};
+        let topic = |name, n| WritableTxnMarkerTopic { name, partition_indexes: (0..n).collect() };
+        let marker =
+            |id, topics| WritableTxnMarker { producer_id: id, producer_epoch: 3, topics, ..Default::default() };
+        let markers = vec![
+            marker(1, vec![topic("a", 25), topic("a", 2), topic("b", 9)]),
+            marker(1, vec![topic("b", 9)]),
+            marker(2, vec![]),
+            marker(3, vec![topic("b", 1)]),
+            marker(4, vec![topic("b", 0), topic("c", 30)]),
+        ];
+        let show = |id: i64, name: &str, parts: Vec<i32>| (id, name.to_string(), parts);
+        let expected: Vec<_> = markers
+            .iter()
+            .map(|m| {
+                m.topics.iter().map(|t| show(m.producer_id, t.name, t.partition_indexes.clone())).collect::<Vec<_>>()
+            })
+            .collect();
+        for most in [3, 5, 10, 11, 40, 1000] {
+            let mut parts = Vec::new();
+            for p in &read(&WriteTxnMarkersRequest { markers: markers.clone() }, 1).pieces(most) {
+                let Body::WriteTxnMarkers(r) = p.body() else { panic!() };
+                assert!(p.work() <= most && r.markers.iter().all(|m| m.producer_epoch == 3));
+                let result = |p: &i32| told::WritableTxnMarkerPartitionResult { partition_index: *p, error_code: 0 };
+                let markers = r.markers.iter().map(|m| told::WritableTxnMarkerResult {
+                    producer_id: m.producer_id,
+                    topics: (m.topics.iter())
+                        .map(|t| told::WritableTxnMarkerTopicResult {
+                            name: t.name,
+                            partitions: t.partition_indexes.iter().map(result).collect(),
+                        })
+                        .collect(),
+                });
+                let answer = WriteTxnMarkersResponse { markers: markers.collect() };
+                parts.push((p.goes_on, respond(&answer, 1, 5).buf));
+            }
+            assert!(most > 100 || parts.len() > 1);
+            let whole = join(WriteTxnMarkersRequest::KEY, 1, &parts);
+            let answer = hear::<WriteTxnMarkersResponse>(&whole[4..], 1).ok().unwrap().1;
+            let part =
+                |t: &told::WritableTxnMarkerTopicResult<'_>| t.partitions.iter().map(|p| p.partition_index).collect();
+            let all: Vec<_> = (answer.markers.iter())
+                .map(|m| m.topics.iter().map(|t| show(m.producer_id, t.name, part(t))).collect::<Vec<_>>())
+                .collect();
+            assert_eq!(all, expected, "in pieces of {most}");
+        }
+    }
+
     #[test]
     fn a_long_name_is_work_in_every_piece() {
         use offset_commit_request::*;

@@ -26,6 +26,7 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (24, "AddPartitionsToTxn", 0, 3, 3),
     (25, "AddOffsetsToTxn", 0, 4, 3),
     (26, "EndTxn", 0, 5, 3),
+    (27, "WriteTxnMarkers", 1, 2, 1),
     (28, "TxnOffsetCommit", 0, 6, 3),
     (29, "DescribeAcls", 1, 3, 2),
     (30, "CreateAcls", 1, 3, 2),
@@ -42,6 +43,9 @@ pub const APIS: &[(i16, &str, i16, i16, i16)] = &[
     (50, "DescribeUserScramCredentials", 0, 0, 0),
     (55, "DescribeQuorum", 0, 2, 0),
     (60, "DescribeCluster", 0, 2, 0),
+    (61, "DescribeProducers", 0, 0, 0),
+    (65, "DescribeTransactions", 0, 0, 0),
+    (66, "ListTransactions", 0, 2, 0),
     (68, "ConsumerGroupHeartbeat", 0, 1, 0),
     (69, "ConsumerGroupDescribe", 0, 1, 0),
     (74, "ListConfigResources", 0, 1, 0),
@@ -90,8 +94,12 @@ macro_rules! every_message {
             DescribeConfigsResponse,
             DescribeGroupsRequest,
             DescribeGroupsResponse,
+            DescribeProducersRequest,
+            DescribeProducersResponse,
             DescribeQuorumRequest,
             DescribeQuorumResponse,
+            DescribeTransactionsRequest,
+            DescribeTransactionsResponse,
             DescribeUserScramCredentialsRequest,
             DescribeUserScramCredentialsResponse,
             EndTxnRequest,
@@ -116,6 +124,8 @@ macro_rules! every_message {
             ListGroupsResponse,
             ListOffsetsRequest,
             ListOffsetsResponse,
+            ListTransactionsRequest,
+            ListTransactionsResponse,
             MetadataRequest,
             MetadataResponse,
             OffsetCommitRequest,
@@ -133,7 +143,9 @@ macro_rules! every_message {
             SyncGroupRequest,
             SyncGroupResponse,
             TxnOffsetCommitRequest,
-            TxnOffsetCommitResponse
+            TxnOffsetCommitResponse,
+            WriteTxnMarkersRequest,
+            WriteTxnMarkersResponse
         );
     };
 }
@@ -4979,6 +4991,277 @@ pub mod describe_groups_response {
     }
 }
 
+pub use describe_producers_request::DescribeProducersRequest;
+pub mod describe_producers_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeProducersRequest<'a> {
+        /// The topics to list producers for.
+        pub topics: Vec<TopicRequest<'a>>,
+    }
+    impl Default for DescribeProducersRequest<'_> {
+        fn default() -> Self {
+            Self { topics: Vec::new() }
+        }
+    }
+    impl<'a> DescribeProducersRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topics = r.list(compact, |r| Ok(TopicRequest::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicRequest<'a> {
+        /// The topic name.
+        pub name: &'a str,
+        /// The indexes of the partitions to list producers for.
+        pub partition_indexes: Vec<i32>,
+    }
+    impl Default for TopicRequest<'_> {
+        fn default() -> Self {
+            Self { name: "", partition_indexes: Vec::new() }
+        }
+    }
+    impl<'a> TopicRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.name = r.str(compact)?;
+            s.partition_indexes = r.list(compact, |r| Ok(r.i32()?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.name, compact);
+            w.list(Some(&self.partition_indexes[..]), compact, |w, x| w.i32(*x));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeProducersRequest<'a> {
+        const KEY: i16 = 61;
+        const VERSIONS: (i16, i16) = (0, 0);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_producers_response::DescribeProducersResponse;
+pub mod describe_producers_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeProducersResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// Each topic in the response.
+        pub topics: Vec<TopicResponse<'a>>,
+    }
+    impl Default for DescribeProducersResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, topics: Vec::new() }
+        }
+    }
+    impl<'a> DescribeProducersResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.topics = r.list(compact, |r| Ok(TopicResponse::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct PartitionResponse<'a> {
+        /// The partition index.
+        pub partition_index: i32,
+        /// The partition error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// The partition error message, which may be null if no additional details are available.
+        pub error_message: Option<&'a str>,
+        /// The active producers for the partition.
+        pub active_producers: Vec<ProducerState>,
+    }
+    impl Default for PartitionResponse<'_> {
+        fn default() -> Self {
+            Self { partition_index: 0, error_code: 0, error_message: None, active_producers: Vec::new() }
+        }
+    }
+    impl<'a> PartitionResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.partition_index = r.i32()?;
+            s.error_code = r.i16()?;
+            s.error_message = r.maybe_str(compact)?;
+            s.active_producers = r.list(compact, |r| Ok(ProducerState::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.partition_index);
+            w.i16(self.error_code);
+            w.maybe_str(self.error_message, compact);
+            w.list(Some(&self.active_producers[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ProducerState {
+        /// The producer id.
+        pub producer_id: i64,
+        /// The producer epoch.
+        pub producer_epoch: i32,
+        /// The last sequence number sent by the producer.
+        pub last_sequence: i32,
+        /// The last timestamp sent by the producer.
+        pub last_timestamp: i64,
+        /// The current epoch of the producer group.
+        pub coordinator_epoch: i32,
+        /// The current transaction start offset of the producer.
+        pub current_txn_start_offset: i64,
+    }
+    impl Default for ProducerState {
+        fn default() -> Self {
+            Self {
+                producer_id: 0,
+                producer_epoch: 0,
+                last_sequence: -1,
+                last_timestamp: -1,
+                coordinator_epoch: 0,
+                current_txn_start_offset: -1,
+            }
+        }
+    }
+    impl ProducerState {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.producer_id = r.i64()?;
+            s.producer_epoch = r.i32()?;
+            s.last_sequence = r.i32()?;
+            s.last_timestamp = r.i64()?;
+            s.coordinator_epoch = r.i32()?;
+            s.current_txn_start_offset = r.i64()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i64(self.producer_id);
+            w.i32(self.producer_epoch);
+            w.i32(self.last_sequence);
+            w.i64(self.last_timestamp);
+            w.i32(self.coordinator_epoch);
+            w.i64(self.current_txn_start_offset);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicResponse<'a> {
+        /// The topic name.
+        pub name: &'a str,
+        /// Each partition in the response.
+        pub partitions: Vec<PartitionResponse<'a>>,
+    }
+    impl Default for TopicResponse<'_> {
+        fn default() -> Self {
+            Self { name: "", partitions: Vec::new() }
+        }
+    }
+    impl<'a> TopicResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.name = r.str(compact)?;
+            s.partitions = r.list(compact, |r| Ok(PartitionResponse::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.name, compact);
+            w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeProducersResponse<'a> {
+        const KEY: i16 = 61;
+        const VERSIONS: (i16, i16) = (0, 0);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
 pub use describe_quorum_request::DescribeQuorumRequest;
 pub mod describe_quorum_request {
     use super::*;
@@ -5416,6 +5699,209 @@ pub mod describe_quorum_response {
     impl<'a> Message<'a> for DescribeQuorumResponse<'a> {
         const KEY: i16 = 55;
         const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_transactions_request::DescribeTransactionsRequest;
+pub mod describe_transactions_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeTransactionsRequest<'a> {
+        /// Array of transactionalIds to include in describe results. If empty, then no results will be returned.
+        pub transactional_ids: Vec<&'a str>,
+    }
+    impl Default for DescribeTransactionsRequest<'_> {
+        fn default() -> Self {
+            Self { transactional_ids: Vec::new() }
+        }
+    }
+    impl<'a> DescribeTransactionsRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.transactional_ids = r.list(compact, |r| Ok(r.str(compact)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.transactional_ids[..]), compact, |w, x| w.str(*x, compact));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeTransactionsRequest<'a> {
+        const KEY: i16 = 65;
+        const VERSIONS: (i16, i16) = (0, 0);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use describe_transactions_response::DescribeTransactionsResponse;
+pub mod describe_transactions_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DescribeTransactionsResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The current state of the transaction.
+        pub transaction_states: Vec<TransactionState<'a>>,
+    }
+    impl Default for DescribeTransactionsResponse<'_> {
+        fn default() -> Self {
+            Self { throttle_time_ms: 0, transaction_states: Vec::new() }
+        }
+    }
+    impl<'a> DescribeTransactionsResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.transaction_states = r.list(compact, |r| Ok(TransactionState::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.list(Some(&self.transaction_states[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TopicData<'a> {
+        /// The topic name.
+        pub topic: &'a str,
+        /// The partition ids included in the current transaction.
+        pub partitions: Vec<i32>,
+    }
+    impl Default for TopicData<'_> {
+        fn default() -> Self {
+            Self { topic: "", partitions: Vec::new() }
+        }
+    }
+    impl<'a> TopicData<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.topic = r.str(compact)?;
+            s.partitions = r.list(compact, |r| Ok(r.i32()?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.topic, compact);
+            w.list(Some(&self.partitions[..]), compact, |w, x| w.i32(*x));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TransactionState<'a> {
+        /// The error code.
+        pub error_code: i16,
+        /// The transactional id.
+        pub transactional_id: &'a str,
+        /// The current transaction state of the producer.
+        pub transaction_state: &'a str,
+        /// The timeout in milliseconds for the transaction.
+        pub transaction_timeout_ms: i32,
+        /// The start time of the transaction in milliseconds.
+        pub transaction_start_time_ms: i64,
+        /// The current producer id associated with the transaction.
+        pub producer_id: i64,
+        /// The current epoch associated with the producer id.
+        pub producer_epoch: i16,
+        /// The set of partitions included in the current transaction (if active). When a transaction is preparing to commit or abort, this will include only partitions which do not have markers.
+        pub topics: Vec<TopicData<'a>>,
+    }
+    impl Default for TransactionState<'_> {
+        fn default() -> Self {
+            Self {
+                error_code: 0,
+                transactional_id: "",
+                transaction_state: "",
+                transaction_timeout_ms: 0,
+                transaction_start_time_ms: 0,
+                producer_id: 0,
+                producer_epoch: 0,
+                topics: Vec::new(),
+            }
+        }
+    }
+    impl<'a> TransactionState<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.error_code = r.i16()?;
+            s.transactional_id = r.str(compact)?;
+            s.transaction_state = r.str(compact)?;
+            s.transaction_timeout_ms = r.i32()?;
+            s.transaction_start_time_ms = r.i64()?;
+            s.producer_id = r.i64()?;
+            s.producer_epoch = r.i16()?;
+            s.topics = r.list(compact, |r| Ok(TopicData::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i16(self.error_code);
+            w.str(self.transactional_id, compact);
+            w.str(self.transaction_state, compact);
+            w.i32(self.transaction_timeout_ms);
+            w.i64(self.transaction_start_time_ms);
+            w.i64(self.producer_id);
+            w.i16(self.producer_epoch);
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for DescribeTransactionsResponse<'a> {
+        const KEY: i16 = 65;
+        const VERSIONS: (i16, i16) = (0, 0);
         const FLEXIBLE: i16 = 0;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
@@ -8482,6 +8968,183 @@ pub mod list_offsets_response {
     }
 }
 
+pub use list_transactions_request::ListTransactionsRequest;
+pub mod list_transactions_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ListTransactionsRequest<'a> {
+        /// The transaction states to filter by: if empty, all transactions are returned; if non-empty, then only transactions matching one of the filtered states will be returned.
+        pub state_filters: Vec<&'a str>,
+        /// The producerIds to filter by: if empty, all transactions will be returned; if non-empty, only transactions which match one of the filtered producerIds will be returned.
+        pub producer_id_filters: Vec<i64>,
+        /// Duration (in millis) to filter by: if \< 0, all transactions will be returned; otherwise, only transactions running longer than this duration will be returned.
+        pub duration_filter: i64,
+        /// The transactional ID regular expression pattern to filter by: if it is empty or null, all transactions are returned; Otherwise then only the transactions matching the given regular expression will be returned.
+        pub transactional_id_pattern: Option<&'a str>,
+    }
+    impl Default for ListTransactionsRequest<'_> {
+        fn default() -> Self {
+            Self {
+                state_filters: Vec::new(),
+                producer_id_filters: Vec::new(),
+                duration_filter: -1,
+                transactional_id_pattern: None,
+            }
+        }
+    }
+    impl<'a> ListTransactionsRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.state_filters = r.list(compact, |r| Ok(r.str(compact)?))?;
+            s.producer_id_filters = r.list(compact, |r| Ok(r.i64()?))?;
+            if v >= 1 {
+                s.duration_filter = r.i64()?;
+            }
+            if v >= 2 {
+                s.transactional_id_pattern = r.maybe_str(compact)?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.state_filters[..]), compact, |w, x| w.str(*x, compact));
+            w.list(Some(&self.producer_id_filters[..]), compact, |w, x| w.i64(*x));
+            if v >= 1 {
+                w.i64(self.duration_filter);
+            }
+            if v >= 2 {
+                w.maybe_str(self.transactional_id_pattern, compact);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ListTransactionsRequest<'a> {
+        const KEY: i16 = 66;
+        const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use list_transactions_response::ListTransactionsResponse;
+pub mod list_transactions_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ListTransactionsResponse<'a> {
+        /// The duration in milliseconds for which the request was throttled due to a quota violation, or zero if the request did not violate any quota.
+        pub throttle_time_ms: i32,
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+        /// Set of state filters provided in the request which were unknown to the transaction coordinator.
+        pub unknown_state_filters: Vec<&'a str>,
+        /// The current state of the transaction for the transactional id.
+        pub transaction_states: Vec<TransactionState<'a>>,
+    }
+    impl Default for ListTransactionsResponse<'_> {
+        fn default() -> Self {
+            Self {
+                throttle_time_ms: 0,
+                error_code: 0,
+                unknown_state_filters: Vec::new(),
+                transaction_states: Vec::new(),
+            }
+        }
+    }
+    impl<'a> ListTransactionsResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.throttle_time_ms = r.i32()?;
+            s.error_code = r.i16()?;
+            s.unknown_state_filters = r.list(compact, |r| Ok(r.str(compact)?))?;
+            s.transaction_states = r.list(compact, |r| Ok(TransactionState::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.throttle_time_ms);
+            w.i16(self.error_code);
+            w.list(Some(&self.unknown_state_filters[..]), compact, |w, x| w.str(*x, compact));
+            w.list(Some(&self.transaction_states[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct TransactionState<'a> {
+        /// The transactional id.
+        pub transactional_id: &'a str,
+        /// The producer id.
+        pub producer_id: i64,
+        /// The current transaction state of the producer.
+        pub transaction_state: &'a str,
+    }
+    impl Default for TransactionState<'_> {
+        fn default() -> Self {
+            Self { transactional_id: "", producer_id: 0, transaction_state: "" }
+        }
+    }
+    impl<'a> TransactionState<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.transactional_id = r.str(compact)?;
+            s.producer_id = r.i64()?;
+            s.transaction_state = r.str(compact)?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.transactional_id, compact);
+            w.i64(self.producer_id);
+            w.str(self.transaction_state, compact);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for ListTransactionsResponse<'a> {
+        const KEY: i16 = 66;
+        const VERSIONS: (i16, i16) = (0, 2);
+        const FLEXIBLE: i16 = 0;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
 pub use metadata_request::MetadataRequest;
 pub mod metadata_request {
     use super::*;
@@ -11265,6 +11928,304 @@ pub mod txn_offset_commit_response {
         const KEY: i16 = 28;
         const VERSIONS: (i16, i16) = (0, 6);
         const FLEXIBLE: i16 = 3;
+        const REQUEST: bool = false;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use write_txn_markers_request::WriteTxnMarkersRequest;
+pub mod write_txn_markers_request {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WritableTxnMarker<'a> {
+        /// The current producer ID.
+        pub producer_id: i64,
+        /// The current epoch associated with the producer ID.
+        pub producer_epoch: i16,
+        /// The result of the transaction to write to the partitions (false = ABORT, true = COMMIT).
+        pub transaction_result: bool,
+        /// Each topic that we want to write transaction marker(s) for.
+        pub topics: Vec<WritableTxnMarkerTopic<'a>>,
+        /// Epoch associated with the transaction state partition hosted by this transaction coordinator.
+        pub coordinator_epoch: i32,
+        /// Transaction version of the marker. Ex: 0/1 = legacy (TV0/TV1), 2 = TV2 etc.
+        pub transaction_version: i8,
+    }
+    impl Default for WritableTxnMarker<'_> {
+        fn default() -> Self {
+            Self {
+                producer_id: 0,
+                producer_epoch: 0,
+                transaction_result: false,
+                topics: Vec::new(),
+                coordinator_epoch: 0,
+                transaction_version: 0,
+            }
+        }
+    }
+    impl<'a> WritableTxnMarker<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.producer_id = r.i64()?;
+            s.producer_epoch = r.i16()?;
+            s.transaction_result = r.bool()?;
+            s.topics = r.list(compact, |r| Ok(WritableTxnMarkerTopic::read(r, v)?))?;
+            s.coordinator_epoch = r.i32()?;
+            if v >= 2 {
+                s.transaction_version = r.i8()?;
+            }
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i64(self.producer_id);
+            w.i16(self.producer_epoch);
+            w.bool(self.transaction_result);
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            w.i32(self.coordinator_epoch);
+            if v >= 2 {
+                w.i8(self.transaction_version);
+            }
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WritableTxnMarkerTopic<'a> {
+        /// The topic name.
+        pub name: &'a str,
+        /// The indexes of the partitions to write transaction markers for.
+        pub partition_indexes: Vec<i32>,
+    }
+    impl Default for WritableTxnMarkerTopic<'_> {
+        fn default() -> Self {
+            Self { name: "", partition_indexes: Vec::new() }
+        }
+    }
+    impl<'a> WritableTxnMarkerTopic<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.name = r.str(compact)?;
+            s.partition_indexes = r.list(compact, |r| Ok(r.i32()?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.name, compact);
+            w.list(Some(&self.partition_indexes[..]), compact, |w, x| w.i32(*x));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WriteTxnMarkersRequest<'a> {
+        /// The transaction markers to be written.
+        pub markers: Vec<WritableTxnMarker<'a>>,
+    }
+    impl Default for WriteTxnMarkersRequest<'_> {
+        fn default() -> Self {
+            Self { markers: Vec::new() }
+        }
+    }
+    impl<'a> WriteTxnMarkersRequest<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.markers = r.list(compact, |r| Ok(WritableTxnMarker::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.markers[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for WriteTxnMarkersRequest<'a> {
+        const KEY: i16 = 27;
+        const VERSIONS: (i16, i16) = (1, 2);
+        const FLEXIBLE: i16 = 1;
+        const REQUEST: bool = true;
+        fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            Self::read(r, v)
+        }
+        fn encode(&self, w: &mut Writer, v: i16) {
+            self.write(w, v)
+        }
+    }
+}
+
+pub use write_txn_markers_response::WriteTxnMarkersResponse;
+pub mod write_txn_markers_response {
+    use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WritableTxnMarkerPartitionResult {
+        /// The partition index.
+        pub partition_index: i32,
+        /// The error code, or 0 if there was no error.
+        pub error_code: i16,
+    }
+    impl Default for WritableTxnMarkerPartitionResult {
+        fn default() -> Self {
+            Self { partition_index: 0, error_code: 0 }
+        }
+    }
+    impl WritableTxnMarkerPartitionResult {
+        pub fn read(r: &mut Reader<'_>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.partition_index = r.i32()?;
+            s.error_code = r.i16()?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i32(self.partition_index);
+            w.i16(self.error_code);
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WritableTxnMarkerResult<'a> {
+        /// The current producer ID in use by the transactional ID.
+        pub producer_id: i64,
+        /// The results by topic.
+        pub topics: Vec<WritableTxnMarkerTopicResult<'a>>,
+    }
+    impl Default for WritableTxnMarkerResult<'_> {
+        fn default() -> Self {
+            Self { producer_id: 0, topics: Vec::new() }
+        }
+    }
+    impl<'a> WritableTxnMarkerResult<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.producer_id = r.i64()?;
+            s.topics = r.list(compact, |r| Ok(WritableTxnMarkerTopicResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.i64(self.producer_id);
+            w.list(Some(&self.topics[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WritableTxnMarkerTopicResult<'a> {
+        /// The topic name.
+        pub name: &'a str,
+        /// The results by partition.
+        pub partitions: Vec<WritableTxnMarkerPartitionResult>,
+    }
+    impl Default for WritableTxnMarkerTopicResult<'_> {
+        fn default() -> Self {
+            Self { name: "", partitions: Vec::new() }
+        }
+    }
+    impl<'a> WritableTxnMarkerTopicResult<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.name = r.str(compact)?;
+            s.partitions = r.list(compact, |r| Ok(WritableTxnMarkerPartitionResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.str(self.name, compact);
+            w.list(Some(&self.partitions[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct WriteTxnMarkersResponse<'a> {
+        /// The results for writing makers.
+        pub markers: Vec<WritableTxnMarkerResult<'a>>,
+    }
+    impl Default for WriteTxnMarkersResponse<'_> {
+        fn default() -> Self {
+            Self { markers: Vec::new() }
+        }
+    }
+    impl<'a> WriteTxnMarkersResponse<'a> {
+        pub fn read(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
+            let compact = true;
+            let _ = v;
+            let mut s = Self::default();
+            s.markers = r.list(compact, |r| Ok(WritableTxnMarkerResult::read(r, v)?))?;
+            if compact {
+                r.skip_tags()?;
+            }
+            Ok(s)
+        }
+        pub fn write(&self, w: &mut Writer, v: i16) {
+            let compact = true;
+            let _ = v;
+            w.list(Some(&self.markers[..]), compact, |w, x| x.write(w, v));
+            if compact {
+                w.uvarint(0);
+            }
+        }
+    }
+    impl<'a> Message<'a> for WriteTxnMarkersResponse<'a> {
+        const KEY: i16 = 27;
+        const VERSIONS: (i16, i16) = (1, 2);
+        const FLEXIBLE: i16 = 1;
         const REQUEST: bool = false;
         fn decode(r: &mut Reader<'a>, v: i16) -> Result<Self, Malformed> {
             Self::read(r, v)

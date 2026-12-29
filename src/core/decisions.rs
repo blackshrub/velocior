@@ -1,10 +1,11 @@
 //! Producers with a name: how they begin, what they add to a transaction, and what happens to its batches when it is decided. The rules
 //! are in `transactions`, and what readers see of a partition is in `stable`.
 use super::{
-    Call, Core, Out, Timer,
+    Call, Core, Now, Out, Space, Timer,
     access::{Action, Kind},
     answer,
     change::Change,
+    pass::Pass,
     stable::Runs,
     transactions::{Begin, Id, NOBODY, Next, Open, Place},
 };
@@ -14,9 +15,8 @@ use crate::protocol::{
     messages::*,
     wire::{Uuid, Writer},
 };
+use std::collections::BTreeMap;
 
-/// The longest time in milliseconds that a transaction may ask for, as with Kafka: 15 minutes.
-const LONGEST: i32 = 15 * 60_000;
 /// From this version on, a client that decides a transaction gets a new epoch with the answer.
 const RAISES: i16 = 5;
 
@@ -36,7 +36,7 @@ impl Core {
             Err(Error::TransactionNotAllowed)
         } else if name.is_empty() || half {
             Err(Error::InvalidRequest)
-        } else if !(1..=LONGEST).contains(&r.transaction_timeout_ms) {
+        } else if !(1..=self.group_settings.policy.transaction).contains(&r.transaction_timeout_ms) {
             Err(Error::InvalidTransactionTimeout)
         } else {
             if let Some(change) = self.transactions.crowded(name) {
@@ -84,7 +84,7 @@ impl Core {
             Err(Error::NotAttempted)
         } else {
             let places = slots.iter().flatten().map(|slot| Place::Slot(*slot));
-            self.transactions.add(name, id, places, self.now.steady).map_err(|e| known(e, call.request.version, 2))
+            self.transactions.add(name, id, places, self.now).map_err(|e| known(e, call.request.version, 2))
         };
         let mut each = slots.iter().map(|slot| match (slot, all) {
             (Err(e), _) if allowed => *e,
@@ -113,7 +113,7 @@ impl Core {
             false => Err(Error::TransactionNotAllowed),
         };
         let result = result
-            .and_then(|_| self.transactions.add(name, id, [Place::Group(r.group_id)], self.now.steady))
+            .and_then(|_| self.transactions.add(name, id, [Place::Group(r.group_id)], self.now))
             .map_err(|e| known(e, call.request.version, 2));
         let error_code = result.err().map_or(0, |e| e.code());
         // As with partitions.
@@ -136,44 +136,145 @@ impl Core {
         self.reply_after(self.log.added, call.from, answer(call, &message), out);
     }
 
+    // ---- What tools ask for.
+
+    /// Tells how far the transactions of some names are, and which partitions they have.
+    pub(super) fn describe_transactions(&mut self, call: &Call, r: &DescribeTransactionsRequest<'_>, out: &mut Out) {
+        use describe_transactions_response::*;
+        let (pass, mut work) = (self.pass(call), 0);
+        let states = r.transactional_ids.iter().map(|&transactional_id| {
+            let error = |e: Error| TransactionState { error_code: e.code(), transactional_id, ..Default::default() };
+            if !pass.may(Action::Describe, Kind::Transaction, transactional_id) {
+                return error(Error::TransactionNotAllowed);
+            } else if transactional_id.is_empty() {
+                return error(Error::InvalidRequest);
+            }
+            let Some((name, timeout, open)) = self.transactions.show(transactional_id) else {
+                return error(Error::TransactionNotFound);
+            };
+            work += open.map_or(0, |open| open.slots.len());
+            TransactionState {
+                error_code: 0,
+                transactional_id,
+                transaction_state: name.state,
+                transaction_timeout_ms: timeout,
+                transaction_start_time_ms: name.began,
+                producer_id: name.id.0,
+                producer_epoch: name.id.1,
+                topics: open.map(|open| self.topics_of(open, &pass)).unwrap_or_default(),
+            }
+        });
+        let message = DescribeTransactionsResponse { transaction_states: states.collect(), ..Default::default() };
+        let answer = answer(call, &message);
+        self.spent += work as u64 / 8;
+        self.reply_after(self.log.added, call.from, answer, out);
+    }
+
+    /// The partitions of a transaction that somebody may see.
+    fn topics_of<'a>(&'a self, open: &Open, pass: &Pass<'_>) -> Vec<describe_transactions_response::TopicData<'a>> {
+        use describe_transactions_response::TopicData;
+        let (mut topics, mut places) = (Vec::<TopicData<'a>>::new(), BTreeMap::new());
+        // Those that lie together are looked up together.
+        let (mut run, mut number, mut place) = (0..0, 0, None);
+        for &slot in open.slots.keys() {
+            if !run.contains(&slot) {
+                let Some(topic) = self.topics.at(slot) else { continue };
+                (run, number) = topic.run(slot).unwrap();
+                place = pass.topic(Action::Describe, &topic.name).ok().map(|_| {
+                    *places.entry(topic.id).or_insert_with(|| {
+                        topics.push(TopicData { topic: &topic.name, partitions: Vec::new() });
+                        topics.len() - 1
+                    })
+                });
+            }
+            if let Some(place) = place {
+                topics[place].partitions.push(number + (slot - run.start) as i32);
+            }
+        }
+        topics
+    }
+
+    /// Somebody wants to free partitions from transactions that stay open. Between Kafka's servers this request also carries every decision, but here
+    /// that is one entry in the journal.
+    pub(super) fn write_markers(&mut self, call: &Call, r: &WriteTxnMarkersRequest<'_>, out: &mut Out) {
+        use write_txn_markers_response::*;
+        let pass = self.pass(call);
+        let allowed = pass.cluster(Action::Alter).or_else(|_| pass.cluster(Action::ClusterAction));
+        let markers = r.markers.iter().map(|m| {
+            // Whether a transaction counts is decided by its producer alone.
+            let allowed = allowed.and(if m.transaction_result { Err(Error::InvalidRequest) } else { Ok(()) });
+            let topics = m.topics.iter().map(|t| {
+                let partitions = t.partition_indexes.iter().map(|&partition_index| {
+                    let result =
+                        allowed.and_then(|_| self.free(t.name, partition_index, (m.producer_id, m.producer_epoch)));
+                    let error_code = result.err().map_or(0, |e| e.code());
+                    WritableTxnMarkerPartitionResult { partition_index, error_code }
+                });
+                WritableTxnMarkerTopicResult { name: t.name, partitions: partitions.collect() }
+            });
+            WritableTxnMarkerResult { producer_id: m.producer_id, topics: topics.collect() }
+        });
+        let message = WriteTxnMarkersResponse { markers: markers.collect() };
+        self.reply_after(self.log.added, call.from, answer(call, &message), out);
+    }
+
+    /// Aborts the transaction that a producer has open in a partition, if there is one. That is always all of it, never one partition alone.
+    fn free(&mut self, topic: &str, partition: i32, id: Id) -> Result<(), Error> {
+        let slot = self.topics.find(topic, Uuid::ZERO)?.slot(partition).ok_or(Error::UnknownTopicOrPartition)?;
+        let fresh = self.producer_id();
+        match self.transactions.abort(id, slot, self.now.wall, || fresh)? {
+            Some(change) => self.change(&change),
+            None if self.producers.epoch(slot, id.0).is_some_and(|now| id.1 < now) => {
+                return Err(Error::InvalidProducerEpoch);
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     // ---- Time.
 
-    /// Makes sure that the core runs when the next transaction is out of time.
+    /// Makes sure that the core runs when the next transaction is out of time, or when names are to be forgotten.
     pub(super) fn watch_transactions(&mut self) {
-        let Some(at) = self.transactions.deadline() else { return };
+        let life = self.group_settings.policy.name_life;
+        // Many of them go together, so they may stay a little longer.
+        let more = (life / 10).min(self.settings.check).max(1);
+        // While the disk has no space for that, it can wait.
+        let old = self.transactions.idle_since().filter(|_| self.space != Space::Nothing);
+        let old = old.map(|at| at + life + more - self.now.wall + self.now.steady);
+        let Some(at) = self.transactions.deadline().into_iter().chain(old).min() else { return };
         if self.overdue.is_some_and(|timer| timer.0 <= at) {
             return;
         }
         if let Some(timer) = self.overdue.take() {
             self.timers.remove(&timer);
         }
-        self.overdue = Some(self.timer(at - self.now.steady, Timer::Overdue));
+        self.overdue = Some(self.timer((at - self.now.steady).max(0), Timer::Overdue));
     }
 
-    /// Aborts a transaction that is out of time, if there is one.
+    /// Aborts a transaction that is out of time, if there is one, and forgets some of the names that nobody uses any more.
     pub(super) fn abort_overdue(&mut self) {
         self.overdue = None;
         let fresh = self.producer_id();
         if let Some(change) = self.transactions.late(self.now.steady, self.now.wall, || fresh) {
             self.change(&change);
         }
-        self.watch_transactions();
-    }
-
-    /// Forgets the names that nobody uses any more.
-    pub(super) fn forget_names(&mut self) {
-        while let Some(change) = self.transactions.unused(self.now.wall) {
+        let since = self.now.wall - self.group_settings.policy.name_life;
+        if self.space != Space::Nothing
+            && let Some(change) = self.transactions.unused(since)
+        {
             self.change(&change);
         }
+        self.watch_transactions();
     }
 
     // ---- What takes effect.
 
-    /// Notes a batch of a transaction. Until somebody decides, it counts for nobody who reads only what is committed.
-    pub(super) fn note(&mut self, slot: u64, b: &Batch) {
+    /// Notes a batch of a transaction that came at this time. Until somebody decides, it counts for nobody who reads only what is committed.
+    pub(super) fn note(&mut self, slot: u64, b: &Batch, wall: i64) {
         let id = (b.producer, b.epoch);
         if b.in_transaction()
-            && self.transactions.took(id, slot, b.base..b.end(), self.now.steady)
+            && self.transactions.took(id, slot, b.base..b.end(), Now { wall, ..self.now })
             && let Some(p) = self.parts.get_mut(&slot)
         {
             p.marks.begin(b.base);

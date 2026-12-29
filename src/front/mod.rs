@@ -12,6 +12,7 @@ mod records;
 pub mod scram;
 mod sign_in;
 pub mod talk;
+mod transactions;
 pub mod users;
 
 use crate::{
@@ -21,6 +22,7 @@ use crate::{
         Address, Answer, Ask, Call, Event, Found, Now, Peer, Reply, Settings, Stored,
         access::Rules,
         directory::{Directory, Lately},
+        look::Seen,
         pass::{Pass, Roles},
         quota::Limits,
     },
@@ -126,6 +128,9 @@ pub enum State {
     List(Parts<Found>),
     Groups(Box<groups::Groups>),
     Cut(Parts<i64>),
+    /// The core tells what there is, bit by bit.
+    Names(Box<transactions::Names>),
+    Writers(Box<transactions::Writers>),
     /// It can be given when so many more topics exist.
     Topics(Arc<Peer>, Request, usize),
 }
@@ -305,6 +310,8 @@ impl Front {
             Body::ListGroups(_) => self.list_groups(from, peer, request),
             Body::ListOffsets(_) => self.list_offsets(from, peer, request),
             Body::DeleteRecords(_) => self.delete_records(from, peer, request),
+            Body::ListTransactions(_) => self.list_transactions(from, peer, request),
+            Body::DescribeProducers(_) => self.describe_producers(from, peer, request),
             Body::Metadata(_) => self.metadata(from, peer, request, true),
             Body::FindCoordinator(_) => self.coordinator(from, peer, request),
             Body::ApiVersions(_)
@@ -348,6 +355,14 @@ impl Front {
                 let State::Groups(groups) = std::mem::replace(state, State::Whole) else { return };
                 self.listed(to, groups, list, more)
             }
+            (State::Names(_), Answer::Seen(Seen::Names(list, now))) => {
+                let State::Names(all) = std::mem::replace(state, State::Whole) else { return };
+                self.named(to, all, list, now)
+            }
+            (State::Writers(_), Answer::Seen(Seen::Writers(list, left))) => {
+                let State::Writers(all) = std::mem::replace(state, State::Whole) else { return };
+                self.wrote(to, all, list, left)
+            }
             (State::Topics(_, _, left), Answer::Made(count)) => {
                 *left -= count;
                 if *left > 0 {
@@ -373,6 +388,7 @@ impl Front {
                 let all = move || Answer::Bytes(join(p.key, p.version, &p.parts));
                 if p.close { State::Ready(Answer::Close) } else { self.write(to, heavy, all) }
             }
+            (_, answer @ Answer::Outside(_)) => self.again(to, answer),
             (_, answer) => State::Ready(answer),
         };
         *state = next;

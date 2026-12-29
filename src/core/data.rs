@@ -284,7 +284,7 @@ impl Core {
         let part = self.part_mut(slot).ok_or(Error::UnknownTopicOrPartition)?;
         b.base = part.end;
         part.took(&b, now);
-        self.note(slot, &b);
+        self.note(slot, &b, now);
         self.traffic.stored.add(b.end() - b.base, b.len as usize);
         self.producers.took(slot, &b, now, &mut self.random);
         self.push(BATCH, slot, Some(&b), b.crc, a.bytes);
