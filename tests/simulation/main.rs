@@ -20,6 +20,7 @@ mod hostile;
 mod limits;
 mod moments;
 mod rules;
+mod sides;
 mod turns;
 mod world;
 
