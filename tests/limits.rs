@@ -172,16 +172,21 @@ fn who_sends_too_much_is_quiet_for_a_while() {
     // 6,000 more than may come at once.
     let wait = app.produce(&big);
     assert!((500..900).contains(&wait), "{wait} ms");
-    assert!(begin.elapsed() < Duration::from_millis(400), "the answer has waited too");
-    for _ in 0..20 {
-        assert_eq!(other.produce(&big), 0);
-    }
-    assert!(begin.elapsed() < Duration::from_millis(500), "others have to wait too");
-    // It shares the limit, because it has the same name. The first request of a connection is always taken.
+    let delay = Duration::from_millis(wait as u64);
+    assert!(begin.elapsed() < delay, "the answer has waited too");
+    // Another connection with the same name shares the limit. Its first request is always taken.
     let more = Client::new(address, "app").produce(&records(1_000));
     assert!(more > 100, "{more} ms");
-    app.produce(&records(10));
-    assert!(begin.elapsed() >= Duration::from_millis(wait as u64), "only {:?} of {wait} ms", begin.elapsed());
+    // Check the other client's allowance while this one waits. Twenty round trips can outlast that wait.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..20 {
+                assert_eq!(other.produce(&big), 0);
+            }
+        });
+        app.produce(&records(10));
+        assert!(begin.elapsed() >= delay, "only {:?} of {wait} ms", begin.elapsed());
+    });
     // A limit that is gone does not count any more.
     assert_eq!(operator.limit(Some("app"), "producer_byte_rate", None).0, 0);
     assert_eq!(Client::new(address, "app").produce(&big), 0);
