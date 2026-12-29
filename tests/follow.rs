@@ -576,6 +576,27 @@ fn delete_all(at: SocketAddr, name: &str) {
 }
 
 #[test]
+fn a_copy_must_see_the_deleted_prefix_before_the_switch() {
+    let (listen, door) = (TcpListener::bind("127.0.0.1:0").unwrap(), Arc::new(Door::default()));
+    let address = listen.local_addr().unwrap();
+    let advertised = Some((address.ip().to_string(), address.port() as i32));
+    let source = server("last-source", Settings { advertised, ..Default::default() });
+    let copy = server("last-copy", Settings { follower: Some("word".into()), ..Default::default() });
+    let d = door.clone();
+    spawn(move || d.open(listen, source));
+    new_topic(source, "lonely", 1, &[]);
+    put_some(source, "lonely", 0, 2);
+    let following = follow::start(copy, address.to_string(), "word".into(), Duration::from_millis(200)).unwrap();
+    same(source, copy, "lonely", 0);
+    // A final fetch fails, but the source still answers requests for offsets.
+    door.error.store(29, Relaxed);
+    until("fetch is refused", || door.refused.load(Relaxed) > 0);
+    delete_all(source, "lonely");
+    assert_ne!(read(copy, "lonely", 0), read(source, "lonely", 0));
+    assert!(!following.finish(Duration::from_secs(1)));
+}
+
+#[test]
 fn a_live_copy_advances_past_a_deleted_prefix() {
     let source = server("trim-source", Settings::default());
     let here = server("trim-here", Settings { follower: Some("w".into()), ..Default::default() });

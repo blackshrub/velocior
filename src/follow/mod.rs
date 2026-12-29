@@ -389,24 +389,30 @@ impl Following {
                 all.entry(address).or_default().push(Part::new(key.0, key.1, copied));
             }
         }
+        let mut here = Link::home(&self.here, &self.word)?;
         let (mut count, mut records, mut one) = (0, 0, String::new());
         for (address, parts) in &all {
             let (mut link, parts) = (Link::new(address)?, parts.iter().collect::<Vec<_>>());
             // With the records of transactions that are not decided yet: whoever switches now would lose them.
             let [begin, end] = [-2, -1].map(|time| copy::offsets(&mut link, &parts, time, 0));
-            for ((p, begin), end) in parts.iter().zip(begin?).zip(end?) {
+            // The end alone does not show a deletion between the last fetch and the switch.
+            let [from, mine] = [-2, -1].map(|time| copy::offsets(&mut here, &parts, time, 0));
+            let local = from?.into_iter().zip(mine?);
+            for (((p, begin), end), (from, mine)) in parts.iter().zip(begin?).zip(end?).zip(local) {
                 let name = || format!("{} partition {}", p.topic, p.index);
                 let (Ok(begin), Ok(end)) = (begin, end) else {
                     return Err(wrong(format!("{} cannot be read", name())));
                 };
                 let copied = p.copied();
-                if begin == end && copied != end {
-                    return Err(wrong(format!("{} has no records and its end at {end} is not confirmed here", name())));
-                }
                 let left = end - copied.max(begin);
                 if left > 0 {
                     (count, records) = (count + 1, records + left as u64);
                     one = if one.is_empty() { name() } else { one };
+                } else if copied != end || from != Ok(begin) || mine != Ok(end) {
+                    return Err(wrong(format!(
+                        "{} has not confirmed the source offsets {begin} to {end} here",
+                        name()
+                    )));
                 }
             }
         }
