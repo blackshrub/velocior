@@ -2010,11 +2010,12 @@ mod tests {
     #[test]
     fn a_delete_with_a_high_version_wins_while_its_partition_gets_files_of_its_own() {
         let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
-        let archive = Archive::new(store, List::default(), (300, 16 << 10), OURS);
+        let sizes = (300, 16 << 10);
+        let archive = Archive::new(store.clone(), List::default(), sizes, OURS);
         let version = |n: i64| vec![(&b"v"[..], Some(n.to_be_bytes().to_vec()))];
         let orders = Orders { ranges: vec![(0..2, Order::Header("v".into()))], ..Default::default() };
         let wants = [0, 1].map(|slot| Want { slot, marks: 100, ..ANY });
-        let all = |now| {
+        let all = |archive: &Archive, now| {
             for _ in 0..100 {
                 if archive.compact_by(&wants, &orders, now, &|_| 0).unwrap() == Merge::Nothing {
                     return;
@@ -2027,13 +2028,21 @@ mod tests {
         let row = |slot, end, bytes| Row { slot, start: 0, end, bytes, max_time: 10 };
         let rows = [row(0, 2, one.len() as i64), row(1, 1, other.len() as i64)];
         settle(&archive, 1, &[(0, 0, 0, one), (1, 0, 0, other)], &rows, 1);
-        all(1000);
+        all(&archive, 1000);
         assert_eq!(kept(&archive, 2), [0, 1]);
         let mut late = batch::versions(&[(20, Some(b"gone"), Some(&[7; 9000]))], |_| version(8));
         late[..8].copy_from_slice(&2i64.to_be_bytes());
         let rows = [row(0, 3, rows[0].bytes + late.len() as i64), rows[1]];
         settle(&archive, 2, &[(0, 2, 0, late)], &rows, 2);
-        all(2000);
+        // Stop after rewriting the old side, before the losing record moves out of the segment.
+        assert!((0..100).any(|_| {
+            archive.compact_by(&wants, &orders, 2000, &|_| 0).unwrap();
+            archive.work.lock().unwrap().pass.as_ref().is_some_and(|p| p.at >= 2 && p.read == 3)
+        }));
+        assert_eq!(archive.compacted(0), 2);
+        drop(archive);
+        let archive = Archive::open(store, sizes, OURS).unwrap().0;
+        all(&archive, 2000);
         assert_eq!(archive.compacted(0), 3);
         assert_eq!(kept(&archive, 3), [1], "the old version of a deleted key is there again");
     }
