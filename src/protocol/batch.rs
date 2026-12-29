@@ -454,9 +454,9 @@ pub fn hole(offsets: Range<i64>, time: i64) -> Vec<u8> {
 }
 
 /// Stands for offsets that have nothing for anybody: the end of a transaction without a producer. Clients go on behind it, and it is no record for
-/// them. Some of them do not get past a batch without records if nothing else comes with it. `time` is the latest one of what was there.
-pub fn skip(offsets: Range<i64>, time: i64) -> Vec<u8> {
-    let mut o = build_any(&[(time, Some(&[0, 0, 0, 1]), Some(&[0; 6]))], -1, -1, -1);
+/// them. Some of them do not get past a batch without records if nothing else comes with it.
+pub fn skip(offsets: Range<i64>) -> Vec<u8> {
+    let mut o = build_any(&[(-1, Some(&[0, 0, 0, 1]), Some(&[0; 6]))], -1, -1, -1);
     o[COVERED..COVERED + 2].copy_from_slice(&0x30i16.to_be_bytes());
     o[23..27].copy_from_slice(&((offsets.end - offsets.start - 1) as i32).to_be_bytes());
     let crc = crc32c::crc32c(&o[COVERED..]);
@@ -467,7 +467,7 @@ pub fn skip(offsets: Range<i64>, time: i64) -> Vec<u8> {
 
 /// The same for one offset.
 pub fn past(offset: i64) -> Vec<u8> {
-    skip(offset..offset + 1, -1)
+    skip(offset..offset + 1)
 }
 
 /// The same as `varint`, out of a stream.

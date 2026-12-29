@@ -121,6 +121,11 @@ impl Marks {
         (!near.young.is_empty() || !near.files.is_empty()).then_some(near)
     }
 
+    /// How much of what was aborted it keeps for the batches in memory.
+    pub fn young(&self) -> usize {
+        self.0.as_ref().map_or(0, |m| m.young.len() + m.next.len() + m.left.iter().map(|l| l.1.len()).sum::<usize>())
+    }
+
     /// What was aborted and is in files.
     pub fn files(&self) -> Option<&Shared> {
         self.0.as_ref().map(|m| &m.files).filter(|files| !files.look().is_empty())

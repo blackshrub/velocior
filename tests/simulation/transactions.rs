@@ -154,11 +154,12 @@ pub fn ask<'a>(w: &mut World, message: &impl Message<'a>, version: i16) -> Optio
 pub fn build(w: &mut World, mark: Mark, id: Option<((i64, i16), i32)>) -> Vec<u8> {
     let mut value = [mark.0.to_le_bytes(), mark.1.to_le_bytes()].concat();
     value.resize(16 + w.random.below(3000) as usize, 7);
-    let time = w.now.wall;
+    // Each has a key of its own, so compaction leaves out only what was aborted.
+    let (time, key) = (w.now.wall, value[..16].to_vec());
     let Some(((producer, epoch), sequence)) = id else {
-        return batch::build(&[(time, b"key", &value)], -1, -1, -1);
+        return batch::build(&[(time, &key, &value)], -1, -1, -1);
     };
-    let mut b = batch::build(&[(time, b"key", &value)], producer, epoch, sequence);
+    let mut b = batch::build(&[(time, &key, &value)], producer, epoch, sequence);
     // The bit for transactions, and the checksum over it.
     b[22] |= 0x10;
     let crc = crc32c::crc32c(&b[21..]);
@@ -305,10 +306,16 @@ impl Story {
     /// Without a disk that is waited for, a power cut can take the topic too.
     pub fn create(&mut self, w: &mut World) -> Option<()> {
         use create_topics_request::*;
-        let topic = CreatableTopic { name: TOPIC, num_partitions: PARTS, replication_factor: 1, ..Default::default() };
+        let compact = w.random.below(2) == 0;
+        let text = |name, value| CreatableTopicConfig { name, value: Some(value) };
+        let configs = [text("cleanup.policy", "compact,delete"), text("min.cleanable.dirty.ratio", "0")];
+        let configs = configs.into_iter().filter(|_| compact).collect();
+        let topic =
+            CreatableTopic { name: TOPIC, num_partitions: PARTS, replication_factor: 1, configs, ..Default::default() };
         let bytes = ask(w, &CreateTopicsRequest { topics: vec![topic], timeout_ms: 1000, ..Default::default() }, 7)?;
         let r: CreateTopicsResponse<'_> = read(&bytes, 7);
         let error = r.topics[0].error_code;
+        w.compacts |= compact && error == 0;
         if error == 0 {
             self.topic = r.topics[0].topic_id;
         }
@@ -818,7 +825,7 @@ impl Story {
             };
             self.begin(w, n);
             done(self, w);
-            let (commits, began) = (self.commits, w.now.wall);
+            let (commits, began, segments) = (self.commits, w.now.wall, w.made());
             // The first time an older one only adds the partition.
             while self.deals[self.tellers[n].deal].batches.is_empty() || self.tellers[n].deal == 0 {
                 self.send(w, n);
@@ -827,7 +834,6 @@ impl Story {
             let deal = self.tellers[n].deal;
             assert!(self.tellers[n].asked.is_none());
             let (place, old) = (n as i32 % PARTS, self.places(w, true).unwrap().0);
-            let segments = w.made();
             while self.stored.last().is_none_or(|s| s.deal != deal) {
                 self.store(w, n, place);
                 done(self, w);

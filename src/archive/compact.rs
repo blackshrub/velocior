@@ -643,7 +643,7 @@ impl<'a> Writer<'a> {
     /// The offsets of a hole get a batch that is nothing for anybody, so whatever else is missing is known to be lost.
     fn fill(&mut self) -> io::Result<()> {
         let Some((offsets, moment)) = self.hole.take() else { return Ok(()) };
-        let b = batch::skip(offsets, -1);
+        let b = batch::skip(offsets);
         self.write(&Batch::head(&b).unwrap(), &b, moment)
     }
 
@@ -960,7 +960,9 @@ impl Archive {
             if want.old > i64::MIN {
                 let (i, _) = self.first(slot, |r| r.end > from)?;
                 if let Some(id) = list.get(i) {
-                    late = self.index(*id)?.pieces(slot, from).next().is_some_and(|p| p.0.max_time < want.old);
+                    let index = self.index(*id)?;
+                    let first = index.pieces(slot, from).map(|p| p.0.max_time).find(|time| *time >= 0);
+                    late = first.is_some_and(|time| time < want.old);
                 }
             }
             let bytes = (end - begin).max(0) as u64;
@@ -1441,9 +1443,10 @@ impl Archive {
         let most = bytes.saturating_sub(part.bytes).saturating_add(part.live);
         let (mut end, mut old, mut have) = (0, true, 0);
         for f in sides.of(slot, i64::MIN) {
-            if f.is_own() && (old && f.max_time < time || have + f.bytes as i64 <= most) {
-                (end, have) = (f.end, have + f.bytes as i64);
-                old &= f.max_time < time;
+            let is_far = have + f.bytes as i64 <= most;
+            if f.is_own() && (old && f.max_time < time || is_far) {
+                end = if is_far || f.max_time >= 0 { f.end } else { end };
+                (have, old) = (have + f.bytes as i64, old && f.max_time < time);
                 continue;
             }
             let index = self.index(f.id)?;
@@ -1455,7 +1458,7 @@ impl Archive {
                     if !old && have > most {
                         return Ok(end);
                     }
-                    end = next.0;
+                    end = if have <= most || m.max_time >= 0 { next.0 } else { end };
                 }
             }
         }

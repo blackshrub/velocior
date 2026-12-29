@@ -276,7 +276,8 @@ impl Index {
         self.table.binary_search_by_key(&slot, |r| r.slot).ok().map(|i| &self.table[i])
     }
 
-    /// The first offset of this partition that is not older than `time`, and not among the first `bytes` that it ever got.
+    /// The first offset of this partition that is not older than `time`, and not among the first `bytes` that it ever got. Where there are no records
+    /// nobody knows how old it is. That goes with the first record after it, so nobody has to begin elsewhere only because something was left out.
     fn expired(&self, slot: u64, time: i64, bytes: i64) -> i64 {
         let Some(row) = self.row(slot) else { return 0 };
         let (mut end, mut old, mut rest) = (0, true, self.runs(slot).map(|r| r.0.len as i64).sum::<i64>());
@@ -285,10 +286,11 @@ impl Index {
                 let next = marks.get(i + 1).map_or((run.end, run.pos + run.len), |n| (n.first, n.pos));
                 rest -= (next.1 - m.pos) as i64;
                 old &= m.max_time < time;
-                if !old && row.bytes - rest > bytes {
+                let is_far = row.bytes - rest <= bytes;
+                if !old && !is_far {
                     return end;
                 }
-                end = next.0;
+                end = if is_far || m.max_time >= 0 { next.0 } else { end };
             }
         }
         end
@@ -519,10 +521,10 @@ fn moment_at(
     Ok((last + 1 < pairs.len() || high < segments).then_some(pairs[last].1))
 }
 
-/// Offsets whose batches are left out, until it is known where they end: the partition, the moment of the last one, and the latest time. In their place
-/// the segment gets one short batch, so whatever else is missing is known to be lost.
+/// Offsets whose batches are left out, until it is known where they end: the partition, and the moment of the last one. In their place the segment
+/// gets one short batch, so whatever else is missing is known to be lost.
 #[derive(Default)]
-struct Hole(Option<(u64, Range<i64>, u64, i64)>);
+struct Hole(Option<(u64, Range<i64>, u64)>);
 
 impl Hole {
     /// What comes next in a segment: a batch of this partition that is left out, or anything else. Writes the one before if that is complete.
@@ -532,20 +534,20 @@ impl Hole {
         gone: Option<(&Batch, u64)>,
         (maker, sink, pos): (&mut Maker, &mut dyn Sink, &mut u64),
     ) -> io::Result<()> {
-        if let (Some((of, offsets, last, time)), Some((b, moment))) = (&mut self.0, gone)
+        if let (Some((of, offsets, last)), Some((b, moment))) = (&mut self.0, gone)
             && (*of, offsets.end) == (slot, b.base)
             && b.end() - offsets.start <= i32::MAX as i64
         {
-            (offsets.end, *last, *time) = (b.end(), moment, b.max_time.max(*time));
+            (offsets.end, *last) = (b.end(), moment);
             return Ok(());
         }
-        if let Some((of, offsets, moment, time)) = self.0.take() {
-            let b = batch::skip(offsets, time);
+        if let Some((of, offsets, moment)) = self.0.take() {
+            let b = batch::skip(offsets);
             sink.write(&b)?;
             maker.add(of, &Batch::head(&b).unwrap(), b.len(), *pos, moment);
             *pos += b.len() as u64;
         }
-        self.0 = gone.map(|(b, moment)| (slot, b.base..b.end(), moment, b.max_time));
+        self.0 = gone.map(|(b, moment)| (slot, b.base..b.end(), moment));
         Ok(())
     }
 }
@@ -2566,6 +2568,7 @@ mod tests {
                 }
             }
             // The last segment always stays as it is. Nothing else is worth keeping anything in mind.
+            assert_eq!(parts.iter().map(|p| p.marks.young()).sum::<usize>(), 0, "seed {seed}: nothing is in memory");
             let rest: usize = parts.iter().filter_map(|p| Some(p.marks.files()?.look().len())).sum();
             assert!(rest <= 8, "seed {seed}: {rest} are not forgotten");
             written += parts.iter().map(|p| p.gone.len() as u64).sum::<u64>();

@@ -1068,6 +1068,7 @@ impl Core {
         for (slot, p) in &self.parts {
             assert!(self.topics.at(*slot).is_some(), "state for a deleted partition");
             assert!(p.end > 0 || !p.waiting.is_empty(), "state for an empty partition with no waiting fetch");
+            assert!(!p.recent.is_empty() || p.marks.young() == 0, "notes about batches that are gone from memory");
         }
         for (id, w) in &self.waits {
             assert_eq!(self.timers.get(&w.timer), Some(&Timer::Fetch(*id)), "a fetch without its timer");
