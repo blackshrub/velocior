@@ -633,3 +633,45 @@ pub fn run(seed: u64) -> [u64; 7] {
     s.settle(&mut w);
     [w.starts, w.crashes, s.batches, s.commits, s.aborts, s.refused, s.fetched]
 }
+
+/// A full disk leaves the first record of the next run waiting. If the power goes out then,
+/// a producer from the run that confirmed before flushing must still be unable to commit.
+#[test]
+fn a_second_crash_before_the_first_record_keeps_the_old_producer_fenced() {
+    use crate::files::End;
+
+    let mut w = World::new(1).without_most();
+    w.same = true;
+    w.change(false);
+    w.start(true);
+    Story::new(&mut w).create(&mut w).unwrap();
+    let name = NAMES[0];
+    let init = InitProducerIdRequest {
+        transactional_id: Some(name),
+        transaction_timeout_ms: 60_000,
+        producer_id: -1,
+        producer_epoch: -1,
+        ..Default::default()
+    };
+    let r = read::<InitProducerIdResponse>(&w.ask(&init, 4), 4);
+    assert_eq!(r.error_code, 0);
+    let (producer_id, producer_epoch) = (r.producer_id, r.producer_epoch);
+    let bytes = build(&mut w, (1, 1), Some(((producer_id, producer_epoch), 0)));
+    let reply = w.ask(&produce(Some(name), 0, &bytes), 12);
+    assert_eq!(read::<ProduceResponse>(&reply, 12).responses[0].partition_responses[0].error_code, 0);
+    w.end_with(End::Kill);
+
+    w.change(true);
+    w.model.set_full(true);
+    w.start(true);
+    assert!(w.disk().doubt());
+    w.end_with(End::Power);
+
+    w.model.set_full(false);
+    w.start(true);
+    let end = EndTxnRequest { transactional_id: name, producer_id, producer_epoch, committed: true };
+    assert_eq!(read::<EndTxnResponse>(&w.ask(&end, 5), 5).error_code, 90);
+    let visible = |w: &mut World, committed| batches(&w.ask(&fetch(0, 0, committed, 1 << 20, 0), 11), 0).0;
+    assert_eq!(visible(&mut w, false), [(0, (1, 1))]);
+    assert!(visible(&mut w, true).is_empty());
+}
