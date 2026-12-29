@@ -92,7 +92,7 @@ All features work with existing Kafka clients.
 | --- | --- | --- |
 | Transactions, also together with a database (two-phase commit) | Transactions since 0.11. [KIP-939](https://cwiki.apache.org/confluence/x/qxU0Dw) for databases is accepted and in no release | Planned |
 | Compacted topics, which keep the newest record of each key | Since 0.8.1 | Available: `tests/simulation` |
-| Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Planned |
+| Compaction that keeps the newest version, independent of the order of arrival | [KIP-280](https://cwiki.apache.org/confluence/x/AFeHB), accepted and in no release. [KAFKA-7061](https://issues.apache.org/jira/browse/KAFKA-7061), open since 2018 | Available: `tests/simulation`, [settings](CONFIGURATION.md) |
 | The new protocol for consumer groups, in which a change of one member does not interrupt the others | Since 4.0 | Available: `tests/groups/run.sh` |
 | [Group settings](CONFIGURATION.md#group-settings) change while the server runs. No connection is closed, and an invalid value changes nothing | Since 4.0 | Available: `tests/simulation/group_settings.rs` |
 | [Broker settings](CONFIGURATION.md#broker-settings) change while the server runs: the partitions of new topics, automatic creation of topics, the largest batch and the disk budget | The largest batch, since 1.1 | Available: `tests/connections.rs` |
@@ -144,7 +144,7 @@ The tools for the migration are part of the product. They include the return to 
 | Feature | Method | Status |
 | --- | --- | --- |
 | Applications of Kafka, Confluent, Redpanda, WarpStream and AutoMQ connect by changing the address | The protocol is the same, so the client library and the code remain unchanged. Tested with ten libraries, among them those for Java, Python, Go, Node.js, .NET and C/C++ | Available: `tests/clients/run.sh` |
-| Kafka Connect, Kafka Streams and Confluent Schema Registry work without a change | Tested with their internal topics and after `kill -9`. Compacted topics are accepted and keep every version | Available: `tests/tools/run.sh` |
+| Kafka Connect, Kafka Streams and Confluent Schema Registry work without a change | Tested with their internal topics and after `kill -9` | Available: `tests/tools/run.sh` |
 | A running Kafka is copied with one command: `velocior --follow kafka-1:9092` | All topics with their settings, records and offsets, and the exact position of every group. At the end, velocior states whether anything is missing. Tested with Kafka 4.4 and one broker | Available: `tests/follow/run.sh` |
 | `--follow` from a source with encryption and authentication, and for selected topics | Until then, MirrorMaker 2 copies from these sources. Part of version 1.0 | Planned |
 | Topics, settings and records are copied with the tool of Kafka | MirrorMaker 2, which is part of Kafka, with [this configuration](../bench/move.properties) | Available: `bench/lab.sh move` |

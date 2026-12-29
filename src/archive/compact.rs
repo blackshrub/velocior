@@ -927,8 +927,8 @@ impl Archive {
                     let end = orders.ends.binary_search_by_key(&slot, |p| p.0).map_or(row.end, |i| orders.ends[i].1);
                     Expiry { end, time: now }
                 });
-                // There is nothing to do until more of the journal has reached the segments.
-                marks = from < upto || clean >= expiry.end;
+                // Before all these records can be compared no mark can go, so nothing is written again only for that.
+                marks = upto.max(clean) >= expiry.end;
             }
             if from >= upto {
                 // Without new records only the marks can go.
@@ -2109,6 +2109,35 @@ mod tests {
                 });
                 assert!(gone.is_some(), "the mark stays for ever: {order:?}, {size} bytes");
             }
+        }
+    }
+
+    /// New records have to wait here before they may be compacted. The marks of deleted keys go when their time is over, but until the records of that
+    /// moment can be compared, nobody writes everything again for each new one. One key gets old versions all the time, and only its own mark may stay.
+    #[test]
+    fn marks_do_not_make_every_new_record_a_reason_to_write() {
+        for (order, lag) in [(None, 400), (Some(Order::Timestamp), 0), (Some(Order::Timestamp), 400)] {
+            let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+            let archive = Archive::new(store, List::default(), (300, 16 << 10), OURS);
+            let mut orders = Orders { ranges: order.iter().map(|o| (0..1, o.clone())).collect(), ..Default::default() };
+            let (mut row, mut most, mut written) = (Row::default(), 0, 0);
+            for n in 0..400i64 {
+                let (now, key) = (1000 + 10 * n, n.to_be_bytes());
+                let old = (if n == 0 { 1 << 40 } else { now }, Some(&b"old"[..]), (n > 0).then_some(&b"value"[..]));
+                let mut one = batch::versions(&[old, (now, Some(&key[..]), None)], |_| vec![]);
+                one[..8].copy_from_slice(&row.end.to_be_bytes());
+                row = Row { end: row.end + 2, bytes: row.bytes + one.len() as i64, max_time: now, ..row };
+                settle(&archive, 1 + n as u64, &[(0, row.end - 2, 0, one)], &[row], 1 + n as u64);
+                orders.ends = vec![(0, row.end)];
+                let young = if lag == 0 { i64::MAX } else { now - lag };
+                let want = Want { marks: 100, young, ratio: 0.5, ..ANY };
+                let next = || archive.segments.read().unwrap().sides.next;
+                let before = next();
+                while archive.compact_by(&[want], &orders, now, &|_| 0).unwrap() != Merge::Nothing {}
+                written += (next() != before) as usize;
+                most = most.max(kept(&archive, archive.compacted(0)).len());
+            }
+            assert!(written <= 100 && most <= 100, "{order:?}, {lag} ms: {written} of 400 times, {most} marks");
         }
     }
 
