@@ -854,4 +854,14 @@ fn a_copy_resumes_after_all_its_records_expire_only_at_the_same_source() {
     let mut empty = start(source);
     assert_eq!(read(empty.1, "resume", 0).unwrap(), read(source, "resume", 0).unwrap());
     assert!(empty.end().0);
+
+    // A later local append invalidates even a genuine confirmation from the right topic.
+    let local = Program::start(&data, None);
+    put_some(local.1, "resume", 0, 1);
+    let changed = read(local.1, "resume", 0).unwrap();
+    drop(local);
+    put_some(source, "resume", 0, 2);
+    delete_all(source, "resume");
+    let stale = start(source);
+    assert_eq!(read(stale.1, "resume", 0).unwrap(), changed);
 }

@@ -1516,3 +1516,28 @@ fn some_offsets<'a>(
     };
     partitions.iter().map(find).collect()
 }
+
+#[test]
+fn a_private_position_survives_a_snapshot_but_not_topic_deletion() {
+    use crate::{core::Settings, journal::Journal};
+    let new = || {
+        let settings = Settings::default();
+        let journal = Arc::new(Journal::new(settings.shape(), 1, 0, Default::default()));
+        Core::new(settings, journal)
+    };
+    let mut core = new();
+    let id = Uuid([42; 16]);
+    core.topics.add(id, "test", vec![], (0, 1), 0);
+    for (time, end) in [(FOLLOWED, 17), (1, 23)] {
+        let list = vec![(id, vec![(0, end, -1, "source")])];
+        core.apply_group(&Change::Offsets { group: "", time, list }, 1);
+    }
+    let mut other = new();
+    other.restore(&core.snapshot()).unwrap();
+    assert_eq!(other.groups.len(), 1);
+    assert_eq!(other.groups[""].offsets[&(id, 0)].offset, 23);
+    let private = &other.followed.offsets[&(id, 0)];
+    assert_eq!((private.offset, &*private.note), (17, "source"));
+    other.forget_topic(id);
+    assert!(other.followed.offsets.is_empty());
+}

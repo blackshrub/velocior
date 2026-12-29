@@ -418,7 +418,9 @@ impl Following {
                 let key = (name.to_string(), p.partition_index);
                 // Nothing of it is here as long as nobody has begun with it.
                 let copied = self.copied.lock().unwrap().get(&key).cloned().unwrap_or(Arc::new(AtomicI64::new(-1)));
-                all.entry(address).or_default().push(Part::new(key.0, key.1, copied));
+                let mut part = Part::new(key.0, key.1, copied);
+                part.source = source.clone();
+                all.entry(address).or_default().push(part);
             }
         }
         let mut here = Link::home(&self.here, &self.word)?;
@@ -447,6 +449,12 @@ impl Following {
                         name()
                     )));
                 }
+            }
+        }
+        // A busy source may have sent more records just before the switch, without an idle fetch in between.
+        if records == 0 && self.last.load(Relaxed) {
+            for parts in all.values_mut() {
+                copy::save(&mut here, &self.word, parts)?;
             }
         }
         let number: usize = all.values().map(|p| p.len()).sum();
