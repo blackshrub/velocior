@@ -62,7 +62,7 @@ power loss guarantee as records under `--confirm`. Incompatible startup values p
 | `group.max.size`, `group.consumer.max.size` | 2147483647 each | Maximum members per classic group and per consumer group, respectively. Lowering a limit does not evict members. |
 | `group.consumer.session.timeout.ms` | 45000 | How long a consumer may stay silent, in milliseconds. |
 | `group.consumer.min.heartbeat.interval.ms`, `group.consumer.heartbeat.interval.ms` | 5000 each | Minimum and usual time between heartbeats, in milliseconds. The interval must be shorter than the session. |
-| `group.consumer.assignment.interval.ms` | 1000 | Minimum time in milliseconds between assignments when consumers join. Zero allows immediate assignment. |
+| `group.consumer.assignment.interval.ms` | 1000 | Minimum time in milliseconds between assignments when consumers join. As long as nobody sets it, the wait ends earlier, once no consumer has joined for 100 ms. Zero: no wait. |
 | `group.coordinator.rebalance.protocols` | `classic,consumer` | Use `classic` to disable the consumer protocol for new clients. |
 
 | Group setting | Default | Effect |

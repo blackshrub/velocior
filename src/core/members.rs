@@ -29,6 +29,10 @@ pub type Partitions = BTreeSet<Partition>;
 pub const LEAVES: i32 = -1;
 pub const AWAY: i32 = -2;
 
+/// For how long members that join wait for others at most, and for how long after the last one, in milliseconds. See `Members::due`.
+const TOGETHER: i64 = 1_000;
+const QUIET: i64 = 100;
+
 /// The same partitions, for each topic.
 pub fn by_topic(all: &Partitions) -> Vec<(Uuid, Vec<i32>)> {
     let all: Vec<&Partition> = all.iter().collect();
@@ -181,10 +185,13 @@ pub struct Members {
     held: Partitions,
     session: i32,
     interval: i32,
-    /// Coalesce bursts of new members. Leaves and changes of subscription still take effect immediately.
-    assignment_interval: i32,
+    /// Members that join together get their partitions together: not before this many milliseconds after the last time, see `due`.
+    /// Leaves and changes of subscription still take effect immediately.
+    assignment: Option<i32>,
     last_assignment: i64,
+    /// Somebody has joined since then, the last one at this time.
     pending: bool,
+    came: i64,
     /// Until then nobody gets anything new. See `wake`.
     calm: i64,
     /// Members with something new to write down, also those that are gone.
@@ -206,9 +213,10 @@ impl Members {
             held,
             session,
             interval,
-            assignment_interval: 0,
+            assignment: None,
             last_assignment: i64::MIN,
             pending: false,
+            came: i64::MIN,
             calm: i64::MIN,
             news,
             work: 0,
@@ -218,7 +226,7 @@ impl Members {
     pub(super) fn configure(&mut self, policy: super::group_settings::Policy) {
         self.session = policy.session;
         self.interval = policy.heartbeat;
-        self.assignment_interval = policy.assignment;
+        self.assignment = policy.assignment;
     }
 
     pub fn epoch(&self) -> i32 {
@@ -256,6 +264,13 @@ impl Members {
         if changed {
             self.share_out();
         }
+    }
+
+    /// When those who joined get their partitions. If nobody has set a time, the wait ends as soon as nobody else comes: two consumers that start
+    /// together do not wait for a second, and a thousand of them do not lead to a thousand assignments.
+    fn due(&self) -> i64 {
+        let after = |ms| self.last_assignment.saturating_add(ms);
+        self.assignment.map_or_else(|| after(TOGETHER).min(self.came.saturating_add(QUIET)), |ms| after(ms as i64))
     }
 
     /// Reject a new id before looking up topics or compiling patterns. A static member may return with another id.
@@ -323,8 +338,10 @@ impl Members {
         let pattern = |p| Some(p).filter(|p: &&str| !p.is_empty());
         let other_pattern = beat.pattern.is_some_and(|p| m.set_pattern(pattern(p), &mut self.uses));
         let reads_others = is_new || other_names || other_pattern;
-        let due = self.last_assignment.saturating_add(self.assignment_interval as i64);
-        self.pending |= is_new;
+        if is_new {
+            (self.pending, self.came) = (true, now);
+        }
+        let due = self.due();
         if (!is_new && reads_others) || (self.pending && (now >= due || self.all.len() == 1)) {
             self.share_out();
             self.last_assignment = now;
@@ -611,6 +628,7 @@ mod tests {
         /// What the group has written down, and the part of its partitions that every topic has now.
         log: Vec<Vec<u8>>,
         part: i32,
+        assignment: Option<i32>,
         clients: Vec<Client>,
         errors: BTreeSet<i16>,
     }
@@ -639,9 +657,10 @@ mod tests {
                 let (instance, topics) = (names.get(n % 10).copied().flatten(), some_topics(&mut random));
                 clients.push(Client { id, instance, topics, full: true, ..Client::default() });
             }
-            let group = Members::new(0, 45_000, 5_000);
+            let assignment = [None, Some(0), Some(3_000)][seed as usize % 3];
+            let group = Members { assignment, ..Members::new(0, 45_000, 5_000) };
             let (log, errors) = Default::default();
-            let mut story = Story { seed, random, now: 0, group, log, part: 2, clients, errors };
+            let mut story = Story { seed, random, now: 0, group, log, part: 2, assignment, clients, errors };
             story.set_topics(2);
             story
         }
@@ -699,7 +718,7 @@ mod tests {
                 assert_eq!(whole.kept(c.id), self.group.kept(c.id), "the log leads to something else");
             }
             self.log.truncate(self.log.len().saturating_sub(missing));
-            self.group = read(&self.log);
+            self.group = Members { assignment: self.assignment, ..read(&self.log) };
             self.group.wake(self.now, sure);
             for c in &mut self.clients {
                 // What was on its way got lost with its connection. Whoever is silent now does not hear in time that it has to join again, and somebody
@@ -890,6 +909,50 @@ mod tests {
                 same.for_each(|b| assert!(a.has.len().abs_diff(b.has.len()) < 2, "{} and {}", a.id, b.id));
             }
         }
+    }
+
+    #[test]
+    fn those_who_join_together_get_their_partitions_together() {
+        let group = |assignment| {
+            let mut group = Members { assignment, ..Members::new(0, 45_000, 5_000) };
+            group.set_topics([("orders".into(), (Uuid([1; 16]), 40))].into(), BTreeMap::new());
+            group
+        };
+        let join = |group: &mut Members, member: &str, now| {
+            let topics = Some(vec!["orders"]);
+            let beat = Heartbeat { member, topics, owned: Some(Partitions::new()), ..Heartbeat::default() };
+            let reply = group.heartbeat(&beat, now).unwrap();
+            (group.epoch, reply.interval)
+        };
+        let again = |group: &mut Members, member: &str, now| {
+            let beat = Heartbeat { member, epoch: group.all[member].epoch, ..Heartbeat::default() };
+            let reply = group.heartbeat(&beat, now).unwrap();
+            (group.epoch, reply.interval)
+        };
+        // The wait ends 100 ms after the last one, and whoever is there already hears of it as well.
+        let mut g = group(None);
+        assert_eq!(join(&mut g, "a", 0), (1, 5_000));
+        assert_eq!(join(&mut g, "b", 10), (1, 100));
+        assert_eq!(join(&mut g, "c", 60), (1, 100));
+        assert_eq!(again(&mut g, "b", 110), (1, 50));
+        assert_eq!(again(&mut g, "a", 159), (1, 1));
+        assert_eq!(g.state(), "Reconciling");
+        assert_eq!(again(&mut g, "b", 160), (2, 5_000));
+        // Nobody waits when the last time is long ago, and nobody longer than a second when somebody comes all the time.
+        assert_eq!(join(&mut g, "d", 1_160), (3, 5_000));
+        for n in 1..20 {
+            assert_eq!(join(&mut g, &format!("e{n}"), 1_160 + n * 50), (3, (1_000 - n * 50).min(100) as i32));
+        }
+        assert_eq!(join(&mut g, "f", 2_160), (4, 5_000));
+        // A time that somebody has set is kept, however quiet it is.
+        let mut g = group(Some(700));
+        assert_eq!(join(&mut g, "a", 0), (1, 5_000));
+        assert_eq!(join(&mut g, "b", 10), (1, 690));
+        assert_eq!(again(&mut g, "b", 699), (1, 1));
+        assert_eq!(again(&mut g, "b", 700), (2, 5_000));
+        let mut g = group(Some(0));
+        assert_eq!(join(&mut g, "a", 0), (1, 5_000));
+        assert_eq!(join(&mut g, "b", 0), (2, 5_000));
     }
 
     #[test]

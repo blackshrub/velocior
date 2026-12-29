@@ -24,14 +24,14 @@ const SERVER_OPTIONS: &[Known] = known! {
     "group.consumer.session.timeout.ms" Kind::Int(1), "45000", "How long a consumer can be silent, in milliseconds.";
     "group.consumer.min.heartbeat.interval.ms" Kind::Int(1), "5000", "Shortest allowed consumer heartbeat interval, in milliseconds.";
     "group.consumer.heartbeat.interval.ms" Kind::Int(1), "5000", "Milliseconds between consumer heartbeats.";
-    "group.consumer.assignment.interval.ms" Kind::Int(0), "1000", "Minimum milliseconds between assignments when consumers join.";
+    "group.consumer.assignment.interval.ms" Kind::Int(0), "1000", "Minimum milliseconds between assignments when consumers join. If nobody sets it, the wait also ends when nobody has joined for 100 ms.";
     "group.coordinator.rebalance.protocols" Kind::Some(&["classic", "consumer"]), "classic,consumer", "Group protocols available to new clients.";
 };
 
 const GROUP_OPTIONS: &[Known] = known! {
     "consumer.session.timeout.ms" Kind::Int(1), "45000", "How long a consumer can be silent, in milliseconds.";
     "consumer.heartbeat.interval.ms" Kind::Int(1), "5000", "Milliseconds between consumer heartbeats.";
-    "consumer.assignment.interval.ms" Kind::Int(0), "1000", "Minimum milliseconds between assignments when consumers join.";
+    "consumer.assignment.interval.ms" Kind::Int(0), "1000", "Minimum milliseconds between assignments when consumers join. If nobody sets it, the wait also ends when nobody has joined for 100 ms.";
     "share.auto.offset.reset" Kind::OneOf(&["earliest", "latest"]), "latest", "Initial offset preference for a share group. Share consumption is not available yet.";
 };
 
@@ -85,7 +85,8 @@ pub(super) struct Policy {
     pub session: i32,
     pub heartbeat: i32,
     min_heartbeat: i32,
-    pub assignment: i32,
+    /// None if nobody has set it, see `members::Members::due`.
+    pub assignment: Option<i32>,
     pub consumer: bool,
 }
 
@@ -109,12 +110,8 @@ pub(crate) struct Layers {
 
 impl Layers {
     fn policy(&self, start: &Configs) -> Policy {
-        let get = |key| {
-            value(&self.broker, key)
-                .or_else(|| value(&self.cluster, key))
-                .or_else(|| value(start, key))
-                .unwrap_or_else(|| find(OF_SERVER, key).unwrap().default)
-        };
+        let set = |key| value(&self.broker, key).or_else(|| value(&self.cluster, key)).or_else(|| value(start, key));
+        let get = |key| set(key).unwrap_or_else(|| find(OF_SERVER, key).unwrap().default);
         let number = |key| get(key).parse::<i32>().unwrap();
         Policy {
             min: number("group.min.session.timeout.ms"),
@@ -124,7 +121,7 @@ impl Layers {
             session: number("group.consumer.session.timeout.ms"),
             heartbeat: number("group.consumer.heartbeat.interval.ms"),
             min_heartbeat: number("group.consumer.min.heartbeat.interval.ms"),
-            assignment: number("group.consumer.assignment.interval.ms"),
+            assignment: set("group.consumer.assignment.interval.ms").map(|v| v.parse().unwrap()),
             consumer: get("group.coordinator.rebalance.protocols").split(',').any(|v| v.trim() == "consumer"),
         }
     }
@@ -150,7 +147,7 @@ impl Overrides {
     }
 
     fn on(&self, mut policy: Policy) -> Policy {
-        policy.assignment = self.assignment.unwrap_or(policy.assignment);
+        policy.assignment = self.assignment.or(policy.assignment);
         policy.session = self.session.unwrap_or(policy.session);
         policy.heartbeat = self.heartbeat.unwrap_or(policy.heartbeat);
         policy
