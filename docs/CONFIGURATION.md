@@ -43,7 +43,7 @@ Names, defaults and allowed values are those of Kafka 4.4.
 
 | Setting | Default | Allowed values | Effect |
 | --- | --- | --- | --- |
-| `cleanup.policy` | `delete` | `delete`, `compact`, or both with a comma | `delete`: records are removed when they exceed `retention.ms` or `retention.bytes`. `compact`: no record is removed, and `kafka-delete-records.sh` is refused. Compaction is not available yet, so every version of a key stays and the topic only grows. Both: the same as `delete`. |
+| `cleanup.policy` | `delete` | `delete`, `compact`, or both with a comma | `delete`: records are removed when they exceed `retention.ms` or `retention.bytes`. `compact`: no record is removed, and `kafka-delete-records.sh` is refused. Compaction is not available yet, so every version of a key stays and the topic only grows. Both: the same as `delete`. A topic with `compact` refuses a batch that has a record without a key: error 87, `INVALID_RECORD`. |
 | `retention.ms` | `604800000` (7 days) | `-1` or more | How long records are kept, in milliseconds. The age counts from the time in the records. `-1`: no limit. |
 | `retention.bytes` | `-1` | `-1` or more | How many bytes each partition keeps. `-1`: no limit. |
 | `max.message.bytes` | `1048588` | `0` to `2147483647` | The largest batch of records in bytes, as the producer sends it. Larger ones are refused. A batch above 64 MiB is always refused. |

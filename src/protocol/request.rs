@@ -1,5 +1,11 @@
 //! From the bytes of one request to a message the core can work with, and the header of a response.
-use super::{batch::Batch, error::Error, messages::*, pieces, wire::*};
+use super::{
+    batch::{self, Batch},
+    error::Error,
+    messages::*,
+    pieces,
+    wire::*,
+};
 use crate::buf::{Buf, Bytes};
 use std::sync::Arc;
 
@@ -65,6 +71,14 @@ bodies! {
 /// The bytes of one request, without the length in front. Shared, because records in it are still needed when the request is done.
 pub type Frame = Arc<Buf>;
 
+/// What a helper has found out about a batch before its turn.
+#[derive(Debug, Default)]
+struct Checked {
+    sound: Option<Result<(), Error>>,
+    /// Every record has a key.
+    keyed: bool,
+}
+
 #[derive(Debug)]
 pub struct Request {
     pub key: i16,
@@ -78,7 +92,7 @@ pub struct Request {
     /// The records of a produce request in its order, and what somebody who checked them already has found. They are not in the body any more,
     /// and leave this list too when it is their turn: the first offset of a batch is filled in later, right where it lies, and that may happen
     /// while the request is still in use.
-    records: std::vec::IntoIter<(Records<'static>, Option<Result<(), Error>>)>,
+    records: std::vec::IntoIter<(Records<'static>, Checked)>,
     frame: Frame,
     size: usize,
     work: usize,
@@ -138,7 +152,7 @@ impl Request {
                 // Exactly as long as needed: a list that grows takes more memory than is counted below.
                 let mut all = Vec::with_capacity(p.topic_data.iter().map(|t| t.partition_data.len()).sum());
                 let each = p.topic_data.iter_mut().flat_map(|t| &mut t.partition_data);
-                all.extend(each.map(|p| (std::mem::replace(&mut p.records, Records::Null), None)));
+                all.extend(each.map(|p| (std::mem::replace(&mut p.records, Records::Null), Checked::default())));
                 all
             }
             _ => Vec::new(),
@@ -176,19 +190,41 @@ impl Request {
         (&self.body, Batches { records: &mut self.records, frame: &self.frame })
     }
 
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
     /// So many batches are left.
     pub fn untaken(&self) -> usize {
         self.records.len()
     }
 
-    /// Checks those batches that take a while.
-    pub fn check_long(&mut self) {
+    /// Whether it takes a while to find the keys of a batch in it. `compact` knows for each topic whether it needs them.
+    pub fn has_long_keys(&self, mut compact: impl FnMut(&str, Uuid) -> bool) -> bool {
+        const LONG: usize = 16 << 10;
+        let Body::Produce(r) = &self.body else { return false };
+        let mut records = self.records.as_slice().iter();
+        r.topic_data.iter().any(|t| {
+            let mut all = records.by_ref().take(t.partition_data.len());
+            let long = all.any(|(b, _)| matches!(b, Records::Here(b) if b.len() > LONG || Batch::head(b).is_some_and(|b| b.compressed())));
+            all.for_each(drop);
+            long && compact(t.name, t.topic_id)
+        })
+    }
+
+    /// Checks those batches that take a while, and finds the keys where a topic needs them.
+    pub fn check_long(&mut self, mut compact: impl FnMut(&str, Uuid) -> bool) {
         const LONG: usize = 64 << 10;
-        for (records, checked) in self.records.as_mut_slice() {
-            if let Records::Here(b) = records
-                && b.len() > LONG
-            {
-                *checked = Some(Batch::sound(b).map(drop));
+        let Body::Produce(r) = &self.body else { return };
+        let mut records = self.records.as_mut_slice().iter_mut();
+        for t in &r.topic_data {
+            let keys = compact(t.name, t.topic_id);
+            for (records, checked) in records.by_ref().take(t.partition_data.len()) {
+                let Records::Here(b) = records else { continue };
+                if keys || b.len() > LONG {
+                    let sound = Batch::sound(b).and_then(|_| if keys { batch::keyed(b) } else { Ok(()) });
+                    *checked = Checked { sound: Some(sound), keyed: keys };
+                }
             }
         }
     }
@@ -242,21 +278,22 @@ fn part_of(frame: &Frame, bytes: &[u8]) -> Bytes {
 
 /// The batches of a request, one for each partition. Each is checked when it is its turn.
 pub struct Batches<'a> {
-    records: &'a mut std::vec::IntoIter<(Records<'static>, Option<Result<(), Error>>)>,
+    records: &'a mut std::vec::IntoIter<(Records<'static>, Checked)>,
     frame: &'a Frame,
 }
 
 impl Iterator for Batches<'_> {
-    type Item = Result<(Batch, Bytes), Error>;
+    /// Also whether somebody has seen that every record has a key.
+    type Item = Result<(Batch, Bytes, bool), Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let (records, checked) = self.records.next()?;
         let Records::Here(b) = records else { return Some(Err(Error::InvalidRecord)) };
-        let batch = match checked {
+        let batch = match checked.sound {
             None => Batch::sound(b),
             Some(result) => result.and_then(|_| Batch::read(b).ok_or(Error::InvalidRecord)),
         };
-        Some(batch.map(|batch| (batch, part_of(self.frame, b))))
+        Some(batch.map(|batch| (batch, part_of(self.frame, b), checked.keyed)))
     }
 }
 

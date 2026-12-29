@@ -215,7 +215,10 @@ impl Front {
             Slow::Request(to, peer, frame) => {
                 let state = match Request::read(frame) {
                     Ok(mut request) => {
-                        request.check_long();
+                        let copies = self.settings.follower.is_some();
+                        request.check_long(|name, id| {
+                            !copies && self.topics.find(name, id).is_ok_and(|t| t.limits.compact)
+                        });
                         self.begin(to, &peer, request)
                     }
                     Err(refused) => State::Ready(self::refused(refused)),
@@ -278,6 +281,10 @@ impl Front {
         let steps = request.work();
         self.spent += 4 + if request.key == ProduceRequest::KEY { steps / 4 } else { steps };
         match request.body() {
+            Body::Produce(_) if self.has_long_keys(peer, &request) => {
+                self.slow.push(Slow::Request(from, peer.clone(), request.frame().clone()));
+                State::Away
+            }
             Body::Produce(_) => {
                 let left = request.untaken();
                 let mut state = State::Produce(Parts { request, results: Vec::with_capacity(left), left });

@@ -202,8 +202,8 @@ pub struct Keyed {
 
 /// Goes through all records of a batch, also if they are compressed, and tells `each` about them until it says no. A batch whose records do not fit what its
 /// header says is an error, and those before the mistake were told by then. It needs the same small memory for every batch: a key goes into
-/// its number piece by piece, and a value is passed over.
-pub fn keys(b: &[u8], mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
+/// its number piece by piece, and a value is passed over. Without `count` every key has the number 0, which is much less work.
+pub fn keys(b: &[u8], count: bool, mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
     let batch = Batch::read(b).ok_or(InvalidData)?;
     let codec = codec::Codec::of(batch.attributes).map_err(|_| InvalidData)?;
     let mut all = codec::open(codec, &b[HEAD..batch.len as usize])?;
@@ -221,6 +221,7 @@ pub fn keys(b: &[u8], mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
         next = place + 1;
         let key = match number(&mut one)? {
             -1 => None,
+            len if !count => pass(&mut one, len, |_| ()).map(|_| Some(0))?,
             len => {
                 let mut sum = digest::Context::new(&digest::SHA256);
                 pass(&mut one, len, |part| sum.update(part))?;
@@ -238,6 +239,18 @@ pub fn keys(b: &[u8], mut each: impl FnMut(Keyed) -> bool) -> io::Result<()> {
         }
     }
     if all.fill_buf()?.is_empty() { Ok(()) } else { Err(InvalidData.into()) }
+}
+
+/// Whether every record of a batch has a key, as a compacted topic needs it.
+pub fn keyed(b: &[u8]) -> Result<(), Error> {
+    let mut all = true;
+    match keys(b, false, |k| {
+        all = k.key.is_some();
+        all
+    }) {
+        Ok(()) if all => Ok(()),
+        _ => Err(Error::InvalidRecord),
+    }
 }
 
 /// The same as `varint`, out of a stream.
@@ -339,6 +352,17 @@ pub fn build(records: &[(i64, &[u8], &[u8])], producer: i64, epoch: i16, sequenc
     o
 }
 
+/// Compresses an uncompressed batch, as a client does it.
+pub fn pack(b: &[u8], codec: codec::Codec) -> io::Result<Vec<u8>> {
+    let mut o = [&b[..HEAD], &codec.pack(&b[HEAD..])?].concat();
+    let len = o.len() as i32 - 12;
+    o[8..12].copy_from_slice(&len.to_be_bytes());
+    o[22] = o[22] & !7 | (codec as u8 + 1);
+    let crc = crc32c::crc32c(&o[COVERED..]);
+    o[17..21].copy_from_slice(&crc.to_be_bytes());
+    Ok(o)
+}
+
 /// What compaction leaves of an uncompressed batch: the records at the offsets that `keep` names. It covers the same offsets as before, even
 /// without any record, and then it also says the same time.
 pub fn thin(b: &[u8], keep: impl Fn(i64) -> bool) -> Vec<u8> {
@@ -368,24 +392,13 @@ pub fn thin(b: &[u8], keep: impl Fn(i64) -> bool) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// A batch as a client compresses it.
-    fn packed(b: &[u8], codec: codec::Codec) -> Vec<u8> {
-        let mut o = [&b[..HEAD], &codec.pack(&b[HEAD..]).unwrap()].concat();
-        let len = o.len() as i32 - 12;
-        o[8..12].copy_from_slice(&len.to_be_bytes());
-        o[22] |= codec as u8 + 1;
-        let crc = crc32c::crc32c(&o[COVERED..]);
-        o[17..21].copy_from_slice(&crc.to_be_bytes());
-        o
-    }
-
     #[test]
     fn keys_are_found_in_every_kind_of_batch() {
         let long = vec![7; 100_000];
         let plain = build(&[(10, b"a", b"1"), (12, &long, b"2"), (11, b"", b""), (13, b"a", &long)], 7, 0, 0);
         let read = |b: &[u8]| {
             let mut all = Vec::new();
-            keys(b, |k| {
+            keys(b, true, |k| {
                 all.push(k);
                 true
             })
@@ -396,14 +409,14 @@ mod tests {
         assert!(
             all[0].key == all[3].key && all[0].key != all[1].key && all[1].key != all[2].key && all[2].key.is_some()
         );
-        for codec in codec::tests::ALL {
-            let b = packed(&plain, codec);
+        for codec in codec::Codec::ALL {
+            let b = pack(&plain, codec).unwrap();
             assert!(Batch::check(&b).is_ok() && read(&b).unwrap() == all, "{codec:?}");
             assert_eq!(read(&thin(&plain, |o| o != 1)).unwrap(), [all[0], all[2], all[3]]);
             // One byte more or less than the header says.
             let changed = |records: &[u8]| {
                 let b = [&plain[..HEAD], records].concat();
-                read(&packed(&b, codec)).is_err()
+                read(&pack(&b, codec).unwrap()).is_err()
             };
             assert!(changed(&[&plain[HEAD..], &[0]].concat()) && changed(&plain[HEAD..plain.len() - 1]), "{codec:?}");
         }
@@ -417,7 +430,7 @@ mod tests {
             [(false, true), (true, false)]
         );
         let mut seen = 0;
-        keys(&b, |k| {
+        keys(&b, false, |k| {
             seen += 1;
             k.key.is_some()
         })

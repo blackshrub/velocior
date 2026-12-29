@@ -17,6 +17,8 @@ pub enum Codec {
 }
 
 impl Codec {
+    pub const ALL: [Codec; 4] = [Codec::Gzip, Codec::Snappy, Codec::Lz4, Codec::Zstd];
+
     /// The one that the attributes of a batch name, or nothing if it is not compressed.
     pub fn of(attributes: i16) -> Result<Option<Codec>, Error> {
         Ok(Some(match attributes & 7 {
@@ -73,7 +75,8 @@ pub fn open(codec: Option<Codec>, b: &[u8]) -> io::Result<Opened<'_>> {
         Some(Codec::Lz4) => Box::new(FrameDecoder::new(b)),
         Some(Codec::Zstd) => Box::new(zstd::stream::read::Decoder::with_buffer(b)?),
     };
-    Ok(Opened::Packed(BufReader::new(all)))
+    // No client can take more: the length of the records is a number of 32 bits everywhere.
+    Ok(Opened::Packed(BufReader::new(Box::new(all.take(i32::MAX as u64)))))
 }
 
 impl Read for Opened<'_> {
@@ -149,11 +152,9 @@ impl Read for Snappy<'_> {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
     use crate::hash::Random;
-
-    pub const ALL: [Codec; 4] = [Codec::Gzip, Codec::Snappy, Codec::Lz4, Codec::Zstd];
 
     fn opened(codec: Codec, b: &[u8]) -> io::Result<Vec<u8>> {
         let mut all = Vec::new();
@@ -163,7 +164,7 @@ pub mod tests {
     #[test]
     fn what_was_packed_comes_out_again() {
         let mut random = Random(1);
-        for codec in ALL {
+        for codec in Codec::ALL {
             for len in [0, 1, 100, 32 << 10, (32 << 10) + 1, 300_000] {
                 let b: Vec<u8> = (0..len).map(|i| if i % 3 == 0 { random.draw() as u8 } else { b'a' }).collect();
                 let packed = codec.pack(&b).unwrap();
@@ -191,7 +192,7 @@ pub mod tests {
     fn broken_bytes_do_no_harm() {
         let mut random = Random(2);
         let text = b"a key and a value, ".repeat(100);
-        for codec in ALL {
+        for codec in Codec::ALL {
             let good = codec.pack(&text).unwrap();
             for n in 0..good.len() {
                 assert!(opened(codec, &good[..n]).map_or(true, |b| text.starts_with(&b)), "{codec:?} cut at {n}");

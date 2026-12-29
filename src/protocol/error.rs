@@ -57,7 +57,7 @@ errors! {
     MemberIdRequired = 79, "Join again with the member id from this response.";
     FencedInstanceId = 82, "Another member took over this group instance id.";
     GroupSubscribedToTopic = 86, "Consumers in this group still read from the topic.";
-    InvalidRecord = 87, "The record batch is not valid.";
+    InvalidRecord = 87, "The record batch is not valid. In a compacted topic every record needs a key.";
     ThrottlingQuotaExceeded = 89, "This client changes more partitions than it may. It has to wait a while.";
     ResourceNotFound = 91, "There is no user with this name.";
     DuplicateResource = 92, "The request asks for this user twice.";

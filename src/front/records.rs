@@ -18,6 +18,17 @@ use std::io;
 impl Front {
     // ---- Produce.
 
+    /// Whether a helper has to look for the keys: the client may write to a compacted topic, and its records are many or compressed. The helper itself
+    /// never asks, and a copy of another server keeps what the source has.
+    pub(super) fn has_long_keys(&mut self, peer: &Peer, request: &Request) -> bool {
+        self.share > 0 && self.settings.follower.is_none() && {
+            let pass = Pass::new(peer, self.settings.guarded().then_some(&*self.rules), self.settings.open);
+            request.has_long_keys(|name, id| {
+                pass.check(Action::Write, name, self.topics.find(name, id)).is_ok_and(|t| t.limits.compact)
+            })
+        }
+    }
+
     /// Begins with the batches of a request, as far as there is time and the core has not too many of them already.
     pub(super) fn produce(&mut self, to: Address, peer: &Peer, state: &mut State) {
         let State::Produce(parts) = state else { return };
@@ -41,7 +52,7 @@ impl Front {
                 }
                 let Some(batch) = batches.next() else { break 'all };
                 untaken -= 1;
-                let place = |b: &Batch| {
+                let place = |b: &Batch, bytes: &[u8], keyed: bool| {
                     let topic = topic.as_ref().map_err(|e| *e)?;
                     let slot = topic.slot(p.index).ok_or(Error::UnknownTopicOrPartition)?;
                     let limits = &topic.limits;
@@ -58,9 +69,14 @@ impl Front {
                     if !limits.stamp && (early || b.max_time > now.saturating_add(limits.late)) {
                         return Err(Error::InvalidTimestamp);
                     }
+                    if limits.compact && !keyed {
+                        batch::keyed(bytes)?;
+                    }
                     Ok((slot, limits.stamp))
                 };
-                self.spent += 2 + batch.as_ref().map_or(0, |b| b.1.len() / 2048);
+                // Looking for the keys takes longer than the checksum.
+                let bytes_per_step = if topic.as_ref().is_ok_and(|t| t.limits.compact) { 64 } else { 2048 };
+                self.spent += 2 + batch.as_ref().map_or(0, |b| b.1.len() / bytes_per_step);
                 let result = match batch {
                     // Who may not write here learns nothing else.
                     _ if matches!(topic, Err(Error::TopicNotAllowed)) => Err(Error::TopicNotAllowed),
@@ -68,7 +84,7 @@ impl Front {
                     // Clients take it as "not yet" and go on asking.
                     _ if follower.is_some() && !placed => Err(Error::NotLeaderOrFollower),
                     Err(e) => Err(e),
-                    Ok((batch, bytes)) => place(&batch).map(|(slot, stamp)| {
+                    Ok((batch, bytes, keyed)) => place(&batch, &bytes, keyed).map(|(slot, stamp)| {
                         let to = Address { piece: results.len() as u32, ..to };
                         Append { to, slot, stamp, placed, batch, bytes }
                     }),

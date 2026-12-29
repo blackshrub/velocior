@@ -9,6 +9,7 @@ use velocior::{
     core::Settings,
     protocol::{
         batch,
+        codec::Codec,
         messages::{join_group_request::*, offset_commit_request::*, sync_group_request::*, *},
         request,
         wire::{Message, Records},
@@ -396,6 +397,51 @@ fn a_producer_has_to_keep_to_the_rules_of_the_topic() {
         (r.topics[0].partitions[0].error_code, r.topics[0].partitions[0].low_watermark)
     };
     assert_eq!((cut("strict"), cut("stamped")), ((44, -1), (0, 1)));
+}
+
+/// Compaction keeps the last record of each key, so one without a key could never go. Long and compressed batches are looked through by a helper, and the
+/// order of the batches of a connection stays the same.
+#[test]
+fn a_compacted_topic_takes_no_record_without_a_key() {
+    let mut c = Client::new(server("keys", Settings { durable: false, ..Default::default() }));
+    c.create("compacted", 1, &[("cleanup.policy", "compact")]);
+    c.create("other", 1, &[]);
+    let time = now();
+    let build = |last_has_a_key: bool, count: usize| {
+        let mut b = batch::build(&vec![(time, &b"key"[..], &b"some value"[..]); count], -1, -1, -1);
+        if !last_has_a_key {
+            // One more record, with -1 as the length of its key and nothing else. Its number is written with three bytes.
+            let n = count as u32 * 2;
+            let place = [n as u8 | 0x80, (n >> 7) as u8 | 0x80, (n >> 14) as u8];
+            b.extend_from_slice(&[[16, 0, 0].as_slice(), &place, &[1, 1, 0]].concat());
+            let (len, count) = (b.len() as i32 - 12, count as i32);
+            b[8..12].copy_from_slice(&len.to_be_bytes());
+            b[23..27].copy_from_slice(&count.to_be_bytes());
+            b[57..61].copy_from_slice(&(count + 1).to_be_bytes());
+            let crc = crc32c::crc32c(&b[batch::COVERED..]);
+            b[17..21].copy_from_slice(&crc.to_be_bytes());
+        }
+        b
+    };
+    let mut all = Vec::new();
+    for (good, count) in [(true, 1), (false, 1), (true, 5000), (false, 5000), (true, 2)] {
+        let plain = build(good, count);
+        all.extend(Codec::ALL.map(|codec| (good, count, batch::pack(&plain, codec).unwrap())));
+        all.push((good, count, plain));
+    }
+    for (name, takes_all) in [("compacted", false), ("other", true)] {
+        // Everything is on its way before the first answer is read.
+        all.iter().for_each(|b| c.produce_all(name, -1, [(0, &b.2[..])]));
+        let mut next = 0;
+        for (good, count, b) in &all {
+            let r: ProduceResponse<'_> = c.hear(7);
+            let p = &r.responses[0].partition_responses[0];
+            let stored = *good || takes_all;
+            let expected = if stored { (0, next) } else { (87, -1) };
+            assert_eq!((p.error_code, p.base_offset), expected, "{name}: {good} {count}, {} bytes", b.len());
+            next += if stored { *count as i64 + !good as i64 } else { 0 };
+        }
+    }
 }
 
 /// What copies another server says a secret word, and only with it a batch goes to the offsets it brings along. Nobody else can store anything
