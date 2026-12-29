@@ -308,14 +308,27 @@ impl Core {
                     "Give either a replica assignment, or a number of partitions and a replication factor.",
                 );
             }
-            let mut numbers: Vec<i32> = t.assignments.iter().map(|a| a.partition_index).collect();
-            numbers.sort_unstable();
-            if t.assignments.iter().any(|a| a.broker_ids != [node])
-                || !numbers.iter().copied().eq(0..numbers.len() as i32)
-            {
+            let count = t.assignments.len();
+            let mut seen = vec![false; count];
+            for assignment in &t.assignments {
+                let index = assignment.partition_index;
+                let Some(used) = seen.get_mut(index as usize) else {
+                    return bad(
+                        Error::InvalidReplicaAssignment,
+                        "partitions should be a consecutive 0-based integer sequence",
+                    );
+                };
+                if std::mem::replace(used, true) {
+                    return Err((
+                        Error::InvalidReplicaAssignment,
+                        format!("Found multiple manual partition assignments for partition {index}"),
+                    ));
+                }
+            }
+            if t.assignments.iter().any(|a| a.broker_ids != [node]) {
                 return bad(Error::InvalidReplicaAssignment, Error::InvalidReplicaAssignment.text());
             }
-            return self.room_for(numbers.len() as i64).map(|_| numbers.len() as u32);
+            return self.room_for(count as i64).map(|_| count as u32);
         }
         match t.replication_factor {
             -1 | 1 => {}
@@ -452,10 +465,17 @@ impl Core {
         if more > MOST {
             return Err((Error::InvalidPartitions, format!("One request can create up to {MOST} partitions.")));
         }
-        if let Some(a) = &t.assignments
-            && (a.len() as i32 != more || a.iter().any(|a| a.broker_ids != [self.settings.node]))
-        {
-            return Err((Error::InvalidReplicaAssignment, Error::InvalidReplicaAssignment.text().into()));
+        if let Some(a) = &t.assignments {
+            if a.len() != more as usize {
+                let text = format!(
+                    "Attempted to add {more} additional partition(s), but only {} assignment(s) were specified.",
+                    a.len()
+                );
+                return Err((Error::InvalidReplicaAssignment, text));
+            }
+            if a.iter().any(|a| a.broker_ids != [self.settings.node]) {
+                return Err((Error::InvalidReplicaAssignment, Error::InvalidReplicaAssignment.text().into()));
+            }
         }
         self.room_for(more as i64)?;
         Ok((topic.id, old))

@@ -120,6 +120,50 @@ fn a_round_does_not_take_in_all_that_waits() {
     assert!(worlds.next().is_some(), "too few of them are fit for this");
 }
 
+#[test]
+fn manual_assignments_distinguish_missing_partitions_from_missing_brokers() {
+    let mut w = world(42);
+    w.first_start();
+    let node = w.settings.node;
+    let topic = |name, indices: [i32; 2], broker| {
+        let assignments = indices
+            .into_iter()
+            .map(|partition_index| CreatableReplicaAssignment { partition_index, broker_ids: vec![broker] })
+            .collect();
+        CreatableTopic { name, assignments, num_partitions: -1, replication_factor: -1, ..Default::default() }
+    };
+    let topics = vec![
+        topic("gap", [0, 2], node),
+        topic("negative", [-1, 0], node),
+        topic("twice", [0, 0], node),
+        topic("broker", [0, 1], node + 1),
+        topic("valid", [1, 0], node),
+    ];
+    let answer = w.ask(&CreateTopicsRequest { topics, timeout_ms: 1000, validate_only: false }, 5);
+    let response = hear::<CreateTopicsResponse>(&answer, 5).unwrap().1;
+    let results = &response.topics;
+    for r in &results[..4] {
+        assert_eq!(r.error_code, Error::InvalidReplicaAssignment.code());
+    }
+    for r in &results[..2] {
+        assert!(r.error_message.unwrap().contains("consecutive 0-based integer sequence"));
+    }
+    assert!(results[2].error_message.unwrap().contains("multiple manual partition assignments"));
+    assert_eq!(results[3].error_message, Some(Error::InvalidReplicaAssignment.text()));
+    assert_eq!((results[4].error_code, results[4].num_partitions), (0, 2));
+
+    let assignments = Some(vec![CreatePartitionsAssignment { broker_ids: vec![node] }]);
+    let topics = vec![CreatePartitionsTopic { name: "valid", count: 4, assignments }];
+    let answer = w.ask(&CreatePartitionsRequest { topics, timeout_ms: 1000, validate_only: false }, 1);
+    let response = hear::<CreatePartitionsResponse>(&answer, 1).unwrap().1;
+    let result = &response.results[0];
+    assert_eq!(result.error_code, Error::InvalidReplicaAssignment.code());
+    assert_eq!(
+        result.error_message,
+        Some("Attempted to add 2 additional partition(s), but only 1 assignment(s) were specified.")
+    );
+}
+
 /// The cleaner goes by a list of partitions from a while ago, and a new one has got its first records since then.
 #[test]
 fn a_new_partition_is_not_taken_for_a_deleted_one() {
