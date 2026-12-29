@@ -1701,6 +1701,65 @@ mod tests {
         assert_eq!((open().unwrap(), count()), (5, before));
     }
 
+    /// After a start with smaller chunks, a file that several partitions share can be larger than a whole step. With `size` bytes for each of them, some
+    /// move out of it, or new records come to all of them.
+    fn leave_a_large_file(slots: u64, size: usize) {
+        let store = Arc::new(Memory { flushed: u64::MAX, ..Default::default() });
+        let wants: Vec<Want> = (0..slots).map(|slot| Want { slot, ..ANY }).collect();
+        let add = |archive: &Archive, n: i64| {
+            let one = |slot| {
+                // The last partition has the same key again.
+                let key = [if slot == slots - 1 { 0 } else { n as u8 }];
+                let mut one = batch::build(&[(n, &key, &vec![slot as u8; size])], -1, -1, -1);
+                one[..8].copy_from_slice(&n.to_be_bytes());
+                (slot, n, n as u64 * slots + slot, one)
+            };
+            let all: Vec<_> = (0..slots).map(one).collect();
+            let row = |b: &(u64, i64, u64, Vec<u8>)| Row {
+                slot: b.0,
+                end: n + 1,
+                bytes: (n + 1) * b.3.len() as i64,
+                max_time: n,
+                ..Default::default()
+            };
+            settle(archive, 1 + n as u64, &all, &all.iter().map(row).collect::<Vec<_>>(), (n as u64 + 1) * slots);
+        };
+        let archive = Archive::new(store.clone(), List::default(), (300, 1 << 20), OURS);
+        add(&archive, 0);
+        while archive.compact(&wants, 1000, &|_| 0).unwrap() != Merge::Nothing {}
+        let large = 1 << 17;
+        let files = archive.segments.read().unwrap().sides.files.clone();
+        assert!(files.len() == 1 && files[0].size() > large && !files[0].is_own());
+
+        let archive = Archive::open(store.clone(), (300, large), OURS).unwrap().0;
+        add(&archive, 1);
+        // First there is no space to write such a file again.
+        store.taken.store(u64::MAX, Relaxed);
+        (0..5).for_each(|_| _ = archive.compact(&wants, 1000, &|_| 0).unwrap());
+        store.taken.store(0, Relaxed);
+        while archive.compact(&wants, 1000, &|_| 0).unwrap() != Merge::Nothing {}
+        for slot in 0..slots {
+            assert_eq!(archive.compacted(slot), 2, "partition {slot} waits for ever");
+            let found = [0, 1].map(|at| archive.read(slot, at..2, 1).unwrap());
+            for (at, found) in found.iter().enumerate() {
+                let [Slice::Here(b)] = &found[..] else { panic!("record {at} of partition {slot} is gone") };
+                let b = Batch::sound(b).unwrap();
+                let records = if (slot, at) == (slots - 1, 0) { 0 } else { 1 };
+                assert_eq!((b.base, b.records), (at as i64, records), "partition {slot}");
+            }
+        }
+    }
+
+    #[test]
+    fn who_shares_a_file_larger_than_a_step_moves_out_without_the_records_of_others() {
+        leave_a_large_file(4, 60_000);
+    }
+
+    #[test]
+    fn who_shares_a_file_larger_than_a_step_can_stay() {
+        leave_a_large_file(16, 15_000);
+    }
+
     #[test]
     fn a_topic_says_when_its_records_are_compacted() {
         let any = ANY;

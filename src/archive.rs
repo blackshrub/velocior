@@ -1564,6 +1564,8 @@ mod tests {
         pub(super) sides: Mutex<Option<Vec<u8>>>,
         /// There is no space for a merged segment.
         pub full: AtomicBool,
+        /// So much of the disk belongs to others.
+        pub taken: AtomicU64,
         /// The next one has to wait before it counts.
         pub late: AtomicBool,
         pub flushed: u64,
@@ -1605,7 +1607,7 @@ mod tests {
         }
 
         fn room(&self) -> u64 {
-            u64::MAX
+            u64::MAX - self.taken.load(Relaxed)
         }
 
         fn create_merged(&self, id: u64, _: u64, _: u64) -> io::Result<Box<dyn Sink + '_>> {
