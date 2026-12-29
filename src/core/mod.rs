@@ -587,6 +587,8 @@ pub struct Core {
     slots: u64,
     producers: Producers,
     groups: Map<Arc<str>, groups::Group>,
+    /// Positions of the migration itself, outside the namespace of client groups.
+    followed: groups::Group,
     /// Their names in order, so that a look at all of them can go on where it stopped.
     names: BTreeSet<Arc<str>>,
     /// The entry in the journal that last removed a group.
@@ -645,6 +647,7 @@ impl Core {
             slots: 0,
             producers: Producers::new(seed, settings.most_producers),
             groups: Map::with_hasher(seed),
+            followed: Default::default(),
             names: BTreeSet::new(),
             groups_gone: 0,
             group_settings: group_settings::Book::new(&settings.group_config),

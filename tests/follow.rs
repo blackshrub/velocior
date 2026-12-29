@@ -817,3 +817,41 @@ fn a_copy_can_ask_everybody_else_for_a_name() {
     (0..2).for_each(|index| same(source, p.1, "orders", index));
     assert_eq!(position(p.1, "app", "orders", 1), 7);
 }
+
+/// Only a durable confirmation from this source can justify discarding a nonempty copy without an overlap.
+#[test]
+fn a_copy_resumes_after_all_its_records_expire_only_at_the_same_source() {
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR")).join("resumed-copy");
+    let _ = std::fs::remove_dir_all(&data);
+    let start = |source| {
+        let _ = std::fs::remove_file(data.with_extension("out"));
+        let copy = Program::start(&data, Some(source));
+        until("the comparison is over", || std::fs::read_to_string(&copy.2).unwrap().contains("caught up"));
+        copy
+    };
+    let source = server("resume-source", Settings::default());
+    let other = server("resume-other", Settings::default());
+    for at in [source, other] {
+        new_topic(at, "resume", 1, &[]);
+        put_some(at, "resume", 0, 3);
+    }
+    let first = start(source);
+    let before = read(first.1, "resume", 0).unwrap();
+    assert_eq!(before, read(source, "resume", 0).unwrap());
+    drop(first);
+    for at in [source, other] {
+        put_some(at, "resume", 0, 2);
+        delete_all(at, "resume");
+        put_some(at, "resume", 0, 1);
+    }
+    let wrong = start(other);
+    assert_eq!(read(wrong.1, "resume", 0).unwrap(), before);
+    drop(wrong);
+    let mut right = start(source);
+    assert_eq!(read(right.1, "resume", 0).unwrap(), read(source, "resume", 0).unwrap());
+    assert!(right.end().0);
+    delete_all(source, "resume");
+    let mut empty = start(source);
+    assert_eq!(read(empty.1, "resume", 0).unwrap(), read(source, "resume", 0).unwrap());
+    assert!(empty.end().0);
+}

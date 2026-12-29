@@ -32,6 +32,8 @@ const BACK: usize = 1000;
 pub struct Part {
     pub topic: String,
     pub index: i32,
+    pub source: Option<Arc<str>>,
+    saved: i64,
     /// Where the next batch has to begin here, and from where on the source is asked.
     next: i64,
     from: i64,
@@ -53,7 +55,22 @@ pub struct Part {
 impl Part {
     pub fn new(topic: String, index: i32, copied: Arc<AtomicI64>) -> Part {
         let (new, deleted, first, over, behind) = (true, false, false, false, true);
-        Part { topic, index, next: 0, from: 0, asked: -1, start: 0, new, deleted, first, over, behind, copied }
+        Part {
+            topic,
+            index,
+            source: None,
+            saved: 0,
+            next: 0,
+            from: 0,
+            asked: -1,
+            start: 0,
+            new,
+            deleted,
+            first,
+            over,
+            behind,
+            copied,
+        }
     }
 
     /// Up to where it is here, -1 if nobody has looked yet.
@@ -198,8 +215,7 @@ impl Copy<'_> {
             self.parts[i].new = false;
             self.parts[i].start = start;
             self.parts[i].go_on(mine);
-            // Only an offset we confirmed on this run can stand in for a comparison. If the
-            // comparison fails, the next attempt still has to check where these records came from.
+            // Remove the tentative end so a failed comparison cannot authorize a later retry.
             let confirmed = self.parts[i].copied.swap(-1, AcqRel);
             if mine > end {
                 self.end(i, "there is more in it here than in the source");
@@ -225,6 +241,21 @@ impl Copy<'_> {
 
     fn is_copy(&mut self, i: usize, start: i64, end: i64) -> io::Result<bool> {
         let (p, mut at) = (&self.parts[i], end - 1);
+        if end <= p.start && start < end {
+            let Some(source) = &p.source else { return Ok(false) };
+            let topic =
+                offset_fetch_request::OffsetFetchRequestTopic { name: &p.topic, partition_indexes: vec![p.index] };
+            let request =
+                OffsetFetchRequest { group_id: &self.all.word, topics: Some(vec![topic]), ..Default::default() };
+            self.here.say(&request, 7)?;
+            let mut buf = Vec::new();
+            let reply: OffsetFetchResponse<'_> = self.here.hear(&mut buf, 7)?;
+            let mut found = reply.topics.iter().filter(|t| t.name == p.topic).flat_map(|t| &t.partitions);
+            let saved = found.find(|a| a.partition_index == p.index && a.error_code == 0);
+            return Ok(
+                reply.error_code == 0 && saved.is_some_and(|a| a.committed_offset == end && a.metadata == Some(source))
+            );
+        }
         let mut doubt = false;
         for _ in 0..BACK {
             let Some(b) = batch_at(&mut self.here, p, at)? else { break };
@@ -353,9 +384,64 @@ impl Copy<'_> {
         self.begin()?;
         self.ask()?;
         self.store(ready)?;
+        // Save before reporting that the copy is ready. Once caught up, coalesce progress while the source is busy.
+        if quiet || !there.is_empty() || self.all.last.load(Relaxed) {
+            self.save()?;
+        }
         for i in there {
             if std::mem::take(&mut self.parts[i].behind) {
                 self.all.caught_up(&self.parts[i]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit only confirmed ends. A client group can have any name, so these positions use the private connection.
+    fn save(&mut self) -> io::Result<()> {
+        use offset_commit_request::*;
+        let changed: Vec<_> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let end = p.copied();
+                (!p.over && p.source.is_some() && end > p.saved).then_some((i, end))
+            })
+            .collect();
+        for batch in changed.chunks(1000) {
+            let topics = batch
+                .chunk_by(|a, b| self.parts[a.0].topic == self.parts[b.0].topic)
+                .map(|rows| {
+                    let partitions = rows
+                        .iter()
+                        .map(|&(i, end)| OffsetCommitRequestPartition {
+                            partition_index: self.parts[i].index,
+                            committed_offset: end,
+                            committed_leader_epoch: -1,
+                            committed_metadata: self.parts[i].source.as_deref(),
+                        })
+                        .collect();
+                    OffsetCommitRequestTopic { name: &self.parts[rows[0].0].topic, partitions, ..Default::default() }
+                })
+                .collect();
+            self.here.say(
+                &OffsetCommitRequest {
+                    group_id: "",
+                    member_id: &self.all.word,
+                    generation_id_or_member_epoch: -1,
+                    topics,
+                    ..Default::default()
+                },
+                7,
+            )?;
+            let mut buf = Vec::new();
+            let reply: OffsetCommitResponse<'_> = self.here.hear(&mut buf, 7)?;
+            let mut replies = reply.topics.iter().flat_map(|t| &t.partitions);
+            if replies.clone().count() != batch.len() || replies.any(|p| p.error_code != 0) {
+                return Err(wrong("could not store the positions of the copy"));
+            }
+            for &(i, end) in batch {
+                self.parts[i].saved = end;
             }
         }
         Ok(())

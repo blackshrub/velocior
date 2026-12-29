@@ -48,6 +48,9 @@ const GATHER: i64 = 3_000;
 /// Most bytes of text that can be stored with an offset, and most offsets in one change.
 const NOTE: usize = 4096;
 const OFFSETS: usize = 1000;
+/// Positions written by the local follower use the existing offsets format but never expire.
+/// A client commit gets the server's wall time and cannot supply this marker.
+const FOLLOWED: i64 = i64::MIN;
 /// An offset that nobody used for this many milliseconds may be forgotten: seven days, as in Kafka. See `check_groups`.
 const FORGET: i64 = 7 * 86_400_000;
 /// A member names the ways to share out partitions that it knows. Clients know a handful.
@@ -1012,7 +1015,7 @@ impl Core {
                 self.remove_group(id);
             }
             Change::Offsets { group, time, list } => {
-                let g = self.group(group);
+                let g = if *time == FOLLOWED && group.is_empty() { &mut self.followed } else { self.group(group) };
                 g.changed = entry;
                 for (topic, partitions) in list {
                     for &(partition, offset, epoch, note) in partitions {
@@ -1042,7 +1045,7 @@ impl Core {
 
     /// The offsets of a topic that was deleted mean nothing any more, even if one with the same name comes back.
     pub(super) fn forget_topic(&mut self, id: Uuid) {
-        for g in self.groups.values_mut().filter(|g| !g.offsets.is_empty()) {
+        for g in self.groups.values_mut().chain([&mut self.followed]).filter(|g| !g.offsets.is_empty()) {
             g.offsets.retain(|o, _| o.0 != id);
         }
     }
@@ -1065,7 +1068,7 @@ impl Core {
 
     /// Everything a start needs to know about the groups.
     pub(super) fn write_groups(&self, w: &mut Writer) {
-        for (id, g) in &self.groups {
+        for (id, g) in self.groups.iter().map(|(id, g)| (&**id, g)).chain([("", &self.followed)]) {
             w.buf.extend_from_slice(&g.stored);
             Core::write_all_consumers(id, g, w);
             let all: Vec<_> = g.offsets.iter().collect();
@@ -1105,7 +1108,8 @@ impl Core {
     pub(super) fn commit_offsets(&mut self, call: &Call, r: &OffsetCommitRequest<'_>, out: &mut Out) {
         use offset_commit_response::*;
         let group = self.pass(call).group(Action::Read, r.group_id);
-        let allowed = group.and_then(|_| self.may_commit(call.request.version, r));
+        let follow = r.group_id.is_empty() && self.settings.follower.as_deref() == Some(r.member_id);
+        let allowed = if follow { group } else { group.and_then(|_| self.may_commit(call.request.version, r)) };
         let pass = self.pass(call);
         let (mut list, mut count, mut changes) = (Vec::new(), 0, Vec::new());
         let mut topics = Vec::new();
@@ -1148,8 +1152,9 @@ impl Core {
             changes.push(list);
         }
         let after = if changes.is_empty() { self.topics.deleted } else { self.log.added + changes.len() as u64 };
+        let time = if follow { FOLLOWED } else { self.now.wall };
         for list in changes {
-            self.change(&Change::Offsets { group: r.group_id, time: self.now.wall, list });
+            self.change(&Change::Offsets { group: r.group_id, time, list });
         }
         let answer = answer(call, &OffsetCommitResponse { topics, ..Default::default() });
         self.reply_after(after, call.from, answer, out);
@@ -1184,6 +1189,7 @@ impl Core {
         let (topics, pass) = (&self.topics, self.pass(call));
         let may_see = |name: &str| pass.may(Action::Describe, Kind::Topic, name);
         let mut count = 0;
+        let follow = call.request.version < 8 && self.settings.follower.as_deref() == Some(r.group_id);
         let message = if call.request.version >= 8 {
             let groups = r.groups.iter().map(|asked| {
                 let g = self.groups.get(asked.group_id);
@@ -1217,7 +1223,7 @@ impl Core {
             });
             OffsetFetchResponse { groups: groups.collect(), ..Default::default() }
         } else {
-            let g = self.groups.get(r.group_id);
+            let g = if follow { Some(&self.followed) } else { self.groups.get(r.group_id) };
             let refused = pass.group(Action::Describe, r.group_id);
             let list: Vec<(&str, Vec<_>)> = match &r.topics {
                 None => (g.filter(|_| refused.is_ok()))
@@ -1253,7 +1259,9 @@ impl Core {
             OffsetFetchResponse { topics: topics.collect(), error_code, ..Default::default() }
         };
         let asked = r.groups.iter().map(|g| g.group_id).chain([r.group_id]);
-        let after = asked.map(|g| self.group_based_on(g)).max().unwrap_or(0).max(self.topics.deleted);
+        let changed =
+            if follow { self.followed.changed } else { asked.map(|g| self.group_based_on(g)).max().unwrap_or(0) };
+        let after = changed.max(self.topics.deleted);
         let answer = answer(call, &message);
         self.spent += count as u64;
         self.reply_after(after, call.from, answer, out);

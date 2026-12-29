@@ -1,12 +1,15 @@
 //! Copies all topics of a running Kafka into this server while both go on. It is a client of both, in threads of its own: the rest of the
-//! server knows of it only that batches with the secret word go where they say.
+//! server recognizes its batches and private positions by the secret word.
 mod copy;
 mod cut;
 mod groups;
 mod link;
 mod settings;
 
-use crate::protocol::{messages::*, wire::Message};
+use crate::protocol::{
+    messages::*,
+    wire::{Message, Uuid},
+};
 use copy::Part;
 use link::{Link, wrong};
 use settings::Set;
@@ -26,6 +29,13 @@ use std::{
 const INTERNAL: [&str; 3] = ["__consumer_offsets", "__transaction_state", "__share_group_state"];
 /// The versions it speaks. Kafka has all of them since 2.3.
 const METADATA: i16 = 8;
+/// Older sources can still be compared by their records, but cannot prove a topic was not recreated.
+const WITH_IDS: i16 = 12;
+
+fn origin(cluster: Option<&str>, topic: Uuid) -> Option<Arc<str>> {
+    let cluster = cluster.filter(|c| !c.is_empty())?;
+    (topic != Uuid::ZERO).then(|| format!("{cluster}:{topic}").into())
+}
 const OFFSETS: i16 = 5;
 const FETCH: i16 = 11;
 const PRODUCE: i16 = 7;
@@ -48,6 +58,8 @@ pub struct Following {
     left_out: Mutex<HashSet<(String, i32)>>,
     /// Up to where the partitions are here, -1 as long as that was not compared.
     copied: Mutex<HashMap<(String, i32), Arc<AtomicI64>>>,
+    /// An end confirmed on one topic must never stand for a replacement with the same name.
+    origins: Mutex<HashMap<String, Arc<str>>>,
     groups: Mutex<groups::Groups>,
     /// This server is about to stop.
     last: AtomicBool,
@@ -71,6 +83,7 @@ enum News {
 /// What the looks have found.
 #[derive(Default)]
 struct Known {
+    metadata: i16,
     /// What was said once and is not said again.
     said: HashSet<String>,
     /// Topics that were brought here with their settings, and when all settings were compared.
@@ -94,6 +107,7 @@ pub fn start(here: SocketAddr, source: String, word: String, look: Duration) -> 
         again: AtomicBool::new(false),
         left_out: Default::default(),
         copied: Default::default(),
+        origins: Default::default(),
         groups: Default::default(),
         last: AtomicBool::new(false),
         topics: AtomicUsize::new(0),
@@ -143,6 +157,7 @@ impl Following {
         let r: ApiVersionsResponse<'_> = there.hear(&mut buf, 0)?;
         let speaks =
             |key, v| r.api_keys.iter().any(|k| k.api_key == key && (k.min_version..=k.max_version).contains(&v));
+        known.metadata = if speaks(MetadataRequest::KEY, WITH_IDS) { WITH_IDS } else { METADATA };
         let needs = [
             (MetadataRequest::KEY, METADATA),
             (ListOffsetsRequest::KEY, OFFSETS),
@@ -216,8 +231,8 @@ impl Following {
     ) -> io::Result<(BTreeMap<String, Vec<Part>>, bool)> {
         let all = MetadataRequest { topics: None, ..Default::default() };
         let (mut buf, mut other) = (Vec::new(), Vec::new());
-        there.say(&all, METADATA)?;
-        let r: MetadataResponse<'_> = there.hear(&mut buf, METADATA)?;
+        there.say(&all, known.metadata)?;
+        let r: MetadataResponse<'_> = there.hear(&mut buf, known.metadata)?;
         here.say(&all, METADATA)?;
         let mine: MetadataResponse<'_> = here.hear(&mut other, METADATA)?;
         let mine: HashMap<_, _> = mine.topics.iter().filter_map(|t| Some((t.name?, t.partitions.len()))).collect();
@@ -239,6 +254,17 @@ impl Following {
 
         let (mut free, mut good) = (BTreeMap::<String, Vec<Part>>::new(), 0);
         for (name, t) in topics {
+            let source = origin(r.cluster_id, t.topic_id);
+            {
+                let mut origins = self.origins.lock().unwrap();
+                if let Some(previous) = origins.get(name) {
+                    if Some(previous) != source.as_ref() {
+                        return Err(wrong(format!("the source of {name} has changed")));
+                    }
+                } else if let Some(id) = &source {
+                    origins.insert(name.into(), id.clone());
+                }
+            }
             let old = known.topics.contains(name);
             let set = match should.remove(name) {
                 Some(Ok(set)) => Some(self.fit(&mut known.said, name, set)),
@@ -279,7 +305,8 @@ impl Following {
                             .entry(key.clone())
                             .or_insert_with(|| Arc::new(AtomicI64::new(-1)))
                             .clone();
-                        let part = Part::new(name.into(), p.partition_index, copied);
+                        let mut part = Part::new(name.into(), p.partition_index, copied);
+                        part.source = source.clone();
                         free.entry(address).or_default().push(part);
                     }
                     None => missing = true,
@@ -374,11 +401,16 @@ impl Following {
     /// How many records of the source are not here, in how many of its partitions, and the name of one of these.
     fn missing(&self) -> io::Result<(u64, String, String)> {
         let (mut there, mut buf) = (Link::new(&self.source)?, Vec::new());
-        there.say(&MetadataRequest { topics: None, ..Default::default() }, METADATA)?;
-        let r: MetadataResponse<'_> = there.hear(&mut buf, METADATA)?;
+        let version = if self.origins.lock().unwrap().is_empty() { METADATA } else { WITH_IDS };
+        there.say(&MetadataRequest { topics: None, ..Default::default() }, version)?;
+        let r: MetadataResponse<'_> = there.hear(&mut buf, version)?;
         let mut all: BTreeMap<String, Vec<Part>> = BTreeMap::new();
         for t in &r.topics {
             let Some(name) = t.name.filter(|n| !INTERNAL.contains(n)) else { continue };
+            let source = origin(r.cluster_id, t.topic_id);
+            if self.origins.lock().unwrap().get(name) != source.as_ref() {
+                return Err(wrong(format!("the source of {name} has changed")));
+            }
             for p in &t.partitions {
                 let address = leader(&r, p.leader_id);
                 let address =
